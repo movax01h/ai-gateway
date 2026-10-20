@@ -535,6 +535,18 @@ def _find_excerpt_line(content: str, excerpt: str, hint: int = 0) -> int:
     return 0
 
 
+def _scanned_excerpt(text: str, excerpt: str, line: int) -> str:
+    """The scanned file's own lines at ``line``, as many as ``excerpt`` has, aligned on the quote line found there."""
+    quote, lines = excerpt.strip().splitlines(), text.splitlines()
+    if not quote or not 1 <= line <= len(lines):
+        return ""
+    at = WHITESPACE_RUN.sub(" ", lines[line - 1].strip().lower())
+    keys = [WHITESPACE_RUN.sub(" ", q.strip().lower()) for q in quote]
+    hits = [i for i, q in enumerate(keys) if q in at and not _is_structural_line(q)]
+    start = max(line - 1 - (hits[0] if hits else 0), 0)
+    return "\n".join(lines[start : start + len(quote)])
+
+
 # --------------------------------------------------------------------------- #
 # ANCHOR VERIFICATION
 #
@@ -1166,9 +1178,12 @@ class BlWriteSastReport(DuoBaseTool):
                 # Never before the CWE: identifiers[0] is the primary identifier,
                 # and GitLab's vulnerability identity and tracking depend on it.
                 identifiers.extend(owasp_identifiers(cwe))
-            # Only a quote found in the scanned files goes in the report: an
-            # unmatched one may be code the model read somewhere else.
-            excerpt = f.excerpt if _anchor_status_of(f) != _ANCHOR_UNVERIFIED else ""
+            # Only code from the scanned files goes in the report: the file's own
+            # lines at the located anchor, never the model's quote, which may mix
+            # in code it read elsewhere. The ID and tracking above keep the quote.
+            src = (sources or {}).get(file) or ""
+            unverified = _anchor_status_of(f) == _ANCHOR_UNVERIFIED
+            excerpt = "" if unverified else _scanned_excerpt(src, f.excerpt, line)
             vuln = {
                 "id": vid,
                 "name": fallback_title(cwe, file),
