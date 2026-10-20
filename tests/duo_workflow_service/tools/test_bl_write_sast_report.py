@@ -762,6 +762,8 @@ class TestTriageVerdictAudit:
             ]
         )
         assert len(out) == 1
+        # Verified, so the quote is reported.
+        out[0]["anchor_status"] = bl._ANCHOR_VERIFIED
         report = _build_report(bl_writer, out)
         vuln = report["vulnerabilities"][0]
         # The vulnerability object must not grow audit fields: it carries only

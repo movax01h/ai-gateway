@@ -1,7 +1,9 @@
 # pylint: disable=file-naming-for-tests
-"""Tests that BL pipeline internals stay out of the SAST report and an unmatched line is said on the finding."""
+"""Tests that BL pipeline internals and unmatched quotes stay out of the SAST report, and an unmatched line is said."""
 
 import json
+
+import pytest
 
 import duo_workflow_service.tools.bl_write_sast_report as bl
 from tests.duo_workflow_service.tools.test_bl_write_sast_report import (
@@ -72,6 +74,44 @@ def test_a_finding_the_check_never_saw_also_carries_the_note(bl_writer):
     report = _build_report(bl_writer, [{"file": "a.go", "new_line": 3, "body": "x"}])
 
     assert report["vulnerabilities"][0]["description"].endswith(bl.UNVERIFIED_LINE_NOTE)
+
+
+QUOTE = "token = load_other_secret()"
+
+
+def _quoted(bl_writer, **anchor) -> dict:
+    """The one vulnerability of a report built from a finding quoting ``QUOTE``."""
+    finding = {
+        "file": "a.go",
+        "new_line": 3,
+        "code_excerpt": QUOTE,
+        "body": "Leaks it.",
+    }
+    (vuln,) = _build_report(bl_writer, [finding | anchor])["vulnerabilities"]
+    return vuln
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    [{"anchor_status": bl._ANCHOR_UNVERIFIED}, {}],
+    ids=["unmatched", "unchecked"],
+)
+def test_a_quote_not_found_in_the_scanned_files_is_left_out(bl_writer, anchor):
+    vuln = _quoted(bl_writer, **anchor)
+
+    assert QUOTE not in json.dumps(vuln)
+    assert "raw_source_code_extract" not in vuln
+    # The finding itself stays, with its location and the unmatched-line note.
+    assert vuln["location"] == {"file": "a.go", "start_line": 3}
+    assert vuln["description"].endswith(f"Leaks it.\n\n{bl.UNVERIFIED_LINE_NOTE}")
+
+
+@pytest.mark.parametrize("status", [bl._ANCHOR_VERIFIED, bl._ANCHOR_CORRECTED])
+def test_a_quote_found_in_the_scanned_files_stays(bl_writer, status):
+    vuln = _quoted(bl_writer, anchor_status=status)
+
+    assert vuln["raw_source_code_extract"] == QUOTE
+    assert f"```\n{QUOTE}\n```" in vuln["description"]
 
 
 def test_a_secret_in_the_triage_clause_is_redacted_in_the_audit_log(bl_writer):
