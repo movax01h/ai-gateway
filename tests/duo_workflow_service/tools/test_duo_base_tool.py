@@ -754,6 +754,26 @@ def test_apply_tool_options_no_attribute():
     assert result["flag"] is False
 
 
+def test_apply_tool_options_resolves_the_workflow_project_id():
+    tool = ToolOptionsTestTool(metadata={"project": {"id": 6}})
+    # pylint: disable=attribute-defined-outside-init
+    tool._tool_options = {"test_tool": {"value": "context:project_id"}}
+    # pylint: enable=attribute-defined-outside-init
+
+    assert tool._apply_tool_options({"value": "999"})["value"] == "6"
+
+
+@pytest.mark.parametrize("project", [None, {}, {"id": None}])
+def test_apply_tool_options_refuses_a_project_pin_without_a_project(project):
+    tool = ToolOptionsTestTool(metadata={"project": project})
+    # pylint: disable=attribute-defined-outside-init
+    tool._tool_options = {"test_tool": {"value": "context:project_id"}}
+    # pylint: enable=attribute-defined-outside-init
+
+    with pytest.raises(ToolException, match="is limited to the workflow's project"):
+        tool._apply_tool_options({"value": "999"})
+
+
 def test_apply_tool_options_different_tool_name():
     tool = ToolOptionsTestTool(metadata={})
     # pylint: disable=attribute-defined-outside-init

@@ -18,6 +18,9 @@ requires_for_each: true
 # stage itself, and a `<stage>_collect` step (flatten and publish coverage).
 # `scan_effort` (low|standard|high) tiers the fan-out caps and the discovery
 # pool; without it the literal `max_units: 150` fallbacks apply.
+#
+# The `context:project_id` tool option keeps every get_repository_file call in
+# the scanned project, whatever project the model names.
 
 components:
   # Threat model from a bounded set of key architectural files, forwarded to
@@ -39,7 +42,8 @@ components:
       - "find_files"
       - "grep"
       - "read_file"
-      - "get_repository_file"
+      - get_repository_file:
+          project_id: "context:project_id"
     ui_log_events:
       - "on_tool_execution_success"
       - "on_tool_execution_failed"
@@ -63,7 +67,8 @@ components:
     toolset:
       - "find_files"
       - "read_file"
-      - "get_repository_file"
+      - get_repository_file:
+          project_id: "context:project_id"
     ui_log_events:
       - "on_tool_execution_success"
       - "on_tool_execution_failed"
@@ -161,7 +166,8 @@ components:
         optional: true
     toolset:
       - "read_file"
-      - "get_repository_file"
+      - get_repository_file:
+          project_id: "context:project_id"
       - "find_files"
       - "grep"
     for_each:
@@ -236,7 +242,8 @@ components:
         optional: true
     toolset:
       - "read_file"
-      - "get_repository_file"
+      - get_repository_file:
+          project_id: "context:project_id"
       - "find_files"
       - "grep"
     for_each:
@@ -322,7 +329,8 @@ components:
         optional: true
     toolset:
       - "read_file"
-      - "get_repository_file"
+      - get_repository_file:
+          project_id: "context:project_id"
       - "grep"
     for_each:
       items: "context:triage_prep.tool_responses.units"

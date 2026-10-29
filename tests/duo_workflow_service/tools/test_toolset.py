@@ -16,6 +16,7 @@ from duo_workflow_service.tools import (
 )
 from duo_workflow_service.tools.filesystem import WriteFile, WriteFileInput
 from duo_workflow_service.tools.merge_request_notes import CreateMergeRequestNote
+from duo_workflow_service.tools.repository_files import GetRepositoryFile
 from duo_workflow_service.tools.toolset import _field_expects_sequence
 from lib.context.approval_sources import (
     approval_sources,
@@ -147,6 +148,27 @@ class TestToolset:
                 all_tools=all_tools,
                 tool_options={"create_merge_request_note": {"not_a_real_param": True}},
             )
+
+    @pytest.mark.parametrize(
+        "value", ["context:project", "context:project_id ", "context:goal"]
+    )
+    def test_tool_options_validation_rejects_an_unknown_context_value(self, value):
+        tool = GetRepositoryFile(metadata={"gitlab_host": "gitlab.com"})
+        with pytest.raises(ValueError, match="The only supported context value is"):
+            Toolset(
+                pre_approved=set(),
+                all_tools={tool.name: tool},
+                tool_options={tool.name: {"project_id": value}},
+            )
+
+    def test_tool_options_validation_accepts_the_workflow_project_id(self):
+        tool = GetRepositoryFile(metadata={"gitlab_host": "gitlab.com"})
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"project_id": "context:project_id"}},
+        )
+        assert toolset._tool_options[tool.name] == {"project_id": "context:project_id"}
 
     def test_tool_options_validation_skips_missing_tools(self):
         """Test that tool_options for tools not in the toolset are silently skipped."""

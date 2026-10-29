@@ -20,7 +20,7 @@ from pydantic import BaseModel, ValidationError
 
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.policies.tool_call_policy import ALLOW, ToolCallVerdict
-from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
+from duo_workflow_service.tools.duo_base_tool import WORKFLOW_PROJECT_ID_OPTION, DuoBaseTool
 from lib.context import record_approval_source
 
 log = structlog.stdlib.get_logger(__name__)
@@ -388,6 +388,16 @@ class Toolset(collections.abc.Mapping):
             ValueError: If an option value contains nested structures.
         """
         for key, value in options.items():
+            if (
+                isinstance(value, str)
+                and value.startswith("context:")
+                and value != WORKFLOW_PROJECT_ID_OPTION
+            ):
+                raise ValueError(
+                    f"Tool option '{key}' for tool '{tool_name}' has unknown value "
+                    f"'{value}'. The only supported context value is "
+                    f"'{WORKFLOW_PROJECT_ID_OPTION}'."
+                )
             if isinstance(value, dict):
                 if any(isinstance(v, (dict, list)) for v in value.values()):
                     raise ValueError(

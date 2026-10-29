@@ -48,6 +48,10 @@ from lib.feature_flags import FeatureFlag, is_feature_enabled
 
 log = structlog.stdlib.get_logger("workflow")
 
+# Tool option value that resolves to the workflow's project id when the tool runs,
+# so a flow can pin a tool to the project it was started on.
+WORKFLOW_PROJECT_ID_OPTION = "context:project_id"
+
 DESCRIPTION_CHARACTER_LIMIT = 1_048_576
 
 # Tools with a version below this threshold are considered experimental
@@ -166,6 +170,11 @@ class DuoBaseTool(BaseTool):
     def project(self) -> Project:
         return self.metadata and self.metadata.get("project")  # type: ignore
 
+    def _pinned_to_workflow_project(self, option: str) -> bool:
+        """Whether a flow set ``option`` to the workflow's project."""
+        tool_opts = getattr(self, "_tool_options", {}).get(self.name, {})
+        return tool_opts.get(option) == WORKFLOW_PROJECT_ID_OPTION
+
     @override
     def _run(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError("This tool can only be run asynchronously")
@@ -183,17 +192,28 @@ class DuoBaseTool(BaseTool):
 
         Tool options take precedence over LLM-provided values for matching
         parameter names. This allows flows to enforce specific parameter
-        values (e.g., internal=True) that the LLM cannot override.
+        values (e.g., internal=True) that the LLM cannot override. The value
+        ``context:project_id`` resolves to the workflow's project id.
 
         Args:
             kwargs: The keyword arguments to apply overrides to.
 
         Returns:
             The kwargs dict with overrides applied.
+
+        Raises:
+            ToolException: If an option pins the workflow's project and the workflow has none.
         """
         tool_opts = getattr(self, "_tool_options", {}).get(self.name, {})
-        if tool_opts:
-            kwargs.update(tool_opts)
+        for key, value in tool_opts.items():
+            if value == WORKFLOW_PROJECT_ID_OPTION:
+                if (self.project or {}).get("id") is None:
+                    raise ToolException(
+                        f"{self.name} is limited to the workflow's project, "
+                        "and this workflow has no project."
+                    )
+                value = str(self.project["id"])
+            kwargs[key] = value
         return kwargs
 
     @override

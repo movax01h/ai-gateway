@@ -94,7 +94,13 @@ class RepositoryFileBaseTool(DuoBaseTool):
             )
 
             # If both URL and IDs are provided, check if they match
-            if project_id is not None and str(project_id) != url_project_id:
+            if self._pinned_to_workflow_project("project_id"):
+                if url_project_id != str(project_id):
+                    errors.append(
+                        "This tool reads only the project being worked on. "
+                        "Pass file_path and ref instead of url."
+                    )
+            elif project_id is not None and str(project_id) != url_project_id:
                 errors.append(
                     f"Project ID mismatch: provided '{project_id}' but URL contains '{url_project_id}'"
                 )

@@ -11,15 +11,17 @@ schema descriptions that steer the verdict out of ``explanation`` are.
 """
 
 import asyncio
+import base64
 import functools
 import json
 import re
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 from google.protobuf import struct_pb2
+from langchain_core.tools import ToolException
 from pydantic import ValidationError as PydanticValidationError
 
 import duo_workflow_service.tools.bl_discovery as bl
@@ -49,10 +51,13 @@ from duo_workflow_service.components.tools_registry import (
     _AGENT_PRIVILEGES,
     ToolsRegistry,
 )
+from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.tools.bl_collect_and_flatten import BlCollectAndFlatten
 from duo_workflow_service.tools.bl_prioritize_and_cap import (
     resolve_effective_max_units,
 )
+from duo_workflow_service.tools.duo_base_tool import WORKFLOW_PROJECT_ID_OPTION
+from duo_workflow_service.tools.repository_files import GetRepositoryFile
 from duo_workflow_service.tools.toolset import Toolset
 from duo_workflow_service.workflows.registry import _load_flow_from_inline_config
 from lib.events import GLReportingEventContext
@@ -528,6 +533,17 @@ def _tool_names(toolset: list) -> list[str]:
     ]
 
 
+def _tool_options(component: str, tool: str) -> dict:
+    return next(
+        (
+            entry[tool]
+            for entry in _component(component)["toolset"]
+            if isinstance(entry, dict) and tool in entry
+        ),
+        {},
+    )
+
+
 class TestToolsets:
     def test_every_tool_the_flow_names_is_registered(self):
         # tools_registry skips an unknown toolset name silently.
@@ -569,6 +585,26 @@ class TestToolsets:
                 assert "Tool runtime exception" in site
 
     @pytest.mark.parametrize(
+        "agent",
+        [
+            c["name"]
+            for c in _config().components
+            if "get_repository_file" in _tool_names(c.get("toolset", []))
+        ],
+    )
+    def test_every_remote_read_is_pinned_to_the_scanned_project(self, agent):
+        options = _tool_options(agent, "get_repository_file")
+        assert options.get("project_id") == WORKFLOW_PROJECT_ID_OPTION
+
+    def test_the_pin_check_covers_every_agent_with_a_remote_read(self):
+        agents = {
+            c["name"]
+            for c in _config().components
+            if "get_repository_file" in _tool_names(c.get("toolset", []))
+        }
+        assert len(agents) == 5
+
+    @pytest.mark.parametrize(
         "agent", [c["name"] for c in _config().components if "toolset" in c]
     )
     def test_no_agent_reading_untrusted_code_holds_a_write_tool(self, agent):
@@ -578,6 +614,118 @@ class TestToolsets:
             for tool in _AGENT_PRIVILEGES[group]
         }
         assert set(_tool_names(_component(agent)["toolset"])) <= read_only
+
+
+SCANNED_PROJECT_ID = 6
+SCANNED_PROJECT = {
+    "id": SCANNED_PROJECT_ID,
+    "web_url": "https://gitlab.com/Group/Scanned",
+    "exclusion_rules": [],
+}
+SCANNED_FILE_PATH = f"/api/v4/projects/{SCANNED_PROJECT_ID}/repository/files/app.py"
+
+
+def _file_client() -> AsyncMock:
+    client = AsyncMock()
+    client.aget.return_value = GitLabHttpResponse(
+        status_code=200, body={"content": base64.b64encode(b"x").decode()}
+    )
+    return client
+
+
+def _pinned_tool(
+    tool_cls: type,
+    agent: str | None,
+    client: AsyncMock,
+    project: dict | None = None,
+) -> Any:
+    """``tool_cls`` with ``agent``'s shipped options (none without one), on a workflow scanning ``project``."""
+    tool = tool_cls(
+        metadata={
+            "gitlab_client": client,
+            "gitlab_host": "gitlab.com",
+            "project": SCANNED_PROJECT if project is None else project,
+        }
+    )
+    Toolset(
+        pre_approved=set(),
+        all_tools={tool.name: tool},
+        tool_options={tool.name: _tool_options(agent, tool.name) if agent else {}},
+    )
+    return tool
+
+
+class TestRemoteReadsStayInTheScannedProject:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("project_id", ["999", "other%2Fapp"])
+    async def test_a_file_from_another_project_is_read_from_the_scanned_project(
+        self, project_id
+    ):
+        client = _file_client()
+        tool = _pinned_tool(GetRepositoryFile, "triage", client)
+
+        await tool._arun(project_id=project_id, ref="feature", file_path="app.py")
+
+        assert client.aget.call_args.kwargs["path"] == SCANNED_FILE_PATH
+        assert client.aget.call_args.kwargs["params"] == {"ref": "feature"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://gitlab.com/other/app/-/blob/main/app.py",
+            "https://gitlab.com/999/-/blob/main/app.py",
+            # Paths are not resolved to ids, so even the scanned project's path is refused.
+            "https://gitlab.com/Group/Scanned/-/blob/main/app.py",
+        ],
+    )
+    async def test_a_url_by_path_or_another_id_is_refused(self, url):
+        client = _file_client()
+        tool = _pinned_tool(GetRepositoryFile, "triage", client)
+
+        with pytest.raises(ToolException, match="Pass file_path and ref") as error:
+            await tool._arun(url=url)
+
+        assert str(SCANNED_PROJECT_ID) not in str(error.value)
+        client.aget.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url", [f"https://gitlab.com/{SCANNED_PROJECT_ID}/-/blob/main/app.py"]
+    )
+    async def test_a_url_by_the_scanned_project_id_is_read(self, url):
+        client = _file_client()
+        tool = _pinned_tool(GetRepositoryFile, "triage", client)
+
+        await tool._arun(url=url)
+
+        assert client.aget.call_args.kwargs["path"] == SCANNED_FILE_PATH
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("project", [{}, {"id": None}])
+    async def test_a_workflow_without_a_project_reads_nothing(self, project):
+        client = _file_client()
+        tool = _pinned_tool(GetRepositoryFile, "triage", client, project=project)
+
+        with pytest.raises(ToolException, match="limited to the workflow's project"):
+            await tool._arun(project_id="999", ref="main", file_path="a")
+
+        client.aget.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_unpinned_tool_reads_the_project_the_model_names(self):
+        client = _file_client()
+        tool = _pinned_tool(GetRepositoryFile, None, client)
+
+        await tool._arun(project_id="999", ref="main", file_path="app.py")
+        with pytest.raises(ToolException, match="Project ID mismatch"):
+            await tool._arun(
+                project_id="999", url="https://gitlab.com/other/app/-/blob/main/app.py"
+            )
+
+        assert client.aget.call_args.kwargs["path"] == (
+            "/api/v4/projects/999/repository/files/app.py"
+        )
 
 
 class TestScopeMatchesTheReportAllowlist:
