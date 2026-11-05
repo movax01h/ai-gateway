@@ -126,6 +126,42 @@ def test_a_located_quote_is_written_as_the_scanned_files_lines(
     assert "load_other_secret" not in json.dumps(report)
 
 
+def test_the_window_aligns_on_a_later_quote_line():
+    # Line 5 matches the quote's second line, so the window starts at line 4.
+    assert (
+        bl._scanned_excerpt(SOURCE, "if nil == user {\n  send(token)", 5)
+        == "\tif nil == user {\n\t\tsend(token)"
+    )
+
+
+@pytest.mark.parametrize(
+    "quote, line",
+    [("send(token)", 0), ("send(token)", 99), ("", 5), ("  \n\t\n", 5)],
+    ids=["line-zero", "past-the-end", "empty-quote", "blank-quote"],
+)
+def test_no_window_means_no_excerpt(quote, line):
+    assert bl._scanned_excerpt(SOURCE, quote, line) == ""
+
+
+def test_a_verified_finding_whose_file_was_not_read_writes_no_quote(bl_writer):
+    (vuln,) = _build_report(
+        bl_writer,
+        [
+            {
+                "file": "a.go",
+                "new_line": 5,
+                "code_excerpt": "send(token)",
+                "anchor_status": bl._ANCHOR_VERIFIED,
+            }
+        ],
+        sources={"b.go": SOURCE},
+    )["vulnerabilities"]
+
+    assert "raw_source_code_extract" not in vuln
+    assert "send(token)" not in json.dumps(vuln)
+    assert vuln["location"] == {"file": "a.go", "start_line": 5}
+
+
 def test_the_corrected_line_is_where_the_excerpt_comes_from(monkeypatch, bl_writer):
     _, vuln = _scanned(monkeypatch, bl_writer, "send(token)", 2)
 

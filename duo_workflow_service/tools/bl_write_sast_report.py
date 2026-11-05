@@ -1203,10 +1203,9 @@ class BlWriteSastReport(DuoBaseTool):
             solution = SOLUTIONS.get(cwe)
             if solution:
                 vuln["solution"] = solution
-            # The schema's own home for "an unsanitized excerpt of the affected
-            # source code" - the quote the check above was made against. Without
-            # it the verdict is unauditable downstream: a reader cannot re-derive
-            # `verified` from the report alone.
+            # The schema's home for "an unsanitized excerpt of the affected source
+            # code": the scanned file's own lines at the located anchor. Omitted
+            # when the finding is unverified or no lines are found there.
             if excerpt:
                 vuln["raw_source_code_extract"] = excerpt
             # The model's own title, when it gave a usable one: it is written
