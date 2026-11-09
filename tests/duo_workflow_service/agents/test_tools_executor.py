@@ -2966,6 +2966,6 @@ async def test_run_applies_flow_tool_options_before_invoking_the_tool(
     result = await tools_executor.run(workflow_state)
 
     assert (
-        result[0]["conversation_history"]["planner"][0].content
+        cast(dict, result[0])["conversation_history"]["planner"][0].content
         == "project=6 internal=True"
     )

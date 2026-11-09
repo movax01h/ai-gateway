@@ -799,9 +799,10 @@ _TOOL_CALLERS_WITHOUT_A_TOOLSET = {
 }
 
 # A tool run: any `_arun(`, or `ainvoke(`/`arun(` on a name containing "tool",
-# awaited or not (for example inside asyncio.gather). Comments are skipped.
+# awaited or not (for example inside asyncio.gather). Comments are skipped, and
+# so are calls on a tools executor, which applies the options itself.
 _TOOL_CALL = re.compile(
-    r"^(?!\s*#).*(?:\._arun\(|(?:await\s+|return\s+|[=(,]\s*)[\w.\[\]\"']*tool\w*\.a?(?:invoke|run)\()",
+    r"^(?!\s*#).*(?:\._arun\(|(?:await\s+|return\s+|[=(,]\s*)[\w.\[\]\"']*tool(?!\w*executor)\w*\.a?(?:invoke|run)\()",
     re.MULTILINE,
 )
 
