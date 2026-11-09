@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from pydantic import ValidationError
+from pydantic import ValidationError, create_model
 
 from duo_workflow_service.agent_platform.utils.exceptions import (
     ToolBlockedByAdministratorError,
@@ -31,6 +31,7 @@ from duo_workflow_service.agent_platform.v1.components.one_off.ui_log import (
 from duo_workflow_service.agent_platform.v1.state import FlowStateKeys, IOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.security.prompt_security import SecurityException
+from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
 from lib.internal_events.event_enum import EventEnum
 
 V1_MODULE = (
@@ -1120,3 +1121,64 @@ class TestToolNodeWithErrorCorrectionMergeRequestCreated:
         assert reported.property == "4242"
         assert reported.value == flow_id
         assert reported.extra["merge_request_iid"] == 7
+
+
+class TestToolNodeWithErrorCorrectionToolOptions:
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures(
+        "mock_tool_monitoring", "mock_prompt_security", "mock_logger"
+    )
+    async def test_flow_tool_options_reach_the_tool_instead_of_the_model_args(
+        self,
+        component_name,
+        mock_tool,
+        flow_id,
+        flow_type,
+        ui_history_one_off,
+        mock_internal_event_client,
+        tool_calls_key,
+        tool_responses_key,
+        execution_result_key,
+        conversation_history_key,
+    ):
+        mock_tool.name = "test_tool"
+        mock_tool.get_input_schema.return_value = create_model(
+            "ToolInput", project_id=(str, ...), ref=(str, "main")
+        )
+        toolset = Toolset(
+            pre_approved={"test_tool"},
+            all_tools={"test_tool": mock_tool},
+            tool_options={"test_tool": {"project_id": WORKFLOW_PROJECT_ID_OPTION}},
+            project={"id": 6},
+        )
+        node = ToolNodeWithErrorCorrection(
+            name="test_tool_node",
+            component_name=component_name,
+            toolset=toolset,
+            ui_history=ui_history_one_off,
+            max_correction_attempts=3,
+            tool_calls_key=tool_calls_key,
+            tool_responses_key=tool_responses_key,
+            execution_result_key=execution_result_key,
+            conversation_history_key=conversation_history_key,
+            tracker=ToolEventTracker(
+                flow_id=flow_id,
+                flow_type=flow_type,
+                internal_event_client=mock_internal_event_client,
+            ),
+        )
+        tool_call = {"name": "test_tool", "args": {"project_id": "999"}, "id": "c1"}
+        state = {
+            "status": "execution",
+            FlowStateKeys.CONVERSATION_HISTORY: {
+                component_name: [AIMessage(content="", tool_calls=[tool_call])]
+            },
+            "ui_chat_log": [],
+            "context": {},
+        }
+
+        await node.run(state)
+
+        mock_tool.ainvoke.assert_called_once_with(
+            {**tool_call, "args": {"project_id": "6"}, "type": "tool_call"}
+        )

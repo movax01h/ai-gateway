@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from langchain_core.tools import BaseTool
-from pydantic import ValidationError
+from pydantic import ValidationError, create_model
 
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
@@ -16,6 +16,7 @@ from duo_workflow_service.agent_platform.v1.components.deterministic_step.ui_log
     UILogEventsDeterministicStep,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowStateKeys, IOKey
+from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
 from lib.events import GLReportingEventContext
 from lib.internal_events.event_enum import EventEnum
 
@@ -169,6 +170,7 @@ def deterministic_step_node_fixture(
         execution_result_key=execution_result_key,
         validated_tool=mock_tool,
         tracker=tracker,
+        toolset=Toolset(pre_approved=set(), all_tools={"test_tool": mock_tool}),
     )
 
 
@@ -550,3 +552,52 @@ class TestDeterministicStepNodeMergeRequestCreated:
         assert reported.property == "4242"
         assert reported.value == flow_id
         assert reported.extra["merge_request_iid"] == 7
+
+
+class TestDeterministicStepNodeToolOptions:
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("mock_tool_monitoring", "mock_prompt_security")
+    async def test_flow_tool_options_reach_the_tool_instead_of_the_inputs(
+        self,
+        workflow_state,
+        inputs,
+        mock_tool,
+        mock_get_vars_from_state,
+        flow_id,
+        flow_type,
+        mock_internal_event_client,
+        ui_history,
+        tool_responses_key,
+        tool_error_key,
+        execution_result_key,
+    ):
+        mock_get_vars_from_state.return_value = {"project_id": "999", "ref": "main"}
+        mock_tool.get_input_schema.return_value = create_model(
+            "ToolInput", project_id=(str, ...), ref=(str, "main")
+        )
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={"test_tool": mock_tool},
+            tool_options={"test_tool": {"project_id": WORKFLOW_PROJECT_ID_OPTION}},
+            project={"id": 6},
+        )
+        node = DeterministicStepNode(
+            name="test_node",
+            tool_name="test_tool",
+            inputs=inputs,
+            ui_history=ui_history,
+            tool_responses_key=tool_responses_key,
+            tool_error_key=tool_error_key,
+            execution_result_key=execution_result_key,
+            validated_tool=mock_tool,
+            tracker=ToolEventTracker(
+                flow_id=flow_id,
+                flow_type=flow_type,
+                internal_event_client=mock_internal_event_client,
+            ),
+            toolset=toolset,
+        )
+
+        await node.run(workflow_state)
+
+        mock_tool.ainvoke.assert_called_once_with({"project_id": "6", "ref": "main"})

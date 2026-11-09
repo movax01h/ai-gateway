@@ -657,6 +657,7 @@ class ToolsRegistry:
     _policy_permitted_preapprovals: Optional[set[str]]
     _mcp_tool_names: list[str]
     _enabled_privileges: set[str]
+    _project: Optional[Project]
 
     @classmethod
     async def configure(
@@ -767,6 +768,7 @@ class ToolsRegistry:
         # Always enable mcp tools until it's reliably passed by clients as an agent privilege
         enabled_tools.append(_RUN_MCP_TOOLS_PRIVILEGE)
         self._enabled_privileges = set(enabled_tools)
+        self._project = tool_metadata.get("project")
 
         # Tools that gate a step on a privilege read it from their metadata, so the
         # superset rules stay in this one place.
@@ -1290,6 +1292,7 @@ class ToolsRegistry:
             tool_options=tool_options or {},
             approval_policy=self,
             denied_tools=denied_tools,
+            project=self._project,
         )
 
     def _unavailable_reason(self, tool_name: str) -> UnavailableReason:

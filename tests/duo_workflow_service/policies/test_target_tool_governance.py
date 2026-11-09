@@ -16,6 +16,7 @@ from duo_workflow_service.tools import (
     CreateWorkItemNote,
     DismissVulnerability,
     GetWorkItem,
+    Toolset,
     UpdateMergeRequest,
     UpdateWorkItem,
     WorkplanPublishTracks,
@@ -122,14 +123,17 @@ async def test_the_check_reads_the_target_a_flow_enforces(
 ):
     gitlab_client.graphql.return_value = verdict("ALLOW")
     tool = UpdateMergeRequest(metadata=metadata)
-    setattr(
-        tool,
-        "_tool_options",
-        {"update_merge_request": {"project_id": "flow/project"}},
+    toolset = Toolset(
+        pre_approved=set(),
+        all_tools={tool.name: tool},
+        tool_options={tool.name: {"project_id": "flow/project"}},
+    )
+    args = toolset.resolve_tool_args(
+        tool.name, {"project_id": "model/project", "merge_request_iid": 1}
     )
 
     with patch.object(UpdateMergeRequest, "_execute", AsyncMock(return_value="ran")):
-        await tool._arun(project_id="model/project", merge_request_iid=1)
+        await tool._arun(**args)
 
     _query, variables = gitlab_client.graphql.call_args.args
     assert json.loads(variables["toolCallArgs"]) == {"project_id": "flow/project"}

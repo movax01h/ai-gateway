@@ -23,6 +23,7 @@ from duo_workflow_service.entities.image_blocks import render_image_blocks_as_te
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.security.exceptions import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
+from duo_workflow_service.tools.toolset import Toolset
 from lib.hidden_layer_log import set_hidden_layer_log_context
 from lib.internal_events.event_enum import EventEnum
 
@@ -48,6 +49,7 @@ class DeterministicStepNode:
         execution_result_key: IOKey,
         validated_tool: BaseTool,
         tracker: ToolEventTracker,
+        toolset: Toolset,
     ):
         self.name = name
         self._tool_name = tool_name
@@ -59,6 +61,7 @@ class DeterministicStepNode:
         self._execution_result_key = execution_result_key
         self._validated_tool = validated_tool
         self._tracker = tracker
+        self._toolset = toolset
 
     async def run(self, state: FlowState) -> dict:
         response, err_format, status = None, None, None
@@ -66,6 +69,9 @@ class DeterministicStepNode:
 
         try:
             tool_call_args = get_vars_from_state(self._inputs, state)
+            tool_call_args = self._toolset.resolve_tool_args(
+                self._tool_name, tool_call_args
+            )
 
             response = await self._execute_tool(
                 tool=self._validated_tool, tool_call_args=tool_call_args

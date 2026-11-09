@@ -372,6 +372,7 @@ class ToolNode(BaseAgentComponentNode):
         session_id: Optional[str] = None,
     ) -> str:
         try:
+            tool_call_args = self._toolset.resolve_tool_args(tool.name, tool_call_args)
             with (
                 duo_workflow_metrics.time_tool_call(
                     tool_name=tool.name, flow_type=self._tracker.flow_type.value

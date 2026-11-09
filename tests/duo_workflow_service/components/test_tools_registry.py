@@ -903,11 +903,13 @@ async def test_registry_toolset_with_tool_options(gl_http_client, project_mock):
     # Verify tool_options are available in toolset
     assert toolset._tool_options == tool_options
 
-    # Verify tool has _tool_options attribute set
+    # The toolset applies the options for its callers; the tool does not carry them.
     note_tool = toolset._all_tools.get("create_merge_request_note")
     assert note_tool is not None
-    assert hasattr(note_tool, "_tool_options")
-    assert note_tool._tool_options == tool_options
+    assert not hasattr(note_tool, "_tool_options")
+    assert toolset.resolve_tool_args(
+        "create_merge_request_note", {"internal": False}
+    ) == {"internal": True}
 
     # Verify the tool in the toolset is a clone, not the same instance from the registry
     original_tool = registry.get("create_merge_request_note")
@@ -948,13 +950,16 @@ async def test_blob_search_page_size_tool_option_overrides_the_model(
         headers={},
     )
     tool = toolset["gitlab_blob_search"]
+    model_args = {"id": "1", "search": "authorize", "per_page": 20}
 
     if error:
         with pytest.raises(ToolException, match=error):
-            await tool._arun(id="1", search="authorize", per_page=20)
+            await tool._arun(**toolset.resolve_tool_args(tool.name, model_args))
         return
 
-    result = json.loads(await tool._arun(id="1", search="authorize", per_page=20))
+    result = json.loads(
+        await tool._arun(**toolset.resolve_tool_args(tool.name, model_args))
+    )
 
     assert gl_http_client.aget.call_args.kwargs["params"]["per_page"] == 100
     assert result["incomplete"] == []
@@ -991,10 +996,12 @@ async def test_registry_toolset_with_tool_options_no_cross_contamination(
     internal_tool = toolset_internal._all_tools["create_merge_request_note"]
     public_tool = toolset_public._all_tools["create_merge_request_note"]
 
-    assert internal_tool._tool_options == {
-        "create_merge_request_note": {"internal": True}
-    }
-    assert public_tool._tool_options == {}
+    assert toolset_internal.resolve_tool_args(
+        "create_merge_request_note", {"internal": False}
+    ) == {"internal": True}
+    assert toolset_public.resolve_tool_args(
+        "create_merge_request_note", {"internal": False}
+    ) == {"internal": False}
 
     # Verify they are different instances
     assert internal_tool is not public_tool
@@ -1323,6 +1330,7 @@ def test_toolset_method(
             tool_options={},
             approval_policy=registry,
             denied_tools=set(),
+            project=tool_metadata["project"],
         )
         assert toolset == mock_toolset
 

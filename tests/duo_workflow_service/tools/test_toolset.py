@@ -1,9 +1,13 @@
+import re
+from pathlib import Path
 from typing import Dict, List, Optional
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import yaml
 from langchain.tools import BaseTool
 from langchain_core.messages import ToolCall
+from langchain_core.tools import ToolException
 from pydantic import BaseModel, Field
 from structlog.testing import capture_logs
 
@@ -15,9 +19,14 @@ from duo_workflow_service.tools import (
     UnknownToolError,
 )
 from duo_workflow_service.tools.filesystem import WriteFile, WriteFileInput
+from duo_workflow_service.tools.job import GetLogsFromJob
 from duo_workflow_service.tools.merge_request_notes import CreateMergeRequestNote
+from duo_workflow_service.tools.pipeline import GetPipelineFailingJobs
 from duo_workflow_service.tools.repository_files import GetRepositoryFile
-from duo_workflow_service.tools.toolset import _field_expects_sequence
+from duo_workflow_service.tools.toolset import (
+    WORKFLOW_PROJECT_ID_OPTION,
+    _field_expects_sequence,
+)
 from lib.context.approval_sources import (
     approval_sources,
     get_approval_source,
@@ -676,3 +685,168 @@ class TestReplaySkipSource:
             assert [e["claimed_approval_source"] for e in dropped] == ["invalid"]
         finally:
             approval_sources.set(None)
+
+
+def _pinned_toolset(project=None, options=None) -> Toolset:
+    tool = GetRepositoryFile(metadata={"gitlab_host": "gitlab.com"})
+    return Toolset(
+        pre_approved=set(),
+        all_tools={tool.name: tool},
+        tool_options={tool.name: options or {"project_id": WORKFLOW_PROJECT_ID_OPTION}},
+        project=project,
+    )
+
+
+class TestResolveToolArgs:
+    def test_a_pin_replaces_the_model_value_with_the_workflow_project(self):
+        toolset = _pinned_toolset(project={"id": 6})
+
+        resolved = toolset.resolve_tool_args(
+            "get_repository_file", {"project_id": "999", "ref": "main"}
+        )
+
+        assert resolved == {"project_id": "6", "ref": "main"}
+
+    def test_a_pin_fills_a_missing_model_value(self):
+        toolset = _pinned_toolset(project={"id": 6})
+
+        assert toolset.resolve_tool_args("get_repository_file", {}) == {
+            "project_id": "6"
+        }
+
+    def test_the_input_is_not_mutated(self):
+        toolset = _pinned_toolset(project={"id": 6})
+        args = {"project_id": "999"}
+
+        toolset.resolve_tool_args("get_repository_file", args)
+
+        assert args == {"project_id": "999"}
+
+    def test_a_plain_option_overrides_the_model_value(self):
+        tool = CreateMergeRequestNote(metadata={})
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"internal": True}},
+        )
+
+        assert toolset.resolve_tool_args(tool.name, {"internal": False}) == {
+            "internal": True
+        }
+
+    def test_a_tool_without_options_gets_a_copy_of_its_args(self):
+        toolset = _pinned_toolset(project={"id": 6})
+        args = {"project_id": "999"}
+
+        resolved = toolset.resolve_tool_args("other_tool", args)
+
+        assert resolved == args
+        assert resolved is not args
+
+    @pytest.mark.parametrize("project", [None, {}, {"id": None}])
+    def test_a_pin_without_a_workflow_project_is_refused_and_logged(self, project):
+        toolset = _pinned_toolset(project=project)
+
+        with (
+            capture_logs() as logs,
+            pytest.raises(ToolException, match="is limited to the workflow's project"),
+        ):
+            toolset.resolve_tool_args("get_repository_file", {"project_id": "999"})
+
+        assert {
+            "log_level": "warning",
+            "tool_name": "get_repository_file",
+            "control_name": WORKFLOW_PROJECT_ID_OPTION,
+            "reason": "no_workflow_project",
+        }.items() <= logs[-1].items()
+
+    def test_an_overridden_model_value_is_logged(self):
+        toolset = _pinned_toolset(project={"id": 6})
+
+        with capture_logs() as logs:
+            toolset.resolve_tool_args("get_repository_file", {"project_id": "999"})
+
+        assert {
+            "log_level": "warning",
+            "tool_name": "get_repository_file",
+            "control_name": WORKFLOW_PROJECT_ID_OPTION,
+            "reason": "model_value_overridden",
+            "option": "project_id",
+            "model_value": "999",
+            "pinned_value": "6",
+        }.items() <= logs[-1].items()
+
+    @pytest.mark.parametrize("model_args", [{}, {"project_id": "6"}, {"project_id": 6}])
+    def test_a_matching_or_missing_model_value_is_not_logged(self, model_args):
+        toolset = _pinned_toolset(project={"id": 6})
+
+        with capture_logs() as logs:
+            toolset.resolve_tool_args("get_repository_file", model_args)
+
+        assert logs == []
+
+    def test_tools_do_not_carry_the_options(self):
+        toolset = _pinned_toolset(project={"id": 6})
+
+        assert not hasattr(toolset["get_repository_file"], "_tool_options")
+
+
+# Code that runs a tool it builds itself, never one from a flow Toolset, so it
+# never carries flow tool options: RunToolNode and the run_tests tool.
+_TOOL_CALLERS_WITHOUT_A_TOOLSET = {
+    "duo_workflow_service/agents/run_tool_node.py",
+    "duo_workflow_service/tools/testing.py",
+}
+
+# A tool run: any `_arun(`, or `ainvoke(`/`arun(` on a name containing "tool",
+# awaited or not (for example inside asyncio.gather). Comments are skipped.
+_TOOL_CALL = re.compile(
+    r"^(?!\s*#).*(?:\._arun\(|(?:await\s+|return\s+|[=(,]\s*)[\w.\[\]\"']*tool\w*\.a?(?:invoke|run)\()",
+    re.MULTILINE,
+)
+
+
+def test_every_tool_caller_applies_flow_tool_options():
+    root = Path(__file__).parents[3]
+    callers = {
+        str(path.relative_to(root))
+        for path in (root / "duo_workflow_service").rglob("*.py")
+        if _TOOL_CALL.search(path.read_text())
+    }
+
+    assert callers, "expected to find tool callers"
+    missing = {
+        path
+        for path in callers - _TOOL_CALLERS_WITHOUT_A_TOOLSET
+        if "resolve_tool_args(" not in (root / path).read_text()
+    }
+    assert not missing, f"tool callers that skip Toolset.resolve_tool_args: {missing}"
+
+
+def test_fix_pipeline_tool_options_still_reach_the_tools():
+    config = yaml.safe_load(
+        (
+            Path(__file__).parents[3]
+            / "duo_workflow_service/agent_platform/v1/flows/configs/fix_pipeline/1.0.4.yml"
+        ).read_text()
+    )
+    tool_options = {
+        name: options
+        for component in config["components"]
+        for entry in component.get("toolset", [])
+        if isinstance(entry, dict)
+        for name, options in entry.items()
+    }
+    tools = [GetPipelineFailingJobs(metadata={}), GetLogsFromJob(metadata={})]
+    toolset = Toolset(
+        pre_approved=set(),
+        all_tools={tool.name: tool for tool in tools},
+        tool_options={tool.name: tool_options[tool.name] for tool in tools},
+    )
+
+    assert toolset.resolve_tool_args(
+        "get_pipeline_failing_jobs", {"exclude_allow_failure": False}
+    ) == {"exclude_allow_failure": True}
+    assert toolset.resolve_tool_args(
+        "get_job_logs", {"job_id": 1, "byte_offset": 10, "byte_limit": 20}
+    ) == {"job_id": 1, "byte_offset": None, "byte_limit": None}

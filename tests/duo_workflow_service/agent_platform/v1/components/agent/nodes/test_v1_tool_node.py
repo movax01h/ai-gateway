@@ -39,6 +39,7 @@ from duo_workflow_service.agent_platform.v1.state.base import NoneIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.security.prompt_security import SecurityException
+from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
 from lib.context import current_tool_call_id
 from lib.context.orbit import orbit_tool_call_count, total_tool_call_count
 from lib.context.tool_loop import init_tool_loop_counters, tool_loop_stats
@@ -1039,6 +1040,9 @@ class TestToolNodeOrbitTracking:
     @pytest.fixture(name="orbit_toolset")
     def orbit_toolset_fixture(self, orbit_tool):
         mock_toolset = Mock()
+        mock_toolset.resolve_tool_args = Mock(
+            side_effect=lambda _name, args: dict(args)
+        )
         mock_toolset.__contains__ = Mock(return_value=True)
         mock_toolset.__getitem__ = Mock(return_value=orbit_tool)
         mock_toolset.get = Mock(return_value=orbit_tool)
@@ -1490,6 +1494,7 @@ class TestToolNodeConcurrency:
 
         tools = {"waiter": waiter, "signaller": signaller}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -1576,6 +1581,7 @@ class TestToolNodeConcurrency:
 
         tools = {"tool_slow": tool_slow, "tool_fast": tool_fast}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -1642,6 +1648,8 @@ class TestToolNodeConcurrency:
         tool_bad_type.ainvoke = _bad_type
 
         toolset = Mock()
+
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(return_value=tool_bad_type)
         toolset.get = Mock(return_value=tool_bad_type)
@@ -1699,6 +1707,7 @@ class TestToolNodeConcurrency:
 
         tools = {"tool_ok": tool_ok, "tool_bad": tool_bad}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -1768,6 +1777,7 @@ class TestToolNodeConcurrency:
 
         tools = {"tool_bad_one": tool_bad_one, "tool_bad_two": tool_bad_two}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -1854,6 +1864,7 @@ class TestToolNodeConcurrency:
 
         tools = {"tool_slow": tool_slow, "tool_fast": tool_fast}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -2409,6 +2420,7 @@ class TestToolNodeRealToolAinvoke:
 
         tools = {"echo_tool": echo_tool}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -2445,6 +2457,68 @@ class TestToolNodeRealToolAinvoke:
         # The ToolMessage.content is the raw string, not a nested ToolMessage.
         assert tool_messages[0].content == "echoed: world"
         assert tool_messages[0].tool_call_id == "echo_call_1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("mock_tool_monitoring", "mock_logger")
+    async def test_flow_tool_options_reach_the_tool_instead_of_the_model_args(
+        self,
+        component_name,
+        base_flow_state,
+        flow_id,
+        flow_type,
+        ui_history,
+        mock_internal_event_client,
+    ):
+        class ProjectEchoTool(BaseTool):
+            name: str = "project_echo"
+            description: str = "Echoes the project it was given."
+
+            def _run(self, project_id: str, internal: bool = False) -> str:
+                return f"project={project_id} internal={internal}"
+
+        tool = ProjectEchoTool()
+        toolset = Toolset(
+            pre_approved={tool.name},
+            all_tools={tool.name: tool},
+            tool_options={
+                tool.name: {
+                    "project_id": WORKFLOW_PROJECT_ID_OPTION,
+                    "internal": True,
+                }
+            },
+            project={"id": 6},
+        )
+        node = self._build_node_with_toolset(
+            toolset,
+            component_name,
+            flow_id,
+            flow_type,
+            ui_history,
+            mock_internal_event_client,
+        )
+        msg = Mock(spec=AIMessage)
+        msg.tool_calls = [
+            {
+                "name": tool.name,
+                "args": {"project_id": "999", "internal": False},
+                "id": "call_1",
+            }
+        ]
+        state = base_flow_state.copy()
+        state["conversation_history"] = {component_name: [msg]}
+
+        with patch(
+            "duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_node.apply_security_scanning",
+            side_effect=lambda response, **_: response,
+        ):
+            result = await node.run(state)
+
+        tool_messages = [
+            m
+            for m in result["conversation_history"][component_name]
+            if isinstance(m, ToolMessage)
+        ]
+        assert [m.content for m in tool_messages] == ["project=6 internal=True"]
 
 
 @pytest.mark.asyncio

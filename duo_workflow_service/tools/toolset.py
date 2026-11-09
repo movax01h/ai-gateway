@@ -16,14 +16,20 @@ from typing import (
 import structlog
 from langchain.tools import BaseTool
 from langchain_core.messages import ToolCall
+from langchain_core.tools import ToolException
 from pydantic import BaseModel, ValidationError
 
 from duo_workflow_service.entities.state import ApprovalSource
+from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.policies.tool_call_policy import ALLOW, ToolCallVerdict
-from duo_workflow_service.tools.duo_base_tool import WORKFLOW_PROJECT_ID_OPTION, DuoBaseTool
+from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from lib.context import record_approval_source
 
 log = structlog.stdlib.get_logger(__name__)
+
+# Tool option value that resolves to the workflow's project id, so a flow can
+# pin a tool to the project it was started on.
+WORKFLOW_PROJECT_ID_OPTION = "context:project_id"
 
 _SEQUENCE_TYPES = (list, tuple, set, frozenset, collections.abc.Sequence)
 
@@ -84,6 +90,7 @@ class Toolset(collections.abc.Mapping):
     _tool_options: dict[str, dict[str, Any]]
     _approval_policy: Optional[ApprovalPolicy]
     _denied_tools: set[str]
+    _project: Optional[Project]
 
     def __init__(
         self,
@@ -94,6 +101,7 @@ class Toolset(collections.abc.Mapping):
         denied_tools: Optional[set[str]] = None,
         promoted: Optional[set[str]] = None,
         promotable: Optional[set[str]] = None,
+        project: Optional[Project] = None,
     ):
         """Initialize a Toolset with pre-approved tools and all available tools.
 
@@ -111,6 +119,7 @@ class Toolset(collections.abc.Mapping):
                 pre-approved this turn.
             promotable: Optional names in the session's signed promote list, whether or
                 not this turn is in auto mode.
+            project: The workflow's project, which ``context:project_id`` options resolve to.
         """
         self._all_tools = all_tools
         self._pre_approved = pre_approved
@@ -119,20 +128,12 @@ class Toolset(collections.abc.Mapping):
         self._tool_options = tool_options or {}
         self._approval_policy = approval_policy
         self._denied_tools = set(denied_tools or set())
+        self._project = project
 
-        # Validate and apply tool options to each tool instance.
-        # Tools with options should already be cloned by ToolsRegistry.toolset()
-        # so this mutation is safe and won't affect other Toolsets.
         for tool_name, options in self._tool_options.items():
             tool = self._all_tools.get(tool_name)
-            if tool is None:
-                continue
             if isinstance(tool, BaseTool):
                 self._validate_tool_options(tool_name, tool, options)
-
-        for tool in self._all_tools.values():
-            if isinstance(tool, BaseTool):
-                setattr(tool, "_tool_options", self._tool_options)
 
         self._executable_tools: dict[str, BaseTool] = {
             tool.name: tool
@@ -242,6 +243,47 @@ class Toolset(collections.abc.Mapping):
         """Return the number of executable tools."""
         return len(self._executable_tools)
 
+    def resolve_tool_args(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Return ``args`` with the flow's tool options for ``tool_name`` applied.
+
+        Executors call this before running a tool, so options override model-supplied
+        values. ``args`` is not mutated.
+
+        Raises:
+            ToolException: If an option pins the workflow's project and there is none.
+        """
+        resolved = dict(args)
+        for key, value in self._tool_options.get(tool_name, {}).items():
+            if value == WORKFLOW_PROJECT_ID_OPTION:
+                value = self._workflow_project_id(tool_name, key, args.get(key))
+            resolved[key] = value
+        return resolved
+
+    def _workflow_project_id(self, tool_name: str, key: str, model_value: Any) -> str:
+        project_id = self._project.get("id") if self._project else None
+        if project_id is None:
+            log.warning(
+                "Tool call refused: tool is pinned to the workflow project",
+                tool_name=tool_name,
+                control_name=WORKFLOW_PROJECT_ID_OPTION,
+                reason="no_workflow_project",
+            )
+            raise ToolException(
+                f"{tool_name} is limited to the workflow's project, "
+                "and this workflow has no project."
+            )
+        if model_value is not None and str(model_value) != str(project_id):
+            log.warning(
+                "Tool argument overridden by flow tool option",
+                tool_name=tool_name,
+                control_name=WORKFLOW_PROJECT_ID_OPTION,
+                reason="model_value_overridden",
+                option=key,
+                model_value=str(model_value),
+                pinned_value=str(project_id),
+            )
+        return str(project_id)
+
     def approved(self, tool_name: str) -> bool:
         """Check if a tool is pre-approved for use.
 
@@ -331,7 +373,9 @@ class Toolset(collections.abc.Mapping):
         if not isinstance(tool, DuoBaseTool):
             return ALLOW
 
-        return await tool.tool_call_policy_verdict(tool_args)
+        return await tool.tool_call_policy_verdict(
+            self.resolve_tool_args(tool_name, tool_args)
+        )
 
     @staticmethod
     def _validate_tool_options(

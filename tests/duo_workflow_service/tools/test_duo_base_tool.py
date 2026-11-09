@@ -703,87 +703,21 @@ class ToolOptionsTestTool(DuoBaseTool):
     args_schema: Type[BaseModel] = ArgsSchema
 
     async def _execute(self, value: str, **kwargs: Any) -> str:
-        kwargs = self._apply_tool_options(kwargs)
         flag = kwargs.pop("flag", False)
         return json.dumps({"value": value, "flag": flag})
 
 
-def test_apply_tool_options_overrides_llm_value():
-    tool = ToolOptionsTestTool(metadata={})
-    # pylint: disable=attribute-defined-outside-init
-    tool._tool_options = {"test_tool": {"flag": True}}
-    # pylint: enable=attribute-defined-outside-init
-
-    # LLM passes flag=False, but tool_options should override to True
-    kwargs = {"flag": False, "other": "value"}
-    result = tool._apply_tool_options(kwargs)
-
-    assert result["flag"] is True
-    assert result["other"] == "value"
-
-
-def test_apply_tool_options_with_matching_llm_value():
-    tool = ToolOptionsTestTool(metadata={})
-    # pylint: disable=attribute-defined-outside-init
-    tool._tool_options = {"test_tool": {"flag": True}}
-    # pylint: enable=attribute-defined-outside-init
-
-    # LLM also passes flag=True
-    kwargs = {"flag": True}
-    result = tool._apply_tool_options(kwargs)
-
-    assert result["flag"] is True
-
-
-def test_apply_tool_options_empty_respects_llm_choice():
-    tool = ToolOptionsTestTool(metadata={})
-    tool._tool_options = {}  # pylint: disable=attribute-defined-outside-init
-
-    kwargs = {"flag": False}
-    result = tool._apply_tool_options(kwargs)
-
-    assert result["flag"] is False
-
-
-def test_apply_tool_options_no_attribute():
-    tool = ToolOptionsTestTool(metadata={})
-
-    kwargs = {"flag": False}
-    result = tool._apply_tool_options(kwargs)
-
-    assert result["flag"] is False
-
-
-def test_apply_tool_options_resolves_the_workflow_project_id():
+@pytest.mark.asyncio
+async def test_arun_runs_with_the_args_it_is_given():
+    # Flow tool options are applied by the caller (Toolset.resolve_tool_args), not the tool.
     tool = ToolOptionsTestTool(metadata={"project": {"id": 6}})
     # pylint: disable=attribute-defined-outside-init
-    tool._tool_options = {"test_tool": {"value": "context:project_id"}}
+    tool._tool_options = {"test_tool": {"flag": True, "value": "context:project_id"}}
     # pylint: enable=attribute-defined-outside-init
 
-    assert tool._apply_tool_options({"value": "999"})["value"] == "6"
+    result = json.loads(await tool._arun(value="999", flag=False))
 
-
-@pytest.mark.parametrize("project", [None, {}, {"id": None}])
-def test_apply_tool_options_refuses_a_project_pin_without_a_project(project):
-    tool = ToolOptionsTestTool(metadata={"project": project})
-    # pylint: disable=attribute-defined-outside-init
-    tool._tool_options = {"test_tool": {"value": "context:project_id"}}
-    # pylint: enable=attribute-defined-outside-init
-
-    with pytest.raises(ToolException, match="is limited to the workflow's project"):
-        tool._apply_tool_options({"value": "999"})
-
-
-def test_apply_tool_options_different_tool_name():
-    tool = ToolOptionsTestTool(metadata={})
-    # pylint: disable=attribute-defined-outside-init
-    tool._tool_options = {"other_tool": {"flag": True}}
-    # pylint: enable=attribute-defined-outside-init
-
-    kwargs = {"flag": False}
-    result = tool._apply_tool_options(kwargs)
-
-    assert result["flag"] is False
+    assert result == {"value": "999", "flag": False}
 
 
 @pytest.mark.asyncio

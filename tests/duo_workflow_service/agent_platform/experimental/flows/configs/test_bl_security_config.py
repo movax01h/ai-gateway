@@ -56,9 +56,8 @@ from duo_workflow_service.tools.bl_collect_and_flatten import BlCollectAndFlatte
 from duo_workflow_service.tools.bl_prioritize_and_cap import (
     resolve_effective_max_units,
 )
-from duo_workflow_service.tools.duo_base_tool import WORKFLOW_PROJECT_ID_OPTION
 from duo_workflow_service.tools.repository_files import GetRepositoryFile
-from duo_workflow_service.tools.toolset import Toolset
+from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
 from duo_workflow_service.workflows.registry import _load_flow_from_inline_config
 from lib.events import GLReportingEventContext
 from lib.version import resolve_version
@@ -633,26 +632,32 @@ def _file_client() -> AsyncMock:
     return client
 
 
-def _pinned_tool(
+async def _run_pinned(
     tool_cls: type,
     agent: str | None,
     client: AsyncMock,
     project: dict | None = None,
+    **model_args: Any,
 ) -> Any:
-    """``tool_cls`` with ``agent``'s shipped options (none without one), on a workflow scanning ``project``."""
+    """Run ``tool_cls`` the way a flow's executor does, with ``agent``'s shipped options.
+
+    The executor resolves the model's args through the Toolset, then runs the tool.
+    """
+    project = SCANNED_PROJECT if project is None else project
     tool = tool_cls(
         metadata={
             "gitlab_client": client,
             "gitlab_host": "gitlab.com",
-            "project": SCANNED_PROJECT if project is None else project,
+            "project": project,
         }
     )
-    Toolset(
+    toolset = Toolset(
         pre_approved=set(),
         all_tools={tool.name: tool},
         tool_options={tool.name: _tool_options(agent, tool.name) if agent else {}},
+        project=project,  # type: ignore[arg-type]
     )
-    return tool
+    return await tool._arun(**toolset.resolve_tool_args(tool.name, model_args))
 
 
 class TestRemoteReadsStayInTheScannedProject:
@@ -662,9 +667,15 @@ class TestRemoteReadsStayInTheScannedProject:
         self, project_id
     ):
         client = _file_client()
-        tool = _pinned_tool(GetRepositoryFile, "triage", client)
 
-        await tool._arun(project_id=project_id, ref="feature", file_path="app.py")
+        await _run_pinned(
+            GetRepositoryFile,
+            "triage",
+            client,
+            project_id=project_id,
+            ref="feature",
+            file_path="app.py",
+        )
 
         assert client.aget.call_args.kwargs["path"] == SCANNED_FILE_PATH
         assert client.aget.call_args.kwargs["params"] == {"ref": "feature"}
@@ -681,10 +692,9 @@ class TestRemoteReadsStayInTheScannedProject:
     )
     async def test_a_url_by_path_or_another_id_is_refused(self, url):
         client = _file_client()
-        tool = _pinned_tool(GetRepositoryFile, "triage", client)
 
         with pytest.raises(ToolException, match="Pass file_path and ref") as error:
-            await tool._arun(url=url)
+            await _run_pinned(GetRepositoryFile, "triage", client, url=url)
 
         assert str(SCANNED_PROJECT_ID) not in str(error.value)
         client.aget.assert_not_called()
@@ -695,9 +705,8 @@ class TestRemoteReadsStayInTheScannedProject:
     )
     async def test_a_url_by_the_scanned_project_id_is_read(self, url):
         client = _file_client()
-        tool = _pinned_tool(GetRepositoryFile, "triage", client)
 
-        await tool._arun(url=url)
+        await _run_pinned(GetRepositoryFile, "triage", client, url=url)
 
         assert client.aget.call_args.kwargs["path"] == SCANNED_FILE_PATH
 
@@ -705,22 +714,39 @@ class TestRemoteReadsStayInTheScannedProject:
     @pytest.mark.parametrize("project", [{}, {"id": None}])
     async def test_a_workflow_without_a_project_reads_nothing(self, project):
         client = _file_client()
-        tool = _pinned_tool(GetRepositoryFile, "triage", client, project=project)
 
         with pytest.raises(ToolException, match="limited to the workflow's project"):
-            await tool._arun(project_id="999", ref="main", file_path="a")
+            await _run_pinned(
+                GetRepositoryFile,
+                "triage",
+                client,
+                project=project,
+                project_id="999",
+                ref="main",
+                file_path="a",
+            )
 
         client.aget.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_an_unpinned_tool_reads_the_project_the_model_names(self):
         client = _file_client()
-        tool = _pinned_tool(GetRepositoryFile, None, client)
 
-        await tool._arun(project_id="999", ref="main", file_path="app.py")
+        await _run_pinned(
+            GetRepositoryFile,
+            None,
+            client,
+            project_id="999",
+            ref="main",
+            file_path="app.py",
+        )
         with pytest.raises(ToolException, match="Project ID mismatch"):
-            await tool._arun(
-                project_id="999", url="https://gitlab.com/other/app/-/blob/main/app.py"
+            await _run_pinned(
+                GetRepositoryFile,
+                None,
+                client,
+                project_id="999",
+                url="https://gitlab.com/other/app/-/blob/main/app.py",
             )
 
         assert client.aget.call_args.kwargs["path"] == (
