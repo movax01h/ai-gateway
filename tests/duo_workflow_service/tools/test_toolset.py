@@ -1,4 +1,4 @@
-import re
+import ast
 from pathlib import Path
 from typing import Dict, List, Optional
 from unittest.mock import AsyncMock, Mock
@@ -159,7 +159,13 @@ class TestToolset:
             )
 
     @pytest.mark.parametrize(
-        "value", ["context:project", "context:project_id ", "context:goal"]
+        "value",
+        [
+            "context:project",
+            "context:project_id ",
+            "context:goal",
+            "context:Project_ID",
+        ],
     )
     def test_tool_options_validation_rejects_an_unknown_context_value(self, value):
         tool = GetRepositoryFile(metadata={"gitlab_host": "gitlab.com"})
@@ -178,6 +184,22 @@ class TestToolset:
             tool_options={tool.name: {"project_id": "context:project_id"}},
         )
         assert toolset._tool_options[tool.name] == {"project_id": "context:project_id"}
+
+    @pytest.mark.parametrize(
+        "value", ["context: see the scan notes", "context:", "Scan context:project_id"]
+    )
+    def test_tool_options_keep_other_context_text_literal(self, value):
+        tool = CreateMergeRequestNote(metadata={"gitlab_host": "gitlab.com"})
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"body": value}},
+            project={"id": 6},
+        )
+
+        assert toolset.resolve_tool_args(tool.name, {"body": "model text"}) == {
+            "body": value
+        }
 
     def test_tool_options_validation_skips_missing_tools(self):
         """Test that tool_options for tools not in the toolset are silently skipped."""
@@ -792,36 +814,145 @@ class TestResolveToolArgs:
 
 
 # Code that runs a tool it builds itself, never one from a flow Toolset, so it
-# never carries flow tool options: RunToolNode and the run_tests tool.
+# never carries flow tool options: RunToolNode, the run_tests tool and the
+# work item note posted by the workplan tracks tool.
 _TOOL_CALLERS_WITHOUT_A_TOOLSET = {
     "duo_workflow_service/agents/run_tool_node.py",
     "duo_workflow_service/tools/testing.py",
+    "duo_workflow_service/tools/workplan_tracks.py",
 }
 
-# A tool run: any `_arun(`, or `ainvoke(`/`arun(` on a name containing "tool",
-# awaited or not (for example inside asyncio.gather). Comments are skipped, and
-# so are calls on a tools executor, which applies the options itself.
-_TOOL_CALL = re.compile(
-    r"^(?!\s*#).*(?:\._arun\(|(?:await\s+|return\s+|[=(,]\s*)[\w.\[\]\"']*tool(?!\w*executor)\w*\.a?(?:invoke|run)\()",
-    re.MULTILINE,
+# Any `.ainvoke(`, `.arun(` or `._arun(` call is taken as a tool run, except on
+# these receivers, which run a prompt, a model or a graph, and on a tools
+# executor, which applies the options itself.
+_TOOL_RUN_METHODS = {"ainvoke", "arun", "_arun"}
+_NON_TOOL_RECEIVERS = {
+    "prompt",
+    "self.prompt",
+    "super()",
+    "self._compiled_graph",
+    "unit",
+}
+
+
+def _calls(node: ast.AST, methods: set[str]) -> list[ast.Call]:
+    return [
+        call
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr in methods
+    ]
+
+
+def _unpinned_tool_runs(source: str) -> list[int]:
+    """Return the lines of tool runs that do not resolve their args first.
+
+    The function that runs the tool must call ``resolve_tool_args`` before the
+    run, or each ``self.<function>(`` call in its class must come after one.
+    """
+    tree = ast.parse(source)
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+    def enclosing(node: ast.AST, kinds: tuple) -> Optional[ast.AST]:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, kinds):
+                return node
+        return None
+
+    def resolves_before(scope: Optional[ast.AST], line: int) -> bool:
+        return scope is not None and any(
+            call.lineno < line for call in _calls(scope, {"resolve_tool_args"})
+        )
+
+    unpinned = []
+    for call in _calls(tree, _TOOL_RUN_METHODS):
+        receiver = ast.unparse(call.func.value)  # type: ignore[attr-defined]
+        if receiver in _NON_TOOL_RECEIVERS or "executor" in receiver.lower():
+            continue
+        function = enclosing(call, functions)
+        if function is None:
+            unpinned.append(call.lineno)
+            continue
+        if resolves_before(function, call.lineno):
+            continue
+        scope = enclosing(function, (ast.ClassDef,)) or tree
+        delegations = [
+            delegation
+            for delegation in _calls(scope, {function.name})  # type: ignore[attr-defined]
+            if ast.unparse(delegation.func.value) == "self"  # type: ignore[attr-defined]
+        ]
+        if not delegations or not all(
+            resolves_before(enclosing(d, functions), d.lineno) for d in delegations
+        ):
+            unpinned.append(call.lineno)
+    return unpinned
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "async def f(self, name, x):\n    return await self._toolset[name].ainvoke(x)\n",
+        "def f(toolset, x):\n    return toolset[x].arun(x)\n",
+        "async def f(tools, x):\n    await tools[0].ainvoke(x)\n",
+        "async def f(t, x):\n    await t.ainvoke(x)\n",
+        "async def f(self, t, x):\n"
+        "    await t.ainvoke(x)\n"
+        "    self._toolset.resolve_tool_args(t.name, x)\n",
+        "def g(self, t, x):\n"
+        "    self._toolset.resolve_tool_args(t.name, x)\n"
+        "async def f(self, t, x):\n"
+        "    await t.ainvoke(x)\n",
+    ],
+    ids=["toolset-index", "arun", "list-index", "alias", "after", "elsewhere"],
 )
+def test_the_tool_caller_guard_flags_an_unpinned_run(source):
+    assert _unpinned_tool_runs(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "async def f(self, t, x):\n"
+        "    x = self._toolset.resolve_tool_args(t.name, x)\n"
+        "    await t.ainvoke(x)\n",
+        "class N:\n"
+        "    async def run(self, t, x):\n"
+        "        x = self._toolset.resolve_tool_args(t.name, x)\n"
+        "        await self._execute(t, x)\n"
+        "    async def _execute(self, t, x):\n"
+        "        await t.ainvoke(x)\n",
+        "async def f(self, x):\n    await self.prompt.ainvoke(x)\n",
+    ],
+    ids=["before", "by-its-only-caller", "prompt"],
+)
+def test_the_tool_caller_guard_accepts_a_pinned_or_non_tool_run(source):
+    assert not _unpinned_tool_runs(source)
 
 
 def test_every_tool_caller_applies_flow_tool_options():
     root = Path(__file__).parents[3]
-    callers = {
-        str(path.relative_to(root))
+    sources = {
+        str(path.relative_to(root)): path.read_text()
         for path in (root / "duo_workflow_service").rglob("*.py")
-        if _TOOL_CALL.search(path.read_text())
+    }
+    runs = {
+        path: _unpinned_tool_runs(source)
+        for path, source in sources.items()
+        if _calls(ast.parse(source), _TOOL_RUN_METHODS)
     }
 
-    assert callers, "expected to find tool callers"
+    assert len(runs) > len(_TOOL_CALLERS_WITHOUT_A_TOOLSET), "expected tool callers"
     missing = {
-        path
-        for path in callers - _TOOL_CALLERS_WITHOUT_A_TOOLSET
-        if "resolve_tool_args(" not in (root / path).read_text()
+        path: lines
+        for path, lines in runs.items()
+        if lines and path not in _TOOL_CALLERS_WITHOUT_A_TOOLSET
     }
-    assert not missing, f"tool callers that skip Toolset.resolve_tool_args: {missing}"
+    assert not missing, f"tool runs that skip Toolset.resolve_tool_args: {missing}"
 
 
 def test_fix_pipeline_tool_options_still_reach_the_tools():

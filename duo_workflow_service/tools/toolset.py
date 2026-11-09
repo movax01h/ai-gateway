@@ -1,4 +1,5 @@
 import collections.abc
+import re
 import types
 from typing import (
     Any,
@@ -57,6 +58,9 @@ _SKIP_SOURCES = frozenset(
         ApprovalSource.SESSION_APPROVAL.value,
     }
 )
+# A value shaped like a context reference. Only the known one is accepted, so a
+# typo fails at load; any other text, such as "context: notes", stays literal.
+_CONTEXT_REFERENCE = re.compile(r"\s*context:\w+\s*")
 
 ToolType = Union[BaseTool, Type[BaseModel]]
 
@@ -434,7 +438,7 @@ class Toolset(collections.abc.Mapping):
         for key, value in options.items():
             if (
                 isinstance(value, str)
-                and value.startswith("context:")
+                and _CONTEXT_REFERENCE.fullmatch(value)
                 and value != WORKFLOW_PROJECT_ID_OPTION
             ):
                 raise ValueError(
