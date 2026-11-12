@@ -823,8 +823,7 @@ _TOOL_CALLERS_WITHOUT_A_TOOLSET = {
 }
 
 # Any `.ainvoke(`, `.arun(` or `._arun(` call is taken as a tool run, except on
-# these receivers, which run a prompt, a model or a graph, and on a tools
-# executor, which applies the options itself.
+# these receivers, which run a prompt, a model or a graph.
 _TOOL_RUN_METHODS = {"ainvoke", "arun", "_arun"}
 _NON_TOOL_RECEIVERS = {
     "prompt",
@@ -872,7 +871,7 @@ def _unpinned_tool_runs(source: str) -> list[int]:
     unpinned = []
     for call in _calls(tree, _TOOL_RUN_METHODS):
         receiver = ast.unparse(call.func.value)  # type: ignore[attr-defined]
-        if receiver in _NON_TOOL_RECEIVERS or "executor" in receiver.lower():
+        if receiver in _NON_TOOL_RECEIVERS:
             continue
         function = enclosing(call, functions)
         if function is None:
@@ -900,6 +899,7 @@ def _unpinned_tool_runs(source: str) -> list[int]:
         "def f(toolset, x):\n    return toolset[x].arun(x)\n",
         "async def f(tools, x):\n    await tools[0].ainvoke(x)\n",
         "async def f(t, x):\n    await t.ainvoke(x)\n",
+        "async def f(self, x):\n    await self._my_executor.ainvoke(x)\n",
         "async def f(self, t, x):\n"
         "    await t.ainvoke(x)\n"
         "    self._toolset.resolve_tool_args(t.name, x)\n",
@@ -908,7 +908,15 @@ def _unpinned_tool_runs(source: str) -> list[int]:
         "async def f(self, t, x):\n"
         "    await t.ainvoke(x)\n",
     ],
-    ids=["toolset-index", "arun", "list-index", "alias", "after", "elsewhere"],
+    ids=[
+        "toolset-index",
+        "arun",
+        "list-index",
+        "alias",
+        "executor",
+        "after",
+        "elsewhere",
+    ],
 )
 def test_the_tool_caller_guard_flags_an_unpinned_run(source):
     assert _unpinned_tool_runs(source)
