@@ -243,8 +243,9 @@ resume doesn't rewrite `goal`.
   queue (epic 23954). The engine decides neither: it only leaves unclaimed rows pending.
 - **On the mailbox path, the raw message is no longer in any checkpoint.** The row keeps it, under the session's
   retention, and the checkpoint holds the render.
-- **A rollback never un-consumes a row.** When a stop discards the checkpoint that consumed it, the model sees the row
-  only in `cancelled_turn`, as its render.
+- **A stop never un-consumes a row.** On the chat engine the session rolls forward, so the checkpoint that consumed
+  the row stays and its render stays in history. On a flow that rolls back, the stop discards that checkpoint, and
+  the model sees the row only in `cancelled_turn`, as its render.
 - **Checkpoints after a tool rejection with feedback change shape.** The calls stay unanswered until the agent runs. A
   gateway without this change fills them with a synthetic "interrupted" `ToolMessage` (`restore_message_consistency`).
 

@@ -188,7 +188,8 @@ branch on format:
   tail's `inbound_messages` should be whatever that input resolves to, under the same name.
 - The engine writes `cancelled_turn` with the input it belongs to (ADR-002 §7). The standard `<cancelled-turn>` block
   goes on the render that includes that input, and no other. It's skipped when the tail places it itself, which means
-  the template references `cancelled_turn`, or when the author points the input elsewhere.
+  the template references `cancelled_turn`, or when the author points the input elsewhere. Only a flow that rolls
+  back has one: on the chat engine `cancelled_turn` is always empty, and the block never renders.
 - `goal` is the session's purpose, and `inbound_messages` are the messages being answered. A tail that renders `goal`
   repeats the first message every turn. That's the author's call, and the docs spell out the difference.
 - A `directive` isn't rendered: the component that claims it runs it (ADR-002 §4), so it's never in

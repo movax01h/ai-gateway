@@ -167,13 +167,17 @@ A media part carries a reference, such as an upload ID. Each kind of media is it
 The prompt registry turns a reference into bytes when it builds the model call, close to the model clients, so the
 engine never couples to them. Bytes never sit in a row or in state.
 
-### 7. The engine writes `cancelled_turn` with the row it belongs to
+### 7. A flow that rolls back writes `cancelled_turn` with the row it belongs to
 
-The engine writes `context:inputs.cancelled_turn` at the start of every run that carries input, a turn-start message
-or a resume, in the run's graph input or resume update. It writes it together with the ID of the input it belongs to:
-the oldest one pending when the run starts that a component will render. That rules out a delegation, a `directive` and
-an input with no parts. It's `None` when nothing was rolled back. When the run has no such input, as when a text-less
-approval resumes it, the transcript doesn't reach the model.
+A stop rolls an ambient flow back to its last boundary, and the stopped turn's transcript reaches the model as
+`cancelled_turn`. The chat engine rolls forward instead: a turn that stopped or failed stays in history, so it has
+nothing to write (see [Recovery](../chat_engine.md#recovery)).
+
+A flow that rolls back writes `context:inputs.cancelled_turn` at the start of every run that carries input, a turn-start
+message or a resume, in the run's graph input or resume update. It writes it together with the ID of the input it
+belongs to: the oldest one pending when the run starts that a component will render. That rules out a delegation, a
+`directive` and an input with no parts. It's `None` when nothing was rolled back. When the run has no such input, as
+when a text-less approval resumes it, the transcript doesn't reach the model.
 
 No render clears it. Only the render that includes that input carries the transcript (ADR-004 §6), so a retry, or a
 second render in the same run, never repeats it. A steer arrives mid-run and leaves it alone (ADR-003).
