@@ -58,8 +58,9 @@ class ChatFlow(Flow):
     shared class ambient flows use. ``ChatFlow`` owns the conversational
     boundary and nothing else: where a turn ends (the graph builder), where it
     begins (entry classification once the graph is compiled), and how a user
-    message is delivered when it crosses. What waits inside a turn, and rolling
-    a stopped turn back, are ``Flow``'s.
+    message is delivered when it crosses. What waits inside a turn is ``Flow``'s.
+    A turn that stopped or failed is over where it ended, and the session rolls
+    forward: the next message starts a turn from the tip.
     The registry routes a chat-partial version here when its prompts declare
     the ``template`` format, and fills the flow-level fields the builder needs;
     the chat-surface defaults are ``AgentComponent``'s own under the
@@ -72,7 +73,6 @@ class ChatFlow(Flow):
         # Keyword-only: the registry binds ``config`` through ``functools.partial``
         # and the server passes every other argument by keyword.
         super().__init__(config=config, **kwargs)
-        self._rolled_back = False
 
     @override
     def _graph_builder(self, tools_registry: ToolsRegistry) -> FlowGraphBuilder:
@@ -103,10 +103,8 @@ class ChatFlow(Flow):
     async def _resolve_stop_recovery(
         self, checkpointer: BaseCheckpointSaver
     ) -> tuple[Optional[CheckpointTuple], WorkflowStatusEventEnum]:
-        """Roll a stopped turn back with ``Flow``'s walk, and remember that the entry continues where it landed."""
-        landing, status_event = await super()._resolve_stop_recovery(checkpointer)
-        self._rolled_back = landing is not None
-        return landing, status_event
+        """Leave a stopped session where it stopped: the entry continues from the tip, and classification places it."""
+        return None, WorkflowStatusEventEnum.RETRY
 
     @override
     async def _resolve_graph_invocation(
@@ -120,34 +118,34 @@ class ChatFlow(Flow):
     ) -> GraphInvocation:
         """Classify the entry, keep what belongs to the boundary, and hand ``Flow`` everything that waits in a turn.
 
-        A START status event that carries a message is a first message: a session with no checkpoints, or a first turn
-        the stop walk starts again. The parent also restarts a pinned input checkpoint as START so its input applies
-        once. That is a first message only while the checkpoint holds no earlier turn: a later turn's input checkpoint
-        takes the message as a pinned TURN. Anything else that arrives as START goes through the table, which rejects
-        it.
+        A START status event that carries a message is the first message of a session with no checkpoints. Anything
+        else goes through the table. The parent restarts a pinned input checkpoint as START so its input applies
+        once, and the table takes its message as a pinned TURN.
+
+        A TURN starts the session when it enters an input checkpoint that holds no turn. That is the first turn's,
+        pinned or left at the tip by a first turn that ended before its first step was saved: a new input drops the
+        state queued there, so the message brings the session's initial state with it.
         """
         event = EntryEvent.from_request(
             has_user_content=bool(goal),
             decision=self._decision(),
             pinned=self._resume_checkpoint_ts is not None,
         )
-        first_message = (
+        if (
             status_event == WorkflowStatusEventEnum.START
             and event.kind is EntryEventKind.MESSAGE
-        )
-        if first_message and not event.pinned:
+            and not event.pinned
+        ):
             return self._enter_with(goal, self._first_message_state, graph_config)
 
         snapshot = await compiled_graph.aget_state(graph_config)
-        if first_message and _holds_no_turn(snapshot):
-            return self._enter_with(goal, self._first_message_state, graph_config)
-
         checkpoint = await compiled_graph.checkpointer.aget_tuple(graph_config)
+        tip = _entry_tip(snapshot, checkpoint)
         dispatch = classify_entry(
-            _entry_tip(snapshot, checkpoint),
+            tip,
             event,
             waiting_on_user=status_event == WorkflowStatusEventEnum.RESUME,
-            rolled_back=self._rolled_back,
+            rails_status=self._workflow_config["workflow_status"],
         )
 
         match dispatch.mode:
@@ -164,7 +162,16 @@ class ChatFlow(Flow):
             case EntryMode.START:
                 return self._enter_with(goal, self._first_message_state, graph_config)
             case EntryMode.TURN:
-                return self._enter_with(goal, self._message_input, graph_config)
+                starts_session = (
+                    tip is not None and tip.pre_run_input and _holds_no_turn(snapshot)
+                )
+                return self._enter_with(
+                    goal,
+                    self._first_message_state
+                    if starts_session
+                    else self._message_input,
+                    graph_config,
+                )
 
     def _enter_with(
         self,
@@ -213,11 +220,14 @@ class ChatFlow(Flow):
         }
 
     def _message_input(self, goal: str) -> dict[str, Any]:
-        """A message entering at the boundary as plain graph input, the boundary a rollback landed on included.
+        """A message starting a turn as plain graph input, at the boundary or where the last turn stopped or failed.
 
-        The envelope inputs sent with the message refresh ``context.inputs``. What a rollback discarded isn't among
-        them: nothing on the ``template`` format reads the ``cancelled_turn`` envelope, so it would stay in state with
-        nothing to clear it. The agent that claims the message starts its own cycle budget again.
+        Plain input makes LangGraph drop what the checkpoint still had to run, a pending approval included, so the
+        turn starts at the entry point with the state the checkpoint holds. The agent closes a tool call the last
+        turn left unanswered as interrupted when it reads its history.
+
+        The envelope inputs sent with the message refresh ``context.inputs``. The agent that claims the message starts
+        its own cycle budget again.
         """
         return {
             FlowStateKeys.STATUS: WorkflowStatusEnum.EXECUTION.value,

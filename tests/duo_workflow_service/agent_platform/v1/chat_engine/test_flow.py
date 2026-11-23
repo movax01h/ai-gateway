@@ -1,13 +1,14 @@
+import asyncio
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Optional, cast
+from typing import Any, Optional, Type
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from langchain_core.messages import AIMessage
-from langgraph.checkpoint.base import CheckpointTuple
+from langchain_core.messages import AIMessage, BaseMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
+from pydantic import BaseModel, Field
 
 from ai_gateway.prompts.config.base import InMemoryPromptConfig
 from ai_gateway.prompts.config.template import Template
@@ -28,11 +29,18 @@ from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     PartialFlowConfig,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowEventType, FlowStateKeys
+from duo_workflow_service.checkpointer.entry_dispatch import (
+    EntryDispatchContext,
+    rails_status_dispatch,
+)
 from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     WorkflowStatusEventEnum,
 )
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.state import MessageTypeEnum, WorkflowStatusEnum
+from duo_workflow_service.status_projection import rails_status_event
+from duo_workflow_service.tools import Toolset
+from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.workflows.abstract_workflow import GraphInvocation
 from lib.events import GLReportingEventContext
 from tests.duo_workflow_service.agent_platform.v1.chat_engine.chat_session import (
@@ -49,6 +57,9 @@ from tests.duo_workflow_service.agent_platform.v1.chat_engine.template_chat impo
 from tests.duo_workflow_service.checkpointer.in_memory_rails import (
     GraphQLTipRails,
     InMemoryRails,
+    SaverFactory,
+    gitlab_savers,
+    memory_savers,
 )
 
 _SESSION = "chat-session-1"
@@ -60,6 +71,16 @@ _FLOW_CHANNELS = {
     "context": None,
 }
 _APPROVED = contract_pb2.Approval(approval=contract_pb2.Approval.Approved())
+# What LangGraph reads from a session's first input checkpoint: every reducer channel at its default.
+_NO_TURN: dict[str, Any] = {
+    "conversation_history": {},
+    "ui_chat_log": [],
+    "context": {},
+    "agent_context_limits": {},
+}
+_EARLIER_TURN = {
+    "conversation_history": {"chat_agent": [AIMessage("hello"), AIMessage("answer")]}
+}
 
 
 def _config(template: bool = True) -> FlowConfig:
@@ -106,19 +127,6 @@ def _chat_flow(user, config: Optional[FlowConfig] = None, **kwargs: Any) -> Chat
     flow._project = None
     flow._namespace = None
     return flow
-
-
-def _checkpoint(checkpoint_id: str, status: WorkflowStatusEnum) -> CheckpointTuple:
-    """A checkpoint as the stop walk reads it: its ID and the status it holds."""
-    return CheckpointTuple(
-        config={
-            "configurable": {"thread_id": _SESSION, "checkpoint_id": checkpoint_id}
-        },
-        checkpoint=cast(
-            Any, {"id": checkpoint_id, "channel_values": {"status": status.value}}
-        ),
-        metadata={},
-    )
 
 
 def _stand_in_graph(
@@ -283,24 +291,8 @@ class TestEntryClassification:
     @pytest.mark.parametrize(
         "values,starts",
         [
-            # What LangGraph reads from a session's first input checkpoint: every reducer channel at its default.
-            (
-                {
-                    "conversation_history": {},
-                    "ui_chat_log": [],
-                    "context": {},
-                    "agent_context_limits": {},
-                },
-                True,
-            ),
-            (
-                {
-                    "conversation_history": {
-                        "chat_agent": [AIMessage("hello"), AIMessage("answer")]
-                    }
-                },
-                False,
-            ),
+            (_NO_TURN, True),
+            (_EARLIER_TURN, False),
         ],
         ids=[
             "the_first_turns_starts_the_session",
@@ -398,16 +390,21 @@ class TestEntryClassification:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "status_event",
-        [WorkflowStatusEventEnum.RESUME, WorkflowStatusEventEnum.RETRY],
-        ids=["while_waiting", "while_running"],
+        "status_event,rails_status",
+        [
+            (WorkflowStatusEventEnum.RESUME, "tool_call_approval_required"),
+            (WorkflowStatusEventEnum.RETRY, "running"),
+            (WorkflowStatusEventEnum.RETRY, "failed"),
+        ],
+        ids=["while_waiting", "while_running", "after_a_failure"],
     )
     async def test_a_reconnect_in_a_turn_replays_through_flows_retry(
-        self, user, enter, workflow_config, status_event
+        self, user, enter, workflow_config, status_event, rails_status
     ):
         """Resuming with no answer would fail the approval; ``Flow``'s retry path replays the tip instead."""
         # Rails reports the session's checkpoints, which is what tells a retry to replay and not to start over.
         workflow_config["first_checkpoint"] = {"checkpoint": "{}"}
+        workflow_config["workflow_status"] = rails_status
         graph = _stand_in_graph("chat_agent#tool_approval_fetch")
 
         invocation = await enter(_chat_flow(user), graph, status_event, goal="")
@@ -421,9 +418,10 @@ class TestEntryClassification:
         ids=["a_message", "a_decision"],
     )
     async def test_a_running_turn_asks_for_a_retry_first(
-        self, user, enter, approval, goal
+        self, user, enter, workflow_config, approval, goal
     ):
         """A message isn't dropped, and a decision has nothing paused to answer."""
+        workflow_config["workflow_status"] = "running"
         graph = _stand_in_graph("chat_agent#tool_approval_fetch")
         flow = _chat_flow(user, approval=approval)
 
@@ -513,45 +511,89 @@ class TestEntryClassification:
         assert reason in _rejection(flow)
 
     @pytest.mark.asyncio
-    async def test_a_message_after_a_stop_is_a_turn_from_where_the_walk_landed(
-        self, user, enter, mock_checkpointer
+    @pytest.mark.parametrize(
+        "status_event,rails_status",
+        [
+            (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
+            (WorkflowStatusEventEnum.RETRY, "failed"),
+        ],
+        ids=["after_a_stop", "after_a_failure"],
+    )
+    @pytest.mark.parametrize(
+        "graph",
+        [
+            _stand_in_graph("chat_agent#tools", values=_EARLIER_TURN),
+            _stand_in_graph("chat_agent#tool_approval_fetch", values=_EARLIER_TURN),
+            _stand_in_graph("__start__", source="input", values=_EARLIER_TURN),
+        ],
+        ids=["while_a_tool_ran", "while_an_approval_waited", "before_its_first_node"],
+    )
+    async def test_a_message_after_a_turn_ended_early_is_a_turn_from_the_tip(
+        self,
+        user,
+        enter,
+        workflow_config,
+        mock_checkpointer,
+        status_event,
+        rails_status,
+        graph,
     ):
-        """The walk lands on the stopped turn's input checkpoint, which holds the boundary its run started from."""
+        """The session rolls forward: the turn is over where it ended, and the message starts the next one there."""
+        workflow_config["workflow_status"] = rails_status
 
-        async def newest_first(**_kwargs):
-            for checkpoint_id, status in (
-                ("cp-2", WorkflowStatusEnum.EXECUTION),
-                ("cp-1", WorkflowStatusEnum.IDLE),
-                ("cp-0", WorkflowStatusEnum.NOT_STARTED),
-            ):
-                yield _checkpoint(checkpoint_id, status)
+        invocation = await enter(_chat_flow(user), graph, status_event, goal="next")
 
-        mock_checkpointer.checkpoints_reversed = newest_first
-        graph = _stand_in_graph(
-            "__start__",
-            source="input",
-            values={"conversation_history": {"chat_agent": [AIMessage("answer")]}},
-        )
-        stopped = [
-            {"message_type": MessageTypeEnum.USER, "content": "the stopped message"}
-        ]
-
-        with patch(
-            "duo_workflow_service.agent_platform.v1.flows.base.cancelled_turn_context",
-            return_value=stopped,
-        ):
-            invocation = await enter(
-                _chat_flow(user),
-                graph,
-                WorkflowStatusEventEnum.STOP_RECOVERY,
-                goal="next",
-            )
-
-        assert invocation.graph_config["configurable"]["checkpoint_id"] == "cp-1"
+        # Nothing walks back through the checkpoints, and nothing pins the run away from the tip.
+        mock_checkpointer.checkpoints_reversed.assert_not_called()
+        assert "checkpoint_id" not in invocation.graph_config["configurable"]
+        # Plain input, so an approval that waited is dropped and not answered.
+        assert not isinstance(invocation.graph_input, Command)
+        assert invocation.graph_input["status"] == WorkflowStatusEnum.EXECUTION.value
         assert _delivered(invocation) == ["next"]
         assert "conversation_history" not in invocation.graph_input
-        # Nothing on the `template` format reads the cancelled turn, so it isn't stored where nothing would clear it.
-        assert "cancelled_turn" not in invocation.graph_input["context"]["inputs"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_event,rails_status",
+        [
+            (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
+            (WorkflowStatusEventEnum.RETRY, "failed"),
+        ],
+        ids=["after_a_stop", "after_a_failure"],
+    )
+    async def test_a_message_after_the_first_turn_never_ran_starts_the_session(
+        self, user, enter, workflow_config, status_event, rails_status
+    ):
+        """The tip is the session's first input checkpoint, whose queued state a new input drops."""
+        workflow_config["workflow_status"] = rails_status
+        graph = _stand_in_graph("__start__", source="input", values=_NO_TURN)
+
+        invocation = await enter(_chat_flow(user), graph, status_event, goal="next")
+
+        assert "checkpoint_id" not in invocation.graph_config["configurable"]
+        assert _delivered(invocation) == ["next"]
+        assert invocation.graph_input["context"]["goal"] == "next"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "approval,reason",
+        [
+            (_APPROVED, "decision is stale"),
+            (None, "waiting for your next message"),
+        ],
+        ids=["a_decision", "a_reconnect"],
+    )
+    async def test_a_stop_ends_what_the_turn_waited_for(
+        self, user, enter, workflow_config, approval, reason
+    ):
+        workflow_config["workflow_status"] = "stopped"
+        graph = _stand_in_graph("chat_agent#tool_approval_fetch")
+        flow = _chat_flow(user, approval=approval)
+
+        assert (
+            await enter(flow, graph, WorkflowStatusEventEnum.STOP_RECOVERY, "") is None
+        )
+        assert reason in _rejection(flow)
 
     @pytest.mark.asyncio
     async def test_a_message_is_refused_where_no_inbox_would_hold_it(self, user, enter):
@@ -730,3 +772,255 @@ def test_chat_flow_wires_the_web_search_denylist_into_the_builder(
         flow._graph_builder(Mock(spec=ToolsRegistry))
 
     assert mock_builder_class.call_args.kwargs["web_search_blocked_domains"] == expected
+
+
+_INTERRUPTED = "Tool execution was interrupted and no result is available. Please decide how to proceed."
+_NOTE_CALL = AIMessage(
+    content="I'll post the comment",
+    tool_calls=[{"name": "create_issue_note", "args": {"body": "foo"}, "id": "call-1"}],
+)
+
+
+class _NoteInput(BaseModel):
+    body: str
+
+
+class _CreateIssueNote(DuoBaseTool):
+    """A tool that starts and never returns, so a test ends the turn while it runs."""
+
+    name: str = "create_issue_note"
+    description: str = "Post a comment on an issue."
+    args_schema: Type[BaseModel] = _NoteInput
+    started: asyncio.Event = Field(default_factory=asyncio.Event)
+
+    async def _execute(self, body: str) -> str:
+        self.started.set()
+        await asyncio.Event().wait()
+        return body
+
+    def format_display_message(self, args: Any, _tool_response: Any = None) -> str:
+        return "Post a comment"
+
+
+class _ModelWithTools(RecordingModel):
+    """Takes tools, and never answers a call made while ``stalls`` is set, so a test ends the turn before it does."""
+
+    stalls: Optional[asyncio.Event] = None
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self
+
+    async def _agenerate(
+        self, messages: list[BaseMessage], *args: Any, **kwargs: Any
+    ) -> Any:
+        if self.stalls is not None:
+            self.stalls.set()
+            await asyncio.Event().wait()
+        return await super()._agenerate(messages, *args, **kwargs)
+
+
+class _Session:
+    """A chat session over several requests.
+
+    Each compiles the graph on a fresh saver, as each request to DWS does.
+    """
+
+    def __init__(self, flow: ChatFlow, toolset: Toolset, savers: SaverFactory) -> None:
+        tools_registry = Mock(spec=ToolsRegistry)
+        tools_registry.mcp_tool_names.return_value = []
+        tools_registry.ask_listed_tool_names.return_value = set()
+        tools_registry.toolset.return_value = toolset
+        self._flow = flow
+        self._graph = chat_graph(flow, tools_registry)
+        self._savers = savers
+
+    def graph(self) -> Any:
+        return self._graph.compile(checkpointer=self._savers())
+
+    async def send(self, goal: str, rails_status: str) -> dict[str, Any]:
+        """Enter with a message as a run does from the status Rails reports, run the turn, and return its state."""
+        compiled = self.graph()
+        self._flow._workflow_config["workflow_status"] = rails_status
+        status_event, _ = await rails_status_dispatch(
+            EntryDispatchContext(self._flow._workflow_config, Mock())
+        )
+        if status_event == WorkflowStatusEventEnum.STOP_RECOVERY:
+            landing, status_event = await self._flow._resolve_stop_recovery(
+                compiled.checkpointer
+            )
+            # Nothing pins the run away from the tip.
+            assert landing is None
+        _, state = await _turn(self._flow, compiled, status_event, goal)
+        return state
+
+    async def ends_early(
+        self, goal: str, rails_status: str, reached: asyncio.Event
+    ) -> None:
+        """Send a message and cancel its turn once it gets as far as ``reached``, as a stop or a dropped run does."""
+        turn = asyncio.ensure_future(self.send(goal, rails_status))
+        # A turn that fails before it gets there is awaited below, where its error surfaces.
+        await asyncio.wait(
+            [turn, asyncio.ensure_future(reached.wait())],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+
+
+def _user_messages(state: dict[str, Any]) -> list[str]:
+    return [
+        entry["content"]
+        for entry in state[FlowStateKeys.UI_CHAT_LOG]
+        if entry["message_type"] == MessageTypeEnum.USER
+    ]
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+class TestATurnThatEndedEarlyRollsForward:
+    """A message after a stop or a failure continues from where the turn ended: only the model and the tool are faked."""
+
+    @pytest.fixture(name="model")
+    def model_fixture(self):
+        return _ModelWithTools(
+            responses=[
+                AIMessage(content="answer 1"),
+                _NOTE_CALL,
+                AIMessage(content="answer 3"),
+            ]
+        )
+
+    @pytest.fixture(name="tool")
+    def tool_fixture(self):
+        return _CreateIssueNote(metadata={})
+
+    @pytest.fixture(name="pre_approved")
+    def pre_approved_fixture(self):
+        return True
+
+    @pytest.fixture(name="rails")
+    def rails_fixture(self):
+        return InMemoryRails()
+
+    @pytest.fixture(name="session", params=["InMemorySaver", "GitLabWorkflow"])
+    def session_fixture(self, request, model, tool, pre_approved, rails):
+        flow = template_chat_flow(model, _SESSION)
+        flow._workflow_config["allow_agent_to_request_user"] = True
+        toolset = Toolset(
+            pre_approved={tool.name} if pre_approved else set(),
+            all_tools={tool.name: tool},
+        )
+        savers = (
+            memory_savers()
+            if request.param == "InMemorySaver"
+            else gitlab_savers(rails)
+        )
+        return _Session(flow, toolset, savers)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rails_status", ["stopped", "failed"])
+    async def test_the_model_reads_the_unfinished_call_as_interrupted(
+        self, session, model, tool, rails_status
+    ):
+        await session.send("hello", "created")
+        await session.ends_early("post a comment", "idle", tool.started)
+
+        state = await session.send("use bar, not foo", rails_status)
+
+        assert model.conversation() == [
+            "hello",
+            "answer 1",
+            "post a comment",
+            "I'll post the comment",
+            _INTERRUPTED,
+            "use bar, not foo",
+        ]
+        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+        # Nothing the turn that ended early wrote leaves the transcript.
+        assert _user_messages(state) == ["hello", "post a comment", "use bar, not foo"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pre_approved", [False], ids=["the_tool_needs_approval"])
+    async def test_a_stop_ends_an_approval_that_waited(self, session, model):
+        await session.send("hello", "created")
+        waiting = await session.send("post a comment", "idle")
+        assert (
+            waiting[FlowStateKeys.STATUS]
+            == WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED
+        )
+
+        state = await session.send("use bar, not foo", "stopped")
+
+        # The message is not the approval's answer: the call closes as interrupted and nothing waits any more.
+        assert model.conversation()[-3:] == [
+            "I'll post the comment",
+            _INTERRUPTED,
+            "use bar, not foo",
+        ]
+        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+        assert (await session.graph().aget_state(_GRAPH_CONFIG)).interrupts == ()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pre_approved", [False], ids=["the_tool_needs_approval"])
+    @pytest.mark.parametrize("session", ["GitLabWorkflow"], indirect=True)
+    async def test_rails_hears_the_session_rests_once_the_next_turn_ends(
+        self, session, rails
+    ):
+        await session.send("hello", "created")
+        await session.send("post a comment", "idle")
+
+        await session.send("use bar, not foo", "stopped")
+
+        # The turn's end is the last thing Rails hears, so the session doesn't stay waiting on the approval.
+        assert rails.status_events[-2:] == [
+            WorkflowStatusEventEnum.REQUIRE_TOOL_CALL_APPROVAL,
+            rails_status_event(WorkflowStatusEventEnum.IDLE),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_stop_in_the_first_turn_keeps_what_the_turn_did(
+        self, session, model, tool
+    ):
+        model.responses = [_NOTE_CALL, AIMessage(content="answer 2")]
+        await session.ends_early("hello", "created", tool.started)
+
+        state = await session.send("use bar, not foo", "stopped")
+
+        assert model.conversation() == [
+            "hello",
+            "I'll post the comment",
+            _INTERRUPTED,
+            "use bar, not foo",
+        ]
+        assert state[FlowStateKeys.CONTEXT]["goal"] == "hello"
+        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+
+    @pytest.mark.asyncio
+    async def test_a_message_the_model_never_read_is_not_replayed(self, session, model):
+        """The stopped turn's message lived in its run's inbox, so only its transcript entry is left."""
+        model.responses = [AIMessage(content="answer 1"), AIMessage(content="answer 2")]
+        await session.send("hello", "created")
+        model.stalls = asyncio.Event()
+        await session.ends_early("never read", "idle", model.stalls)
+        model.stalls = None
+
+        state = await session.send("next", "stopped")
+
+        assert model.conversation() == ["hello", "answer 1", "next"]
+        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+        assert _user_messages(state) == ["hello", "never read", "next"]
+
+    @pytest.mark.asyncio
+    async def test_a_first_message_the_model_never_read_stays_the_goal(
+        self, session, model
+    ):
+        model.responses = [AIMessage(content="answer 1")]
+        model.stalls = asyncio.Event()
+        await session.ends_early("never read", "created", model.stalls)
+        model.stalls = None
+
+        state = await session.send("next", "stopped")
+
+        assert model.conversation() == ["next"]
+        assert state[FlowStateKeys.CONTEXT]["goal"] == "never read"
+        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
