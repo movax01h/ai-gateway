@@ -1,6 +1,8 @@
+import json
 from typing import Type
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx2
 import pytest
 from anthropic import (
     NOT_GIVEN,
@@ -36,6 +38,17 @@ from ai_gateway.models import (
 )
 from ai_gateway.models.base_text import TextGenModelOutput
 from ai_gateway.safety_attributes import SafetyAttributes
+
+_SAMPLING_PARAMS = ("temperature", "top_k", "top_p")
+
+
+def _create_kwargs(opts: dict) -> dict:
+    return {
+        **{k: v for k, v in opts.items() if k not in _SAMPLING_PARAMS},
+        "extra_body": {
+            k: opts[k] for k in _SAMPLING_PARAMS if opts[k] is not NOT_GIVEN
+        },
+    }
 
 
 class TestAnthropicChatModel:
@@ -320,8 +333,47 @@ class TestAnthropicChatModel:
             },
         }
 
-        model.client.messages.create.assert_called_with(**expected_opts_model)
+        model.client.messages.create.assert_called_with(
+            **_create_kwargs(expected_opts_model)
+        )
         assert actual_output.text == expected_output.text
+
+    @pytest.mark.asyncio
+    async def test_anthropic_model_generate_request_body(self):
+        requests = []
+
+        def _respond(request: httpx2.Request) -> httpx2.Response:
+            requests.append(json.loads(request.content))
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "msg_01PE3CarfxWEG2taV9AygzH9",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": KindAnthropicModel.CLAUDE_HAIKU_4_5.value,
+                    "content": [{"type": "text", "text": "random_text"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 21, "output_tokens": 81},
+                },
+            )
+
+        client = AsyncAnthropic(
+            api_key="test",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_respond)),
+        )
+        model = AnthropicChatModel.from_model_name(
+            KindAnthropicModel.CLAUDE_HAIKU_4_5, client
+        )
+
+        output = await model.generate(
+            [Message(role=Role.USER, content="write code")], top_k=10
+        )
+
+        assert output.text == "random_text"
+        assert requests[0]["temperature"] == 0.2
+        assert requests[0]["top_k"] == 10
+        assert "top_p" not in requests[0]
 
     @pytest.mark.asyncio
     async def test_anthropic_model_generate_instrumented(self):
@@ -503,4 +555,6 @@ class TestAnthropicChatModel:
 
         assert chunks == expected_chunks
 
-        model.client.messages.create.assert_called_with(**expected_opts_model)
+        model.client.messages.create.assert_called_with(
+            **_create_kwargs(expected_opts_model)
+        )

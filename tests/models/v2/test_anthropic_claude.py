@@ -1,6 +1,6 @@
 from unittest.mock import patch
 
-import httpx
+import httpx2
 import pytest
 from anthropic import AsyncAnthropic
 from anthropic.lib.credentials import AccessToken
@@ -319,8 +319,9 @@ class TestChatAnthropic:
         )
 
         payload = chat._get_request_payload([HumanMessage(content="hello")])
+        sent = {**payload, **payload.get("extra_body", {})}
 
-        assert ("temperature" in payload) is expect_temperature
+        assert ("temperature" in sent) is expect_temperature
 
     @pytest.mark.parametrize(
         ("model", "messages", "expected_system", "expected_messages"),
@@ -454,13 +455,13 @@ async def test_refusal_keeps_stop_details(stream, anthropic_refusal_sse):
         "explanation": "reverse engineering or duplicating model outputs",
     }
     if stream:
-        response = httpx.Response(
+        response = httpx2.Response(
             200,
             headers={"content-type": "text/event-stream"},
             text=anthropic_refusal_sse(stop_details),
         )
     else:
-        response = httpx.Response(
+        response = httpx2.Response(
             200,
             json={
                 "id": "msg_1",
@@ -476,8 +477,8 @@ async def test_refusal_keeps_stop_details(stream, anthropic_refusal_sse):
         )
     client = AsyncAnthropic(
         api_key="test",
-        http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _request: response)
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda _request: response)
         ),
     )
     chat = ChatAnthropic(

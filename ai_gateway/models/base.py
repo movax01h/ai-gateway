@@ -5,6 +5,7 @@ from enum import StrEnum
 from typing import Any, NamedTuple, Optional, override
 
 import httpx
+import httpx2
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic._base_client import _DefaultAsyncHttpxClient
@@ -221,7 +222,9 @@ def grpc_connect_vertex(client_options: dict) -> PredictionServiceAsyncClient:
     return PredictionServiceAsyncClient(client_options=client_options)  # type: ignore
 
 
-def _request_timeout_extension(request: httpx.Request) -> dict | float | None:
+def _request_timeout_extension(
+    request: httpx.Request | httpx2.Request,
+) -> dict | float | None:
     """Extract the effective per-request timeout httpx attached to the request.
 
     This is the ground-truth value the HTTP layer enforces (litellm's aiohttp
@@ -235,7 +238,7 @@ def _request_timeout_extension(request: httpx.Request) -> dict | float | None:
     return timeout
 
 
-async def log_request(request: httpx.Request):
+async def log_request(request: httpx.Request | httpx2.Request):
     if can_log_request_data():
         request_log.info(
             "Request to LLM",
@@ -294,11 +297,11 @@ def init_anthropic_client(
     """
     # Setting 30 seconds to the keep-alive expiry to avoid TLS handshake on every request.
     # See https://www.python-httpx.org/advanced/resource-limits/ for more information.
-    limits: httpx.Limits = httpx.Limits(
+    limits: httpx2.Limits = httpx2.Limits(
         max_connections=1000, max_keepalive_connections=100, keepalive_expiry=30
     )
 
-    http_client: httpx.AsyncClient = _DefaultAsyncHttpxClient(
+    http_client: httpx2.AsyncClient = _DefaultAsyncHttpxClient(
         limits=limits, event_hooks={"request": [log_request]}
     )
 

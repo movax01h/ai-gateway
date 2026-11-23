@@ -1,7 +1,7 @@
 from enum import StrEnum
 from typing import Any, AsyncIterator, Callable, Optional, Union, override
 
-import httpx
+import httpx2
 import structlog
 from anthropic import (
     APIConnectionError,
@@ -79,7 +79,7 @@ class AnthropicChatModel(ChatModelBase):
     }
 
     OPTS_MODEL = {
-        "timeout": httpx.Timeout(90.0, connect=5.0),
+        "timeout": httpx2.Timeout(90.0, connect=5.0),
         "max_tokens": 4096,
         "stop_sequences": NOT_GIVEN,
         "temperature": 0.2,
@@ -153,6 +153,10 @@ class AnthropicChatModel(ChatModelBase):
         opts = _obtain_opts(self.model_opts, **default_values)
         log.debug("codegen anthropic call:", **opts)
 
+        # anthropic>=1 no longer takes the sampling parameters as arguments.
+        sampling = {name: opts.pop(name) for name in ("temperature", "top_k", "top_p")}
+        extra_body = {k: v for k, v in sampling.items() if v is not NOT_GIVEN}
+
         model_messages = _build_model_messages(messages)
 
         with self.instrumentator.watch(stream=stream) as watcher:
@@ -160,6 +164,7 @@ class AnthropicChatModel(ChatModelBase):
                 suggestion = await self.client.messages.create(
                     model=self.metadata.name,
                     stream=stream,
+                    extra_body=extra_body,
                     **model_messages,
                     **opts,
                 )
