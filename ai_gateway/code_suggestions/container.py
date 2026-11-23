@@ -25,7 +25,6 @@ __all__ = [
 class ContainerCodeGenerations(containers.DeclarativeContainer):
     tokenizer = providers.Dependency(instance_of=PreTrainedTokenizerFast)
     vertex_code_bison = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
-    anthropic_claude = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
     anthropic_claude_chat = providers.Dependency(instance_of=ChatModelBase)  # type: ignore[type-abstract]
     amazon_q_model = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
     litellm_chat = providers.Dependency(instance_of=ChatModelBase)  # type: ignore[type-abstract]
@@ -83,7 +82,6 @@ class ContainerCodeGenerations(containers.DeclarativeContainer):
 
 class ContainerCodeCompletions(containers.DeclarativeContainer):
     tokenizer = providers.Dependency(instance_of=PreTrainedTokenizerFast)
-    anthropic_claude = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
     anthropic_claude_chat = providers.Dependency(instance_of=ChatModelBase)  # type: ignore[type-abstract]
     litellm = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
     agent_model = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
@@ -152,7 +150,6 @@ class ContainerCodeSuggestions(containers.DeclarativeContainer):
         ContainerCodeGenerations,
         tokenizer=tokenizer,
         vertex_code_bison=models.vertex_code_bison,
-        anthropic_claude=models.anthropic_claude,
         anthropic_claude_chat=models.anthropic_claude_chat,
         litellm_chat=models.litellm_chat,
         agent_model=models.agent_model,
@@ -163,7 +160,6 @@ class ContainerCodeSuggestions(containers.DeclarativeContainer):
     completions = providers.Container(
         ContainerCodeCompletions,
         tokenizer=tokenizer,
-        anthropic_claude=models.anthropic_claude,
         anthropic_claude_chat=models.anthropic_claude_chat,
         litellm=models.litellm,
         agent_model=models.agent_model,

@@ -7,7 +7,7 @@ from ai_gateway.config import ConfigModelLimits
 from ai_gateway.models import mock
 from ai_gateway.models.agent_model import AgentModel
 from ai_gateway.models.amazon_q import AmazonQModel
-from ai_gateway.models.anthropic import AnthropicChatModel, AnthropicModel
+from ai_gateway.models.anthropic import AnthropicChatModel
 from ai_gateway.models.base import grpc_connect_vertex, init_anthropic_client
 from ai_gateway.models.litellm import LiteLlmChatModel, LiteLlmTextGenModel
 from ai_gateway.models.vertex_text import PalmCodeBisonModel
@@ -49,7 +49,7 @@ def _init_async_fireworks_client(
 
 class ContainerModels(containers.DeclarativeContainer):
     # We need to resolve the model based on the model name provided by the upstream container.
-    # Hence, `VertexTextBaseModel.from_model_name` and `AnthropicModel.from_model_name` are only partially applied here.
+    # Hence, `VertexTextBaseModel.from_model_name` and `AnthropicChatModel.from_model_name` are only partially applied here.
 
     config = providers.Configuration(strict=True)
     integrations = providers.DependenciesContainer()
@@ -83,14 +83,6 @@ class ContainerModels(containers.DeclarativeContainer):
             client=grpc_client_vertex,
             project=config.vertex_text_model.project,
             location=config.vertex_text_model.location,
-        ),
-        mocked=providers.Factory(mock.LLM),
-    )
-
-    anthropic_claude = providers.Selector(
-        _mock_selector,
-        original=providers.Factory(
-            AnthropicModel.from_model_name, client=http_client_anthropic
         ),
         mocked=providers.Factory(mock.LLM),
     )

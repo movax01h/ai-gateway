@@ -8,10 +8,9 @@ from anthropic import (
     APIStatusError,
     APITimeoutError,
     AsyncAnthropic,
-    AsyncStream,
 )
 from anthropic._types import NOT_GIVEN
-from anthropic.types import Completion, ContentBlockDeltaEvent
+from anthropic.types import ContentBlockDeltaEvent
 from anthropic.types import Message as AnthropicMessage
 
 from ai_gateway.models.base import (
@@ -21,11 +20,7 @@ from ai_gateway.models.base import (
     ModelMetadata,
 )
 from ai_gateway.models.base_chat import ChatModelBase, Message, Role
-from ai_gateway.models.base_text import (
-    TextGenModelBase,
-    TextGenModelChunk,
-    TextGenModelOutput,
-)
+from ai_gateway.models.base_text import TextGenModelChunk, TextGenModelOutput
 from ai_gateway.safety_attributes import SafetyAttributes
 
 __all__ = [
@@ -33,7 +28,6 @@ __all__ = [
     "AnthropicAPIStatusError",
     "AnthropicAPITimeoutError",
     "AnthropicChatModel",
-    "AnthropicModel",
     "KindAnthropicModel",
 ]
 
@@ -73,153 +67,6 @@ class KindAnthropicModel(StrEnum):
     CLAUDE_SONNET_4_6 = "claude-sonnet-4-6"
     CLAUDE_SONNET_4_6_VERTEX = "claude-sonnet-4-6"
     CLAUDE_HAIKU_4_5 = "claude-haiku-4-5-20251001"
-
-
-class AnthropicModel(TextGenModelBase):
-    """This class uses the deprecated Completions API from Anthropic. Claude models v3 and above should use
-    AnthropicChatModel.
-
-    Ref: https://docs.anthropic.com/claude/reference/migrating-from-text-completions-to-messages
-    """
-
-    # Ref: https://docs.anthropic.com/claude/reference/versioning
-    DEFAULT_VERSION = "2023-06-01"
-
-    OPTS_CLIENT = {
-        "default_headers": {},
-        "max_retries": 1,
-    }
-
-    OPTS_MODEL = {
-        "timeout": httpx.Timeout(30.0, connect=5.0),
-        "max_tokens_to_sample": 2048,
-        "stop_sequences": NOT_GIVEN,
-        "temperature": 0.2,
-        "top_k": NOT_GIVEN,
-        "top_p": NOT_GIVEN,
-    }
-
-    def __init__(
-        self,
-        client: AsyncAnthropic,
-        version: str = DEFAULT_VERSION,
-        model_name: str = KindAnthropicModel.CLAUDE_SONNET_4_5.value,
-        **kwargs: Any,
-    ):
-        client_opts = self._obtain_client_opts(version, **kwargs)
-
-        self.client = client.with_options(**client_opts)
-        self.model_opts = self._obtain_model_opts(**kwargs)
-
-        self._metadata = ModelMetadata(
-            name=model_name,
-            engine=KindModelProvider.ANTHROPIC.value,
-        )
-
-    @staticmethod
-    def _obtain_model_opts(**kwargs: Any):
-        return _obtain_opts(AnthropicModel.OPTS_MODEL, **kwargs)
-
-    @staticmethod
-    def _obtain_client_opts(version: str, **kwargs: Any):
-        opts = _obtain_opts(AnthropicModel.OPTS_CLIENT, **kwargs)
-
-        headers = opts["default_headers"]
-        if not headers.get("anthropic-version", None):
-            headers["anthropic-version"] = version
-
-        return opts
-
-    @property
-    @override
-    def metadata(self) -> ModelMetadata:
-        return self._metadata
-
-    @property
-    @override
-    def input_token_limit(self) -> int:
-        # Ref: https://docs.anthropic.com/en/docs/about-claude/models#legacy-model-comparison
-        return 100_000
-
-    @override
-    async def generate(
-        self,
-        prefix: str,
-        suffix: Optional[str] = "",
-        stream: bool = False,
-        temperature: Optional[float] = None,
-        max_output_tokens: Optional[int] = None,
-        top_p: Optional[float] = None,
-        top_k: Optional[float] = None,
-        **kwargs: Any,
-    ) -> Union[
-        TextGenModelOutput, list[TextGenModelOutput], AsyncIterator[TextGenModelChunk]
-    ]:
-        default_values = {
-            **{
-                "temperature": temperature,
-                "top_k": top_k,
-                "top_p": top_p,
-                "max_output_tokens": max_output_tokens,
-            },
-            **kwargs,
-        }
-        opts = _obtain_opts(self.model_opts, **default_values)
-
-        log.debug("codegen anthropic call:", **opts)
-
-        with self.instrumentator.watch(stream=stream) as watcher:
-            try:
-                suggestion = await self.client.completions.create(
-                    model=self.metadata.name,
-                    prompt=prefix,
-                    stream=stream,
-                    **opts,
-                )
-            except APIStatusError as ex:
-                raise AnthropicAPIStatusError.from_exception(ex)
-            except APITimeoutError as ex:
-                raise AnthropicAPITimeoutError.from_exception(ex)
-            except APIConnectionError as ex:
-                raise AnthropicAPIConnectionError.from_exception(ex)
-
-            if stream:
-                return self._handle_stream(suggestion, watcher.finish)
-
-        completion_text = getattr(suggestion, "completion", "")
-        return TextGenModelOutput(
-            text=completion_text,
-            # Give a high value, the model doesn't return scores.
-            score=10**5,
-            safety_attributes=SafetyAttributes(),
-        )
-
-    async def _handle_stream(
-        self, response, after_callback: Callable
-    ) -> AsyncIterator[TextGenModelChunk]:
-        try:
-            async for event in response:
-                if isinstance(event, AsyncStream):
-                    async for comp in event:
-                        yield TextGenModelChunk(text=comp.completion)
-                elif isinstance(event, Completion):
-                    yield TextGenModelChunk(text=event.completion)
-        finally:
-            after_callback()
-
-    @classmethod
-    def from_model_name(
-        cls,
-        name: Union[str, KindAnthropicModel],
-        client: AsyncAnthropic,
-        **kwargs: Any,
-    ):
-        try:
-            kind_model = KindAnthropicModel(name)
-        except ValueError:
-            raise ValueError(f"no model found by the name '{name}'")
-
-        return cls(client, model_name=kind_model.value, **kwargs)
 
 
 class AnthropicChatModel(ChatModelBase):
