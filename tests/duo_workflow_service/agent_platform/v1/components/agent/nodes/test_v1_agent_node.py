@@ -38,7 +38,11 @@ from duo_workflow_service.agent_platform.core.inbox.message import (
     InvalidInput,
     inbound_message,
 )
-from duo_workflow_service.agent_platform.utils.exceptions import ModelRefusalError
+from duo_workflow_service.agent_platform.node_naming import component_name_from_node
+from duo_workflow_service.agent_platform.utils.exceptions import (
+    ModelRefusalError,
+    NativeWebResultSecurityError,
+)
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     WorkflowEventTracker,
 )
@@ -56,6 +60,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node im
     CycleBudget,
     WrapUpPrompt,
     _AnswerCheck,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes.final_response_node import (
+    FinalResponseNode,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
@@ -101,12 +108,15 @@ from duo_workflow_service.entities.image_blocks import (
     image_content_block,
     is_image_content_block,
 )
+from duo_workflow_service.entities.native_web_history import was_secured
 from duo_workflow_service.errors.error_handler import ModelError, ModelErrorType
 from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.help_links import gitlab_web_url
 from duo_workflow_service.interceptors.route.usage_billing import (
     SelfHostedBillingPromptCallbackHandler,
 )
+from duo_workflow_service.security.prompt_scanner import DetectionType, ScanResult
+from duo_workflow_service.security.scanner_factory import PromptInjectionDetectedError
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventAdditionalProperties
 
@@ -1422,6 +1432,362 @@ class TestAgentNodeServerToolCards:
             assert card["tool_info"]["sources"] == [
                 {"title": "urllib3 docs", "url": "https://urllib3.readthedocs.io/"}
             ]
+
+
+class TestAgentNodeNativeWebResultSecurity:
+    """Native web results are scanned and reduced before a completion reaches history."""
+
+    @staticmethod
+    def _searching_turn_with_tool_call() -> AIMessage:
+        return AIMessage(
+            content=[
+                {"type": "text", "text": "Checking the changelog."},
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": {"query": "urllib3 changelog"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "url": "https://urllib3.readthedocs.io/",
+                            "title": "urllib3 docs",
+                            "encrypted_content": "opaque-ciphertext",
+                        }
+                    ],
+                },
+            ],
+            tool_calls=[
+                {"id": "call_1", "name": "read_file", "args": {"path": "poetry.lock"}}
+            ],
+            id="msg_turn",
+        )
+
+    @pytest.mark.asyncio
+    async def test_reduced_history_keeps_tool_calls_but_drops_unreplayable_search_content(
+        self,
+        mock_prompt,
+        inputs,
+        agent_node,
+        base_flow_state,
+        component_name,
+        mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        mock_prompt.ainvoke = AsyncMock(
+            return_value=self._searching_turn_with_tool_call()
+        )
+
+        result = await agent_node.run(base_flow_state)
+
+        stored = result[FlowStateKeys.CONVERSATION_HISTORY][component_name][0]
+        block_types = [
+            block.get("type") if isinstance(block, dict) else block
+            for block in stored.content
+        ]
+        assert "web_search_tool_result" not in block_types
+        assert not any(
+            isinstance(block, dict) and block.get("name") == "web_search"
+            for block in stored.content
+        )
+        # An unrelated client tool call in the same message still reaches history.
+        assert stored.tool_calls == [
+            {
+                "id": "call_1",
+                "name": "read_file",
+                "args": {"path": "poetry.lock"},
+                "type": "tool_call",
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_flagged_native_result_halts_the_flow_before_tool_calls_run(
+        self,
+        mock_prompt,
+        inputs,
+        agent_node,
+        base_flow_state,
+        mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        mock_prompt.ainvoke = AsyncMock(
+            return_value=self._searching_turn_with_tool_call()
+        )
+        scan_result = ScanResult(
+            detected=True,
+            blocked=True,
+            detection_type=DetectionType.PROMPT_INJECTION,
+            details="Malicious content detected",
+        )
+
+        with patch(
+            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
+            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
+        ):
+            with pytest.raises(NativeWebResultSecurityError) as exc_info:
+                await agent_node.run(base_flow_state)
+
+        assert (
+            "Security scan detected potentially malicious content"
+            in exc_info.value.ui_message
+        )
+
+
+def _native_search_turn(
+    *, tool_calls=None, response_metadata=None, message_id="msg_native"
+) -> AIMessage:
+    """A completion carrying one Anthropic ``web_search`` pair: a retry trace must be reduced and marked too, not just
+    the completion that finally lands in history."""
+    return AIMessage(
+        content=[
+            {"type": "text", "text": "Checking the changelog."},
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {"query": "urllib3 changelog"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "url": "https://urllib3.readthedocs.io/",
+                        "title": "urllib3 docs",
+                        "encrypted_content": "opaque-ciphertext",
+                    }
+                ],
+            },
+        ],
+        tool_calls=tool_calls or [],
+        response_metadata=response_metadata or {},
+        id=message_id,
+    )
+
+
+class TestAgentNodeNativeWebResultRetries:
+    """A retry trace must be reduced and marked too, not just the completion that finally lands."""
+
+    @staticmethod
+    def _assert_reduced_and_marked(completion: AIMessage) -> None:
+        assert was_secured(completion)
+        assert "web_search_tool_result" not in [
+            block.get("type") for block in completion.content
+        ]
+
+    @staticmethod
+    def _scan_detected() -> ScanResult:
+        return ScanResult(
+            detected=True,
+            blocked=True,
+            detection_type=DetectionType.PROMPT_INJECTION,
+            details="Malicious content detected",
+        )
+
+    @pytest.mark.asyncio
+    async def test_truncation_retry_reduces_and_marks_the_first_completion(
+        self,
+        mock_prompt,
+        agent_node,
+        base_flow_state,
+        component_name,
+        _mock_predefined_runtime_variables,
+    ):
+        truncated = _native_search_turn(response_metadata={"finish_reason": "length"})
+        normal = AIMessage(content="All done.", tool_calls=[], response_metadata={})
+        mock_prompt.ainvoke = AsyncMock(side_effect=[truncated, normal])
+
+        result = await agent_node.run(base_flow_state)
+
+        assert mock_prompt.ainvoke.call_count == 2
+        retry_history = mock_prompt.ainvoke.call_args_list[1].kwargs["input"]["history"]
+        self._assert_reduced_and_marked(retry_history[0])
+
+        stored_history = result[FlowStateKeys.CONVERSATION_HISTORY][component_name]
+        assert stored_history[0] is retry_history[0]
+
+    @pytest.mark.asyncio
+    async def test_truncation_retry_in_interrupt_never_makes_the_retry_call(
+        self, mock_prompt, agent_node, base_flow_state
+    ):
+        truncated = _native_search_turn(response_metadata={"finish_reason": "length"})
+        mock_prompt.ainvoke = AsyncMock(return_value=truncated)
+
+        with patch(
+            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
+            side_effect=PromptInjectionDetectedError(
+                self._scan_detected(), "web_search"
+            ),
+        ):
+            with pytest.raises(NativeWebResultSecurityError):
+                await agent_node.run(base_flow_state)
+
+        mock_prompt.ainvoke.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_answer_rejection_retry_reduces_and_marks_the_first_completion(
+        self, mock_prompt, agent_node_with_schema, base_flow_state, component_name
+    ):
+        rejected = _native_search_turn(
+            tool_calls=[
+                {"name": "final_response_tool", "id": "bad", "args": {"wrong": "x"}}
+            ]
+        )
+        mock_prompt.ainvoke = AsyncMock(side_effect=[rejected, _valid_final_answer()])
+
+        result = await agent_node_with_schema.run(base_flow_state)
+
+        assert mock_prompt.ainvoke.call_count == 2
+        retry_history = mock_prompt.ainvoke.call_args_list[1].kwargs["input"]["history"]
+        self._assert_reduced_and_marked(retry_history[0])
+
+        stored_history = result[FlowStateKeys.CONVERSATION_HISTORY][component_name]
+        assert stored_history[0] is retry_history[0]
+
+    @pytest.mark.asyncio
+    async def test_answer_rejection_retry_in_interrupt_never_makes_the_retry_call(
+        self, mock_prompt, agent_node_with_schema, base_flow_state
+    ):
+        rejected = _native_search_turn(
+            tool_calls=[
+                {"name": "final_response_tool", "id": "bad", "args": {"wrong": "x"}}
+            ]
+        )
+        mock_prompt.ainvoke = AsyncMock(return_value=rejected)
+
+        with patch(
+            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
+            side_effect=PromptInjectionDetectedError(
+                self._scan_detected(), "web_search"
+            ),
+        ):
+            with pytest.raises(NativeWebResultSecurityError):
+                await agent_node_with_schema.run(base_flow_state)
+
+        mock_prompt.ainvoke.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_wrap_up_retry_reduces_and_marks_the_first_completion(
+        self,
+        mock_prompt,
+        make_agent_node,
+        state_at_limit,
+        component_name,
+        _mock_predefined_runtime_variables,
+    ):
+        ignored_wrap_up = _native_search_turn(
+            tool_calls=[{"id": "tc1", "name": "read_file", "args": {}}]
+        )
+        final_message = AIMessage(content="Here is my final answer.")
+        final_message.response_metadata = {}
+        final_message.tool_calls = []
+        mock_prompt.ainvoke = AsyncMock(side_effect=[ignored_wrap_up, final_message])
+
+        result = await make_agent_node().run(state_at_limit)
+
+        assert mock_prompt.ainvoke.call_count == 2
+        retry_history = mock_prompt.ainvoke.call_args_list[1].kwargs["input"]["history"]
+        # The wrap-up prompt itself is a HumanMessage already in history; find our completion
+        # among the nudges rather than assuming its index.
+        retried_completion = next(m for m in retry_history if isinstance(m, AIMessage))
+        self._assert_reduced_and_marked(retried_completion)
+
+        stored_history = result["conversation_history"][component_name]
+        assert retried_completion in stored_history
+
+    @pytest.mark.asyncio
+    async def test_wrap_up_retry_in_interrupt_never_makes_the_retry_call(
+        self, mock_prompt, make_agent_node, state_at_limit
+    ):
+        ignored_wrap_up = _native_search_turn(
+            tool_calls=[{"id": "tc1", "name": "read_file", "args": {}}]
+        )
+        mock_prompt.ainvoke = AsyncMock(return_value=ignored_wrap_up)
+
+        with patch(
+            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
+            side_effect=PromptInjectionDetectedError(
+                self._scan_detected(), "web_search"
+            ),
+        ):
+            with pytest.raises(NativeWebResultSecurityError):
+                await make_agent_node().run(state_at_limit)
+
+        mock_prompt.ainvoke.assert_called_once()
+
+
+class TestAgentNodeFinalAnswerUIEntriesNotReplayed:
+    """A stale final-answer UI entries key from an earlier turn must never be replayed."""
+
+    @pytest.mark.asyncio
+    async def test_agent_node_clears_the_key_and_final_response_node_logs_the_plain_answer(
+        self,
+        mock_prompt,
+        agent_node,
+        base_flow_state,
+        conversation_history_key,
+        simple_output,
+        ui_history,
+        _mock_predefined_runtime_variables,
+    ):
+        """A completion with no native web blocks must not let an earlier turn's queued server-tool cards leak through
+        FinalResponseNode (the hand-off key is always written, cleared to None when this turn has nothing to queue)."""
+        node_component_name = (
+            component_name_from_node(agent_node.name) or agent_node.name
+        )
+        stale_entry = {
+            "kind": "text",
+            "text": "stale card from an earlier turn with web results",
+            "key": "stale",
+        }
+        state = copy.deepcopy(base_flow_state)
+        state["context"].setdefault(node_component_name, {})[
+            "final_answer_ui_entries"
+        ] = [stale_entry]
+
+        mock_prompt.ainvoke = AsyncMock(return_value=_text_only_completion())
+
+        result = await agent_node.run(state)
+
+        # AgentNode always writes the key, clearing the earlier turn's entries.
+        merged_context = merge_nested_dict(state["context"], result["context"])
+        assert merged_context[node_component_name]["final_answer_ui_entries"] is None
+
+        final_state = {
+            **state,
+            FlowStateKeys.CONVERSATION_HISTORY: result[
+                FlowStateKeys.CONVERSATION_HISTORY
+            ],
+            "context": merged_context,
+        }
+
+        final_response_node = FinalResponseNode(
+            name="test_final_response",
+            conversation_history_key=RuntimeIOKey(
+                alias="conversation_history",
+                factory=lambda _: conversation_history_key,
+            ),
+            output_key=RuntimeIOKey(
+                alias="final_answer", factory=lambda _: simple_output
+            ),
+            ui_history=ui_history,
+            component_name=node_component_name,
+        )
+
+        await final_response_node.run(final_state)
+
+        ui_history.add.assert_not_called()
+        ui_history.log.success.assert_called_once_with(
+            "Let me consolidate what I found so far.",
+            event=UILogEventsAgent.ON_AGENT_FINAL_ANSWER,
+            subsession_id=None,
+            message_id=None,
+        )
 
 
 class TestAgentNodeTruncation:

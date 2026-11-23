@@ -44,6 +44,9 @@ from duo_workflow_service.agent_platform.core.inbox.view import (
     inbound_messages_view,
 )
 from duo_workflow_service.agent_platform.node_naming import component_name_from_node
+from duo_workflow_service.agent_platform.utils.exceptions import (
+    NativeWebResultSecurityError,
+)
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     WorkflowEventTracker,
 )
@@ -62,9 +65,12 @@ from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
     SubagentOutcome,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
+    FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY,
     UILogEventsAgent,
     UILogWriterAgentTools,
+    build_server_tool_ui_entries,
     log_server_tool_turn,
+    serialize_server_tool_ui_entries,
 )
 from duo_workflow_service.agent_platform.v1.state import (
     FlowState,
@@ -100,6 +106,7 @@ from duo_workflow_service.entities.image_blocks import (
     image_rejection_note,
     without_image_payloads,
 )
+from duo_workflow_service.entities.native_web_history import to_history, was_secured
 from duo_workflow_service.entities.state import MessageTypeEnum, ToolStatus, UiChatLog
 from duo_workflow_service.errors.error_handler import (
     ModelError,
@@ -109,6 +116,7 @@ from duo_workflow_service.errors.error_handler import (
 from duo_workflow_service.errors.typing import ModelRefusalError
 from duo_workflow_service.gitlab.help_links import help_page_url
 from duo_workflow_service.monitoring import duo_workflow_metrics
+from duo_workflow_service.security.exceptions import NativeWebResultBlocked
 from duo_workflow_service.tracking.langsmith_tags import tag_current_run
 from lib.context import LLMFinishReason, extract_finish_reason
 from lib.events.contextvar import mark_llm_call_retry
@@ -450,6 +458,51 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         ):
             return
         self._log_reasoning_text(self._extract_text(completion), completion.id)
+
+    def _to_history(self, completion: AIMessage) -> AIMessage:
+        """The copy of *completion* this node stores, through the single entry point.
+
+        Raises ``NativeWebResultSecurityError`` (not the lower-level ``NativeWebResultBlocked``) so a
+        scan failure surfaces as the same notifiable, fatal exception at every one of this node's
+        history writes. Kept as one call so swapping the hard stop for a soft continue later is a
+        one-line change here, not four.
+        """
+        try:
+            return cast(AIMessage, to_history(completion))
+        except NativeWebResultBlocked as e:
+            raise NativeWebResultSecurityError(e) from e
+
+    def _store_completion(
+        self, completion: AIMessage
+    ) -> tuple[AIMessage, Optional[list[dict]]]:
+        """Return the copy of *completion* to store and any final-answer UI entries to hand off.
+
+        A tool-calling or schema-mode-deliberation completion is mid-loop reasoning: its text and any
+        server-tool cards go out now via ``_emit_reasoning``. A schema-less, text-only completion is
+        the final answer instead, which ``FinalResponseNode`` builds from the stored (now always
+        reduced) message; when that reduction dropped native blocks, this method queues the cards and
+        text the *unreduced* completion would have produced, through a component-scoped ``context``
+        key, so ``FinalResponseNode`` can log them without rederiving them from history (where the
+        notes ``to_history`` inserted aren't meant for display) or scanning twice.
+        """
+        history_completion = self._to_history(completion)
+        final_answer_ui_entries: Optional[list[dict]] = None
+
+        emits_reasoning = bool(completion.tool_calls) or (
+            self._response_schema is not None
+            and self._response_schema_tool_choice == "auto"
+        )
+        if emits_reasoning:
+            self._emit_reasoning(completion)
+        elif was_secured(history_completion) and isinstance(completion.content, list):
+            entries = build_server_tool_ui_entries(
+                completion.content,
+                completion.id,
+                component_name=component_name_from_node(self.name),
+            )
+            if entries is not None:
+                final_answer_ui_entries = serialize_server_tool_ui_entries(entries)
+        return history_completion, final_answer_ui_entries
 
     def _log_reasoning_text(self, text: str, message_id: Optional[str]) -> None:
         if self._ui_history is None:
@@ -1024,7 +1077,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     history = restore_message_consistency(
                         [
                             *history,
-                            completion,
+                            self._to_history(completion),
                             HumanMessage(content=self._TRUNCATION_RECOVERY_MESSAGE),
                         ]
                     )
@@ -1074,7 +1127,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     history = restore_message_consistency(
                         [
                             *history,
-                            completion,
+                            self._to_history(completion),
                             HumanMessage(content=self._wrap_up_message()),
                         ]
                     )
@@ -1082,17 +1135,12 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
 
                 self._check_text_only_turn(completion, text_only_turns, finish_reason)
 
-                # Without a schema a text-only message is itself the final answer, so
-                # emitting it would duplicate. In schema mode it is deliberation.
-                if completion.tool_calls or (
-                    self._response_schema is not None
-                    and self._response_schema_tool_choice == "auto"
-                ):
-                    self._emit_reasoning(completion)
-
                 capture_native_web_calls(
                     completion.content,
                     completion.response_metadata.get("model_name"),
+                )
+                history_completion, final_answer_ui_entries = self._store_completion(
+                    completion
                 )
 
                 # Append new completion to existing history for replace-based reducer.
@@ -1113,7 +1161,11 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     }
                 state_update = merge_nested_dict(
                     ui_updates,
-                    history_iokey.to_nested_dict(history + [completion]),
+                    history_iokey.to_nested_dict(history + [history_completion]),
+                )
+                state_update = merge_nested_dict(
+                    state_update,
+                    self._final_answer_ui_entries_update(final_answer_ui_entries),
                 )
                 result = merge_nested_dict(
                     state_update,
@@ -1402,6 +1454,20 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         )
         return limits_iokey.to_nested_dict(self._max_context_tokens)
 
+    def _final_answer_ui_entries_update(self, entries: Optional[list[dict]]) -> dict:
+        """Hand off this schema-less final answer's queued UI entries under a ``context`` key, not history.
+
+        Always written, ``None`` when nothing was queued, so an earlier turn's entries are never replayed.
+        """
+        entries_iokey = IOKey(
+            target="context",
+            subkeys=[
+                component_name_from_node(self.name) or self.name,
+                FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY,
+            ],
+        )
+        return entries_iokey.to_nested_dict(entries)
+
     def _final_answer_validate(self, completion: AIMessage) -> _AnswerCheck:
         if self._response_schema is None:
             return _AnswerCheck([])
@@ -1423,7 +1489,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         if len(completion.tool_calls) > 1:
             combined = f"{tool_title} mustn't be combined with other tool calls"
             return _AnswerCheck(
-                [completion]
+                [self._to_history(completion)]
                 + [
                     ToolMessage(
                         content=combined,
@@ -1446,7 +1512,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             )
             return _AnswerCheck(
                 [
-                    completion,
+                    self._to_history(completion),
                     ToolMessage(
                         content=f"{tool_title} raised validation error: {ve}",
                         tool_call_id=final_answer["id"],

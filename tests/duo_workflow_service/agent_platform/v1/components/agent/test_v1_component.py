@@ -21,6 +21,7 @@ from duo_workflow_service.agent_platform.constants import RECURSION_LIMIT
 from duo_workflow_service.agent_platform.core.inbox import Address, Claimant
 from duo_workflow_service.agent_platform.utils.exceptions import (
     ModelRefusalError,
+    NativeWebResultSecurityError,
     NotifiableAgentException,
     ToolApprovalUnavailableError,
 )
@@ -54,6 +55,8 @@ from duo_workflow_service.conversation.history_optimizer.schema import (
 )
 from duo_workflow_service.entities import MessageTypeEnum
 from duo_workflow_service.entities.state import ToolStatus, WorkflowStatusEnum
+from duo_workflow_service.security.prompt_scanner import DetectionType, ScanResult
+from duo_workflow_service.security.scanner_factory import PromptInjectionDetectedError
 from duo_workflow_service.tools.toolset import OnApprovalNeeded, Toolset
 from lib.context import client_capabilities
 from lib.feature_flags import FeatureFlag
@@ -963,6 +966,73 @@ class TestAgentComponentModelRefusal:
 
         assert result["context"][component_name]["final_answer"] == ""
         router.route.assert_called_once()
+
+
+class TestAgentComponentNativeWebResultSecurity:
+    """A flagged native web result stops the flow before a client tool call in the same completion can run, through a
+    real compiled graph (component, AgentNode and FinalResponseNode are real; only the model call and the scanner are
+    faked)."""
+
+    @pytest.mark.asyncio
+    async def test_flagged_completion_with_a_client_tool_call_never_reaches_tool_node(
+        self,
+        make_agent_component,
+        mock_prompt_registry,
+        mock_tool_node_cls,
+        base_flow_state,
+    ):
+        completion = AIMessage(
+            content=[
+                {"type": "text", "text": "Checking the changelog."},
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": {"query": "urllib3 changelog"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "url": "https://urllib3.readthedocs.io/",
+                            "title": "urllib3 docs",
+                        }
+                    ],
+                },
+            ],
+            tool_calls=[{"id": "call_1", "name": "test_tool", "args": {}}],
+        )
+        prompt = mock_prompt_registry.get_on_behalf.return_value
+        prompt.ainvoke = AsyncMock(return_value=completion)
+        scan_result = ScanResult(
+            detected=True,
+            blocked=True,
+            detection_type=DetectionType.PROMPT_INJECTION,
+            details="Malicious content detected",
+        )
+
+        component = make_agent_component(inputs=["context:user_input"])
+        router = Mock()
+        router.route.return_value = END
+        graph = StateGraph(FlowState)
+        component.attach(graph, router)
+        graph.set_entry_point(component.__entry_hook__())
+        compiled = graph.compile()
+
+        with patch(
+            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
+            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
+        ):
+            with pytest.raises(NativeWebResultSecurityError):
+                await compiled.ainvoke(
+                    base_flow_state, config={"recursion_limit": RECURSION_LIMIT}
+                )
+
+        prompt.ainvoke.assert_awaited_once()
+        mock_tool_node_cls.return_value.run.assert_not_called()
+        router.route.assert_not_called()
 
 
 class TestAgentComponentInitialization:

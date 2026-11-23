@@ -30,10 +30,14 @@ from duo_workflow_service.entities.server_tool_blocks import (
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 
 __all__ = [
+    "FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY",
+    "ServerToolUIEntry",
     "UILogEventsAgent",
     "UILogWriterAgentTools",
     "agent_tools_ui_log_writer_class",
+    "build_server_tool_ui_entries",
     "log_server_tool_turn",
+    "serialize_server_tool_ui_entries",
 ]
 
 
@@ -204,6 +208,64 @@ def agent_tools_ui_log_writer_class(
     return partial(UILogWriterAgentTools, component_name=component_name)
 
 
+ServerToolUIEntry = AgentTextSegment | UiChatLog
+
+
+def build_server_tool_ui_entries(
+    content: list, message_id: Optional[str], *, component_name: Optional[str]
+) -> Optional[list[ServerToolUIEntry]]:
+    """Return ``content``'s text segments and server-tool cards, in content order.
+
+    Text segments keep the ``text_segment_id`` the streaming notifier used, and the blocked-page note
+    from ``ServerToolResults.segments`` is one of them; cards are already-built ``UiChatLog``
+    entries, keyed by the originating call id, so either can be queued later by a different node
+    (see ``AgentNode``'s hand-off to ``FinalResponseNode`` for a schema-less, native web result final
+    answer) without redoing the split.
+
+    Returns ``None``, having found nothing, when ``content`` made no server-tool call.
+    """
+    results = ServerToolResults(content)
+    segments = results.segments(message_id)
+    if not any(isinstance(segment, ServerToolBoundary) for segment in segments):
+        return None
+
+    warn_unmatched_server_tool_results(content)
+    entries: list[ServerToolUIEntry] = []
+    for segment in segments:
+        if isinstance(segment, AgentTextSegment):
+            entries.append(segment)
+        else:
+            entries.append(
+                results.build_ui_chat_log(segment.block, component_name=component_name)
+            )
+    return entries
+
+
+# Component-scoped `context` subkey `AgentNode` hands a schema-less final answer's UI entries to
+# `FinalResponseNode` through, so the latter can log them without rederiving them from the
+# now-reduced stored message. Not part of conversation history.
+FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY = "final_answer_ui_entries"
+
+
+def serialize_server_tool_ui_entries(
+    entries: list[ServerToolUIEntry],
+) -> list[dict[str, Any]]:
+    """Make *entries* checkpoint-safe: a plain dict per entry, not the ``AgentTextSegment`` dataclass.
+
+    The checkpoint serializer has no pickle fallback and does not know this dataclass, so a text
+    segment is flattened to ``{"kind": "text", "text": ..., "key": ...}``; a card is already a plain
+    ``UiChatLog`` dict and passes through unchanged.
+    """
+    return [
+        (
+            {"kind": "text", "text": entry.text, "key": entry.key}
+            if isinstance(entry, AgentTextSegment)
+            else dict(entry)
+        )
+        for entry in entries
+    ]
+
+
 def log_server_tool_turn(
     ui_history: UIHistory,
     message: AIMessage,
@@ -232,19 +294,17 @@ def log_server_tool_turn(
     if not isinstance(content, list):
         return False
 
-    results = ServerToolResults(content)
-    segments = results.segments(message.id)
-    if not any(isinstance(segment, ServerToolBoundary) for segment in segments):
+    entries = build_server_tool_ui_entries(
+        content, message.id, component_name=component_name
+    )
+    if entries is None:
         return False
 
-    warn_unmatched_server_tool_results(content)
-    for segment in segments:
-        if isinstance(segment, AgentTextSegment):
-            log_text(segment.text, segment.key)
+    for entry in entries:
+        if isinstance(entry, AgentTextSegment):
+            log_text(entry.text, entry.key)
             continue
-
-        card = results.build_ui_chat_log(segment.block, component_name=component_name)
-        card["subsession_id"] = subsession_id
-        ui_history.add(card, event=UILogEventsAgent.ON_TOOL_EXECUTION_SUCCESS)
+        entry["subsession_id"] = subsession_id
+        ui_history.add(entry, event=UILogEventsAgent.ON_TOOL_EXECUTION_SUCCESS)
 
     return True

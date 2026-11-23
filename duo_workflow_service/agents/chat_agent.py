@@ -35,6 +35,7 @@ from duo_workflow_service.conversation.history_optimizer.optimizers.compaction i
 from duo_workflow_service.conversation.history_optimizer.pipeline import (
     HistoryOptimizerPipeline,
 )
+from duo_workflow_service.entities.native_web_history import to_history
 from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolResults,
@@ -69,6 +70,7 @@ from duo_workflow_service.policies.tool_call_policy import (
     log_applied_verdict,
     record_tool_call_policy_verdict,
 )
+from duo_workflow_service.security.exceptions import NativeWebResultBlocked
 from duo_workflow_service.slash_commands.error_handler import (
     SlashCommandValidationError,
 )
@@ -466,10 +468,13 @@ class ChatAgent:
         return LLMOperationType.WEB_SEARCH_AGENTCORE
 
     async def _build_response(
-        self, agent_response: BaseMessage, state: ChatWorkflowState
+        self,
+        agent_response: BaseMessage,
+        history_message: BaseMessage,
+        state: ChatWorkflowState,
     ) -> Dict[str, Any]:
         result = {
-            "conversation_history": {self.name: [agent_response]},
+            "conversation_history": {self.name: [history_message]},
             "status": WorkflowStatusEnum.INPUT_REQUIRED,
         }
 
@@ -638,6 +643,49 @@ class ChatAgent:
             result["tool_call_approval_requested"] = requested_ids
             result["tool_call_skip_sources"] = skip_sources
             result["tool_call_policy_denials"] = policy_denials
+
+    def _error_turn_response(
+        self,
+        error_message: str,
+        state: ChatWorkflowState,
+        history: List[BaseMessage],
+        pre_llm_message_count: int,
+        history_modified: bool,
+        optimizer_ui_logs: List[UiChatLog],
+        history_optimized: bool,
+    ) -> Dict[str, Any]:
+        """Build the INPUT_REQUIRED turn result for a safe, user-facing failure in this turn.
+
+        Replaces the turn's answer with *error_message* in both history and the UI log, instead of raising out of the
+        turn, so the session stays usable for the user's next message.
+        """
+        error_response = AIMessage(content=error_message)
+        ui_chat_log = UiChatLog(
+            message_type=MessageTypeEnum.AGENT,
+            message_sub_type=None,
+            content=error_message,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            status=ToolStatus.FAILURE,
+            correlation_id=None,
+            tool_info=None,
+            additional_context=None,
+            message_id=f"error-{uuid4()!s}",
+        )
+        ui_chat_logs = self._append_optimizer_ui_logs([ui_chat_log], optimizer_ui_logs)
+        history_update: Dict[str, Any] | Overwrite = {self.name: [error_response]}
+        if history_modified or len(history) > pre_llm_message_count:
+            history_update = self._replace_history_update(
+                state, [*history, error_response]
+            )
+        return {
+            "conversation_history": history_update,
+            "status": WorkflowStatusEnum.INPUT_REQUIRED,
+            "ui_chat_log": (
+                compaction_ui_chat_log_update(ui_chat_logs)
+                if history_optimized
+                else ui_chat_logs
+            ),
+        }
 
     def _create_error_response(self, error: Exception) -> Dict[str, Any]:
         log.info("We are hitting an error while making an llm call.")
@@ -915,10 +963,13 @@ class ChatAgent:
                             get_agent_response=self._get_agent_response,
                         )
 
-            response = await self._build_response(agent_response, state)
+            history_message = to_history(agent_response)
+            response = await self._build_response(
+                agent_response, history_message, state
+            )
             if history_modified or len(history) > pre_llm_message_count:
                 response["conversation_history"] = self._replace_history_update(
-                    state, [*history, agent_response]
+                    state, [*history, history_message]
                 )
             ui_chat_logs = self._append_optimizer_ui_logs(
                 response["ui_chat_log"], optimizer_ui_logs
@@ -934,36 +985,31 @@ class ChatAgent:
             log_exception(
                 error, extra={"context": "User provided an invalid slash command"}
             )
-            # Handle invalid slash commands with a user-friendly message
-            error_message = AIMessage(content=str(error))
-            ui_chat_log = UiChatLog(
-                message_type=MessageTypeEnum.AGENT,
-                message_sub_type=None,
-                content=str(error),
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                status=ToolStatus.FAILURE,
-                correlation_id=None,
-                tool_info=None,
-                additional_context=None,
-                message_id=f"error-{uuid4()!s}",
+            return self._error_turn_response(
+                str(error),
+                state,
+                history,
+                pre_llm_message_count,
+                history_modified,
+                optimizer_ui_logs,
+                history_optimized,
             )
-            ui_chat_logs = self._append_optimizer_ui_logs(
-                [ui_chat_log], optimizer_ui_logs
+        except NativeWebResultBlocked as error:
+            log_exception(
+                error,
+                extra={
+                    "context": "Security validation failed for a provider-run web result"
+                },
             )
-            history_update: Dict[str, Any] | Overwrite = {self.name: [error_message]}
-            if history_modified or len(history) > pre_llm_message_count:
-                history_update = self._replace_history_update(
-                    state, [*history, error_message]
-                )
-            return {
-                "conversation_history": history_update,
-                "status": WorkflowStatusEnum.INPUT_REQUIRED,
-                "ui_chat_log": (
-                    compaction_ui_chat_log_update(ui_chat_logs)
-                    if history_optimized
-                    else ui_chat_logs
-                ),
-            }
+            return self._error_turn_response(
+                error.format_user_message(error.tool_name),
+                state,
+                history,
+                pre_llm_message_count,
+                history_modified,
+                optimizer_ui_logs,
+                history_optimized,
+            )
         except NotifiableAgentException:
             # The unanswerable-approval halt carries its own safe UI message; let it
             # propagate instead of masking it with the generic error response.

@@ -14,6 +14,9 @@ from duo_workflow_service.conversation.history_optimizer.optimizers.compaction i
 from duo_workflow_service.conversation.history_optimizer.optimizers.legacy_trim import (
     LegacyTrimOptimizer,
 )
+from duo_workflow_service.conversation.history_optimizer.optimizers.native_web_history import (
+    NativeWebHistoryOptimizer,
+)
 from duo_workflow_service.conversation.history_optimizer.pipeline import (
     HistoryOptimizerPipeline,
 )
@@ -70,7 +73,7 @@ def build_history_optimizer_pipeline(
     tool-result pruning) is encoded structurally in this function's body --
     flow authors do not choose order.
     """
-    optimizers: list[HistoryOptimizer] = []
+    optimizers: list[HistoryOptimizer] = [NativeWebHistoryOptimizer()]
 
     # Pre-main optimizers (e.g., ToolResultPruner) must run before the main
     # optimizer so that the main optimizer sees already-pruned messages and

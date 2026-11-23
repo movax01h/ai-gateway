@@ -233,13 +233,13 @@ class TestCreateAgent:
 
         assert isinstance(agent, ChatAgent)
         optimizers = agent._optimizer_pipeline.optimizers
-        assert len(optimizers) == 2
-        assert isinstance(optimizers[0], CompactionOptimizer)
-        assert optimizers[0]._config is cfg
-        assert isinstance(optimizers[1], LegacyTrimOptimizer)
+        assert len(optimizers) == 3
+        assert isinstance(optimizers[1], CompactionOptimizer)
+        assert optimizers[1]._config is cfg
+        assert isinstance(optimizers[2], LegacyTrimOptimizer)
 
         # The manual compactor is the same object as the pipeline optimizer — no duplicate.
-        assert agent._manual_compactor is optimizers[0]
+        assert agent._manual_compactor is optimizers[1]
 
     @patch("duo_workflow_service.tools.web_search.is_client_capable")
     def test_create_agent_with_custom_compaction_config(
@@ -273,10 +273,10 @@ class TestCreateAgent:
 
         assert isinstance(agent, ChatAgent)
         optimizers = agent._optimizer_pipeline.optimizers
-        assert isinstance(optimizers[0], CompactionOptimizer)
-        assert optimizers[0]._config is custom_config
+        assert isinstance(optimizers[1], CompactionOptimizer)
+        assert optimizers[1]._config is custom_config
         # The manual compactor is the same object as the pipeline optimizer — no duplicate.
-        assert agent._manual_compactor is optimizers[0]
+        assert agent._manual_compactor is optimizers[1]
 
     @patch("duo_workflow_service.tools.web_search.is_client_capable")
     def test_create_agent_without_compaction(
@@ -304,8 +304,8 @@ class TestCreateAgent:
 
         assert isinstance(agent, ChatAgent)
         optimizers = agent._optimizer_pipeline.optimizers
-        assert len(optimizers) == 1
-        assert isinstance(optimizers[0], LegacyTrimOptimizer)
+        assert len(optimizers) == 2
+        assert isinstance(optimizers[1], LegacyTrimOptimizer)
         assert agent._manual_compactor is None
 
 

@@ -258,6 +258,10 @@ runs as the final stage** of the optimizer pipeline. When compaction is
 disabled it is the sole optimizer; when compaction is enabled it follows
 `CompactionOptimizer` as a self-guarded safety net.
 
+`NativeWebHistoryOptimizer` always runs as the first stage. It converts provider-run
+web results in any message that wasn't stored through `native_web_history.to_history`
+into the same provider-neutral form, so compaction and trimming only see that form.
+
 This terminal trim stage catches two failure modes that compaction alone cannot
 handle:
 

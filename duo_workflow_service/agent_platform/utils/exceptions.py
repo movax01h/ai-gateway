@@ -11,6 +11,7 @@ from duo_workflow_service.errors.typing import (
     ToolApprovalUnavailableError,
     ToolBlockedByAdministratorError,
 )
+from duo_workflow_service.security.exceptions import NativeWebResultBlocked
 
 __all__ = [
     "TOOL_BLOCKED_BY_ADMINISTRATOR_RESULT",
@@ -18,10 +19,26 @@ __all__ = [
     "FlowValidationError",
     "MissingAdditionalContextError",
     "ModelRefusalError",
+    "NativeWebResultSecurityError",
     "NotifiableAgentException",
     "ToolApprovalUnavailableError",
     "ToolBlockedByAdministratorError",
 ]
+
+
+class NativeWebResultSecurityError(NotifiableAgentException):
+    """A provider-run web search or fetch result failed a security scan.
+
+    The result is part of the assistant message, with no tool call to fail on its own, so the flow stops before any
+    client tool call in that message runs. Only the Flow Registry v1 agent node raises this; legacy chat replaces the
+    turn with the security message and continues instead.
+    """
+
+    def __init__(self, error: NativeWebResultBlocked) -> None:
+        super().__init__(
+            error.cause.format_user_message(error.tool_name), internal_detail=str(error)
+        )
+        self.tool_name = error.tool_name
 
 
 class FlowValidationError(ValueError):

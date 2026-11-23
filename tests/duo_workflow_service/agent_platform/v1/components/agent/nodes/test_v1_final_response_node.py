@@ -432,6 +432,73 @@ class TestFinalResponseNode:
         assert history_messages[-1].tool_call_id == "last_tool_id"
         assert result["context"]["result"] == "Last response"
 
+    @pytest.mark.asyncio
+    async def test_run_marked_schema_less_path_replays_queued_cards_and_text_once(
+        self, component_name, simple_output, base_flow_state, ui_history
+    ):
+        """A schema-less final answer with native web blocks is built from AgentNode's queued hand-off, not re-derived
+        from the now-reduced stored message, so cards log once and the output text carries no ``to_history`` notes."""
+        from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
+            build_server_tool_ui_entries,
+            serialize_server_tool_ui_entries,
+        )
+        from duo_workflow_service.entities.native_web_history import to_history
+
+        raw_completion = AIMessage(
+            content=[
+                {"type": "text", "text": "Checking the docs. "},
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtu_1",
+                    "name": "web_search",
+                    "input": {"query": "gitlab duo"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtu_1",
+                    "content": [
+                        {"type": "web_search_result", "url": "https://x", "title": "X"}
+                    ],
+                },
+                {"type": "text", "text": "Done."},
+            ],
+            id="msg-1",
+        )
+        stored_completion = to_history(raw_completion)
+        entries = build_server_tool_ui_entries(
+            raw_completion.content, raw_completion.id, component_name=component_name
+        )
+        queued_entries = serialize_server_tool_ui_entries(entries)
+
+        node = FinalResponseNode(
+            name="test_node",
+            conversation_history_key=_make_conversation_history_key(component_name),
+            output_key=_make_output_key(simple_output),
+            ui_history=ui_history,
+            component_name=component_name,
+        )
+
+        state = base_flow_state.copy()
+        state["conversation_history"] = {component_name: [stored_completion]}
+        state["context"] = {
+            **state["context"],
+            component_name: {"final_answer_ui_entries": queued_entries},
+        }
+
+        result = await node.run(state)
+
+        # The output text has no `to_history` notes.
+        assert result["context"]["result"] == "Checking the docs. Done."
+        # The one card is replayed once, from the queued entries, not re-derived from history.
+        ui_history.add.assert_called_once()
+        # Both text segments (around the card) are replayed too, in the queued order.
+        assert [c.args[0] for c in ui_history.log.success.call_args_list] == [
+            "Checking the docs. ",
+            "Done.",
+        ]
+        # FinalResponseNode never rewrites conversation history.
+        assert FlowStateKeys.CONVERSATION_HISTORY not in result
+
 
 class TestFinalResponseNodeWhileTheTurnIsBeingRecovered:
     """While a turn is being recovered the node finishes nothing: no agent has read the message that recovers it."""

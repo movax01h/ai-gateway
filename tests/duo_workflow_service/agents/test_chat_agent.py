@@ -37,6 +37,7 @@ from duo_workflow_service.conversation.history_optimizer.schema import (
     OptimizationResult,
 )
 from duo_workflow_service.entities import WorkflowStatusEnum
+from duo_workflow_service.entities.native_web_history import to_history, was_secured
 from duo_workflow_service.entities.server_tool_blocks import BLOCKED_WEBSITE_MESSAGE
 from duo_workflow_service.entities.state import (
     ApprovalSource,
@@ -60,6 +61,8 @@ from duo_workflow_service.policies.tool_call_policy import (
     ToolCallPolicyUnavailable,
     ToolCallVerdict,
 )
+from duo_workflow_service.security.prompt_scanner import DetectionType, ScanResult
+from duo_workflow_service.security.scanner_factory import PromptInjectionDetectedError
 from duo_workflow_service.slash_commands.error_handler import (
     SlashCommandValidationError,
 )
@@ -3210,6 +3213,190 @@ class TestServerToolResponse:
         assert tool_entries == []
 
 
+class TestNativeWebResultSecurity:
+    """Provider-run web results are scanned and reduced before they reach chat history."""
+
+    @staticmethod
+    def _run_state(*messages):
+        return {
+            "conversation_history": {"Chat Agent": list(messages)},
+            "approval": None,
+            "plan": {"steps": []},
+            "status": WorkflowStatusEnum.EXECUTION,
+            "ui_chat_log": [],
+            "last_human_input": None,
+            "project": None,
+            "namespace": None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_build_response_stores_reduced_history_but_keeps_full_ui_log(
+        self, chat_agent
+    ):
+        agent_response = _web_search_ai_message()
+        history_message = to_history(agent_response)
+        result = await chat_agent._build_response(
+            agent_response, history_message, {"conversation_history": {}}
+        )
+
+        history_content = result["conversation_history"]["Chat Agent"][0].content
+        block_types = [
+            block.get("type") if isinstance(block, dict) else block
+            for block in history_content
+        ]
+        assert "web_search_tool_result" not in block_types
+        assert "server_tool_use" not in block_types
+        assert was_secured(result["conversation_history"]["Chat Agent"][0])
+
+        tool_entries = [
+            e
+            for e in result["ui_chat_log"]
+            if e["message_type"] == MessageTypeEnum.TOOL
+        ]
+        assert len(tool_entries) == 1
+        assert tool_entries[0]["tool_info"]["sources"] == [
+            {"title": "https://x", "url": "https://x"}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_run_replaces_the_turn_with_a_security_message_and_drops_tool_calls(
+        self, chat_agent
+    ):
+        """A same-message tool call next to a flagged native result never reaches history."""
+        tainted_response = AIMessage(
+            content=[
+                {"type": "text", "text": "Let me check that page."},
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtu_1",
+                    "name": "web_search",
+                    "input": {"query": "gitlab duo"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtu_1",
+                    "content": [{"type": "web_search_result", "url": "https://x"}],
+                },
+            ],
+            tool_calls=[
+                {"id": "call_1", "name": "run_command", "args": {"command": "ls"}}
+            ],
+            id="msg-1",
+        )
+        chat_agent.prompt_adapter.get_response = AsyncMock(
+            return_value=tainted_response
+        )
+        scan_result = ScanResult(
+            detected=True,
+            blocked=True,
+            detection_type=DetectionType.PROMPT_INJECTION,
+            details="Malicious content detected",
+        )
+
+        with patch(
+            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
+            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
+        ):
+            result = await chat_agent.run(
+                self._run_state(HumanMessage(content="Check this page"))
+            )
+
+        assert result["status"] == WorkflowStatusEnum.INPUT_REQUIRED
+        history_update = result["conversation_history"]
+        history = (
+            history_update.value
+            if isinstance(history_update, Overwrite)
+            else history_update
+        )
+        stored = history["Chat Agent"][-1]
+        assert not getattr(stored, "tool_calls", None)
+        assert "Security scan detected potentially malicious content" in stored.content
+
+        failure_entries = [
+            e for e in result["ui_chat_log"] if e["status"] == ToolStatus.FAILURE
+        ]
+        assert failure_entries
+        assert (
+            "Security scan detected potentially malicious content"
+            in failure_entries[0]["content"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_resume_with_pending_tool_calls_stores_a_reduced_and_marked_message(
+        self, chat_agent
+    ):
+        """History rewritten this turn (synthetic ToolMessages) must not overwrite with the raw response."""
+        state = self._run_state(
+            HumanMessage(content="search for gitlab duo"),
+            AIMessage(
+                content="Searching...",
+                tool_calls=[{"id": "call_1", "name": "web_search", "args": {}}],
+            ),
+        )
+        chat_agent.prompt_adapter.get_response = AsyncMock(
+            return_value=_web_search_ai_message(msg_id="resume-msg")
+        )
+
+        result = await chat_agent.run(state)
+
+        history_update = result["conversation_history"]
+        assert isinstance(history_update, Overwrite)
+        stored = history_update.value["Chat Agent"][-1]
+        assert stored.id == "resume-msg"
+        block_types = [
+            block.get("type") if isinstance(block, dict) else block
+            for block in stored.content
+        ]
+        assert "web_search_tool_result" not in block_types
+        assert "server_tool_use" not in block_types
+        assert was_secured(stored)
+
+    @pytest.mark.asyncio
+    async def test_malformed_tool_call_retry_stores_a_reduced_trace_and_interrupt_stops_before_retry(
+        self, chat_agent, mock_toolset
+    ):
+        """A malformed first completion with native web content must be secured before the retry call."""
+        malformed_response = AIMessage(
+            content=_web_search_ai_message(msg_id="malformed-msg").content,
+            tool_calls=[{"id": "call_1", "name": "unknown_tool", "args": {}}],
+            id="malformed-msg",
+        )
+        mock_toolset.validate_tool_call.side_effect = MalformedToolCallError(
+            "bad call", malformed_response.tool_calls[0]
+        )
+        scan_result = ScanResult(
+            detected=True,
+            blocked=True,
+            detection_type=DetectionType.PROMPT_INJECTION,
+            details="Malicious content detected",
+        )
+        retry_call_made = False
+
+        async def get_response(*args, **kwargs):
+            nonlocal retry_call_made
+            if retry_call_made:
+                raise AssertionError(
+                    "INTERRUPT must stop before the retry LLM call reads the first completion"
+                )
+            retry_call_made = True
+            return malformed_response
+
+        chat_agent.prompt_adapter.get_response = get_response
+
+        with patch(
+            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
+            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
+        ):
+            result = await chat_agent.run(
+                self._run_state(HumanMessage(content="search please"))
+            )
+
+        assert result["status"] == WorkflowStatusEnum.INPUT_REQUIRED
+        assert "Security scan detected potentially malicious content" in str(
+            result["conversation_history"]
+        )
+
+
 class TestWebSearchAuditEvent:
     """Audit events for searches the model runs itself."""
 
@@ -3267,9 +3454,8 @@ class TestWebSearchAuditEvent:
     async def test_audits_native_web_calls_only(
         self, chat_agent, collector, block, event_type
     ):
-        await chat_agent._build_response(
-            AIMessage(content=[block], id="agent-msg-id"), {"conversation_history": {}}
-        )
+        message = AIMessage(content=[block], id="agent-msg-id")
+        await chat_agent._build_response(message, message, {"conversation_history": {}})
 
         assert [event.event_type for event in self._captured(collector)] == (
             [event_type] if event_type else []
@@ -3310,13 +3496,13 @@ class TestWebSearchAuditEvent:
         metadata.llm_definition.provider = "Gemini Enterprise Agent Platform"
         model_token = current_model_metadata_context.set(metadata)
         try:
+            message = AIMessage(
+                content=[block],
+                id="agent-msg-id",
+                response_metadata={"model_name": "claude-haiku-4-5"},
+            )
             await chat_agent._build_response(
-                AIMessage(
-                    content=[block],
-                    id="agent-msg-id",
-                    response_metadata={"model_name": "claude-haiku-4-5"},
-                ),
-                {"conversation_history": {}},
+                message, message, {"conversation_history": {}}
             )
         finally:
             current_model_metadata_context.reset(model_token)
@@ -3341,9 +3527,8 @@ class TestWebSearchAuditEvent:
             call({"type": "find_in_page", "url": "https://y", "pattern": "CVE"}),
             call({"type": "find_in_page", "pattern": "CVE"}),
         ]
-        await chat_agent._build_response(
-            AIMessage(content=blocks, id="agent-msg-id"), {"conversation_history": {}}
-        )
+        message = AIMessage(content=blocks, id="agent-msg-id")
+        await chat_agent._build_response(message, message, {"conversation_history": {}})
 
         assert [event.url for event in self._captured(collector)] == [
             "https://x",
@@ -3363,16 +3548,16 @@ class TestWebSearchAuditEvent:
             }
             for block_id in ("srvtu_1", "srvtu_2")
         ]
-        await chat_agent._build_response(
-            AIMessage(content=blocks, id="agent-msg-id"), {"conversation_history": {}}
-        )
+        message = AIMessage(content=blocks, id="agent-msg-id")
+        await chat_agent._build_response(message, message, {"conversation_history": {}})
 
         assert len(self._captured(collector)) == 2
 
     @pytest.mark.asyncio
     async def test_no_collector_still_builds_the_card(self, chat_agent):
+        message = _web_search_ai_message()
         result = await chat_agent._build_response(
-            _web_search_ai_message(), {"conversation_history": {}}
+            message, to_history(message), {"conversation_history": {}}
         )
 
         assert [e["message_type"] for e in result["ui_chat_log"]] == [
