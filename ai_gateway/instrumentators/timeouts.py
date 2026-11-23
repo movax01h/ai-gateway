@@ -1,6 +1,7 @@
 import asyncio
 
 import httpx
+import httpx2
 from anthropic import APITimeoutError as AnthropicAPITimeoutError
 from openai import APITimeoutError as OpenAIAPITimeoutError
 
@@ -14,6 +15,7 @@ _SOCKET_READ_TIMEOUT_MESSAGE = "Timeout on reading data from socket"
 # message doesn't necessarily say "timed out", so it needs the type check.
 _TIMEOUT_EXCEPTION_TYPES = (
     httpx.TimeoutException,
+    httpx2.TimeoutException,
     asyncio.TimeoutError,
     AnthropicAPITimeoutError,
     OpenAIAPITimeoutError,

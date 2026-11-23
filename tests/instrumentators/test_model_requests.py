@@ -4,6 +4,7 @@ from unittest import mock
 
 import anthropic
 import httpx
+import httpx2
 import litellm
 import openai
 import pytest
@@ -784,15 +785,16 @@ class TestDetailLabels:
 
 
 _TIMEOUT_REQUEST = httpx.Request("POST", "https://x")
+_ANTHROPIC_TIMEOUT_REQUEST = httpx2.Request("POST", "https://x")
 
 
 def _wrapped_read_timeout() -> anthropic.APIConnectionError:
     try:
         try:
-            raise httpx.ReadTimeout("", request=_TIMEOUT_REQUEST)
-        except httpx.ReadTimeout as cause:
+            raise httpx2.ReadTimeout("", request=_ANTHROPIC_TIMEOUT_REQUEST)
+        except httpx2.ReadTimeout as cause:
             raise anthropic.APIConnectionError(
-                message="Connection error.", request=_TIMEOUT_REQUEST
+                message="Connection error.", request=_ANTHROPIC_TIMEOUT_REQUEST
             ) from cause
     except anthropic.APIConnectionError as exc:
         return exc
@@ -928,6 +930,11 @@ class TestRegisterError:
             httpx.RemoteProtocolError(
                 "peer closed connection without sending complete message body"
             ),
+            httpx2.ReadError("Connection reset by peer"),
+            httpx2.ConnectError("Connection refused"),
+            httpx2.RemoteProtocolError(
+                "peer closed connection without sending complete message body"
+            ),
         ],
     )
     def test_register_error_httpx_connection_errors(self, container, exception):
@@ -944,7 +951,7 @@ class TestRegisterError:
                 litellm.Timeout(message="...", model="m", llm_provider="vertex_ai"),
                 "timeout",
             ),
-            (anthropic.APITimeoutError(request=_TIMEOUT_REQUEST), "timeout"),
+            (anthropic.APITimeoutError(request=_ANTHROPIC_TIMEOUT_REQUEST), "timeout"),
             (openai.APITimeoutError(request=_TIMEOUT_REQUEST), "timeout"),
             (httpx.ReadTimeout("", request=_TIMEOUT_REQUEST), "timeout"),
             (_wrapped_read_timeout(), "timeout"),

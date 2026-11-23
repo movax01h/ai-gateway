@@ -8,6 +8,7 @@ from unittest import mock
 from unittest.mock import Mock, call
 
 import httpx
+import httpx2
 import pytest
 from anthropic import (
     APIConnectionError,
@@ -1200,8 +1201,9 @@ configurable_unit_primitives:
             await anext(prompt.astream({"content": "What's up?"}))
 
     @pytest.mark.asyncio
-    async def test_ainvoke_retries_on_read_error(self, prompt: Prompt):
-        """Test that ainvoke retries on httpx.ReadError and succeeds on third attempt."""
+    @pytest.mark.parametrize("read_error", [httpx.ReadError, httpx2.ReadError])
+    async def test_ainvoke_retries_on_read_error(self, prompt: Prompt, read_error):
+        """Test that ainvoke retries on a read error and succeeds on third attempt."""
         success_response = AIMessage(content="Hello!")
         call_count = 0
 
@@ -1209,7 +1211,7 @@ configurable_unit_primitives:
             nonlocal call_count
             call_count += 1
             if call_count < 3:
-                raise httpx.ReadError("Connection reset by peer")
+                raise read_error("Connection reset by peer")
             return success_response
 
         with mock.patch.object(FakeModel, "ainvoke", side_effect=flaky_ainvoke):
@@ -1556,7 +1558,7 @@ configurable_unit_primitives:
                 id="litellm_timeout",
             ),
             pytest.param(
-                APITimeoutError(request=httpx.Request("POST", "https://x")),
+                APITimeoutError(request=httpx2.Request("POST", "https://x")),
                 id="anthropic_api_timeout_error",
             ),
             pytest.param(
@@ -1595,8 +1597,8 @@ configurable_unit_primitives:
             pytest.param(
                 AnthropicInternalServerError(
                     "Internal server error",
-                    response=httpx.Response(
-                        500, request=httpx.Request("POST", "https://api.anthropic.com")
+                    response=httpx2.Response(
+                        500, request=httpx2.Request("POST", "https://api.anthropic.com")
                     ),
                     body=None,
                 ),
@@ -1608,8 +1610,8 @@ configurable_unit_primitives:
                 # because status_code comes from the body, not the HTTP response.
                 APIStatusError(
                     "Internal server error",
-                    response=httpx.Response(
-                        200, request=httpx.Request("POST", "https://api.anthropic.com")
+                    response=httpx2.Response(
+                        200, request=httpx2.Request("POST", "https://api.anthropic.com")
                     ),
                     body={
                         "type": "error",
@@ -1672,9 +1674,9 @@ configurable_unit_primitives:
             pytest.param(
                 AnthropicOverloadedError(
                     "Overloaded",
-                    response=httpx.Response(
+                    response=httpx2.Response(
                         529,
-                        request=httpx.Request(
+                        request=httpx2.Request(
                             "POST", "https://api.anthropic.com/v1/messages"
                         ),
                     ),
@@ -1686,9 +1688,9 @@ configurable_unit_primitives:
                 # Streaming path: HTTP 200 with overloaded_error in body.
                 APIStatusError(
                     "Overloaded",
-                    response=httpx.Response(
+                    response=httpx2.Response(
                         200,
-                        request=httpx.Request(
+                        request=httpx2.Request(
                             "POST", "https://api.anthropic.com/v1/messages"
                         ),
                     ),
@@ -1729,9 +1731,9 @@ configurable_unit_primitives:
             pytest.param(
                 BadRequestError(
                     "Bad request",
-                    response=httpx.Response(
+                    response=httpx2.Response(
                         400,
-                        request=httpx.Request(
+                        request=httpx2.Request(
                             "POST", "https://api.anthropic.com/v1/messages"
                         ),
                     ),
@@ -1743,9 +1745,9 @@ configurable_unit_primitives:
                 # Streaming path: HTTP 200 with a non-retryable error type in body.
                 APIStatusError(
                     "Invalid request",
-                    response=httpx.Response(
+                    response=httpx2.Response(
                         200,
-                        request=httpx.Request(
+                        request=httpx2.Request(
                             "POST", "https://api.anthropic.com/v1/messages"
                         ),
                     ),

@@ -19,6 +19,7 @@ from typing import (
 )
 
 import httpx
+import httpx2
 import structlog
 from anthropic import APIConnectionError as AnthropicAPIConnectionError
 from anthropic import APIStatusError as AnthropicAPIStatusError
@@ -159,6 +160,10 @@ _RETRYABLE_NETWORK_ERRORS = (
     httpx.ConnectError,
     httpx.RemoteProtocolError,
     httpx.TimeoutException,
+    httpx2.ReadError,
+    httpx2.ConnectError,
+    httpx2.RemoteProtocolError,
+    httpx2.TimeoutException,
     AnthropicAPIConnectionError,
     AnthropicInternalServerError,
     AnthropicOverloadedError,

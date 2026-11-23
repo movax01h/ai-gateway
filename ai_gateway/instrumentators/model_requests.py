@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from typing import Any, Optional
 
 import httpx
+import httpx2
 import structlog
 from gitlab_cloud_connector import GitLabUnitPrimitive
 from langchain_core.messages import BaseMessage
@@ -230,7 +231,14 @@ class ModelRequestInstrumentator:
             # These have no HTTP status code and represent dropped connections
             if isinstance(
                 exception,
-                (httpx.ReadError, httpx.ConnectError, httpx.RemoteProtocolError),
+                (
+                    httpx.ReadError,
+                    httpx.ConnectError,
+                    httpx.RemoteProtocolError,
+                    httpx2.ReadError,
+                    httpx2.ConnectError,
+                    httpx2.RemoteProtocolError,
+                ),
             ):
                 self.error_type = ERROR_TYPE_CONNECTION_ERROR
                 return
