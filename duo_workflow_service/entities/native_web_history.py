@@ -26,7 +26,6 @@ from duo_workflow_service.entities.server_tool_blocks import (
     WEB_SEARCH_TOOL_NAME,
     _is_anthropic_server_tool_result_block,
     _is_anthropic_server_tool_use_block,
-    _is_server_tool_call_block,
     source_links,
 )
 from duo_workflow_service.security.exceptions import NativeWebResultBlocked
@@ -92,8 +91,6 @@ def answer_text(message: AIMessage) -> str:
     content = message.content
     if isinstance(content, str):
         return content
-    if not isinstance(content, list):
-        return ""
     parts = []
     for block in content:
         if isinstance(block, str):
@@ -359,20 +356,8 @@ def _insert_after_last_text(content: list, note: dict) -> list:
         ),
         default=None,
     )
-    if last_text is not None:
-        index = last_text + 1
-    else:
-        index = next(
-            (
-                i
-                for i, block in enumerate(content)
-                if isinstance(block, dict)
-                and (
-                    block.get("type") == "tool_use" or _is_server_tool_call_block(block)
-                )
-            ),
-            len(content),
-        )
+    # Citations only sit on text blocks, so there is always a model text block to follow.
+    index = len(content) if last_text is None else last_text + 1
     return [*content[:index], note, *content[index:]]
 
 
@@ -545,7 +530,6 @@ def _clean_if_unmarked(message: BaseMessage) -> BaseMessage:
     if not isinstance(content, list) or not _has_native_content(content):
         return message
 
-    reduced, changed = _reduce(copy.deepcopy(content), secured=False)
-    if not changed:
-        return message
+    # Unsecured, nothing native is kept, so content with native blocks always changes.
+    reduced, _ = _reduce(copy.deepcopy(content), secured=False)
     return message.model_copy(update={"content": reduced})
