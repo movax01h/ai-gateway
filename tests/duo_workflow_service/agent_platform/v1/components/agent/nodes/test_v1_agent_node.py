@@ -1721,6 +1721,39 @@ class TestAgentNodeNativeWebResultRetries:
         mock_prompt.ainvoke.assert_called_once()
 
 
+class TestAgentNodeFinalAnswerUIEntries:
+    """A schema-less final answer with native web results hands its text and cards to FinalResponseNode."""
+
+    @pytest.mark.asyncio
+    async def test_text_only_search_answer_queues_its_text_and_search_card(
+        self,
+        mock_prompt,
+        agent_node,
+        base_flow_state,
+        _mock_predefined_runtime_variables,
+    ):
+        node_component_name = (
+            component_name_from_node(agent_node.name) or agent_node.name
+        )
+        mock_prompt.ainvoke = AsyncMock(return_value=_native_search_turn())
+
+        result = await agent_node.run(base_flow_state)
+
+        entries = result["context"][node_component_name]["final_answer_ui_entries"]
+        assert entries[0] == {
+            "kind": "text",
+            "text": "Checking the changelog.",
+            "key": "msg_native",
+        }
+        card = entries[1]
+        assert card["message_id"] == "srvtoolu_1"
+        assert card["tool_info"]["args"] == {"query": "urllib3 changelog"}
+        assert card["tool_info"]["sources"] == [
+            {"title": "urllib3 docs", "url": "https://urllib3.readthedocs.io/"}
+        ]
+        assert len(entries) == 2
+
+
 class TestAgentNodeFinalAnswerUIEntriesNotReplayed:
     """A stale final-answer UI entries key from an earlier turn must never be replayed."""
 

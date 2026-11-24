@@ -14,6 +14,7 @@ completion into chat log cards for display and is never used to build model-faci
 
 import copy
 import json
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -361,6 +362,44 @@ def _insert_after_last_text(content: list, note: dict) -> list:
     return [*content[:index], note, *content[index:]]
 
 
+_WEB_RESULT_TYPES = {
+    WEB_SEARCH_TOOL_NAME: "web_search_tool_result",
+    WEB_FETCH_TOOL_NAME: "web_fetch_tool_result",
+}
+
+
+def _unrecognized_server_tool_types(
+    content: list, native_calls: dict[str, str]
+) -> list[str]:
+    """Types of the server tool blocks that aren't a web search or fetch call or its result."""
+    types: list[str] = []
+    for block in content:
+        if _is_anthropic_server_tool_use_block(block):
+            expected = block.get("name") in _WEB_RESULT_TYPES
+        elif _is_anthropic_server_tool_result_block(block):
+            tool = native_calls.get(str(block.get("tool_use_id") or ""), "")
+            expected = block.get("type") == _WEB_RESULT_TYPES.get(tool)
+        else:
+            continue
+        if not expected:
+            types.append(str(block.get("type")))
+    return types
+
+
+def _log_drops(dropped_types: list[str], unrecognized_types: list[str]) -> None:
+    """Log the drops every web search makes at info, and anything unrecognized as a warning."""
+    expected_types = list(
+        (Counter(dropped_types) - Counter(unrecognized_types)).elements()
+    )
+    if expected_types:
+        log.info("Dropped native web blocks from history", block_types=expected_types)
+    if unrecognized_types:
+        log.warning(
+            "Dropped server tool blocks that are not a web search or fetch",
+            block_types=unrecognized_types,
+        )
+
+
 def _reduce(content: list, *, secured: bool) -> tuple[list, bool]:
     """Return the allowlisted copy of *content* to store, and whether anything changed.
 
@@ -393,7 +432,7 @@ def _reduce(content: list, *, secured: bool) -> tuple[list, bool]:
         dropped_types.append(str(block.get("type")))
         note = (
             (_dropped_result_note(tool, block) if secured else _content_free_note(tool))
-            if tool in (WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME)
+            if tool in _WEB_RESULT_TYPES
             else None
         )
         if note is not None:
@@ -457,11 +496,7 @@ def _reduce(content: list, *, secured: bool) -> tuple[list, bool]:
 
     quotes_note = _quotes_note(dropped_citations) if secured else None
 
-    if dropped_types:
-        log.warning(
-            "Dropped native web result blocks that cannot be safely replayed",
-            block_types=dropped_types,
-        )
+    _log_drops(dropped_types, _unrecognized_server_tool_types(content, native_calls))
 
     changed = bool(dropped_types) or bool(dropped_citations)
     if not changed:

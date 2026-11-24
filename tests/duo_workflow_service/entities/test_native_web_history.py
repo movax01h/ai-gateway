@@ -93,6 +93,14 @@ def _fetch_pair(
     ]
 
 
+def _unrecognized_drop_warned(logs) -> bool:
+    return any(
+        log["event"] == "Dropped server tool blocks that are not a web search or fetch"
+        and log["log_level"] == "warning"
+        for log in logs
+    )
+
+
 class _FakeScanner:
     """Records the exact text of every scan call; no HiddenLayer credentials needed."""
 
@@ -408,11 +416,19 @@ class TestToHistoryFailClosed:
                 reduced = to_history(message)
 
         assert reduced.content == [] or all(is_history_note(b) for b in reduced.content)
-        assert any(
-            log["event"]
-            == "Dropped native web result blocks that cannot be safely replayed"
-            for log in logs
-        )
+        assert _unrecognized_drop_warned(logs)
+
+    def test_an_ordinary_search_drop_is_not_a_warning(self):
+        with _no_checks():
+            with capture_logs() as logs:
+                to_history(AIMessage(content=_search_pair()))
+
+        assert not [log for log in logs if log["log_level"] == "warning"]
+        assert {
+            "event": "Dropped native web blocks from history",
+            "log_level": "info",
+            "block_types": ["web_search_tool_result", "server_tool_use"],
+        } in logs
 
     def test_drops_an_unrecognized_server_tool_pair_and_an_orphan_result(self):
         """Fail-closed: a whole-unknown tool pair (e.g. code_execution) and a result with no
@@ -451,11 +467,7 @@ class TestToHistoryFailClosed:
         assert "server_tool_use" not in types
         assert "code_execution_tool_result" not in types
         assert "web_search_tool_result" not in types
-        assert any(
-            log["event"]
-            == "Dropped native web result blocks that cannot be safely replayed"
-            for log in logs
-        )
+        assert _unrecognized_drop_warned(logs)
 
     def test_forged_note_delimiter_and_bracket_in_a_title_stay_escaped(self):
         forged_title = (
@@ -853,9 +865,10 @@ class TestAnswerTextAndIsHistoryNote:
 
 
 class TestToHistoryEdgeShapes:
-    """Content shapes outside the usual blocks are left as they are."""
+    """Failed results and blocks other than web search and fetch are dropped from history."""
 
-    def test_keeps_a_failed_fetch_and_a_failed_search_as_notes_without_page_text(self):
+    def test_drops_a_failed_search_and_a_failed_fetch_without_a_note(self):
+        """A failed result has no sources to list, so it leaves no note; the model saw the error in its own turn."""
         with _no_checks():
             message = AIMessage(
                 content=[
@@ -896,6 +909,9 @@ class TestToHistoryEdgeShapes:
         types = [b if isinstance(b, str) else b.get("type") for b in reduced.content]
         assert "web_search_tool_result" not in types
         assert "web_fetch_tool_result" not in types
+        assert not any(
+            isinstance(b, dict) and is_history_note(b) for b in reduced.content
+        )
         assert reduced.content[0] == "Checking."
         assert was_secured(reduced)
         assert answer_text(reduced) == "Checking.Nothing found."

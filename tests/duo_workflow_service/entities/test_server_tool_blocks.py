@@ -273,6 +273,36 @@ def test_build_ui_chat_log_carries_the_sources_for_the_web_card(content):
     assert_client_valid_tool_info(entry["tool_info"])
 
 
+def test_build_ui_chat_log_redacts_secrets_in_the_query_and_sources():
+    token = "glpat-AAAAABBBBCCCCDDDDEEEE"
+    content = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtu_1",
+            "name": "web_search",
+            "input": {"query": f"use {token}"},
+        },
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtu_1",
+            "content": [
+                {
+                    "type": "web_search_result",
+                    "url": f"https://docs.example/a?token={token}",
+                    "title": f"Token {token}",
+                },
+            ],
+        },
+    ]
+
+    entry = ServerToolResults(content).build_ui_chat_log(content[0])
+
+    assert entry["tool_info"]["args"] == {"query": "use [REDACTED]"}
+    assert entry["tool_info"]["sources"] == [
+        {"title": "Token [REDACTED]", "url": "https://docs.example/a?token=[REDACTED]"}
+    ]
+
+
 def test_build_ui_chat_log_has_no_sources_for_a_failed_search():
     """Anthropic returns one error object, not a list, when a search fails."""
     error = {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}
