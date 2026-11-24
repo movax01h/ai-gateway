@@ -19,7 +19,16 @@ from ai_gateway.async_dependency_resolver import (
 from lib.context import StarletteUser, get_current_user
 from lib.events import FeatureQualifiedNameStatic
 from lib.internal_events import InternalEventsClient
-from lib.jwt import instance_uid_claim, root_namespace_id_from_claims_extra
+from lib.jwt import (
+    GITLAB_GLOBAL_USER_ID_CLAIM,
+    GITLAB_SUBJECT_TYPE_CLAIM,
+    GITLAB_USER_ID_CLAIM,
+    global_user_id_from_claims_extra,
+    instance_uid_claim,
+    root_namespace_id_from_claims_extra,
+    subject_type_from_claims_extra,
+    user_id_from_claims_extra,
+)
 from lib.usage_quota import UsageQuotaEvent
 
 __all__ = [
@@ -92,6 +101,11 @@ async def user_access_token(
                 "gitlab_root_namespace_id": root_namespace_id_from_claims_extra(
                     extra_claims
                 ),
+                GITLAB_USER_ID_CLAIM: user_id_from_claims_extra(extra_claims),
+                GITLAB_GLOBAL_USER_ID_CLAIM: global_user_id_from_claims_extra(
+                    extra_claims
+                ),
+                GITLAB_SUBJECT_TYPE_CLAIM: subject_type_from_claims_extra(extra_claims),
             }
         )
 

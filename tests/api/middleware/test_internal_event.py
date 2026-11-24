@@ -26,6 +26,7 @@ from ai_gateway.api.middleware.headers import (
     X_GITLAB_SUBJECT_TYPE,
     X_GITLAB_TEAM_MEMBER_HEADER,
     X_GITLAB_TRACKING_CONTEXT,
+    X_GITLAB_USER_ID_HEADER,
     X_GITLAB_VERSION_HEADER,
 )
 from ai_gateway.api.middleware.internal_event import InternalEventMiddleware
@@ -97,7 +98,7 @@ async def test_middleware_set_context(internal_event_middleware, user):
                 (X_GITLAB_INSTANCE_ID_HEADER.lower().encode(), b"test-instance"),
                 (X_GITLAB_HOST_NAME_HEADER.lower().encode(), b"test-host"),
                 (X_GITLAB_VERSION_HEADER.lower().encode(), b"test-version"),
-                (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), b"test-user"),
+                (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), b"123"),
                 (X_GITLAB_TEAM_MEMBER_HEADER.lower().encode(), b"true"),
                 (X_GITLAB_FEATURE_ENABLEMENT_TYPE_HEADER.lower().encode(), b"duo_pro"),
                 (X_GITLAB_CLIENT_NAME.lower().encode(), b"vscode"),
@@ -136,7 +137,7 @@ async def test_middleware_set_context(internal_event_middleware, user):
             unique_instance_id="unique-instance-uid",
             host_name="test-host",
             instance_version="test-version",
-            global_user_id="test-user",
+            global_user_id="123",
             is_gitlab_team_member="true",
             feature_enablement_type="duo_pro",
             client_name="vscode",
@@ -225,14 +226,14 @@ async def test_middleware_forwards_tracking_context_into_extra(
         (b"human", "human"),
         (b"service_account", "service_account"),
         (b"bot", "bot"),
-        (b"", ""),
+        (b"", None),
         (None, None),
     ],
 )
 async def test_middleware_propagates_subject_type_header(
     internal_event_middleware, user, header_value, expected
 ):
-    """The x-gitlab-subject-type header is propagated to EventContext.user_type."""
+    """The x-gitlab-subject-type header is validated and propagated to EventContext.user_type."""
     headers: list[tuple[bytes, bytes]] = [
         (X_GITLAB_REALM_HEADER.lower().encode(), b"test-realm"),
         (X_GITLAB_INSTANCE_ID_HEADER.lower().encode(), b"test-instance"),
@@ -321,7 +322,7 @@ async def test_middleware_logs_per_field_info_when_contextual_fields_missing(
                 (X_GITLAB_REALM_HEADER.lower().encode(), b"saas"),
                 (X_GITLAB_INSTANCE_ID_HEADER.lower().encode(), b"inst-123"),
                 (X_GITLAB_HOST_NAME_HEADER.lower().encode(), b"gitlab.com"),
-                (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), b"user-456"),
+                (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), b"456"),
                 (X_GITLAB_DEPLOYMENT_TYPE.lower().encode(), b".com"),
                 (X_GITLAB_PROJECT_ID.lower().encode(), b"42"),
                 (X_GITLAB_NAMESPACE_ID.lower().encode(), b"7"),
@@ -365,7 +366,7 @@ async def test_middleware_no_logs_when_all_fields_present(
                 (X_GITLAB_REALM_HEADER.lower().encode(), b"saas"),
                 (X_GITLAB_INSTANCE_ID_HEADER.lower().encode(), b"inst-123"),
                 (X_GITLAB_HOST_NAME_HEADER.lower().encode(), b"gitlab.com"),
-                (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), b"user-456"),
+                (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), b"456"),
                 (X_GITLAB_DEPLOYMENT_TYPE.lower().encode(), b".com"),
                 (
                     X_GITLAB_FEATURE_ENABLED_BY_NAMESPACE_IDS_HEADER.lower().encode(),
@@ -711,6 +712,346 @@ async def test_middleware_set_context_root_namespace_id(
         mock_event_context.set.assert_called_once_with(expected_context)
 
     internal_event_middleware.app.assert_called_once_with(scope, receive, send)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "jwt_extra, user_id_header, global_user_id_header, subject_type_header, expected_user_id, expected_global_user_id, expected_user_type",
+    [
+        # For SaaS, a usable JWT claim is authoritative; the headers are
+        # ignored entirely, even when they disagree with the claim.
+        pytest.param(
+            {
+                "gitlab_user_id": 42,
+                "gitlab_global_user_id": "4242",
+                "gitlab_subject_type": "human",
+            },
+            b"999",
+            b"9999",
+            b"service_account",
+            "42",
+            "4242",
+            "human",
+            id="saas_claims_win_over_headers",
+        ),
+        pytest.param(
+            {"gitlab_user_id": "77"},
+            None,
+            None,
+            None,
+            "77",
+            None,
+            None,
+            id="saas_claim_string_coerced",
+        ),
+        pytest.param(
+            {"gitlab_user_id": 42.9},
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            id="saas_claim_float_rejected",
+        ),
+        pytest.param(
+            {"gitlab_user_id": True},
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            id="saas_claim_bool_rejected",
+        ),
+        # While the claims roll out, SaaS requests whose claims are absent or
+        # unusable fall back to the validated headers.
+        pytest.param(
+            {},
+            b"888",
+            b"8888",
+            b"service_account",
+            "888",
+            "8888",
+            "service_account",
+            id="saas_missing_claims_fall_back_to_headers",
+        ),
+        # Global user IDs are opaque strings, not decimal integers.
+        pytest.param(
+            {"gitlab_global_user_id": "test-global-user-id"},
+            None,
+            b"9999",
+            None,
+            None,
+            "test-global-user-id",
+            None,
+            id="saas_opaque_global_user_id_claim",
+        ),
+        pytest.param(
+            None,
+            None,
+            b"test-global-user-id",
+            None,
+            None,
+            "test-global-user-id",
+            None,
+            id="no_claims_opaque_global_user_id_header",
+        ),
+        pytest.param(
+            {"gitlab_user_id": "not-a-number"},
+            b"888",
+            None,
+            None,
+            "888",
+            None,
+            None,
+            id="saas_invalid_claim_falls_back_to_header",
+        ),
+        pytest.param(
+            {"gitlab_subject_type": "human"},
+            None,
+            None,
+            b"forged",
+            None,
+            None,
+            "human",
+            id="saas_subject_type_header_ignored",
+        ),
+        pytest.param(
+            {"gitlab_subject_type": ""},
+            None,
+            None,
+            b"service_account",
+            None,
+            None,
+            "service_account",
+            id="saas_empty_subject_type_claim_falls_back_to_header",
+        ),
+        pytest.param(
+            None,
+            b"888",
+            b"8888",
+            b"human",
+            "888",
+            "8888",
+            "human",
+            id="no_claims_uses_headers",
+        ),
+        pytest.param(
+            None,
+            b"forged-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            id="no_claims_forged_user_id_header_dropped",
+        ),
+        pytest.param(
+            None, None, None, None, None, None, None, id="no_claims_no_headers"
+        ),
+        # Non-decimal header values are rejected even without claims.
+        pytest.param(
+            None,
+            b"null",
+            b"undefined",
+            b"",
+            None,
+            None,
+            None,
+            id="no_claims_sentinel_headers",
+        ),
+    ],
+)
+async def test_middleware_user_identity_jwt_authoritative_for_saas(
+    internal_event_middleware,
+    jwt_extra,
+    user_id_header,
+    global_user_id_header,
+    subject_type_header,
+    expected_user_id,
+    expected_global_user_id,
+    expected_user_type,
+):
+    claims = (
+        UserClaims(
+            gitlab_realm="saas",
+            scopes=[],
+            gitlab_instance_uid="test-uid",
+            issuer="",
+            extra=jwt_extra,
+        )
+        if jwt_extra is not None
+        else None
+    )
+    wrapped = StarletteUser(CloudConnectorUser(authenticated=True, claims=claims))
+
+    headers: list[tuple[bytes, bytes]] = []
+    if user_id_header is not None:
+        headers.append((X_GITLAB_USER_ID_HEADER.lower().encode(), user_id_header))
+    if global_user_id_header is not None:
+        headers.append(
+            (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), global_user_id_header)
+        )
+    if subject_type_header is not None:
+        headers.append((X_GITLAB_SUBJECT_TYPE.lower().encode(), subject_type_header))
+
+    request = Request(
+        {
+            "type": "http",
+            "path": "/api/endpoint",
+            "headers": headers,
+            "user": wrapped,
+        }
+    )
+
+    with (
+        request_cycle_context({}),
+        patch(
+            "ai_gateway.api.middleware.internal_event.current_event_context"
+        ) as mock_event_context,
+    ):
+        await internal_event_middleware(request.scope, AsyncMock(), AsyncMock())
+
+        set_context = mock_event_context.set.call_args[0][0]
+        assert set_context.user_id == expected_user_id
+        assert set_context.global_user_id == expected_global_user_id
+        assert set_context.user_type == expected_user_type
+
+
+@pytest.mark.asyncio
+async def test_middleware_user_identity_claims_ignored_for_non_saas(
+    internal_event_middleware,
+):
+    """Claims are only authoritative for the SaaS realm; other realms use headers."""
+    claims = UserClaims(
+        gitlab_realm="self-managed",
+        scopes=[],
+        gitlab_instance_uid="test-uid",
+        issuer="",
+        extra={
+            "gitlab_user_id": 42,
+            "gitlab_global_user_id": "4242",
+            "gitlab_subject_type": "human",
+        },
+    )
+    wrapped = StarletteUser(CloudConnectorUser(authenticated=True, claims=claims))
+
+    request = Request(
+        {
+            "type": "http",
+            "path": "/api/endpoint",
+            "headers": [
+                (X_GITLAB_USER_ID_HEADER.lower().encode(), b"99"),
+                (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), b"9999"),
+                (X_GITLAB_SUBJECT_TYPE.lower().encode(), b"service_account"),
+            ],
+            "user": wrapped,
+        }
+    )
+
+    with (
+        request_cycle_context({}),
+        patch(
+            "ai_gateway.api.middleware.internal_event.current_event_context"
+        ) as mock_event_context,
+    ):
+        await internal_event_middleware(request.scope, AsyncMock(), AsyncMock())
+
+        set_context = mock_event_context.set.call_args[0][0]
+        assert set_context.user_id == "99"
+        assert set_context.global_user_id == "9999"
+        assert set_context.user_type == "service_account"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "global_user_id_header, expected_global_user_id",
+    [
+        pytest.param(b"777", "777", id="valid"),
+        pytest.param(b"null", None, id="null_sentinel"),
+        pytest.param(b"undefined", None, id="undefined_sentinel"),
+    ],
+)
+async def test_middleware_global_user_id_filters_sentinels_from_authenticated_user(
+    internal_event_middleware, global_user_id_header, expected_global_user_id
+):
+    """`authenticate()` copies the raw header into `CloudConnectorUser.global_user_id`; sentinel values are still
+    dropped."""
+    claims = UserClaims(
+        gitlab_realm="saas",
+        scopes=[],
+        gitlab_instance_uid="test-uid",
+        issuer="",
+        extra={},
+    )
+    wrapped = StarletteUser(
+        CloudConnectorUser(
+            authenticated=True,
+            claims=claims,
+            global_user_id=global_user_id_header.decode(),
+        )
+    )
+
+    request = Request(
+        {
+            "type": "http",
+            "path": "/api/endpoint",
+            "headers": [
+                (
+                    X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(),
+                    global_user_id_header,
+                ),
+            ],
+            "user": wrapped,
+        }
+    )
+
+    with (
+        request_cycle_context({}),
+        patch(
+            "ai_gateway.api.middleware.internal_event.current_event_context"
+        ) as mock_event_context,
+    ):
+        await internal_event_middleware(request.scope, AsyncMock(), AsyncMock())
+
+        set_context = mock_event_context.set.call_args[0][0]
+        assert set_context.global_user_id == expected_global_user_id
+
+
+@pytest.mark.asyncio
+async def test_middleware_bypass_auth_identity_falls_back_to_headers(
+    internal_event_middleware,
+):
+    """bypass_auth paths carry no claims; validated headers are used as before."""
+    bypass_user = StarletteUser(
+        CloudConnectorUser(authenticated=True, is_debug=True, claims=None)
+    )
+    request = Request(
+        {
+            "type": "http",
+            "path": "/api/endpoint",
+            "headers": [
+                (X_GITLAB_USER_ID_HEADER.lower().encode(), b"888"),
+                (X_GITLAB_GLOBAL_USER_ID_HEADER.lower().encode(), b"8888"),
+                (X_GITLAB_SUBJECT_TYPE.lower().encode(), b"human"),
+            ],
+            "user": bypass_user,
+        }
+    )
+
+    with (
+        request_cycle_context({}),
+        patch(
+            "ai_gateway.api.middleware.internal_event.current_event_context"
+        ) as mock_event_context,
+    ):
+        await internal_event_middleware(request.scope, AsyncMock(), AsyncMock())
+
+        set_context = mock_event_context.set.call_args[0][0]
+        assert set_context.user_id == "888"
+        assert set_context.global_user_id == "8888"
+        assert set_context.user_type == "human"
 
 
 @pytest.mark.asyncio

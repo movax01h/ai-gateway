@@ -207,6 +207,7 @@ from lib.jwt import (
     instance_uid_claim,
     trusted_instance_id,
 )
+from lib.jwt.user_identity import global_user_id_from_claims_extra
 from lib.usage_quota import UsageQuotaEvent
 from lib.usage_quota.client import SKIP_USAGE_CUTOFF_CLAIM
 
@@ -249,6 +250,9 @@ _PROPAGATED_EXTRA_CLAIMS = {
     PAID_CREDIT_MODELS_ALLOWED_CLAIM,
     "tool_access_policies",
     "gitlab_root_namespace_id",
+    "gitlab_global_user_id",
+    "gitlab_user_id",
+    "gitlab_subject_type",
 }
 
 # Defines the limit for metadata/headers sent by the client:
@@ -1757,6 +1761,11 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 for claim in _PROPAGATED_EXTRA_CLAIMS:
                     if claim in incoming_extra:
                         extra_claims[claim] = incoming_extra[claim]
+                # Rails-signed claim wins over the client-supplied header; header
+                # remains the fallback for tokens that carry no claim.
+                global_user_id = (
+                    global_user_id_from_claims_extra(incoming_extra) or global_user_id
+                )
 
         # Restricted models are enforced per model, not per flow: any caller gets a token
         # for a flow that has restricted models and can use its other models. Only

@@ -2583,22 +2583,38 @@ async def test_generate_token_propagates_skip_usage_cutoff(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "claims_extra",
+    "claim,claims_extra",
     [
-        {"tool_access_policies": '{"allow": ["read_file"], "deny": []}'},
-        {"tool_access_policies": '{"allow": [], "deny": []}'},
-        {},  # no tool_access_policies
-        None,  # no extra claims
+        (
+            "tool_access_policies",
+            {"tool_access_policies": '{"allow": ["read_file"], "deny": []}'},
+        ),
+        ("tool_access_policies", {"tool_access_policies": '{"allow": [], "deny": []}'}),
+        ("gitlab_root_namespace_id", {"gitlab_root_namespace_id": "123"}),
+        ("gitlab_global_user_id", {"gitlab_global_user_id": "global-user-1"}),
+        ("gitlab_user_id", {"gitlab_user_id": "42"}),
+        ("gitlab_subject_type", {"gitlab_subject_type": "user"}),
+        ("tool_access_policies", {}),
+        ("gitlab_root_namespace_id", {}),
+        ("gitlab_global_user_id", {}),
+        ("gitlab_user_id", {}),
+        ("gitlab_subject_type", {}),
+        ("tool_access_policies", None),
+        ("gitlab_root_namespace_id", None),
+        ("gitlab_global_user_id", None),
+        ("gitlab_user_id", None),
+        ("gitlab_subject_type", None),
     ],
 )
 @patch("duo_workflow_service.server.TokenAuthority")
 @patch("contract.contract_pb2.GenerateTokenResponse")
 @patch.dict(os.environ, {"CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service"})
-async def test_generate_token_propagates_tool_access_policies(
+async def test_generate_token_propagates_extra_claim(
     _mock_generate_token_response,
     mock_token_authority,
     mock_context,
     servicer,
+    claim,
     claims_extra,
 ):
     one_hour_later = datetime.now(tz=timezone.utc) + timedelta(hours=1)
@@ -2609,13 +2625,10 @@ async def test_generate_token_propagates_tool_access_policies(
     await servicer.GenerateToken(contract_pb2.GenerateTokenRequest(), mock_context)
 
     kwargs = mock_token_authority.return_value.encode.call_args.kwargs
-    if claims_extra and "tool_access_policies" in claims_extra:
-        assert (
-            kwargs["extra_claims"].get("tool_access_policies")
-            == claims_extra["tool_access_policies"]
-        )
+    if claims_extra and claim in claims_extra:
+        assert kwargs["extra_claims"].get(claim) == claims_extra[claim]
     else:
-        assert "tool_access_policies" not in kwargs["extra_claims"]
+        assert claim not in kwargs["extra_claims"]
 
 
 @pytest.mark.asyncio
@@ -2685,23 +2698,43 @@ async def test_generate_token_omits_absent_paid_credit_models_allowed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "claims_extra",
+    "claims_extra,metadata,expected_global_user_id",
     [
-        {"gitlab_root_namespace_id": "123"},
-        {},  # no gitlab_root_namespace_id
-        None,  # no extra claims
+        # Signed claim wins over the client-supplied header
+        (
+            {"gitlab_global_user_id": "claim-user"},
+            [("x-gitlab-global-user-id", "header-user")],
+            "claim-user",
+        ),
+        ({"gitlab_global_user_id": "claim-user"}, [], "claim-user"),
+        # Header is the fallback when the token carries no usable claim
+        ({}, [("x-gitlab-global-user-id", "header-user")], "header-user"),
+        (None, [("x-gitlab-global-user-id", "header-user")], "header-user"),
+        (
+            {"gitlab_global_user_id": ""},
+            [("x-gitlab-global-user-id", "header-user")],
+            "header-user",
+        ),
+        (
+            {"gitlab_global_user_id": 123},
+            [("x-gitlab-global-user-id", "header-user")],
+            "header-user",
+        ),
+        ({}, [], None),
     ],
 )
 @patch("duo_workflow_service.server.TokenAuthority")
 @patch("contract.contract_pb2.GenerateTokenResponse")
 @patch.dict(os.environ, {"CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service"})
-async def test_generate_token_propagates_gitlab_root_namespace_id(
+async def test_generate_token_resolves_global_user_id(
     _mock_generate_token_response,
     mock_token_authority,
     mock_context,
     servicer,
-    claims_extra,
+    metadata,
+    expected_global_user_id,
 ):
+    mock_context.invocation_metadata.return_value = metadata
     one_hour_later = datetime.now(tz=timezone.utc) + timedelta(hours=1)
     mock_token_authority.return_value.encode = MagicMock(
         return_value=("token", one_hour_later)
@@ -2709,14 +2742,8 @@ async def test_generate_token_propagates_gitlab_root_namespace_id(
 
     await servicer.GenerateToken(contract_pb2.GenerateTokenRequest(), mock_context)
 
-    kwargs = mock_token_authority.return_value.encode.call_args.kwargs
-    if claims_extra and "gitlab_root_namespace_id" in claims_extra:
-        assert (
-            kwargs["extra_claims"].get("gitlab_root_namespace_id")
-            == claims_extra["gitlab_root_namespace_id"]
-        )
-    else:
-        assert "gitlab_root_namespace_id" not in kwargs["extra_claims"]
+    args = mock_token_authority.return_value.encode.call_args.args
+    assert args[0] == expected_global_user_id
 
 
 @pytest.mark.asyncio
