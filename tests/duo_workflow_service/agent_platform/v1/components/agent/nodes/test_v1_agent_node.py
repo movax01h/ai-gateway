@@ -1577,7 +1577,7 @@ class TestAgentNodeNativeWebResultRetries:
     def _assert_reduced_and_marked(completion: AIMessage) -> None:
         assert was_secured(completion)
         assert "web_search_tool_result" not in [
-            block.get("type") for block in completion.content
+            block.get("type") for block in completion.content if isinstance(block, dict)
         ]
 
     @staticmethod
