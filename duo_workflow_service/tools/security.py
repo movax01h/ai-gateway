@@ -11,6 +11,16 @@ from pydantic import BaseModel, Field, field_validator
 
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
+from duo_workflow_service.tools.security_inputs import (
+    MAX_GITLAB_GLOBAL_ID_LENGTH,
+    MAX_PROJECT_FULL_PATH_LENGTH,
+    MAX_VULNERABILITY_COMMENT_LENGTH,
+    MAX_VULNERABILITY_IDS,
+    GitLabGlobalIdStr,
+    ProjectFullPath,
+    VulnerabilityComment,
+    VulnerabilityIdList,
+)
 from duo_workflow_service.tools.tier_access_checker import (
     LICENSED_FEATURE_SECURITY_DASHBOARD,
     TierAccessChecker,
@@ -29,6 +39,20 @@ log = structlog.stdlib.get_logger("workflow")
 PROJECT_IDENTIFICATION_DESCRIPTION = """
 The project must be specified using its full path (e.g., 'namespace/project' or 'group/subgroup/project').
 """
+
+PROJECT_FULL_PATH_FIELD_DESCRIPTION = (
+    "The full path of the GitLab project (e.g., 'namespace/project' or 'group/subgroup/project'). "
+    f"Maximum {MAX_PROJECT_FULL_PATH_LENGTH} characters."
+)
+
+ID_LENGTH_DESCRIPTION = f"Maximum {MAX_GITLAB_GLOBAL_ID_LENGTH} characters."
+
+VULNERABILITY_IDS_LIMIT_DESCRIPTION = (
+    f"Up to {MAX_VULNERABILITY_IDS} can be provided, "
+    f"each at most {MAX_GITLAB_GLOBAL_ID_LENGTH} characters."
+)
+
+COMMENT_LENGTH_DESCRIPTION = f"Maximum {MAX_VULNERABILITY_COMMENT_LENGTH:,} characters."
 
 
 class VulnerabilitySeverity(StrEnum):
@@ -76,6 +100,19 @@ class VulnerabilityState(StrEnum):
     RESOLVED = "RESOLVED"
 
 
+class VulnerabilityDismissalReason(StrEnum):
+    """Valid reasons for dismissing a vulnerability."""
+
+    ACCEPTABLE_RISK = "ACCEPTABLE_RISK"
+    FALSE_POSITIVE = "FALSE_POSITIVE"
+    MITIGATING_CONTROL = "MITIGATING_CONTROL"
+    USED_IN_TESTS = "USED_IN_TESTS"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+DISMISSAL_REASONS_DESCRIPTION = ", ".join(VulnerabilityDismissalReason)
+
+
 __all__ = [
     "ConfirmVulnerability",
     "CreateVulnerabilityIssue",
@@ -90,8 +127,8 @@ __all__ = [
 class ListVulnerabilitiesInput(BaseModel):
     """Input validation for list vulnerabilities operation."""
 
-    project_full_path: str = Field(
-        description="The full path of the GitLab project (e.g., 'namespace/project' or 'group/subgroup/project')",
+    project_full_path: ProjectFullPath = Field(
+        description=PROJECT_FULL_PATH_FIELD_DESCRIPTION,
     )
     severity: Optional[list[VulnerabilitySeverity]] = Field(
         default=None,
@@ -131,16 +168,6 @@ class ListVulnerabilitiesInput(BaseModel):
         default=True,
         description="Whether to fetch all pages of results (default: True).",
     )
-
-    @field_validator("project_full_path")
-    @classmethod
-    def validate_project_path(cls, v: str) -> str:
-        """Basic validation for project path."""
-        if not v or len(v) < 3:
-            raise ValueError("Project path must be at least 3 characters")
-        if ".." in v or v.startswith("/") or v.endswith("/"):
-            raise ValueError("Invalid project path format")
-        return v
 
 
 class ListVulnerabilities(DuoBaseTool):
@@ -396,13 +423,14 @@ class ListVulnerabilities(DuoBaseTool):
 
 
 class DismissVulnerabilityInput(BaseModel):
-    vulnerability_id: str = Field(description="ID of the vulnerability to be dismissed")
-    comment: str = Field(
-        description="Comment why vulnerability was dismissed (maximum 50,000 characters)."
+    vulnerability_id: GitLabGlobalIdStr = Field(
+        description=f"ID of the vulnerability to be dismissed. {ID_LENGTH_DESCRIPTION}"
     )
-    dismissal_reason: str = Field(
-        description="Reason why vulnerability should be dismissed (ACCEPTABLE_RISK, FALSE_POSITIVE, MITIGATING_CONTROL,"
-        " USED_IN_TESTS, NOT_APPLICABLE)"
+    comment: VulnerabilityComment = Field(
+        description=f"Comment why vulnerability was dismissed. {COMMENT_LENGTH_DESCRIPTION}"
+    )
+    dismissal_reason: VulnerabilityDismissalReason = Field(
+        description=f"Reason why vulnerability should be dismissed ({DISMISSAL_REASONS_DESCRIPTION})"
     )
 
 
@@ -414,10 +442,10 @@ class DismissVulnerability(DuoBaseTool):
     {PROJECT_IDENTIFICATION_DESCRIPTION}
 
     The tool supports dismissing a vulnerability by ID, with a dismissal reason, and comment.
-    The dismiss reason must be one of: ACCEPTABLE_RISK, FALSE_POSITIVE, MITIGATING_CONTROL, USED_IN_TESTS, NOT_APPLICABLE.
+    The dismiss reason must be one of: {DISMISSAL_REASONS_DESCRIPTION}.
     If a dismissal reason is not given, you will need to ask for one.
 
-    A comment explaining the reason for the dismissal is required and can be up to 50,000 characters.
+    A comment explaining the reason for the dismissal is required and can be up to {MAX_VULNERABILITY_COMMENT_LENGTH:,} characters.
     If a comment is not given, you will need to ask for one.
 
     For example:
@@ -434,24 +462,6 @@ class DismissVulnerability(DuoBaseTool):
         vulnerability_id = kwargs.pop("vulnerability_id")
         comment = kwargs.pop("comment")
         dismissal_reason = kwargs.pop("dismissal_reason")
-
-        # Validate severity value
-        valid_dismissal_reasons = {
-            "ACCEPTABLE_RISK",
-            "FALSE_POSITIVE",
-            "MITIGATING_CONTROL",
-            "USED_IN_TESTS",
-            "NOT_APPLICABLE",
-        }
-        if dismissal_reason not in valid_dismissal_reasons:
-            raise ToolException(
-                f"Invalid dismissal reason '{dismissal_reason}'. "
-                f"Must be one of: {', '.join(valid_dismissal_reasons)}"
-            )
-
-        # Validate comment length
-        if len(comment) > 50000:
-            raise ToolException("Comment must be 50,000 characters or less")
 
         # editorconfig-checker-disable
         # Build GraphQL mutation
@@ -507,11 +517,12 @@ mutation($vulnerabilityId: VulnerabilityID!, $comment: String, $dismissalReason:
 
 
 class CreateVulnerabilityIssueInput(BaseModel):
-    project_full_path: str = Field(
-        description="The full path of the GitLab project (e.g., 'namespace/project' or 'group/subgroup/project')",
+    project_full_path: ProjectFullPath = Field(
+        description=PROJECT_FULL_PATH_FIELD_DESCRIPTION,
     )
-    vulnerability_ids: list[str] = Field(
-        description="Array of vulnerability IDs that will be linked to the created issue. Up to 100 can be provided."
+    vulnerability_ids: VulnerabilityIdList = Field(
+        description="Array of vulnerability IDs that will be linked to the created issue. "
+        f"{VULNERABILITY_IDS_LIMIT_DESCRIPTION}"
     )
 
     @field_validator("vulnerability_ids", mode="before")
@@ -638,9 +649,12 @@ class CreateVulnerabilityIssue(DuoBaseTool):
 
 
 class LinkVulnerabilityToIssueInput(BaseModel):
-    issue_id: str = Field(description="ID of the issue to link to.")
-    vulnerability_ids: list[str] = Field(
-        description="Array of vulnerability IDs to link to the given issue. Up to 100 can be provided."
+    issue_id: GitLabGlobalIdStr = Field(
+        description=f"ID of the issue to link to. {ID_LENGTH_DESCRIPTION}"
+    )
+    vulnerability_ids: VulnerabilityIdList = Field(
+        description="Array of vulnerability IDs to link to the given issue. "
+        f"{VULNERABILITY_IDS_LIMIT_DESCRIPTION}"
     )
 
 
@@ -731,11 +745,11 @@ class LinkVulnerabilityToIssue(DuoBaseTool):
 
 
 class LinkVulnerabilityToMergeRequestInput(BaseModel):
-    vulnerability_id: str = Field(
-        description="ID of the vulnerability to link to the merge request"
+    vulnerability_id: GitLabGlobalIdStr = Field(
+        description=f"ID of the vulnerability to link to the merge request. {ID_LENGTH_DESCRIPTION}"
     )
-    merge_request_id: str = Field(
-        description="ID of the merge request to link to the vulnerability"
+    merge_request_id: GitLabGlobalIdStr = Field(
+        description=f"ID of the merge request to link to the vulnerability. {ID_LENGTH_DESCRIPTION}"
     )
 
     @field_validator("vulnerability_id", "merge_request_id", mode="before")
@@ -843,13 +857,14 @@ class LinkVulnerabilityToMergeRequest(DuoBaseTool):
 
 
 class ConfirmVulnerabilityInput(BaseModel):
-    vulnerability_id: str = Field(
+    vulnerability_id: GitLabGlobalIdStr = Field(
         description="The ID of the vulnerability to be confirmed "
-        "(e.g., either digit ids like '123' or gid like 'gid://gitlab/Vulnerability/123')",
+        "(e.g., either digit ids like '123' or gid like 'gid://gitlab/Vulnerability/123'). "
+        f"{ID_LENGTH_DESCRIPTION}",
     )
-    comment: Optional[str] = Field(
+    comment: Optional[VulnerabilityComment] = Field(
         default=None,
-        description="Comment explaining why the vulnerability was confirmed (maximum 50,000 characters)",
+        description=f"Comment explaining why the vulnerability was confirmed. {COMMENT_LENGTH_DESCRIPTION}",
     )
 
 
@@ -867,10 +882,6 @@ that needs to be addressed.
     async def _execute(self, **kwargs: Any) -> str:
         vulnerability_id = kwargs.pop("vulnerability_id")
         comment = kwargs.pop("comment", None)
-
-        # Validate comment length
-        if comment is not None and len(comment) > 50000:
-            raise ToolException("Comment must be 50,000 characters or less")
 
         # Build GraphQL mutation
         mutation = """
@@ -924,22 +935,25 @@ mutation($vulnerabilityId: VulnerabilityID!, $comment: String) {
 
 
 class RevertToDetectedVulnerabilityInput(BaseModel):
-    vulnerability_id: str = Field(
-        description="The ID of the vulnerability to revert to detected state (e.g., 'gid://gitlab/Vulnerability/123')",
+    vulnerability_id: GitLabGlobalIdStr = Field(
+        description="The ID of the vulnerability to revert to detected state "
+        f"(e.g., 'gid://gitlab/Vulnerability/123'). {ID_LENGTH_DESCRIPTION}",
     )
-    comment: Optional[str] = Field(
+    comment: Optional[VulnerabilityComment] = Field(
         default=None,
-        description="Optional comment explaining why the vulnerability was reverted to detected state.",
+        description="Optional comment explaining why the vulnerability was reverted to detected state. "
+        f"{COMMENT_LENGTH_DESCRIPTION}",
     )
 
 
 class RevertToDetectedVulnerability(DuoBaseTool):
     tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
     name: str = "revert_to_detected_vulnerability"
-    description: str = """Revert a vulnerability's state back to 'detected' status in GitLab using GraphQL.
+    description: str = f"""Revert a vulnerability's state back to 'detected' status in GitLab using GraphQL.
 
     The vulnerability is identified by its GitLab internal ID, which can be obtained from the
-    list_vulnerabilities tool. An optional comment can be provided to explain the reason for reverting.
+    list_vulnerabilities tool. An optional comment of up to {MAX_VULNERABILITY_COMMENT_LENGTH:,} characters can be
+    provided to explain the reason for reverting.
 
     For example:
     - Revert a vulnerability without comment:

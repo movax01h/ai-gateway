@@ -24,9 +24,16 @@ from duo_workflow_service.tools.security import (
     ListVulnerabilitiesInput,
     RevertToDetectedVulnerability,
     RevertToDetectedVulnerabilityInput,
+    VulnerabilityDismissalReason,
     VulnerabilityReportType,
     VulnerabilitySeverity,
     VulnerabilityState,
+)
+from duo_workflow_service.tools.security_inputs import (
+    MAX_GITLAB_GLOBAL_ID_LENGTH,
+    MAX_PROJECT_FULL_PATH_LENGTH,
+    MAX_VULNERABILITY_COMMENT_LENGTH,
+    MAX_VULNERABILITY_IDS,
 )
 from duo_workflow_service.tools.tier_access_checker import (
     LICENSED_FEATURE_SECURITY_DASHBOARD,
@@ -137,6 +144,7 @@ class TestListVulnerabilitiesInput:
             "namespace/project",
             "group/subgroup/project",
             "my-group_123/project.name",
+            "g/" + "p" * (MAX_PROJECT_FULL_PATH_LENGTH - 2),
         ]
         for path in valid_paths:
             input_data = ListVulnerabilitiesInput(project_full_path=path)
@@ -147,6 +155,7 @@ class TestListVulnerabilitiesInput:
             "/absolute/path",
             "path/to/project/",
             "ab",
+            "g/" + "p" * (MAX_PROJECT_FULL_PATH_LENGTH - 1),
         ]
         for path in invalid_paths:
             with pytest.raises(ValidationError):
@@ -1075,43 +1084,120 @@ async def test_dismiss_vulnerability_with_numeric_id(gitlab_client_mock, metadat
     assert body["variables"]["vulnerabilityId"] == "gid://gitlab/Vulnerability/123"
 
 
+_OVERSIZED_COMMENT = "x" * (MAX_VULNERABILITY_COMMENT_LENGTH + 1)
+
+
 @pytest.mark.asyncio
-async def test_dismiss_vulnerability_invalid_dismissal_reason(
-    gitlab_client_mock, metadata
+@pytest.mark.parametrize(
+    "tool_class,input_data,expected_error",
+    [
+        (
+            DismissVulnerability,
+            {
+                "vulnerability_id": "gid://gitlab/Vulnerability/123",
+                "comment": _OVERSIZED_COMMENT,
+                "dismissal_reason": "FALSE_POSITIVE",
+            },
+            "comment",
+        ),
+        (
+            DismissVulnerability,
+            {
+                "vulnerability_id": "gid://gitlab/Vulnerability/123",
+                "comment": "Test comment",
+                "dismissal_reason": "INVALID_REASON",
+            },
+            "dismissal_reason",
+        ),
+        (
+            ConfirmVulnerability,
+            {"vulnerability_id": "123", "comment": _OVERSIZED_COMMENT},
+            "comment",
+        ),
+        (
+            RevertToDetectedVulnerability,
+            {
+                "vulnerability_id": "gid://gitlab/Vulnerability/123",
+                "comment": _OVERSIZED_COMMENT,
+            },
+            "comment",
+        ),
+    ],
+)
+async def test_state_transition_invalid_inputs_rejected_before_api_call(
+    gitlab_client_mock, metadata, tool_class, input_data, expected_error
 ):
-    tool = DismissVulnerability(metadata=metadata)
+    gitlab_client_mock.apost = AsyncMock()
+    tool = tool_class(metadata=metadata)
 
-    input_data = {
-        "vulnerability_id": "gid://gitlab/Vulnerability/123",
-        "comment": "Test comment",
-        "dismissal_reason": "INVALID_REASON",
-    }
-
-    with pytest.raises(ToolException) as exc_info:
+    with pytest.raises(ValidationError, match=expected_error):
         await tool.arun(input_data)
-
-    assert "Invalid dismissal reason" in str(exc_info.value)
-    assert "INVALID_REASON" in str(exc_info.value)
 
     gitlab_client_mock.apost.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_dismiss_vulnerability_comment_too_long(gitlab_client_mock, metadata):
-    tool = DismissVulnerability(metadata=metadata)
+@pytest.mark.parametrize(
+    "input_class,input_data",
+    [
+        (
+            DismissVulnerabilityInput,
+            {
+                "vulnerability_id": "123",
+                "comment": "x" * MAX_VULNERABILITY_COMMENT_LENGTH,
+                "dismissal_reason": "FALSE_POSITIVE",
+            },
+        ),
+        (
+            ConfirmVulnerabilityInput,
+            {
+                "vulnerability_id": "123",
+                "comment": "x" * MAX_VULNERABILITY_COMMENT_LENGTH,
+            },
+        ),
+        (
+            RevertToDetectedVulnerabilityInput,
+            {
+                "vulnerability_id": "123",
+                "comment": "x" * MAX_VULNERABILITY_COMMENT_LENGTH,
+            },
+        ),
+    ],
+)
+def test_comment_at_limit_accepted(input_class, input_data):
+    assert len(input_class(**input_data).comment) == MAX_VULNERABILITY_COMMENT_LENGTH
 
-    input_data = {
-        "vulnerability_id": "gid://gitlab/Vulnerability/123",
-        "comment": "x" * 50001,  # 50,001 characters (should fail)
-        "dismissal_reason": "FALSE_POSITIVE",
-    }
 
-    with pytest.raises(ToolException) as exc_info:
-        await tool.arun(input_data)
+@pytest.mark.parametrize(
+    "input_class",
+    [
+        DismissVulnerabilityInput,
+        ConfirmVulnerabilityInput,
+        RevertToDetectedVulnerabilityInput,
+    ],
+)
+def test_comment_limit_exposed_in_tool_schema(input_class):
+    field_schema = input_class.model_json_schema()["properties"]["comment"]
+    if "anyOf" in field_schema:
+        string_schema = next(
+            s for s in field_schema["anyOf"] if s.get("type") == "string"
+        )
+    else:
+        string_schema = field_schema
 
-    assert "Comment must be 50,000 characters or less" in str(exc_info.value)
+    assert string_schema["maxLength"] == MAX_VULNERABILITY_COMMENT_LENGTH
+    assert (
+        f"Maximum {MAX_VULNERABILITY_COMMENT_LENGTH:,} characters"
+        in field_schema["description"]
+    )
 
-    gitlab_client_mock.apost.assert_not_called()
+
+def test_dismissal_reason_enum_exposed_in_tool_schema():
+    schema = DismissVulnerabilityInput.model_json_schema()
+    reason_schema = schema["$defs"]["VulnerabilityDismissalReason"]
+
+    assert reason_schema["enum"] == [
+        reason.value for reason in VulnerabilityDismissalReason
+    ]
 
 
 @pytest.mark.asyncio
@@ -1199,7 +1285,7 @@ async def test_dismiss_vulnerability_valid_dismissal_reasons(
             DismissVulnerabilityInput(
                 vulnerability_id="gid://gitlab/Vulnerability/123",
                 comment="Test comment",
-                dismissal_reason="FALSE_POSITIVE",
+                dismissal_reason=VulnerabilityDismissalReason.FALSE_POSITIVE,
             ),
             "Dismiss vulnerability gid://gitlab/Vulnerability/123",
         ),
@@ -1207,7 +1293,7 @@ async def test_dismiss_vulnerability_valid_dismissal_reasons(
             DismissVulnerabilityInput(
                 vulnerability_id="456",
                 comment="Another test comment",
-                dismissal_reason="ACCEPTABLE_RISK",
+                dismissal_reason=VulnerabilityDismissalReason.ACCEPTABLE_RISK,
             ),
             "Dismiss vulnerability 456",
         ),
@@ -1678,30 +1764,6 @@ async def test_confirm_vulnerability_exception(gitlab_client_mock, metadata):
 
     with pytest.raises(Exception, match="API Error"):
         await tool.arun({"vulnerability_id": "gid://gitlab/Vulnerability/123"})
-
-
-@pytest.mark.asyncio
-async def test_confirm_vulnerability_with_long_comment_error(
-    gitlab_client_mock, metadata
-):
-    """Test case 4: with comment with more than 50000 characters, the agent should throw error about too long comment"""
-    tool = ConfirmVulnerability(metadata=metadata)
-
-    # Create a comment with more than 50,000 characters
-    long_comment = "a" * 50001
-
-    input_data = {
-        "vulnerability_id": "123",
-        "comment": long_comment,
-    }
-
-    with pytest.raises(ToolException) as exc_info:
-        await tool.arun(input_data)
-
-    assert "Comment must be 50,000 characters or less" in str(exc_info.value)
-
-    # Verify that no API call was made due to validation error
-    gitlab_client_mock.apost.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2528,3 +2590,201 @@ async def test_link_vulnerability_to_merge_request_invalid_version_fails(
 
         # Verify that no API call was made
         gitlab_client_mock.apost.assert_not_called()
+
+
+_OVERSIZED_PROJECT_PATH = "g/" + "p" * MAX_PROJECT_FULL_PATH_LENGTH
+_OVERSIZED_ID = "9" * (MAX_GITLAB_GLOBAL_ID_LENGTH + 1)
+_TOO_MANY_VULNERABILITY_IDS = [str(i) for i in range(MAX_VULNERABILITY_IDS + 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_class,input_data,expected_error",
+    [
+        (
+            ListVulnerabilities,
+            {"project_full_path": _OVERSIZED_PROJECT_PATH},
+            "project_full_path",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {
+                "project_full_path": _OVERSIZED_PROJECT_PATH,
+                "vulnerability_ids": ["1"],
+            },
+            "project_full_path",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {"project_full_path": "group/../project", "vulnerability_ids": ["1"]},
+            "Invalid project path format",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {
+                "project_full_path": "namespace/project",
+                "vulnerability_ids": _TOO_MANY_VULNERABILITY_IDS,
+            },
+            "vulnerability_ids",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {
+                "project_full_path": "namespace/project",
+                "vulnerability_ids": json.dumps(_TOO_MANY_VULNERABILITY_IDS),
+            },
+            "vulnerability_ids",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {
+                "project_full_path": "namespace/project",
+                "vulnerability_ids": ["1", _OVERSIZED_ID],
+            },
+            "vulnerability_ids.1",
+        ),
+        (
+            LinkVulnerabilityToIssue,
+            {"issue_id": _OVERSIZED_ID, "vulnerability_ids": ["1"]},
+            "issue_id",
+        ),
+        (
+            LinkVulnerabilityToIssue,
+            {"issue_id": "1", "vulnerability_ids": _TOO_MANY_VULNERABILITY_IDS},
+            "vulnerability_ids",
+        ),
+        (
+            LinkVulnerabilityToIssue,
+            {"issue_id": "1", "vulnerability_ids": [_OVERSIZED_ID]},
+            "vulnerability_ids.0",
+        ),
+        (
+            LinkVulnerabilityToMergeRequest,
+            {"vulnerability_id": _OVERSIZED_ID, "merge_request_id": "1"},
+            "vulnerability_id",
+        ),
+        (
+            LinkVulnerabilityToMergeRequest,
+            {"vulnerability_id": "1", "merge_request_id": _OVERSIZED_ID},
+            "merge_request_id",
+        ),
+        (
+            LinkVulnerabilityToMergeRequest,
+            {"vulnerability_id": "1", "merge_request_id": int(_OVERSIZED_ID)},
+            "merge_request_id",
+        ),
+        (
+            DismissVulnerability,
+            {
+                "vulnerability_id": _OVERSIZED_ID,
+                "comment": "Not exploitable",
+                "dismissal_reason": "FALSE_POSITIVE",
+            },
+            "vulnerability_id",
+        ),
+        (
+            ConfirmVulnerability,
+            {"vulnerability_id": _OVERSIZED_ID},
+            "vulnerability_id",
+        ),
+        (
+            RevertToDetectedVulnerability,
+            {"vulnerability_id": _OVERSIZED_ID},
+            "vulnerability_id",
+        ),
+    ],
+)
+async def test_oversized_inputs_rejected_before_api_call(
+    gitlab_client_mock, metadata, tool_class, input_data, expected_error
+):
+    gitlab_client_mock.apost = AsyncMock()
+    gitlab_client_mock.aget = AsyncMock()
+
+    with patch("duo_workflow_service.tools.security.gitlab_version") as version:
+        version.get.return_value = "18.5.0"
+        tool = tool_class(metadata=metadata)
+
+        with pytest.raises(ValidationError, match=expected_error):
+            await tool.arun(input_data)
+
+    gitlab_client_mock.apost.assert_not_called()
+    gitlab_client_mock.aget.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "input_class,input_data",
+    [
+        (
+            ListVulnerabilitiesInput,
+            {"project_full_path": "g/" + "p" * (MAX_PROJECT_FULL_PATH_LENGTH - 2)},
+        ),
+        (
+            CreateVulnerabilityIssueInput,
+            {
+                "project_full_path": "namespace/project",
+                "vulnerability_ids": [str(i) for i in range(MAX_VULNERABILITY_IDS)],
+            },
+        ),
+        (
+            LinkVulnerabilityToIssueInput,
+            {
+                "issue_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH,
+                "vulnerability_ids": [str(i) for i in range(MAX_VULNERABILITY_IDS)],
+            },
+        ),
+        (
+            LinkVulnerabilityToMergeRequestInput,
+            {
+                "vulnerability_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH,
+                "merge_request_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH,
+            },
+        ),
+        (
+            ConfirmVulnerabilityInput,
+            {"vulnerability_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH},
+        ),
+        (
+            RevertToDetectedVulnerabilityInput,
+            {"vulnerability_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH},
+        ),
+    ],
+)
+def test_inputs_at_limit_accepted(input_class, input_data):
+    input_class(**input_data)
+
+
+@pytest.mark.parametrize(
+    "input_class,field_name,expected_max_length",
+    [
+        (ListVulnerabilitiesInput, "project_full_path", MAX_PROJECT_FULL_PATH_LENGTH),
+        (
+            CreateVulnerabilityIssueInput,
+            "project_full_path",
+            MAX_PROJECT_FULL_PATH_LENGTH,
+        ),
+        (LinkVulnerabilityToIssueInput, "issue_id", MAX_GITLAB_GLOBAL_ID_LENGTH),
+        (
+            LinkVulnerabilityToMergeRequestInput,
+            "merge_request_id",
+            MAX_GITLAB_GLOBAL_ID_LENGTH,
+        ),
+        (DismissVulnerabilityInput, "vulnerability_id", MAX_GITLAB_GLOBAL_ID_LENGTH),
+    ],
+)
+def test_limits_exposed_in_tool_schema(input_class, field_name, expected_max_length):
+    field_schema = input_class.model_json_schema()["properties"][field_name]
+
+    assert field_schema["maxLength"] == expected_max_length
+    assert f"Maximum {expected_max_length} characters" in field_schema["description"]
+
+
+@pytest.mark.parametrize(
+    "input_class", [CreateVulnerabilityIssueInput, LinkVulnerabilityToIssueInput]
+)
+def test_vulnerability_ids_limit_exposed_in_tool_schema(input_class):
+    field_schema = input_class.model_json_schema()["properties"]["vulnerability_ids"]
+
+    assert field_schema["maxItems"] == MAX_VULNERABILITY_IDS
+    assert field_schema["items"]["maxLength"] == MAX_GITLAB_GLOBAL_ID_LENGTH
+    description = field_schema["description"]
+    assert f"Up to {MAX_VULNERABILITY_IDS} can be provided" in description
