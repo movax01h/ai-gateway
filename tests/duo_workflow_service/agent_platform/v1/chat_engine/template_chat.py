@@ -13,7 +13,10 @@ from ai_gateway.prompts.feature_roots import discover_feature_prompts
 from ai_gateway.prompts.in_memory_registry import InMemoryPromptRegistry
 from ai_gateway.prompts.registry import LocalPromptRegistry
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
-from duo_workflow_service.agent_platform.v1.flows.flow_config import PartialFlowConfig
+from duo_workflow_service.agent_platform.v1.flows.flow_config import (
+    FlowConfig,
+    PartialFlowConfig,
+)
 from duo_workflow_service.agent_platform.v1.flows.graph_builder import FlowGraph
 from duo_workflow_service.components.tools_registry import Toolset, ToolsRegistry
 from lib.events import GLReportingEventContext
@@ -62,20 +65,26 @@ def template_chat_flow(
     model: RecordingModel,
     workflow_id: str,
     toolset: Sequence[str] = (),
+    config: Optional[FlowConfig] = None,
     **kwargs: Any,
 ) -> ChatFlow:
     """``ChatFlow`` as the registry builds it for a version on the ``template`` format, answering with ``model``.
 
     Args:
-        model: The model every prompt of the flow answers with.
+        model: What every agent of the flow answers with.
         workflow_id: The session's ID.
-        toolset: The tools the agent may call. With none, a turn is one step of the agent.
+        toolset: The tools the agent of the default version may call. With none, a turn is one step of the agent.
+            Not used with ``config``, which declares its own.
+        config: The version to run. Left out, the smallest one: a single agent.
         **kwargs: Passed on to ``ChatFlow``.
     """
     discover_feature_prompts()
-    partial_config = PartialFlowConfig.from_registry_file(_CONFIG, "developer", "4.0.0")
-    partial_config.components[0]["toolset"] = list(toolset)
-    config = partial_config.to_config()
+    if config is None:
+        partial_config = PartialFlowConfig.from_registry_file(
+            _CONFIG, "developer", "4.0.0"
+        )
+        partial_config.components[0]["toolset"] = list(toolset)
+        config = partial_config.to_config()
     flow = ChatFlow(
         config=config,
         workflow_id=workflow_id,

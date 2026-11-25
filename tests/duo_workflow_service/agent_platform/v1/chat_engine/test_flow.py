@@ -13,7 +13,11 @@ from pydantic import BaseModel, Field
 from ai_gateway.prompts.config.base import InMemoryPromptConfig
 from ai_gateway.prompts.config.template import Template
 from contract import contract_pb2
-from duo_workflow_service.agent_platform.core.inbox import Claimant, TaskId
+from duo_workflow_service.agent_platform.core.inbox import (
+    Claimant,
+    InternalDirective,
+    TaskId,
+)
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
 from duo_workflow_service.agent_platform.v1.chat_engine.dispatch import (
     LEGACY_SESSION_MESSAGE,
@@ -22,10 +26,14 @@ from duo_workflow_service.agent_platform.v1.chat_engine.dispatch import (
 from duo_workflow_service.agent_platform.v1.chat_engine.graph_builder import (
     ChatGraphBuilder,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes.final_response_node import (
+    FinalResponseNode,
+)
 from duo_workflow_service.agent_platform.v1.components.base import BaseComponent
 from duo_workflow_service.agent_platform.v1.flows.base import Flow
 from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     FlowConfig,
+    FlowConfigMetadata,
     PartialFlowConfig,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowEventType, FlowStateKeys
@@ -209,11 +217,20 @@ def _rejection(flow: ChatFlow) -> str:
 
 
 def _delivered(invocation: GraphInvocation) -> list[str]:
-    """The text of each message the entry put in the run's inbox."""
+    """The text of each message the entry put in the run's inbox, as the agent that claims them renders them."""
     claimed = invocation.context.claim(
         TaskId("the-agent"), Claimant(accepts_unaddressed=True)
     )
-    return [message.text for message in claimed]
+    return [
+        message.text
+        for message in claimed
+        if not isinstance(message, InternalDirective)
+    ]
+
+
+def _in_the_inbox(invocation: GraphInvocation) -> list[str]:
+    """The kind of each item the entry put in the run's inbox, in order, without claiming it."""
+    return [item.type for item in invocation.context.peek()]
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
@@ -348,6 +365,8 @@ class TestEntryClassification:
         graph_input = invocation.graph_input
 
         assert graph_input["status"] == WorkflowStatusEnum.EXECUTION.value
+        # Nothing was interrupted, so the engine puts no recovery beside the message.
+        assert _in_the_inbox(invocation) == ["message"]
         assert _delivered(invocation) == ["next"]
         # The run continues from the tip: nothing pins it elsewhere.
         assert "checkpoint_id" not in invocation.graph_config["configurable"]
@@ -528,7 +547,7 @@ class TestEntryClassification:
         ],
         ids=["while_a_tool_ran", "while_an_approval_waited", "before_its_first_node"],
     )
-    async def test_a_message_after_a_turn_ended_early_is_a_turn_from_the_tip(
+    async def test_a_message_after_a_turn_ended_early_rolls_the_tip_forward(
         self,
         user,
         enter,
@@ -538,7 +557,7 @@ class TestEntryClassification:
         rails_status,
         graph,
     ):
-        """The session rolls forward: the turn is over where it ended, and the message starts the next one there."""
+        """The turn is over where it ended: what the tip still had to run runs again, with the message in the inbox."""
         workflow_config["workflow_status"] = rails_status
 
         invocation = await enter(_chat_flow(user), graph, status_event, goal="next")
@@ -546,11 +565,22 @@ class TestEntryClassification:
         # Nothing walks back through the checkpoints, and nothing pins the run away from the tip.
         mock_checkpointer.checkpoints_reversed.assert_not_called()
         assert "checkpoint_id" not in invocation.graph_config["configurable"]
-        # Plain input, so an approval that waited is dropped and not answered.
-        assert not isinstance(invocation.graph_input, Command)
-        assert invocation.graph_input["status"] == WorkflowStatusEnum.EXECUTION.value
+        # A `Command` leaves what the tip still had to run, so an approval that waited is not dropped by input.
+        assert isinstance(invocation.graph_input, Command)
+        update = invocation.graph_input.update
+        assert update["context"] == {"inputs": {}}
+        assert [
+            entry["content"]
+            for entry in update["ui_chat_log"]
+            if entry["message_type"] == MessageTypeEnum.USER
+        ] == ["next"]
+        # The status is RECOVERY, not EXECUTION: EXECUTION would send the approval's router past an approval nobody gave,
+        # and RECOVERY is what the nodes that would act on what the user interrupted read.
+        assert update["status"] == WorkflowStatusEnum.RECOVERY.value
+        assert "conversation_history" not in update
+        # The engine's recovery goes beside the message, for the node that can't read the status.
+        assert _in_the_inbox(invocation) == ["message", "recovery"]
         assert _delivered(invocation) == ["next"]
-        assert "conversation_history" not in invocation.graph_input
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1024,3 +1054,167 @@ class TestATurnThatEndedEarlyRollsForward:
         assert model.conversation() == ["next"]
         assert state[FlowStateKeys.CONTEXT]["goal"] == "never read"
         assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+
+
+_PIPELINE = ("architect", "developer", "reviewer")
+
+
+def _pipeline_config() -> FlowConfig:
+    """A chat-partial version of three agents in a row, with nothing in it that waits for the user."""
+    partial_config = PartialFlowConfig(
+        version="v1",
+        environment="chat-partial",
+        components=[
+            {
+                "name": name,
+                "type": "AgentComponent",
+                "prompt_id": f"{name}_prompt",
+                "toolset": ["create_issue_note"],
+            }
+            for name in _PIPELINE
+        ],
+        routers=[
+            {"from": "architect", "to": "developer"},
+            {"from": "developer", "to": "reviewer"},
+            {"from": "reviewer", "to": "end"},
+        ],
+        flow=FlowConfigMetadata(entry_point="architect"),
+        prompts=[
+            # One each: the registry consumes the params it reads.
+            InMemoryPromptConfig(
+                prompt_id=f"{name}_prompt",
+                name=f"{name}_prompt",
+                unit_primitives=["duo_agent_platform"],
+                template=Template(
+                    system="instructions", message="{{ inbound_messages.text }}"
+                ),
+            )
+            for name in _PIPELINE
+        ],
+    )
+    partial_config._config_id = "developer"
+    return partial_config.to_config()
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+class TestARollForwardResumesWhereTheTurnWas:
+    """A stop in the middle of a pipeline continues at the component it stopped in, not at the first one.
+
+    Only the model and the tool are faked: the graph is the real one, on both savers.
+    """
+
+    @pytest.fixture(name="model")
+    def model_fixture(self):
+        return _ModelWithTools(
+            responses=[
+                AIMessage(content="the plan"),
+                AIMessage(content="the change"),
+                _NOTE_CALL,
+                AIMessage(content="the review"),
+            ]
+        )
+
+    @pytest.fixture(name="tool")
+    def tool_fixture(self):
+        return _CreateIssueNote(metadata={})
+
+    @pytest.fixture(name="session", params=["InMemorySaver", "GitLabWorkflow"])
+    def session_fixture(self, request, model, tool):
+        flow = template_chat_flow(model, _SESSION, config=_pipeline_config())
+        toolset = Toolset(pre_approved={tool.name}, all_tools={tool.name: tool})
+        savers = (
+            memory_savers()
+            if request.param == "InMemorySaver"
+            else gitlab_savers(InMemoryRails())
+        )
+        return _Session(flow, toolset, savers)
+
+    @pytest.mark.asyncio
+    async def test_a_stop_at_the_last_agent_does_not_start_the_pipeline_again(
+        self, session, model, tool
+    ):
+        await session.ends_early("review my change", "created", tool.started)
+        # The architect and the developer answered, and the reviewer called the tool the stop interrupted.
+        assert len(model.calls) == 3
+
+        state = await session.send("use bar, not foo", "stopped")
+
+        # One more model call, by the reviewer. Nothing earlier in the pipeline ran again.
+        assert len(model.calls) == 4
+        assert model.conversation()[-3:] == [
+            "I'll post the comment",
+            _INTERRUPTED,
+            "use bar, not foo",
+        ]
+        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+        assert _user_messages(state) == ["review my change", "use bar, not foo"]
+
+    @pytest.mark.asyncio
+    async def test_the_tool_the_stop_interrupted_does_not_run_again(
+        self, session, tool
+    ):
+        await session.ends_early("review my change", "created", tool.started)
+        tool.started.clear()
+
+        await session.send("use bar, not foo", "stopped")
+
+        assert not tool.started.is_set()
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+class TestARecoveryDoesNotEndTheTurnBeforeAnAgentReadsTheMessage:
+    """A stop right before the final response node leaves nothing for an agent to claim, unless recovery goes back."""
+
+    @pytest.fixture(name="stalls")
+    def stalls_fixture(self, monkeypatch):
+        """Hold the final response node, so a test can end the turn right before it."""
+        state = {"on": False, "reached": asyncio.Event()}
+        original = FinalResponseNode.run
+
+        async def run(self, node_state):
+            if state["on"]:
+                state["reached"].set()
+                await asyncio.Event().wait()
+            return await original(self, node_state)
+
+        # Before the graph is built: it keeps the method it finds.
+        monkeypatch.setattr(FinalResponseNode, "run", run)
+        return state
+
+    @pytest.fixture(name="model")
+    def model_fixture(self):
+        return _ModelWithTools(
+            responses=[
+                AIMessage(content="answer 1"),
+                AIMessage(content="answer 2"),
+                AIMessage(content="answer 3"),
+            ]
+        )
+
+    @pytest.fixture(name="session", params=["InMemorySaver", "GitLabWorkflow"])
+    def session_fixture(self, request, model, stalls):  # pylint: disable=unused-argument
+        flow = template_chat_flow(model, _SESSION)
+        savers = (
+            memory_savers()
+            if request.param == "InMemorySaver"
+            else gitlab_savers(InMemoryRails())
+        )
+        return _Session(flow, Toolset(pre_approved=set(), all_tools={}), savers)
+
+    @pytest.mark.asyncio
+    async def test_the_agent_reads_the_message_of_a_turn_stopped_at_its_final_response(
+        self, session, model, stalls
+    ):
+        await session.send("hello", "created")
+        stalls["on"] = True
+        await session.ends_early("second", "idle", stalls["reached"])
+        stalls["on"] = False
+        calls_before = len(model.calls)
+
+        state = await session.send("use bar", "stopped")
+
+        # The agent had answered, and nothing else was left for it to do. The message still reaches the model.
+        assert len(model.calls) == calls_before + 1
+        assert model.conversation()[-1] == "use bar"
+        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+        assert _user_messages(state) == ["hello", "second", "use bar"]

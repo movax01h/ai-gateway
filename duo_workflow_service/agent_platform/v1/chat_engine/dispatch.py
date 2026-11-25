@@ -102,11 +102,15 @@ class TipState(StrEnum):
 class EntryMode(StrEnum):
     """How a session entry is classified: the ``Mode`` column of the dispatch table.
 
-    RESUME and RETRY hand the entry to ``Flow``'s own resume and retry paths.
+    RESUME and RETRY hand the entry to ``Flow``'s own resume and retry paths. RECOVER_TURN recovers a turn that
+    stopped or failed: the nodes the tip still had to run run again, with the user's message in the run's inbox for
+    them to find. It differs from TURN, which is plain graph input that drops those nodes and starts at the entry
+    point, because that point is the right place only for a graph with one agent.
     """
 
     START = "start"
     TURN = "turn"
+    RECOVER_TURN = "recover_turn"
     RESUME = "resume"
     RETRY = "retry"
     REJECT = "reject"
@@ -195,10 +199,10 @@ _DISPATCH_TABLE: Final[dict[tuple[TipState, EntryEventKind], EntryMode | str]] =
     (TipState.RUNNING, EntryEventKind.MESSAGE): _RETRY_FIRST,
     (TipState.RUNNING, EntryEventKind.DECISION): _RETRY_FIRST,
     (TipState.RUNNING, EntryEventKind.RECONNECT): EntryMode.RETRY,
-    (TipState.STOPPED, EntryEventKind.MESSAGE): EntryMode.TURN,
+    (TipState.STOPPED, EntryEventKind.MESSAGE): EntryMode.RECOVER_TURN,
     (TipState.STOPPED, EntryEventKind.DECISION): _STALE_DECISION,
     (TipState.STOPPED, EntryEventKind.RECONNECT): _AWAITING_MESSAGE,
-    (TipState.FAILED, EntryEventKind.MESSAGE): EntryMode.TURN,
+    (TipState.FAILED, EntryEventKind.MESSAGE): EntryMode.RECOVER_TURN,
     (TipState.FAILED, EntryEventKind.DECISION): _STALE_DECISION,
     (TipState.FAILED, EntryEventKind.RECONNECT): EntryMode.RETRY,
     (TipState.LEGACY, EntryEventKind.MESSAGE): LEGACY_SESSION_MESSAGE,
@@ -220,9 +224,9 @@ def classify_entry(
     isn't dropped, and the decision has nothing paused to answer. A retry is an entry with no message, which replays the
     turn through ``Flow``'s retry.
 
-    A turn that stopped or failed is over where it ended, so a message starts the next turn from there. A stop also
-    ends whatever the turn waited for: a decision is stale, and nothing is left to replay. A failed turn still
-    replays on a reconnect.
+    A turn that stopped or failed is over where it ended, so a message recovers the turn from there: what the
+    tip still had to run runs again, and the message is the turn's input. A stop also ends whatever the turn waited
+    for: a decision is stale, and nothing is left to replay. A failed turn still replays on a reconnect.
 
     A pinned checkpoint is never waiting and never where a turn ended, because nothing is live there. It takes a
     message only, as a TURN that forks from it: a decision or a reconnect on it is rejected. A legacy session is
