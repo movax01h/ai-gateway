@@ -1,9 +1,9 @@
 # pylint: disable=file-naming-for-tests
 """Tests that BL pipeline internals and unmatched quotes stay out of the SAST report, and an unmatched line is said."""
 
-import asyncio
 import json
 from textwrap import dedent
+from unittest.mock import patch
 
 import pytest
 
@@ -81,7 +81,7 @@ def test_a_finding_the_check_never_saw_also_carries_the_note(bl_writer):
 SOURCE = "package a\n\nfunc Leak() {\n\tif nil == user {\n\t\tsend(token)\n\t}\n}\n"
 
 
-def _scanned(monkeypatch, bl_writer, quote: str, line: int) -> tuple:
+async def _scanned(bl_writer, quote: str, line: int) -> tuple:
     """The written report, and its one vulnerability, for a finding quoting ``quote`` at ``line`` of ``SOURCE``."""
     writes = {}
 
@@ -91,9 +91,9 @@ def _scanned(monkeypatch, bl_writer, quote: str, line: int) -> tuple:
         writes["contents"] = action.runWriteFile.contents
         return "ok"
 
-    monkeypatch.setattr(bl, "_execute_action", _fake)
     finding = {"file": "a.go", "new_line": line, "code_excerpt": quote, "body": "b"}
-    asyncio.run(bl_writer._execute(json.dumps([finding])))
+    with patch.object(bl, "_execute_action", side_effect=_fake):
+        await bl_writer._execute(json.dumps([finding]))
     report = json.loads(writes["contents"])
     (vuln,) = report["vulnerabilities"]
     return report, vuln
@@ -116,10 +116,11 @@ def _scanned(monkeypatch, bl_writer, quote: str, line: int) -> tuple:
     ],
     ids=["partly-foreign", "whole", "substring", "corrected"],
 )
-def test_a_located_quote_is_written_as_the_scanned_files_lines(
-    monkeypatch, bl_writer, quote, line, written
+@pytest.mark.asyncio
+async def test_a_located_quote_is_written_as_the_scanned_files_lines(
+    bl_writer, quote, line, written
 ):
-    report, vuln = _scanned(monkeypatch, bl_writer, quote, line)
+    report, vuln = await _scanned(bl_writer, quote, line)
 
     assert vuln["raw_source_code_extract"] == written
     assert f"```\n{dedent(written)}\n```" in vuln["description"]
@@ -162,14 +163,16 @@ def test_a_verified_finding_whose_file_was_not_read_writes_no_quote(bl_writer):
     assert vuln["location"] == {"file": "a.go", "start_line": 5}
 
 
-def test_the_corrected_line_is_where_the_excerpt_comes_from(monkeypatch, bl_writer):
-    _, vuln = _scanned(monkeypatch, bl_writer, "send(token)", 2)
+@pytest.mark.asyncio
+async def test_the_corrected_line_is_where_the_excerpt_comes_from(bl_writer):
+    _, vuln = await _scanned(bl_writer, "send(token)", 2)
 
     assert vuln["location"] == {"file": "a.go", "start_line": 5}
 
 
-def test_a_quote_not_found_in_the_scanned_files_is_left_out(monkeypatch, bl_writer):
-    report, vuln = _scanned(monkeypatch, bl_writer, "token = load_other_secret()", 4)
+@pytest.mark.asyncio
+async def test_a_quote_not_found_in_the_scanned_files_is_left_out(bl_writer):
+    report, vuln = await _scanned(bl_writer, "token = load_other_secret()", 4)
 
     assert "load_other_secret" not in json.dumps(report)
     assert "raw_source_code_extract" not in vuln
