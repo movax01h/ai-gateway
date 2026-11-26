@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Any, Callable, ClassVar, Optional, Self, TypedDict, override
 
 from dependency_injector.wiring import inject
@@ -711,7 +712,7 @@ class SupervisorAgentComponentV2(AgentComponentBase):
         # Final response → external router
         graph.add_conditional_edges(
             node_final_response.name,
-            router.route,
+            partial(self._final_response_router, router),
         )
 
         # Delegation prepare needs no edges: it dispatches every valid
