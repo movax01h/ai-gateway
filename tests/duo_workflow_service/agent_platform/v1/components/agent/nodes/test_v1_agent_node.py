@@ -12,6 +12,7 @@ from anthropic import APIStatusError
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Overwrite
 
@@ -39,6 +40,12 @@ from duo_workflow_service.agent_platform.core.inbox.message import (
 from duo_workflow_service.agent_platform.utils.exceptions import ModelRefusalError
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     WorkflowEventTracker,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    InterruptedCallSettler,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
+    DEFAULT_SESSION_ID_KEY,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node import (
     _LITELLM_EMPTY_CONTENT_PLACEHOLDER,
@@ -4759,13 +4766,15 @@ def _inbox(*messages: InboundMessage) -> RunInbox:
     return inbox
 
 
-def _prompt(template: dict[str, Any]) -> Prompt:
+def _prompt(
+    template: dict[str, Any], reply: AIMessage = AIMessage(content="answer")
+) -> Prompt:
     config = PromptConfig(
         name="test_prompt",
         unit_primitive="duo_agent_platform",
         template=Template(**template),
     )
-    model = _FakeModel(responses=[AIMessage(content="answer")])
+    model = _FakeModel(responses=[reply])
 
     return Prompt(
         model_provider=ModelClassProvider.ANTHROPIC,
@@ -4777,34 +4786,42 @@ def _prompt(template: dict[str, Any]) -> Prompt:
 class TestTheAgentRendersWhatItReceives:
     """The agent is attached to a real `StateGraph`, and the inbox reaches it as the run's runtime context."""
 
-    @pytest.fixture(name="node")
-    def node_fixture(self, prompt):
-        node = AgentNode(
-            tracker=WorkflowEventTracker(
-                flow_id="flow-1",
-                flow_type=GLReportingEventContext.from_workflow_definition(
-                    "software_development"
+    @pytest.fixture(name="build_node")
+    def build_node_fixture(self, prompt):
+        def build(**kwargs):
+            kwargs.setdefault("prompt", prompt)
+            node = AgentNode(
+                tracker=WorkflowEventTracker(
+                    flow_id="flow-1",
+                    flow_type=GLReportingEventContext.from_workflow_definition(
+                        "software_development"
+                    ),
+                    internal_event_client=None,
                 ),
-                internal_event_client=None,
-            ),
-            name="agent#agent",
-            prompt=prompt,
-            inputs=[],
-            conversation_history_key=RuntimeIOKey(
-                alias="conversation_history",
-                factory=lambda _: IOKey(
-                    target="conversation_history", subkeys=["agent"]
+                name="agent#agent",
+                inputs=[],
+                conversation_history_key=RuntimeIOKey(
+                    alias="conversation_history",
+                    factory=lambda _: IOKey(
+                        target="conversation_history", subkeys=["agent"]
+                    ),
                 ),
-            ),
-            invoke_config={},
-            optimizer_pipeline=_NoOptimizer(),
-        )
-        # What a top-level component gives its agent.
-        node.claimant = lambda _state: Claimant(
-            recipient=Address.of("agent"), accepts_unaddressed=True
-        )
+                invoke_config={},
+                optimizer_pipeline=_NoOptimizer(),
+                **kwargs,
+            )
+            # What a top-level component gives its agent.
+            node.claimant = lambda _state: Claimant(
+                recipient=Address.of("agent"), accepts_unaddressed=True
+            )
 
-        return node
+            return node
+
+        return build
+
+    @pytest.fixture(name="node")
+    def node_fixture(self, build_node):
+        return build_node()
 
     @pytest.fixture(name="prompt")
     def prompt_fixture(self):
@@ -4904,6 +4921,116 @@ class TestTheAgentRendersWhatItReceives:
         result = await self._run(node, self._state([HumanMessage(content="hi")]), inbox)
 
         assert self._texts(result) == ["hi", "answer"]
+
+    @staticmethod
+    def _open_call() -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[{"id": "call-1", "name": "a_tool", "args": {"body": "foo"}}],
+        )
+
+    @staticmethod
+    def _ui_history() -> UIHistory:
+        """The node's own history, which the settler logs into."""
+        return UIHistory(
+            events=[UILogEventsAgent.ON_TOOL_EXECUTION_FAILED],
+            writer_class=agent_tools_ui_log_writer_class(component_name="agent"),
+        )
+
+    @staticmethod
+    def _settler() -> InterruptedCallSettler:
+        """The settler a component builds for the chat surface, over the keys the node reads its history through."""
+        tool = Mock(spec=BaseTool)
+        tool.name = "a_tool"
+        return InterruptedCallSettler(
+            toolset={tool.name: tool},
+            conversation_history_key=RuntimeIOKey(
+                alias="conversation_history",
+                factory=lambda _: IOKey(
+                    target="conversation_history", subkeys=["agent"]
+                ),
+            ),
+            session_id_key=DEFAULT_SESSION_ID_KEY,
+            ui_chat_log_key=IOKey(target="ui_chat_log", optional=True),
+        )
+
+    @staticmethod
+    def _cards(result: dict[str, Any]) -> list[tuple[str, ToolStatus]]:
+        return [
+            (entry["message_id"], entry["status"])
+            for entry in result.get(FlowStateKeys.UI_CHAT_LOG, [])
+            if entry["message_type"] == MessageTypeEnum.TOOL
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status,settled",
+        [
+            # The stop landed before any node touched the call, so its card is still pending: the agent settles it.
+            (WorkflowStatusEnum.RECOVERY, True),
+            # A call that is open while the turn runs is the tool node's to answer.
+            (WorkflowStatusEnum.EXECUTION, False),
+        ],
+        ids=["recovering", "not_recovering"],
+    )
+    async def test_the_agent_settles_the_cards_of_calls_the_stopped_turn_left_open_only_when_recovering(
+        self, build_node, status, settled
+    ):
+        node = build_node(
+            ui_history=self._ui_history(), interrupted_call_settler=self._settler()
+        )
+        state = {
+            **self._state([HumanMessage(content="hi"), self._open_call()]),
+            FlowStateKeys.STATUS: status,
+        }
+
+        result = await self._run(node, state, _inbox(*_messages("use bar")))
+
+        assert self._cards(result) == (
+            [("call-1", ToolStatus.FAILURE)] if settled else []
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_settled_cards_come_before_what_the_agent_logs_for_its_own_reply(
+        self, build_node
+    ):
+        # Settling closes the last cycle of the turn that stopped, so it is the first thing a recovering agent does.
+        ui_history = self._ui_history()
+        ui_history.events.append(UILogEventsAgent.ON_AGENT_REASONING)
+        node = build_node(
+            prompt=_prompt(
+                {"system": "instructions", "message": "{{ inbound_messages.text }}"},
+                AIMessage(
+                    content="thinking",
+                    tool_calls=[{"id": "call-2", "name": "a_tool", "args": {}}],
+                ),
+            ),
+            ui_history=ui_history,
+            interrupted_call_settler=self._settler(),
+        )
+        state = self._recovering([HumanMessage(content="hi"), self._open_call()])
+
+        result = await self._run(node, state, _inbox(*_messages("use bar")))
+
+        entries = result[FlowStateKeys.UI_CHAT_LOG]
+        assert (entries[0]["message_type"], entries[0]["message_id"]) == (
+            MessageTypeEnum.TOOL,
+            "call-1",
+        )
+        assert [e["message_type"] for e in entries[1:]] == [MessageTypeEnum.AGENT]
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_settles_the_cards_when_it_steps_aside(self, build_node):
+        # It leaves the message to its supervisor and never reaches the model, so nothing else would settle them.
+        node = build_node(
+            ui_history=self._ui_history(), interrupted_call_settler=self._settler()
+        )
+        node.is_subagent = True
+        state = self._recovering([HumanMessage(content="hi"), self._open_call()])
+
+        result = await self._run(node, state, _inbox(*_messages("use bar")))
+
+        assert self._cards(result) == [("call-1", ToolStatus.FAILURE)]
 
     @pytest.mark.asyncio
     async def test_an_agent_that_was_not_recovering_leaves_the_status_alone(self, node):

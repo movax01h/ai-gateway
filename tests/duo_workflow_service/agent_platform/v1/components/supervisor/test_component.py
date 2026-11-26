@@ -14,6 +14,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
     MaxCyclesConfig,
     RoutingError,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    InterruptedCallSettler,
+)
 from duo_workflow_service.agent_platform.v1.state import FlowState, FlowStateKeys
 from duo_workflow_service.agent_platform.v1.state.base import RuntimeIOKey
 from duo_workflow_service.tracking.subagent_delegation import (
@@ -692,6 +695,27 @@ class TestSupervisorExecutionFlow:
 
 class TestSupervisorMaxCycles:
     """Tests for max_cycles soft limit on SupervisorAgentComponent."""
+
+    @pytest.mark.usefixtures(
+        "mock_final_response_node_cls",
+        "mock_delegation_node_cls",
+        "mock_subagent_return_node_cls",
+    )
+    def test_the_agent_and_tool_nodes_share_one_interrupted_call_settler(
+        self,
+        mock_agent_node_cls,
+        mock_router,
+        make_supervisor,
+        mock_state_graph,
+        mock_tool_node_cls,
+    ):
+        """Both nodes settle the cards of the calls a stopped turn left open, so they settle them alike."""
+        supervisor = make_supervisor()
+        supervisor.attach(mock_state_graph, mock_router)
+
+        settler = mock_agent_node_cls.call_args[1]["interrupted_call_settler"]
+        assert isinstance(settler, InterruptedCallSettler)
+        assert mock_tool_node_cls.call_args[1]["interrupted_call_settler"] is settler
 
     @pytest.mark.usefixtures(
         "mock_tool_node_cls",
