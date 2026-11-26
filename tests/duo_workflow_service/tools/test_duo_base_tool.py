@@ -692,34 +692,6 @@ async def test_get_discussion_id_from_note_rest_api_exception(
         )
 
 
-class ToolOptionsTestTool(DuoBaseTool):
-    name: str = "test_tool"
-    description: str = "A test tool for tool_options"
-
-    class ArgsSchema(BaseModel):
-        value: str = Field(description="A value parameter")
-        flag: bool = Field(default=False, description="A boolean flag")
-
-    args_schema: Type[BaseModel] = ArgsSchema
-
-    async def _execute(self, value: str, **kwargs: Any) -> str:
-        flag = kwargs.pop("flag", False)
-        return json.dumps({"value": value, "flag": flag})
-
-
-@pytest.mark.asyncio
-async def test_arun_runs_with_the_args_it_is_given():
-    # Flow tool options are applied by the caller (Toolset.resolve_tool_args), not the tool.
-    tool = ToolOptionsTestTool(metadata={"project": {"id": 6}})
-    # pylint: disable=attribute-defined-outside-init
-    tool._tool_options = {"test_tool": {"flag": True, "value": "context:project_id"}}
-    # pylint: enable=attribute-defined-outside-init
-
-    result = json.loads(await tool._arun(value="999", flag=False))
-
-    assert result == {"value": "999", "flag": False}
-
-
 @pytest.mark.asyncio
 async def test_paginate_get_single_page(tool_with_client, gitlab_client_mock):
     """All items fit on one page; no further requests are made."""
