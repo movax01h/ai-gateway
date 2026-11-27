@@ -165,6 +165,8 @@ class TestToolset:
             "context:project_id ",
             "context:goal",
             "context:Project_ID",
+            "context:a.b",
+            "context:project-id",
         ],
     )
     def test_tool_options_validation_rejects_an_unknown_context_value(self, value):
@@ -789,7 +791,7 @@ class TestResolveToolArgs:
             toolset.resolve_tool_args("get_repository_file", {"project_id": "999"})
 
         assert {
-            "log_level": "warning",
+            "log_level": "info",
             "tool_name": "get_repository_file",
             "control_name": WORKFLOW_PROJECT_ID_OPTION,
             "reason": "model_value_overridden",
@@ -946,7 +948,9 @@ def test_every_tool_caller_applies_flow_tool_options():
     root = Path(__file__).parents[3]
     sources = {
         str(path.relative_to(root)): path.read_text()
-        for path in (root / "duo_workflow_service").rglob("*.py")
+        for top in ("duo_workflow_service", "ai")
+        for path in (root / top).rglob("*.py")
+        if "tests" not in path.relative_to(root).parts
     }
     runs = {
         path: _unpinned_tool_runs(source)

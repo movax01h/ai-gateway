@@ -60,7 +60,7 @@ _SKIP_SOURCES = frozenset(
 )
 # A value shaped like a context reference. Only the known one is accepted, so a
 # typo fails at load; any other text, such as "context: notes", stays literal.
-_CONTEXT_REFERENCE = re.compile(r"\s*context:\w+\s*")
+_CONTEXT_REFERENCE = re.compile(r"\s*context:[\w.\-]+\s*")
 
 ToolType = Union[BaseTool, Type[BaseModel]]
 
@@ -277,7 +277,7 @@ class Toolset(collections.abc.Mapping):
                 "and this workflow has no project."
             )
         if model_value is not None and str(model_value) != str(project_id):
-            log.warning(
+            log.info(
                 "Tool argument overridden by flow tool option",
                 tool_name=tool_name,
                 control_name=WORKFLOW_PROJECT_ID_OPTION,
