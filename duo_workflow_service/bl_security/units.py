@@ -15,6 +15,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import re2
 import structlog
 
 from duo_workflow_service.bl_security.discovery_patterns import (
@@ -645,7 +646,9 @@ def cap_scoped_units(units: List[dict], max_units: int) -> List[dict]:
 #   * a pattern matching the whole tree is dropped;
 #   * a glob with `[`, `]`, `?` or a backslash is dropped: a malformed character
 #     class can fail the whole listing call, and no path convention needs one;
-#   * an anchor pattern that does not compile is dropped individually.
+#   * anchor patterns run on RE2, so a match is linear in the path length
+#     whatever the pattern; one RE2 does not compile (a look-around, a
+#     backreference) is dropped individually.
 # Every miss yields an empty list.
 MAX_EXTRA_GLOBS: int = 40
 MAX_EXTRA_ANCHOR_PATTERNS: int = 40
@@ -670,7 +673,32 @@ _ANCHOR_RE_LITERAL = re.compile(r"[A-Za-z0-9_]")
 
 _UNSAFE_GLOB_CHARS = "[]?" + chr(92)
 
+_RE2_OPTIONS = re2.Options()
+_RE2_OPTIONS.log_errors = False  # a dropped pattern is logged below, not on stderr
+
+# `cap_extra_anchor_files` hands back an exact-path pattern of escaped literals.
 _RE_TYPE = type(re.compile(""))
+
+# Python's end-of-string `\Z` is `\z` in RE2; an escaped backslash before `Z` is left alone.
+_PY_END_OF_STRING = re.compile(r"(?<!\\)((?:\\\\)*)\\Z")
+
+
+class TunerPattern:
+    """One tuner-written entry-point pattern, matched with RE2."""
+
+    __slots__ = ("_set", "pattern")
+
+    def __init__(self, pattern: str):
+        self.pattern = pattern
+        self._set = re2.Set.SearchSet(_RE2_OPTIONS)
+        # Raises re2.error when RE2 cannot compile it.
+        self._set.Add(_PY_END_OF_STRING.sub(r"\1\\z", pattern))
+        self._set.Compile()
+
+    def search(self, path: str) -> bool:
+        """Whether the pattern matches anywhere in ``path``, like ``re.search`` but returning a bool."""
+        # surrogatepass: a path with a lone surrogate is matched, not raised on.
+        return self._set.Match(path.encode("utf-8", "surrogatepass")) is not None
 
 
 # How many tuner items are echoed to the log, and how much of each.
@@ -791,7 +819,7 @@ def resolve_extra_globs(value: Optional[Any], *, log: bool = True) -> List[str]:
 def resolve_extra_anchor_patterns(
     value: Optional[Any], *, log: bool = True
 ) -> List[Any]:
-    """The additional entry-point path patterns, compiled; unioned onto ``ANCHOR_RES`` by the caller.
+    """The additional entry-point path patterns, compiled with RE2; unioned onto ``ANCHOR_RES`` by the caller.
 
     Args:
         value: A list of regex strings, an object whose ``anchor_patterns`` key holds one, or already-compiled
@@ -799,15 +827,15 @@ def resolve_extra_anchor_patterns(
         log: ``False`` to resolve without emitting the ``bl_discover`` log events.
 
     Returns:
-        The compiled patterns; one that does not compile is dropped on its own. ``[]`` when the input is unrecognized
-        or over ``MAX_EXTRA_ANCHOR_PATTERNS``.
+        The compiled ``TunerPattern``s; one RE2 does not compile is dropped on its own. ``[]`` when the input is
+        unrecognized or over ``MAX_EXTRA_ANCHOR_PATTERNS``.
     """
     # A tuple is what a caller hands back after resolving: even an empty one is already resolved, and must not log
     # the tuner answer a second time. An empty list is still a raw answer, so it falls through to be logged.
     if (
         isinstance(value, (list, tuple))
         and (value or isinstance(value, tuple))
-        and all(isinstance(v, _RE_TYPE) for v in value)
+        and all(isinstance(v, (TunerPattern, _RE_TYPE)) for v in value)
     ):
         return list(value)
     logger = _log if log else _SILENT
@@ -837,8 +865,8 @@ def resolve_extra_anchor_patterns(
             _log_dropped("anchor_patterns", pattern, "all_wildcard", logger)
             continue
         try:
-            out.append(re.compile(pattern))
-        except re.error as e:
+            out.append(TunerPattern(pattern))
+        except re2.error as e:
             logger.info(
                 "bl_discover extra anchor pattern does not compile -- dropped",
                 list="anchor_patterns",

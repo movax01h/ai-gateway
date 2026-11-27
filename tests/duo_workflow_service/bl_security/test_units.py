@@ -1,6 +1,7 @@
 """Unit tests for the pure BL discovery selection logic (``duo_workflow_service.bl_security.units``)."""
 
 import collections
+import time
 
 import pytest
 import structlog
@@ -1102,6 +1103,36 @@ class TestResolveExtraAnchorPatterns:
     def test_it_is_idempotent_on_already_compiled_patterns(self):
         once = bl_units.resolve_extra_anchor_patterns([r"_endpoint\.rb$"])
         assert bl_units.resolve_extra_anchor_patterns(once) == once
+
+    def test_a_backtracking_pattern_matches_in_linear_time(self):
+        # Python's re needs tens of seconds for this path; RE2 microseconds.
+        (rx,) = bl_units.resolve_extra_anchor_patterns([r"(a+)+$"])
+        start = time.monotonic()
+        assert not rx.search("a" * 25 + "!")
+        assert time.monotonic() - start < 1
+
+    def test_a_pattern_re2_cannot_compile_is_dropped(self):
+        for pattern in (r"(?<=api/)x", r"(a)\1"):
+            assert bl_units.resolve_extra_anchor_patterns([pattern]) == [], pattern
+
+    def test_python_end_of_string_is_kept(self):
+        (rx,) = bl_units.resolve_extra_anchor_patterns([r"\Aapi/.*_ctl\.rb\Z"])
+        assert rx.pattern == r"\Aapi/.*_ctl\.rb\Z"
+        assert rx.search("api/v1/x_ctl.rb")
+        assert not rx.search("api/v1/x_ctl.rb.bak")
+
+    def test_a_path_with_a_lone_surrogate_is_matched_not_raised_on(self):
+        (rx,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb$"])
+        assert rx.search("app/x\udcff/x_ctl.rb")
+
+    def test_the_over_cap_exact_path_pattern_survives_a_second_resolve(self):
+        (rx,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb$"])
+        over = [
+            "svc/f%03d_ctl.rb" % i for i in range(bl_units.MAX_EXTRA_ANCHOR_FILES + 1)
+        ]
+        capped = bl_units.cap_extra_anchor_files([rx], over)
+        assert bl_units.resolve_extra_anchor_patterns(capped) == list(capped)
+        assert bl_units._is_anchor(over[0], capped)
 
     def test_one_answer_feeds_both_inputs(self):
         answer = {"globs": ["*_endpoint.rb"], "anchor_patterns": [r"_endpoint\.rb$"]}
