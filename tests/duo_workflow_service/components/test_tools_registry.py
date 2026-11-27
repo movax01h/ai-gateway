@@ -15,10 +15,15 @@ from ai.features.chat.duo_permissions_assistant.components import (
     UpdateFormPermissions,
 )
 from ai.features.review.code_review.components import (
+    BuildReviewMergeRequestContext,
     DetectReviewContextTruncation,
     FinalizeCodeReviewFindings,
     PostDuoCodeReview,
     PostDuoCodeReviewFindings,
+)
+from ai.features.review.recommend_reviewers.components import (
+    AddMergeRequestReviewers,
+    PostSuggestedReviewers,
 )
 from ai.features.review.risk_assessment.components import (
     SubmitMergeRequestRiskAssessment,
@@ -60,9 +65,6 @@ from duo_workflow_service.tools.ascp import (
     ListAscpScans,
 )
 from duo_workflow_service.tools.branch import CreateBranch
-from duo_workflow_service.tools.code_review.build_review_merge_request_context import (
-    BuildReviewMergeRequestContext,
-)
 from duo_workflow_service.tools.command import RunCommand, ShellCommand
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.findings.get_security_finding_details import (
@@ -569,12 +571,10 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
             metadata=expected_metadata
         ),
         "update_merge_request": tools.UpdateMergeRequest(metadata=expected_metadata),
-        "add_merge_request_reviewers": tools.AddMergeRequestReviewers(
+        "add_merge_request_reviewers": AddMergeRequestReviewers(
             metadata=expected_metadata
         ),
-        "post_suggested_reviewers": tools.PostSuggestedReviewers(
-            metadata=expected_metadata
-        ),
+        "post_suggested_reviewers": PostSuggestedReviewers(metadata=expected_metadata),
         "get_pipeline_failing_jobs": tools.GetPipelineFailingJobs(
             metadata=expected_metadata
         ),

@@ -14,6 +14,9 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import (
+    BaseAgentComponentNode,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._loop_detection import (
     IDENTICAL_CALL_NUDGE,
     IDENTICAL_CALL_SKIPPED_UI_MESSAGE,
@@ -24,7 +27,6 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._loop_detecti
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
     DEFAULT_SESSION_ID_KEY,
-    resolve_session_id,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node import (
     AgentStuckError,
@@ -59,7 +61,13 @@ __all__ = ["ToolNode"]
 IDENTICAL_CALL_MAX_NUDGES = 2
 
 
-class ToolNode:
+# Shown to the user in place of the result of a call the turn's interruption skipped.
+INTERRUPTED_CALL_SKIPPED_UI_MESSAGE = (
+    "Skipped {tool_name}: the turn was interrupted before it ran."
+)
+
+
+class ToolNode(BaseAgentComponentNode):
     """LangGraph node that executes tool calls from the last AIMessage in conversation history.
 
     All state interactions are performed exclusively through ``IOKey`` instances,
@@ -99,21 +107,23 @@ class ToolNode:
         identical_call_max_wrap_up_retries: int = 3,
         halt_on_denied_tool: bool = True,
     ):
-        self.name = name
+        super().__init__(
+            name=name,
+            conversation_history_key=conversation_history_key,
+            session_id_key=session_id_key,
+        )
         self._toolset = toolset
         self._logger = structlog.stdlib.get_logger("agent_platform")
         self._ui_history = ui_history
-        self._conversation_history_key = conversation_history_key
         self._tracker = tracker
-        self._session_id_key = session_id_key
         self._identical_call_limit = identical_call_limit
         self._identical_call_max_wrap_up_retries = identical_call_max_wrap_up_retries
         self._halt_on_denied_tool = halt_on_denied_tool
 
-    async def run(self, state: FlowState) -> dict:
-        history_iokey = self._conversation_history_key.to_iokey(state)
+    async def _run(self, state: FlowState, runtime: Any = None) -> dict:
+        history_iokey = self._history_iokey(state)
         conversation_history = history_iokey.value_from_state(state) or []
-        session_id = resolve_session_id(self._session_id_key, state)
+        session_id = self._session_id(state)
 
         # TODO: add ability to register all tool calls in a follow up
         # context = state["context"].get(self.component_name, {})
@@ -190,6 +200,40 @@ class ToolNode:
             **history_iokey.to_nested_dict(conversation_history + tools_responses),
             **context_updates,
         }
+
+    def _skip_for_recovery(self, state: FlowState) -> dict:
+        """Run none of the calls, because the user interrupted them and the turn is being recovered.
+
+        The turn these calls belong to stopped or failed, and the entry continued it from where it ended with
+        ``status = RECOVERY``. A tool that ran now would act on what the user just stepped in to stop, so the node
+        answers nothing and leaves the history as it is: the agent that claims the message closes each open
+        call as interrupted when it renders its history, so the model reads the calls as unanswered and then the
+        message.
+
+        A card was streamed as pending for each call when the stopped run's agent produced it, and only an entry with
+        the same ``message_id`` replaces it, so each call logs a failure under its own ID. Without it the cards would
+        spin until the session ends.
+        """
+        history = self._history_iokey(state).value_from_state(state) or []
+        tool_calls = getattr(history[-1], "tool_calls", []) if history else []
+        session_id = self._session_id(state)
+        self._logger.info(
+            "Skipping tool calls: the turn is being recovered",
+            tool_names=", ".join(tool_call["name"] for tool_call in tool_calls),
+        )
+        for tool_call in tool_calls:
+            tool = self._toolset.get(tool_call["name"])
+            if tool is None:
+                continue
+            self._ui_history.log.error(
+                tool=tool,
+                tool_call_args=tool_call.get("args", {}),
+                message=INTERRUPTED_CALL_SKIPPED_UI_MESSAGE.format(tool_name=tool.name),
+                event=UILogEventsAgent.ON_TOOL_EXECUTION_FAILED,
+                message_id=tool_call.get("id"),
+                subsession_id=session_id,
+            )
+        return self._ui_history.pop_state_updates()
 
     def _handle_identical_call_loop(
         self,
