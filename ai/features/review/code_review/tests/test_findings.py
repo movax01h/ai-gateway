@@ -162,6 +162,19 @@ class TestBuildSummary:
         assert summary == "- Well tested\n- Follows conventions"
 
     @pytest.mark.parametrize(
+        ("narrative", "overview"),
+        [
+            ("- Well tested", "- Well tested"),
+            (None, "No issues were raised in this review."),
+        ],
+        ids=["narrative", "no_narrative"],
+    )
+    def test_a_notice_opens_the_overview(self, narrative, overview):
+        notice = "**Only part of the diff was reviewed.**"
+
+        assert build_summary([], narrative, notice) == f"{notice}\n\n{overview}"
+
+    @pytest.mark.parametrize(
         ("narrative", "expected"),
         [
             (

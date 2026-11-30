@@ -3,13 +3,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.tools import ToolException
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from ai.features.review.code_review.components.post_duo_code_review_findings import (
     PostDuoCodeReviewFindings,
     PostDuoCodeReviewFindingsInput,
     truncation_notice,
 )
+from duo_workflow_service.agent_platform.v1.components.deterministic_step.validation import (
+    select_validated_tool,
+)
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
+from duo_workflow_service.tools.tool_output_manager import TruncationConfig
 
 FINDING = {
     "file": "app/models/user.rb",
@@ -293,30 +298,52 @@ async def test_post_duo_code_review_findings_leaves_a_complete_summary_alone(
 
 
 @pytest.mark.parametrize(
-    ("review_truncation", "expected"),
+    ("review_truncation", "subject", "expected"),
     [
-        (None, None),
-        ({"truncated": False, "percent_shown": None}, None),
+        (None, "merge request", None),
+        ({"truncated": False, "percent_shown": None}, "merge request", None),
         (
             {"truncated": True, "percent_shown": 20.5},
+            "merge request",
             "**This merge request was too large for a full review. This review covers "
             "about 20% of the diff.**",
         ),
         (
             {"truncated": True, "percent_shown": 0.2},
+            "merge request",
             "**This merge request was too large for a full review. This review covers "
             "about 1% of the diff.**",
         ),
         (
             {"truncated": True, "percent_shown": None},
+            "merge request",
             "**This merge request was too large for a full review. This review does "
             "not cover all of the diff.**",
         ),
+        (
+            {"truncated": True, "percent_shown": 40},
+            "change",
+            "**This change was too large for a full review. This review covers about "
+            "40% of the diff.**",
+        ),
     ],
-    ids=["unknown", "complete", "truncated", "tiny_share", "share_unknown"],
+    ids=[
+        "unknown",
+        "complete",
+        "truncated",
+        "tiny_share",
+        "share_unknown",
+        "other_subject",
+    ],
 )
-def test_truncation_notice(review_truncation, expected):
-    assert truncation_notice(review_truncation) == expected
+def test_truncation_notice(review_truncation, subject, expected):
+    assert truncation_notice(review_truncation, subject) == expected
+
+
+def test_truncation_notice_is_about_a_merge_request_unless_told_otherwise():
+    assert truncation_notice({"truncated": True, "percent_shown": 40}) == (
+        truncation_notice({"truncated": True, "percent_shown": 40}, "merge request")
+    )
 
 
 @pytest.mark.asyncio
@@ -362,3 +389,189 @@ class TestDisplayMessage:
 
         assert "!45" in message
         assert "123" in message
+
+    @pytest.mark.asyncio
+    async def test_checkout_reports_what_the_review_holds(self, metadata):
+        tool = PostDuoCodeReviewFindings(metadata=metadata)
+        call = {
+            "project_id": 1,
+            "surface": "checkout",
+            "findings": [finding(new_line=1), finding(new_line=2, confidence=1)],
+            "min_confidence": 7,
+        }
+        result = await tool.ainvoke(call)
+
+        message = tool.format_display_message(
+            PostDuoCodeReviewFindingsInput(**call), result
+        )
+
+        assert message == (
+            "Review finished: 1 finding (1 critical), 1 suppressed below confidence 7"
+        )
+
+    def test_checkout_before_the_step_runs(self, metadata):
+        tool = PostDuoCodeReviewFindings(metadata=metadata)
+        args = PostDuoCodeReviewFindingsInput(project_id=1, surface="checkout")
+
+        assert tool.format_display_message(args) == "Finalize the review findings"
+
+
+class TestCheckoutSurface:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "session",
+        [
+            {},
+            {"project_id": None},
+            {
+                "previous_findings": [
+                    {**previous("still_outstanding"), "discussion_id": "abc"}
+                ],
+                "existing_discussions": [{"discussion_id": "abc", "resolved": False}],
+            },
+        ],
+        ids=["first_review", "no_linked_project", "earlier_review_is_ignored"],
+    )
+    async def test_returns_the_finalized_review_without_posting(
+        self, gitlab_client_mock, metadata, session
+    ):
+        tool = PostDuoCodeReviewFindings(metadata=metadata)
+
+        result = await tool.ainvoke(
+            {
+                "project_id": 123,
+                "merge_request_iid": None,
+                "surface": "checkout",
+                "findings": [
+                    finding(new_line=1, severity="minor"),
+                    finding(new_line=2, confidence=2),
+                    finding(new_line=3),
+                ],
+                "summary": "I focused on the auth changes.",
+                "previous_findings": None,
+                "existing_discussions": None,
+                "min_confidence": "5",
+                **session,
+            }
+        )
+
+        assert gitlab_client_mock.mock_calls == []
+        assert set(result) == {
+            "findings",
+            "summary",
+            "counts",
+            "published",
+            "suppressed_below_threshold",
+            "min_confidence",
+        }
+        assert [f["new_line"] for f in result["findings"]] == [3, 1]
+        assert result["summary"] == "I focused on the auth changes."
+        assert result["counts"] == {"critical": 1, "major": 0, "minor": 1}
+        assert result["published"] == 2
+        assert result["suppressed_below_threshold"] == 1
+        assert result["min_confidence"] == 5
+
+    @pytest.mark.asyncio
+    async def test_a_truncated_review_opens_with_a_notice_about_the_change(
+        self, metadata
+    ):
+        tool = PostDuoCodeReviewFindings(metadata=metadata)
+        review_truncation = {"truncated": True, "percent_shown": 20.5}
+
+        result = await tool.ainvoke(
+            {
+                "project_id": 123,
+                "surface": "checkout",
+                "summary": "- Well tested",
+                "review_truncation": review_truncation,
+            }
+        )
+
+        notice = truncation_notice(review_truncation, "change")
+        assert result["summary"] == f"{notice}\n\n- Well tested"
+        assert "merge request" not in result["summary"]
+
+    @pytest.mark.asyncio
+    async def test_result_stays_a_mapping_past_the_default_tool_budget(self, metadata):
+        tool = PostDuoCodeReviewFindings(metadata=metadata)
+        default_budget = TruncationConfig().max_bytes
+        findings = [
+            finding(new_line=i, message="x" * 1000)
+            for i in range(default_budget // 800)
+        ]
+        assert len(json.dumps(findings)) > default_budget
+
+        result = await tool.ainvoke(
+            {"project_id": 123, "surface": "checkout", "findings": findings}
+        )
+
+        assert isinstance(result, dict)
+        assert result["published"] == len(findings)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("surface", [None, "merge_request"])
+    @pytest.mark.parametrize("missing", ["merge_request_iid", "project_id"])
+    async def test_other_surfaces_refuse_to_post_without_a_merge_request(
+        self, gitlab_client_mock, metadata, surface, missing
+    ):
+        gitlab_client_mock.apost = AsyncMock(return_value=success_response())
+        tool = PostDuoCodeReviewFindings(metadata=metadata)
+
+        with pytest.raises(ToolException, match=f"{missing} is required"):
+            await tool.ainvoke(
+                {
+                    "project_id": 123,
+                    "merge_request_iid": 45,
+                    "surface": surface,
+                    "findings": [FINDING],
+                    missing: None,
+                }
+            )
+
+        gitlab_client_mock.apost.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("surface", [None, "merge_request"])
+    async def test_other_surfaces_post_to_the_merge_request(
+        self, gitlab_client_mock, metadata, surface
+    ):
+        gitlab_client_mock.apost = AsyncMock(return_value=success_response())
+        tool = PostDuoCodeReviewFindings(metadata=metadata)
+
+        response = await tool.ainvoke(
+            {
+                "project_id": 123,
+                "merge_request_iid": 45,
+                "surface": surface,
+                "findings": [FINDING],
+            }
+        )
+
+        assert json.loads(response)["message"] == "Review posted to MR !45"
+        body, _ = posted_review(gitlab_client_mock)
+        assert body["merge_request_iid"] == 45
+
+    def test_surface_is_hidden_from_the_model_but_open_to_the_flow(self, metadata):
+        tool = PostDuoCodeReviewFindings(metadata=metadata)
+
+        model_facing = convert_to_openai_tool(tool)["function"]["parameters"]
+        assert "surface" not in model_facing["properties"]
+        assert "merge_request_iid" not in model_facing.get("required", [])
+        assert (
+            select_validated_tool(
+                tool,
+                tool.name,
+                {
+                    "project_id",
+                    "merge_request_iid",
+                    "surface",
+                    "findings",
+                    "summary",
+                    "previous_findings",
+                    "existing_discussions",
+                    "min_confidence",
+                    "review_truncation",
+                },
+            )
+            is tool
+        )

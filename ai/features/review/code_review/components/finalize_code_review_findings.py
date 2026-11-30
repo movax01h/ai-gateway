@@ -19,11 +19,8 @@ import structlog
 from pydantic import BaseModel, Field
 
 from ai.features.review.code_review.components.findings import (
-    SEVERITY_ORDER,
-    build_summary,
-    render_structured_finding,
-    select_findings,
-    severity_counts,
+    describe_finalized_review,
+    finalize_findings,
 )
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
@@ -95,45 +92,17 @@ class FinalizeCodeReviewFindings(DuoBaseTool):
         min_confidence: int = 0,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        published, suppressed = select_findings(findings or [], min_confidence)
-        counts = severity_counts(published)
+        review = finalize_findings(findings or [], summary, min_confidence)
         logger.info(
             "Finalizing code review findings",
-            published=len(published),
-            suppressed_below_threshold=suppressed,
+            published=review["published"],
+            suppressed_below_threshold=review["suppressed_below_threshold"],
             min_confidence=min_confidence,
-            **counts,
+            **review["counts"],
         )
-
-        return {
-            "findings": [render_structured_finding(f) for f in published],
-            "summary": build_summary(published, summary),
-            "counts": counts,
-            "published": len(published),
-            "suppressed_below_threshold": suppressed,
-            "min_confidence": min_confidence,
-        }
+        return review
 
     def format_display_message(
         self, args: FinalizeCodeReviewFindingsInput, tool_response: Any = None
     ) -> str:
-        if not isinstance(tool_response, dict):
-            return "Finalize the review findings"
-
-        published = tool_response.get("published", 0)
-        counts = tool_response.get("counts") or {}
-        breakdown = ", ".join(
-            f"{counts[severity]} {severity}"
-            for severity in SEVERITY_ORDER
-            if counts.get(severity)
-        )
-        message = f"Review finished: {published} finding{'s' if published != 1 else ''}"
-        if breakdown:
-            message += f" ({breakdown})"
-        suppressed = tool_response.get("suppressed_below_threshold", 0)
-        if suppressed:
-            message += (
-                f", {suppressed} suppressed below confidence "
-                f"{tool_response.get('min_confidence', args.min_confidence)}"
-            )
-        return message
+        return describe_finalized_review(tool_response, args.min_confidence)
