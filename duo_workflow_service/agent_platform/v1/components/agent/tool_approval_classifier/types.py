@@ -46,16 +46,23 @@ class ToolApprovalReview:
         verdict: The decision. A plain string such as ``"allow"`` is converted, and any other value raises.
         reason: Why, when the backend explains itself. Shown to the human on an ``ask`` and to the agent on a
             ``deny``. Stripped, cut to ``MAX_REASON_CHARS``, and ``None`` when empty. Decision models don't return one.
+        confidence: The Decisions API's ``confidence``, from 0 to 1: how concentrated the decision model's distribution
+            is, not the probability of its choice. ``None`` for generic LLMs. Only logged: no threshold acts on it.
     """
 
     verdict: ToolApprovalVerdict
     reason: Optional[str] = None
+    confidence: Optional[float] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "verdict", ToolApprovalVerdict(self.verdict))
         if self.reason is not None:
             reason = self.reason.strip()[:MAX_REASON_CHARS]
             object.__setattr__(self, "reason", reason or None)
+        if self.confidence is not None and not 0.0 <= self.confidence <= 1.0:
+            raise ValueError(
+                f"confidence must be between 0 and 1, got {self.confidence}"
+            )
 
 
 @dataclass(frozen=True)

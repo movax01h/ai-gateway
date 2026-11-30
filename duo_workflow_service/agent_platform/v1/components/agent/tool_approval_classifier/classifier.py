@@ -173,6 +173,7 @@ class ToolApprovalClassifier:
         log.info(
             "Tool approval classifier verdict",
             verdict=review.verdict.value,
+            confidence=review.confidence,
             **log_context,
         )
         return review
