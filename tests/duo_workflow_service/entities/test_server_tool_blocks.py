@@ -2,11 +2,14 @@ import pytest
 from structlog.testing import capture_logs
 
 from duo_workflow_service.entities.server_tool_blocks import (
+    BLOCKED_WEBSITE_MESSAGE,
     AgentTextSegment,
     ServerToolBoundary,
     ServerToolResults,
+    _blocked_pages_note,
     _is_anthropic_server_tool_result_block,
     _is_anthropic_server_tool_use_block,
+    _on_denylist,
     fetched_urls,
     native_web_call,
     split_content_around_server_tools,
@@ -475,3 +478,224 @@ def test_native_web_call(block, expected):
 )
 def test_fetched_urls(block, expected):
     assert fetched_urls(block) == expected
+
+
+_PAGE = "https://docs.example.com/page"
+
+
+def _openai_page_call(action_type, results=None, status="completed"):
+    block = {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": status,
+        "action": {"type": action_type, "url": _PAGE},
+    }
+    if results is not None:
+        block["results"] = results
+    return [block], block
+
+
+def _anthropic_fetch_error(error_code="url_not_allowed"):
+    content = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtu_1",
+            "name": "web_fetch",
+            "input": {"url": _PAGE},
+        },
+        {
+            "type": "web_fetch_tool_result",
+            "tool_use_id": "srvtu_1",
+            "content": {
+                "type": "web_fetch_tool_result_error",
+                "error_code": error_code,
+            },
+        },
+    ]
+    return content, content[0]
+
+
+@pytest.mark.parametrize(
+    ("call", "denied_domains", "blocked_url", "status", "tool_response"),
+    [
+        pytest.param(
+            _openai_page_call("open_page"),
+            ["example.com"],
+            _PAGE,
+            ToolStatus.FAILURE,
+            BLOCKED_WEBSITE_MESSAGE,
+            id="openai_open_page_denied",
+        ),
+        # OpenAI read the page anyway.
+        pytest.param(
+            _openai_page_call(
+                "open_page", [{"type": "text_result", "snippet": "Page text"}]
+            ),
+            ["example.com"],
+            None,
+            ToolStatus.SUCCESS,
+            _PAGE,
+            id="openai_open_page_denied_but_read",
+        ),
+        pytest.param(
+            _openai_page_call("open_page", status="in_progress"),
+            ["example.com"],
+            None,
+            ToolStatus.PENDING,
+            None,
+            id="openai_open_page_denied_still_streaming",
+        ),
+        pytest.param(
+            _openai_page_call("open_page"),
+            ["example.org"],
+            None,
+            ToolStatus.SUCCESS,
+            _PAGE,
+            id="openai_open_page_allowed",
+        ),
+        # `find_in_page` searches a page already open.
+        pytest.param(
+            _openai_page_call("find_in_page"),
+            ["example.com"],
+            None,
+            ToolStatus.SUCCESS,
+            _PAGE,
+            id="openai_find_in_page",
+        ),
+        pytest.param(
+            _anthropic_fetch_error(),
+            ["example.com"],
+            _PAGE,
+            ToolStatus.FAILURE,
+            BLOCKED_WEBSITE_MESSAGE,
+            id="anthropic_denied",
+        ),
+        # robots.txt raises the same code.
+        pytest.param(
+            _anthropic_fetch_error(),
+            [],
+            None,
+            ToolStatus.FAILURE,
+            "url_not_allowed",
+            id="anthropic_no_denylist",
+        ),
+        pytest.param(
+            _anthropic_fetch_error("url_not_accessible"),
+            ["example.com"],
+            None,
+            ToolStatus.FAILURE,
+            "url_not_accessible",
+            id="anthropic_other_error",
+        ),
+    ],
+)
+def test_blocked_page(
+    deny_web_search, call, denied_domains, blocked_url, status, tool_response
+):
+    content, call_block = call
+    deny_web_search(denied_domains)
+    results = ServerToolResults(content)
+
+    entry = results.build_ui_chat_log(call_block)
+
+    assert results.blocked_url(call_block) == blocked_url
+    assert entry["status"] == status
+    assert entry["tool_info"].get("tool_response") == tool_response
+    assert_client_valid_tool_info(entry["tool_info"])
+
+
+@pytest.mark.parametrize(
+    ("url", "denied", "expected"),
+    [
+        ("https://docs.example.com/a", ["example.com"], True),
+        ("https://EXAMPLE.com", ["example.com"], True),
+        ("https://example.com./a", ["example.com"], True),
+        ("https://notexample.com", ["example.com"], False),
+        ("not a url", ["example.com"], False),
+        ("https://[example.com/a", ["example.com"], False),
+        (None, ["example.com"], False),
+        ("https://example.com", [], False),
+    ],
+)
+def test_on_denylist(url, denied, expected):
+    assert _on_denylist(url, denied) is expected
+
+
+@pytest.mark.parametrize(
+    ("denied_domains", "trailing", "streaming", "expected"),
+    [
+        pytest.param(
+            ["example.com"],
+            [{"type": "text", "text": "Found it elsewhere."}],
+            True,
+            ["msg_1", "srvtu_1", "msg_1:blocked", "msg_1:seg1"],
+            id="before_the_next_text",
+        ),
+        pytest.param(
+            ["example.com"],
+            [],
+            False,
+            ["msg_1", "srvtu_1", "msg_1:blocked"],
+            id="no_text_after",
+        ),
+        # Later tool calls may still arrive, so the note waits for text.
+        pytest.param(
+            ["example.com"],
+            [],
+            True,
+            ["msg_1", "srvtu_1"],
+            id="no_text_yet_while_streaming",
+        ),
+        pytest.param([], [], False, ["msg_1", "srvtu_1"], id="not_blocked"),
+    ],
+)
+def test_segments_place_the_note_after_the_first_block(
+    deny_web_search, denied_domains, trailing, streaming, expected
+):
+    content, _ = _anthropic_fetch_error()
+    content = [{"type": "text", "text": "Opening it."}, *content, *trailing]
+    deny_web_search(denied_domains)
+
+    segments = ServerToolResults(content).segments("msg_1", streaming=streaming)
+
+    assert [
+        segment.key if isinstance(segment, AgentTextSegment) else segment.block["id"]
+        for segment in segments
+    ] == expected
+
+
+def test_segments_skip_the_note_without_a_message_id(deny_web_search):
+    content, _ = _anthropic_fetch_error()
+    deny_web_search(["example.com"])
+
+    segments = ServerToolResults(content).segments(None)
+
+    assert not any(isinstance(segment, AgentTextSegment) for segment in segments)
+
+
+@pytest.mark.parametrize(
+    ("urls", "expected"),
+    [
+        pytest.param(
+            ["https://docs.example.com/a"],
+            "GitLab Duo couldn't open pages on docs.example.com. "
+            "Your organization's settings block it for web search.",
+            id="one_website",
+        ),
+        # Retries of one page.
+        pytest.param(
+            ["https://docs.example.com/a", "http://docs.example.com/a#"],
+            "GitLab Duo couldn't open pages on docs.example.com. "
+            "Your organization's settings block it for web search.",
+            id="retries_named_once",
+        ),
+        pytest.param(
+            ["https://a.example/page", "https://b.example/page"],
+            "GitLab Duo couldn't open pages on a.example, b.example. "
+            "Your organization's settings block them for web search.",
+            id="two_websites",
+        ),
+    ],
+)
+def test_blocked_pages_note(urls, expected):
+    assert _blocked_pages_note(urls) == expected

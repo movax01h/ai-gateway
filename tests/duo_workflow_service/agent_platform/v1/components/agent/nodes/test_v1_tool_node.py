@@ -24,7 +24,6 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node im
     AgentStuckError,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_node import (
-    INTERRUPTED_CALL_SKIPPED_UI_MESSAGE,
     ToolNode,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
@@ -2480,52 +2479,44 @@ class TestToolNodeYieldsWhileTheTurnIsBeingRecovered:
     def _recovering(state):
         return {**state, FlowStateKeys.STATUS: WorkflowStatusEnum.RECOVERY}
 
+    @pytest.fixture(name="settler")
+    def settler_fixture(self, mock_tool_call):
+        # What a component builds: the node asks it to log into the node's own history. What it settles is tested with
+        # the settler.
+        settler = Mock()
+        settler.open_calls.return_value = [mock_tool_call]
+        return settler
+
     @pytest.mark.asyncio
-    async def test_it_runs_no_tool_while_the_turn_is_being_recovered(
+    async def test_it_runs_no_tool_and_returns_what_its_history_queued(
         self,
-        tool_node,
+        build_tool_node,
         flow_state_with_tool_calls,
         mock_tool,
         mock_toolset,
+        settler,
         ui_history,
-        mock_tool_call,
     ):
         mock_toolset.get.return_value = mock_tool
+        tool_node = build_tool_node(interrupted_call_settler=settler)
+        state = self._recovering(flow_state_with_tool_calls)
 
-        result = await tool_node.run(self._recovering(flow_state_with_tool_calls))
+        result = await tool_node.run(state)
 
         mock_tool.ainvoke.assert_not_called()
-        # The history is not written at all: the agent closes each open call as interrupted when it renders it.
-        assert FlowStateKeys.CONVERSATION_HISTORY not in result
-        # The pending card of the call is settled under the call's own ID.
-        ui_history.log.error.assert_called_once_with(
-            tool=mock_tool,
-            tool_call_args=mock_tool_call["args"],
-            message=INTERRUPTED_CALL_SKIPPED_UI_MESSAGE.format(
-                tool_name=mock_tool.name
-            ),
-            event=UILogEventsAgent.ON_TOOL_EXECUTION_FAILED,
-            message_id=mock_tool_call["id"],
-            subsession_id=None,
-        )
+        # The settler logs into the node's own history, and the node returns what that history queued. The conversation
+        # history is not written at all: the agent closes each open call as interrupted when it renders it.
+        settler.settle.assert_called_once_with(state, ui_history)
+        assert result == ui_history.pop_state_updates.return_value
 
     @pytest.mark.asyncio
-    async def test_it_settles_no_card_for_a_call_of_a_tool_the_toolset_does_not_have(
-        self,
-        tool_node,
-        flow_state_with_tool_calls,
-        mock_tool,
-        mock_toolset,
-        ui_history,
+    async def test_it_runs_no_tool_when_it_has_no_settler(
+        self, tool_node, flow_state_with_tool_calls, mock_tool
     ):
-        # A card was streamed only for a call the agent could make, so a call to an unknown tool has none to settle.
-        mock_toolset.get.return_value = None
-
         result = await tool_node.run(self._recovering(flow_state_with_tool_calls))
 
         mock_tool.ainvoke.assert_not_called()
-        ui_history.log.error.assert_not_called()
-        assert FlowStateKeys.CONVERSATION_HISTORY not in result
+        assert result == {}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

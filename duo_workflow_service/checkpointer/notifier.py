@@ -18,7 +18,6 @@ from duo_workflow_service.conversation.token_estimator import TokenEstimator
 from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolResults,
-    split_content_around_server_tools,
 )
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
@@ -482,7 +481,7 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
             return
 
         results = ServerToolResults(content)
-        for segment in split_content_around_server_tools(content, message.id):
+        for segment in results.segments(message.id, streaming=True):
             if isinstance(segment, AgentTextSegment):
                 self._upsert_agent_segment(segment.key, segment.text, component_name)
             else:

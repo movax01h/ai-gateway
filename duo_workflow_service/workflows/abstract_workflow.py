@@ -74,6 +74,7 @@ from duo_workflow_service.client_capabilities import (
 from duo_workflow_service.components import ToolsRegistry
 from duo_workflow_service.components.tools_registry import ceiling_exempt_tool_names
 from duo_workflow_service.entities import DuoWorkflowStateType, WorkflowStatusEnum
+from duo_workflow_service.entities.server_tool_blocks import web_search_denied_domains
 from duo_workflow_service.entities.state import (
     ApprovalSource,
     MessageTypeEnum,
@@ -750,6 +751,15 @@ class AbstractWorkflow(ABC):
         namespace_url = self._namespace.get("web_url", "") if self._namespace else ""
         gitlab_web_url.set(project_url or namespace_url)
 
+    def _publish_config_to_context(self) -> None:
+        """Set the context variables the checkpointer and nodes read."""
+        incremental_checkpoints_enabled.set(
+            self._workflow_config.get("incremental_checkpoints_enabled", False)
+        )
+        web_search_denied_domains.set(
+            self._workflow_config.get("web_search_denied_domains", [])
+        )
+
     def _merge_jwt_governance_claims(self) -> bool:
         """Apply the policy claim, and return whether the token carried one."""
         policies = self._claimed_tool_access_policies
@@ -1086,9 +1096,7 @@ class AbstractWorkflow(ABC):
 
             await self._merge_governance_policies()
 
-            incremental_checkpoints_enabled.set(
-                self._workflow_config.get("incremental_checkpoints_enabled", False)
-            )
+            self._publish_config_to_context()
 
             # Update monitoring context with prompt injection protection level
             monitoring_context = current_monitoring_context.get()
