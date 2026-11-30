@@ -44,6 +44,7 @@ from duo_workflow_service.bl_security.findings import (
 from duo_workflow_service.bl_security.model_text import model_impact, model_title
 from duo_workflow_service.bl_security.target_files import resolve_target_files
 from duo_workflow_service.bl_security.units import (
+    SCAN_EFFORT_TIERS,
     discovery_fingerprint,
 )
 from duo_workflow_service.executor.action import _execute_action, _read_file_fully
