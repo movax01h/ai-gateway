@@ -186,6 +186,12 @@ def analytics_system_template(flow_version):
     return config["prompts"][0]["prompt_template"]["system"]
 
 
+@pytest.fixture(name="orbit_surface")
+def orbit_surface_fixture():
+    """Orbit tools the instance lists; ``test_orbit_integ.py`` overrides it to run both surfaces."""
+    return "wrappers"
+
+
 @pytest.fixture
 def analytics_agent(
     real_llm,
@@ -196,9 +202,11 @@ def analytics_agent(
     merge_request_note_tool,
     orbit_list_commands_tool,
     orbit_invoke_command_tool,
+    orbit_command_tools,
+    orbit_surface,
     mock_tools_registry,
 ):
-    """Analytics agent with the full toolset including mock Orbit MCP tools."""
+    """Analytics agent with the full toolset including mock Orbit MCP tools of the ``orbit_surface``."""
     from duo_workflow_service.agents.chat_agent import ChatAgent
     from duo_workflow_service.tools.toolset import Toolset
 
@@ -210,6 +218,8 @@ def analytics_agent(
         orbit_list_commands_tool,
         orbit_invoke_command_tool,
     ]
+    if orbit_surface == "all":
+        all_tools += orbit_command_tools
 
     RealLLMPromptAdapter = make_prompt_adapter_class()
     adapter = RealLLMPromptAdapter(

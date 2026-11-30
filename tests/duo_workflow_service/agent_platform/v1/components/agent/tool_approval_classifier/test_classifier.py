@@ -108,7 +108,7 @@ class TestToolApprovalClassifier:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("verdict", list(ToolApprovalVerdict))
     async def test_returns_the_backend_review(self, verdict):
-        review = ToolApprovalReview(verdict=verdict, reason="why")
+        review = ToolApprovalReview(verdict=verdict, reason="why", confidence=0.9)
         classifier = ToolApprovalClassifier(FakeBackend(result=review))
 
         with capture_logs() as logs:
@@ -117,6 +117,7 @@ class TestToolApprovalClassifier:
         assert {
             "event": "Tool approval classifier verdict",
             "verdict": verdict.value,
+            "confidence": 0.9,
             "tool_name": "run_command",
             "calling_agent": "developer",
             "backend": "openai_decisions",

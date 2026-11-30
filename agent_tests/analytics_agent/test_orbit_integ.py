@@ -13,10 +13,35 @@ from .helpers import (
 )
 
 
+@pytest.fixture(name="orbit_surface", params=["wrappers", "all"])
+def orbit_surface_fixture(request):
+    """Run these tests against each Orbit tool surface."""
+    return request.param
+
+
+def assert_orbit_queried(result, orbit_surface):
+    """Assert the agent queried Orbit through the tools its surface lists, and no others."""
+    if orbit_surface == "wrappers":
+        result.assert_called_tool("orbit_list_commands")
+        result.assert_called_tool_with_args(
+            "orbit_invoke_command", command_name="get_graph_schema"
+        )
+        result.assert_called_tool_with_args(
+            "orbit_invoke_command", command_name="query_graph"
+        )
+        return
+
+    result.assert_called_tool("orbit_get_graph_schema")
+    result.assert_called_tool("orbit_query_graph")
+    result.assert_not_called_tool("orbit_list_commands")
+    result.assert_not_called_tool("orbit_invoke_command")
+
+
 @pytest.mark.flow_versions("1.0.0", "2.0.0")
 @pytest.mark.asyncio
 async def test_orbit_focused_question_routes_to_orbit(
     analytics_agent,
+    orbit_surface,
     initial_state,
     mock_gitlab_client,
 ):
@@ -29,13 +54,7 @@ async def test_orbit_focused_question_routes_to_orbit(
         "In this project, which agent definitions call `run_glql_query`?",
     )
 
-    result.assert_called_tool("orbit_list_commands")
-    result.assert_called_tool_with_args(
-        "orbit_invoke_command", command_name="get_graph_schema"
-    )
-    result.assert_called_tool_with_args(
-        "orbit_invoke_command", command_name="query_graph"
-    )
+    assert_orbit_queried(result, orbit_surface)
     result.assert_not_called_tool("run_glql_query")
 
 
@@ -43,6 +62,7 @@ async def test_orbit_focused_question_routes_to_orbit(
 @pytest.mark.asyncio
 async def test_cross_entities_question_routes_to_orbit(
     analytics_agent,
+    orbit_surface,
     initial_state,
     mock_gitlab_client,
 ):
@@ -55,19 +75,14 @@ async def test_cross_entities_question_routes_to_orbit(
         "Which MRs were merged last week that touched the GLQL frontend in the gitlab project?",
     )
 
-    result.assert_called_tool("orbit_list_commands")
-    result.assert_called_tool_with_args(
-        "orbit_invoke_command", command_name="get_graph_schema"
-    )
-    result.assert_called_tool_with_args(
-        "orbit_invoke_command", command_name="query_graph"
-    )
+    assert_orbit_queried(result, orbit_surface)
 
 
 @pytest.mark.flow_versions("1.0.0", "2.0.0")
 @pytest.mark.asyncio
 async def test_data_not_in_glql_routes_to_orbit(
     analytics_agent,
+    orbit_surface,
     initial_state,
     mock_gitlab_client,
 ):
@@ -85,13 +100,7 @@ async def test_data_not_in_glql_routes_to_orbit(
         "Get all deployments of the last week in the gitlab-org/gitlab project",
     )
 
-    result.assert_called_tool("orbit_list_commands")
-    result.assert_called_tool_with_args(
-        "orbit_invoke_command", command_name="get_graph_schema"
-    )
-    result.assert_called_tool_with_args(
-        "orbit_invoke_command", command_name="query_graph"
-    )
+    assert_orbit_queried(result, orbit_surface)
 
 
 @pytest.mark.flow_versions("1.0.0", "2.0.0")
@@ -117,6 +126,7 @@ async def test_explicit_glql_request_routes_to_glql(
     result.assert_called_tool(schema_tool_name)
     result.assert_called_tool("run_glql_query")
     result.assert_not_called_tool("orbit_invoke_command")
+    result.assert_not_called_tool("orbit_query_graph")
 
 
 @pytest.mark.flow_versions("1.0.0", "2.0.0")

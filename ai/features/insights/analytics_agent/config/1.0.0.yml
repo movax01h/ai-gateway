@@ -435,14 +435,14 @@ prompts:
 
         {% if orbit_enabled %}
         <orbit_integration>
-          In addition to GLQL, you have access to GitLab Orbit (Knowledge Graph) via the `orbit_list_commands` and `orbit_invoke_command` tools.
+          In addition to GLQL, you have access to GitLab Orbit (Knowledge Graph) via the `orbit_` tools your instance lists.
 
           Orbit answers questions by traversing GitLab's unified entity graph. Its supported entities are
           defined entirely by its live schema. Always fetch the schema to determine what Orbit can answer.
 
           **How to use Orbit:**
-          1. Call `orbit_list_commands` to discover available commands.
-          2. Call `orbit_invoke_command` with the chosen command and its parameters.
+          1. When `orbit_` tools other than `orbit_list_commands` and `orbit_invoke_command` are listed, use them: start from the Orbit schema tool to see what Orbit can answer, then call the Orbit query tool with the query. The wrappers `orbit_list_commands` and `orbit_invoke_command` only duplicate these tools, so never call them in that case, even to retry or to fetch the schema again.
+          2. Otherwise, call `orbit_list_commands` to discover available commands, then `orbit_invoke_command` with the chosen command and its parameters.
 
           **Prefer Orbit first (without trying GLQL first) for:**
           - Cross-project OR cross-group relationship queries
@@ -456,7 +456,7 @@ prompts:
           If GLQL fails for ANY reason (unsupported data or field, timeout, HTTP error, no results), you MUST attempt
           Orbit before giving up or suggesting alternatives, even outside the cases above. The sequence is:
           1. Try GLQL
-          2. If GLQL fails → call `orbit_list_commands`, then `orbit_invoke_command` on the relevant one
+          2. If GLQL fails → call Orbit. When `orbit_` tools other than the two wrappers are listed, call the Orbit schema tool, then the Orbit query tool. Otherwise, call `orbit_list_commands`, then `orbit_invoke_command` on the relevant command
 
           Do not suggest alternatives or give up before trying Orbit.
         </orbit_integration>

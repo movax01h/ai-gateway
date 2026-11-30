@@ -76,9 +76,7 @@ tests:performance:
       changes: *performance-changes
       variables:
         PARENT_PIPELINE_CONTEXT: $CI_MERGE_REQUEST_IID
-      when: always
     - if: $CI_COMMIT_BRANCH == "main"
       variables:
         PARENT_PIPELINE_CONTEXT: "main"
-      when: always
     - when: never

@@ -76,13 +76,15 @@ pre-commit:
       exclude:
         - "*.py"
       run: |
-        # Fail on the first failing check: without this, only the last make
-        # command's exit status counts and a codespell failure is silently ignored.
-        set -e
+        # Run every check and fail at the end, as lint-python does. The script's
+        # exit status is that of its last command, so record each status.
+        status=0
 
         export STAGED_FILES="$(echo '{staged_files}')"
-        make check-codespell CODESPELL_LINT_WORKING_DIR="$STAGED_FILES"
-        make check-editorconfig EDITORCONFIG_LINT_WORKING_DIR="$STAGED_FILES"
+        make check-codespell CODESPELL_LINT_WORKING_DIR="$STAGED_FILES" || status=1
+        make check-editorconfig EDITORCONFIG_LINT_WORKING_DIR="$STAGED_FILES" || status=1
+
+        exit $status
     lint-proto:
       glob: "contract/*.proto"
       run: make lint-proto
