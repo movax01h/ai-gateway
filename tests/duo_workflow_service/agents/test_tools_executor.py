@@ -40,7 +40,7 @@ from duo_workflow_service.executor.action import ToolExceptionWithResponse
 from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.security.prompt_scanner import DetectionType, ScanResult
 from duo_workflow_service.security.scanner_factory import PromptInjectionDetectedError
-from duo_workflow_service.tools import RunCommand, Toolset
+from duo_workflow_service.tools import DuoBaseTool, RunCommand, Toolset
 from duo_workflow_service.tools.planner import (
     AddNewTask,
     AddNewTaskInput,
@@ -2433,6 +2433,46 @@ def test_create_tool_ui_chat_log_omits_version_when_tool_absent():
     )
 
     assert "tool_version" not in log["tool_info"]
+
+
+def _card_for(tool) -> ToolInfo:
+    toolset = MagicMock(spec=Toolset)
+    toolset.__contains__ = MagicMock(return_value=True)
+    toolset.__getitem__ = MagicMock(return_value=tool)
+
+    log = _executor_with_toolset(toolset)._create_tool_ui_chat_log(
+        {"name": "web_search", "args": {"query": "gitlab"}, "id": "c1"},
+        tool_response=ToolMessage(content="search output", tool_call_id="c1"),
+    )
+    return log["tool_info"]
+
+
+@pytest.mark.usefixtures("mock_datetime")
+def test_create_tool_ui_chat_log_adds_display_sources():
+    links = [{"title": "GitLab Docs", "url": "https://docs.gitlab.com/"}]
+    tool = MagicMock(spec=DuoBaseTool)
+    tool.tool_version = None
+    tool.display_sources.return_value = links
+
+    assert _card_for(tool)["sources"] == links
+    tool.display_sources.assert_called_once_with("search output")
+
+
+@pytest.mark.usefixtures("mock_datetime")
+def test_create_tool_ui_chat_log_omits_empty_display_sources():
+    tool = MagicMock(spec=DuoBaseTool)
+    tool.tool_version = None
+    tool.display_sources.return_value = []
+
+    assert "sources" not in _card_for(tool)
+
+
+@pytest.mark.usefixtures("mock_datetime")
+def test_create_tool_ui_chat_log_omits_sources_for_non_duo_tools():
+    tool = mock_tool(name="web_search")
+    tool.tool_version = None
+
+    assert "sources" not in _card_for(tool)
 
 
 def _governance_executor(

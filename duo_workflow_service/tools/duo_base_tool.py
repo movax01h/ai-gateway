@@ -18,6 +18,7 @@ from langchain_core.tools import BaseTool, ToolException
 from packaging.version import Version
 from pydantic import BaseModel, Field
 
+from duo_workflow_service.entities.state import SourceLink
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient, GitLabHttpResponse
 from duo_workflow_service.gitlab.url_parser import GitLabUrlParseError, GitLabUrlParser
@@ -448,6 +449,10 @@ class DuoBaseTool(BaseTool):
             args_str = str(args)
 
         return f"Using {self.name}: {args_str}"
+
+    def display_sources(self, _tool_response: Any) -> list[SourceLink]:
+        """Web pages the tool card lists as `tool_info.sources`, read from the tool's output."""
+        return []
 
     async def _paginate_get(
         self,

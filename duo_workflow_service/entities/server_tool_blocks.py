@@ -104,7 +104,7 @@ def _is_server_tool_call_block(block: Any) -> TypeGuard[dict]:
     ) or openai_web_search.is_call_block(block)
 
 
-def _source_links(tool_response: Any) -> list[SourceLink]:
+def source_links(tool_response: Any) -> list[SourceLink]:
     """``{title, url}`` per http(s) source; no snippets or encrypted payloads."""
     items = tool_response if isinstance(tool_response, list) else []
     links: list[SourceLink] = []
@@ -242,7 +242,7 @@ class ServerToolResults:
 
         # Empty means no key on both paths; `status` already says the search ran.
         tool_info = build_tool_info(name, args, tool_response or None)
-        if links := _source_links(tool_response):
+        if links := source_links(tool_response):
             tool_info["sources"] = links
 
         return UiChatLog(
