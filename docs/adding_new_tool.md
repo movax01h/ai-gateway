@@ -331,6 +331,17 @@ _AGENT_PRIVILEGES: dict[str, list[Type[BaseTool]]] = {
 To limit a tool to some flows, set its `allowed_flows` class variable to the Flow Registry flow ids that can use it.
 `None`, the default, means any flow. The limit applies only to tools granted by an agent privilege, and ListTools never
 lists a tool that sets it.
+A chat-partial flow loaded from the Flow Registry, such as `support_assistant`, runs with its registry ID, so it can use
+a tool limited to it. An inline config has no registry ID and never can.
+
+To make a tool opt-in per deployment, add an `is_deployed` classmethod that returns whether this deployment enabled it.
+Read the setting inside the method, not at import, as `SupportKbSearch.is_deployed` does with
+`AIGW_SUPPORT_KB_SEARCH__ENABLED`. Use it for a tool that sends user text to an external service, so a self-hosted
+Duo Workflow Service offers it only when its administrator enables it. `ToolsRegistry` leaves out a tool whose `is_deployed` returns `False` and logs it
+under `not_deployed_tools`. A flow that names the tool still runs, without it. Flow validation ignores the gate, so the
+config validates on every deployment. `is_deployed` applies only to tools granted by an agent privilege, unlike
+`is_available`, which applies to capability-dependent tools. Enable the setting for GitLab-operated deployments in
+`.runway/duo-workflow-svc*`.
 
 ### 7. Add the Tool to Workflows
 

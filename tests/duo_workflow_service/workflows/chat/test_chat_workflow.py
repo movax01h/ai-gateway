@@ -1759,6 +1759,57 @@ async def test_agent_run_with_cancel_tool_message(
     ]
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected_flow_id", "expected_metadata_only"),
+    [
+        ({}, None, False),
+        ({"registry_flow_id": None}, None, False),
+        ({"registry_flow_id": "support_assistant"}, "support_assistant", False),
+        ({"registry_flow_id": "bl_security"}, "bl_security", True),
+    ],
+    ids=["default_chat", "inline_config", "registry_config", "metadata_only_flow"],
+)
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+def test_registry_flow_id_comes_from_the_registry_load(
+    flow_type: GLReportingEventContext,
+    kwargs,
+    expected_flow_id,
+    expected_metadata_only,
+):
+    workflow = Workflow(
+        workflow_id="test-id",
+        workflow_metadata={},
+        workflow_type=flow_type,
+        **kwargs,
+    )
+
+    assert workflow._registry_flow_id() == expected_flow_id
+    assert workflow._is_metadata_only() is expected_metadata_only
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_durability"),
+    [
+        ({}, None),
+        ({"registry_flow_id": "support_assistant"}, None),
+        ({"registry_flow_id": "bl_security"}, "sync"),
+    ],
+    ids=["default_chat", "support_assistant", "sync_checkpoint_flow"],
+)
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+def test_registry_flow_id_only_changes_flow_keyed_behavior_for_listed_flows(
+    flow_type: GLReportingEventContext, kwargs, expected_durability
+):
+    workflow = Workflow(
+        workflow_id="test-id",
+        workflow_metadata={},
+        workflow_type=flow_type,
+        **kwargs,
+    )
+
+    assert workflow._checkpoint_durability() == expected_durability
+
+
 @pytest.mark.asyncio
 async def test_workflow_with_approval_object(flow_type: GLReportingEventContext):
     """Test creating a workflow with an approval object."""
