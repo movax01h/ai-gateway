@@ -315,7 +315,6 @@ _outbox = MagicMock(spec=Outbox)
                 "get_work_item_statuses",
                 "post_duo_code_review",
                 "post_duo_code_review_findings",
-                "submit_merge_request_risk_classification",
                 "submit_merge_request_risk_assessment",
                 "extract_lines_from_text",
                 "get_glql_schema",
@@ -680,9 +679,6 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "get_work_item_notes": tools.GetWorkItemNotes(metadata=expected_metadata),
         "get_work_item_statuses": tools.GetWorkItemStatuses(metadata=expected_metadata),
         "post_duo_code_review": PostDuoCodeReview(metadata=expected_metadata),
-        "submit_merge_request_risk_classification": tools.SubmitMergeRequestRiskClassification(
-            metadata=expected_metadata
-        ),
         "submit_merge_request_risk_assessment": SubmitMergeRequestRiskAssessment(
             metadata=expected_metadata
         ),
