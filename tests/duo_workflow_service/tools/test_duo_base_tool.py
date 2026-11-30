@@ -90,6 +90,10 @@ def test_gitlab_client():
     assert tool.gitlab_client == client
 
 
+def test_display_sources_defaults_to_empty_list():
+    assert DummyTool(metadata={}).display_sources("output") == []
+
+
 def test_format_display_message_with_dict_args():
     tool = DummyTool(metadata={})
     args = {"key1": "value1", "key2": "value2"}

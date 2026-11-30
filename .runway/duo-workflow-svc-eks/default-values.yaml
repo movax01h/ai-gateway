@@ -27,6 +27,8 @@ spec:
     AIGW_BILLING_EVENT__THREAD_COUNT: "5"
     AIGW_BILLING_EVENT__APP_ID: "gitlab_duo_workflow-billing"
     AIGW_AUDIT_EVENT__ENABLED: "true"
+    # Opt in to the Support KB search tool, which sends user text to support.gitlab.com. GitLab-operated only.
+    AIGW_SUPPORT_KB_SEARCH__ENABLED: "true"
     DUO_WORKFLOW__VERTEX_LOCATION: "global"
     DUO_WORKFLOW_SHUTDOWN_GRACE_PERIOD_S: "5"
     PYTHONFAULTHANDLER: "1"

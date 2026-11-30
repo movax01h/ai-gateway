@@ -1166,6 +1166,82 @@ def test_an_inline_template_flow_never_reaches_the_engine():
         _load_flow_from_inline_config(struct, "v1")
 
 
+@pytest.mark.parametrize(
+    "version,expected_tools",
+    [
+        ("1.0.0", ["gitlab_documentation_search", "gitlab_issue_search"]),
+        (
+            "1.0.1",
+            [
+                "gitlab_documentation_search",
+                "gitlab_issue_search",
+                "gitlab_support_kb_search",
+            ],
+        ),
+    ],
+)
+def test_support_assistant_versions_expose_expected_tools(version, expected_tools):
+    resolved = _load_flow_from_registry("support_assistant", "v1", version)
+
+    assert resolved.flow_version == version
+    assert resolved.factory.func is chat.Workflow
+    assert resolved.factory.keywords["tools_override"] == expected_tools
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "1.0.1", "^1.0.0"])
+def test_registry_chat_partial_flow_carries_its_registry_id(version):
+    factory = _load_flow_from_registry("support_assistant", "v1", version).factory
+
+    assert factory.func is chat.Workflow
+    assert factory.keywords["registry_flow_id"] == "support_assistant"
+
+
+def test_every_shipped_chat_partial_config_carries_its_registry_id():
+    # Only legacy chat.Workflow takes registry_flow_id; a config with a `template` prompt runs on ChatFlow instead.
+    configs = [
+        (config_id, version)
+        for config_id, version, uses_template in shipped_chat_partial_configs()
+        if not uses_template
+    ]
+    assert configs
+
+    for config_id, version in configs:
+        factory = _load_flow_from_registry(config_id, "v1", version).factory
+
+        assert factory.keywords["registry_flow_id"] == config_id, (
+            f"{config_id}/{version}"
+        )
+
+
+def test_inline_chat_partial_config_never_carries_a_registry_id():
+    """An inline config named like a registry flow must not unlock the tools limited to it."""
+    mocks = build_chat_flow_config(
+        components=[
+            {
+                "name": "support_assistant",
+                "type": "AgentComponent",
+                "toolset": ["gitlab_support_kb_search"],
+            }
+        ],
+        is_partial=True,
+    )
+
+    with (
+        patch(
+            "duo_workflow_service.workflows.registry._FLOW_BY_VERSIONS",
+            {"v1": FlowSchema(mocks["config_from_data"], Mock(), mocks["flow_cls"])},
+        ),
+        patch(
+            "duo_workflow_service.workflows.registry.MessageToDict",
+            return_value=mocks["expected_dict"],
+        ),
+    ):
+        factory = _load_flow_from_inline_config(mocks["struct"], "v1")
+
+    assert factory.func is chat.Workflow
+    assert "registry_flow_id" not in factory.keywords
+
+
 def test_engine_owned_config_is_normalized_before_it_reaches_chat_flow():
     factory = engine_owned_factory(engine_owned_chat_partial_config())
 

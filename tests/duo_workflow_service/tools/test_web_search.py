@@ -318,6 +318,51 @@ class TestDisplayMessage:
         assert message == "Searched the web for: urllib3 CVE"
 
 
+class TestDisplaySources:
+    def test_lists_http_results(self, tool):
+        output = json.dumps(
+            {
+                "results": [
+                    {
+                        "url": "https://docs.gitlab.com/",
+                        "title": "GitLab Docs",
+                        "text": "snippet",
+                    },
+                    {"url": "https://about.gitlab.com/"},
+                    {"url": "ftp://example.com/file", "title": "FTP"},
+                ]
+            }
+        )
+
+        assert tool.display_sources(output) == [
+            {"title": "GitLab Docs", "url": "https://docs.gitlab.com/"},
+            {"title": "https://about.gitlab.com/", "url": "https://about.gitlab.com/"},
+        ]
+
+    @pytest.mark.parametrize(
+        "output",
+        [
+            "not json",
+            None,
+            json.dumps(["https://docs.gitlab.com/"]),
+            json.dumps({"error": "boom"}),
+        ],
+    )
+    def test_warns_when_output_is_unreadable(self, tool, output):
+        with patch("duo_workflow_service.tools.web_search.log") as log:
+            assert tool.display_sources(output) == []
+
+        log.warning.assert_called_once_with(
+            "AgentCore web search output could not be read for sources"
+        )
+
+    def test_no_sources_for_empty_results(self, tool):
+        with patch("duo_workflow_service.tools.web_search.log") as log:
+            assert tool.display_sources(json.dumps({"results": []})) == []
+
+        log.warning.assert_not_called()
+
+
 def _model_metadata(provider, model, custom_llm_provider):
     metadata = MagicMock()
     metadata.llm_definition.model_class_provider = provider

@@ -37,7 +37,12 @@ from duo_workflow_service.policies.target_tool_governance import (
 )
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
-from duo_workflow_service.tools import RunCommand, Toolset, format_tool_display_message
+from duo_workflow_service.tools import (
+    DuoBaseTool,
+    RunCommand,
+    Toolset,
+    format_tool_display_message,
+)
 from duo_workflow_service.tools.planner import PlannerTool
 from duo_workflow_service.tracking.errors import log_exception
 from duo_workflow_service.tracking.tool_governance import track_tool_governance_event
@@ -765,6 +770,11 @@ class ToolsExecutor:
                         tool_call_id=tool_response.tool_call_id,
                     ),
                 )
+                tool = self._toolset[tool_name] if tool_name in self._toolset else None
+                if isinstance(tool, DuoBaseTool) and (
+                    links := tool.display_sources(tool_response.content)
+                ):
+                    tool_info["sources"] = links
             elif tool_error is not None:
                 tool_info = ToolInfo(
                     name=tool_name,

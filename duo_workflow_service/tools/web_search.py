@@ -48,6 +48,8 @@ from duo_workflow_service.audit_events.web_tools import (
     current_model,
 )
 from duo_workflow_service.client_capabilities import is_client_capable
+from duo_workflow_service.entities.server_tool_blocks import source_links
+from duo_workflow_service.entities.state import SourceLink
 from duo_workflow_service.internal_events.events_utils import track_web_tool_invoked
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from lib.feature_flags.context import FeatureFlag, is_feature_enabled
@@ -586,3 +588,11 @@ class AgentCoreWebSearch(DuoBaseTool):
         self, args: WebSearchInput, _tool_response: Any = None
     ) -> str:
         return f"Searched the web for: {args.query}"
+
+    def display_sources(self, tool_response: Any) -> list[SourceLink]:
+        try:
+            results = json.loads(tool_response)["results"]
+        except (TypeError, ValueError, KeyError):
+            log.warning("AgentCore web search output could not be read for sources")
+            return []
+        return source_links(results)

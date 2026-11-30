@@ -2,7 +2,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast, get_args
 from unittest.mock import Mock, patch
@@ -325,6 +325,44 @@ def _unresolved_tool_names(
     ]
 
 
+def _registry_flow_id(config_path: Path) -> str:
+    return _config_id(config_path).split("/")[0]
+
+
+@pytest.fixture(scope="module", name="tools_registry_for_flow")
+def tools_registry_for_flow_fixture() -> Callable[[str], ToolsRegistry]:
+    """Build the dry-run registry as one flow sees it, once per flow id.
+
+    A tool limited to a flow through ``allowed_flows`` is in the registry only for that flow, so the registry a flow's
+    config is checked against must carry the flow's own Flow Registry id.
+    """
+    registries: dict[str, ToolsRegistry] = {}
+
+    def for_flow(registry_flow_id: str) -> ToolsRegistry:
+        if registry_flow_id not in registries:
+            registries[registry_flow_id] = _make_validation_tools_registry(
+                registry_flow_id=registry_flow_id
+            )
+        return registries[registry_flow_id]
+
+    return for_flow
+
+
+@pytest.mark.parametrize("env_value", [None, "false", "true"])
+def test_validation_registry_resolves_the_support_kb_tool_whatever_the_deployment(
+    monkeypatch, env_value
+):
+    """A deployment that did not opt in to the tool must still validate ``support_assistant/1.0.1``."""
+    if env_value is None:
+        monkeypatch.delenv("AIGW_SUPPORT_KB_SEARCH__ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("AIGW_SUPPORT_KB_SEARCH__ENABLED", env_value)
+
+    registry = _make_validation_tools_registry(registry_flow_id="support_assistant")
+
+    assert registry.get("gitlab_support_kb_search") is not None
+
+
 @pytest.fixture(scope="module", name="tools_registry")
 def tools_registry_fixture() -> ToolsRegistry:
     """The registry the dry-run flow validator builds: all privileges, all capabilities, no I/O.
@@ -498,7 +536,9 @@ class TestValidateFlowConfigs:
         ids=_config_id,
     )
     def test_v1_config_tool_names_are_defined_in_the_registry(
-        self, config_path: Path, tools_registry: ToolsRegistry
+        self,
+        config_path: Path,
+        tools_registry_for_flow: Callable[[str], ToolsRegistry],
     ):
         """Every tool a config names must be a tool that actually exists.
 
@@ -515,11 +555,13 @@ class TestValidateFlowConfigs:
         and dry-run validation does not compare declared names against the registry.
 
         The registry here is the one ``DryRunFlowValidator`` uses: every agent privilege granted
-        and every client capability enabled, so an unresolved name means "no such tool anywhere",
-        never "this tool was not granted to this flow".
+        and every client capability enabled, with the flow's own registry id so a tool limited to
+        that flow is kept, so an unresolved name means "no such tool anywhere", never "this tool
+        was not granted to this flow".
         """
         unresolved = _unresolved_tool_names(
-            _load_flow_config(config_path), tools_registry
+            _load_flow_config(config_path),
+            tools_registry_for_flow(_registry_flow_id(config_path)),
         )
 
         offenders = ", ".join(

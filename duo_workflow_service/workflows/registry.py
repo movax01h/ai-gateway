@@ -438,6 +438,11 @@ def flow_factory(
     else:
         args["tool_selectors_override"] = selectors
 
+    # Only a config loaded from the Flow Registry has an id. An inline config has none, so it cannot claim to be a
+    # registry flow and unlock the tools limited to one.
+    if config.config_id is not None:
+        args["registry_flow_id"] = config.config_id
+
     if prompt_template_override := (config.prompts[0] if config.prompts else None):
         if isinstance(prompt_template_override, InMemoryPromptConfig):
             prompt_template = prompt_template_override.prompt_template
