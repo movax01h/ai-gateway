@@ -401,11 +401,16 @@ class ModelRequestInstrumentator:
                 else {}
             )
 
+            # The agent name tells the steps of a flow apart. Only a call from a flow or an agent has it.
+            agent_name = internal_event_extra.get("agent_name")
+            agent_log_data = {"agent_name": agent_name} if agent_name else {}
+
             logger.info(
                 "LLM call finished with token usage",
                 **token_usage_data,
                 **token_cache_usage_data,
                 **extra_token_usage_data,
+                **agent_log_data,
             )
 
             if self.internal_event_client and self.unit_primitive:
