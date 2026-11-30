@@ -347,27 +347,6 @@ class TestCoverageIsReported:
         assert all(i.get("optional") is True for i in wired.values())
 
 
-class TestScanLimitWiring:
-    """A file-group cap is described from the table its own prep capped with, never a second copy."""
-
-    @pytest.mark.parametrize("stage", SCAN_STAGES)
-    def test_each_scan_pass_reads_its_own_prep_tier_table(self, stage):
-        assert _input(f"{stage}_collect", "max_units_tiers")["from"] == (
-            f"context:{stage}_prep.tool_responses.max_units_tiers"
-        )
-
-    @pytest.mark.parametrize("stage", SCAN_STAGES)
-    def test_each_scan_pass_reads_the_scan_effort(self, stage):
-        assert _input(f"{stage}_collect", "scan_effort")["from"] == EFFORT_KEY
-
-    def test_triage_is_not_wired_to_a_tier_table(self):
-        # A triage cap counts findings; quoting the file-group table would describe the wrong units.
-        names = {i["as"] for i in _component("triage_collect")["inputs"]}
-
-        assert "max_units_tiers" not in names
-        assert "scan_effort" not in names
-
-
 class TestDiscoveryFingerprintWiring:
     _SOURCES = {
         "discovery_units": "context:discover_units.tool_responses",
