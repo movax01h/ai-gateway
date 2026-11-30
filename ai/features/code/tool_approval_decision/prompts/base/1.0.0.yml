@@ -1,0 +1,7 @@
+---
+name: Tool Approval Decision
+unit_primitive: duo_agent_platform
+operation_type: decision
+prompt_template:
+  user: |
+    {% include 'tool_approval_decision/user/1.0.0.jinja' %}

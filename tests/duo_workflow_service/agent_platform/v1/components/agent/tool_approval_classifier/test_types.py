@@ -8,8 +8,16 @@ from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_class
 
 
 class TestToolApprovalReview:
-    def test_reason_is_optional(self):
-        assert ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW).reason is None
+    def test_reason_and_confidence_are_optional(self):
+        review = ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW)
+
+        assert review.reason is None
+        assert review.confidence is None
+
+    @pytest.mark.parametrize("confidence", [-0.1, 1.1])
+    def test_rejects_a_confidence_outside_0_to_1(self, confidence):
+        with pytest.raises(ValueError, match="confidence"):
+            ToolApprovalReview(verdict=ToolApprovalVerdict.ASK, confidence=confidence)
 
     def test_converts_a_string_verdict(self):
         review = ToolApprovalReview(verdict="deny")

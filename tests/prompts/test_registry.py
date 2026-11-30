@@ -1991,6 +1991,8 @@ _IN_PROCESS_PROMPT_IDS: frozenset[str] = frozenset(
     {
         # The model routing step runs it with the model of the `classifier` or `small` tag.
         "classify_goal_tier",
+        # The auto mode classifier runs it with the decision model it names.
+        "tool_approval_decision",
     }
 )
 
