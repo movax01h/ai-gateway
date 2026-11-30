@@ -116,7 +116,10 @@ message StartWorkflowRequest {
 // CatalogItems is a versioned envelope for the catalog items carried by one workflow run.
 // The version is a oneof so a new schema can be added without breaking existing clients. Exactly
 // one version is set; a server that does not recognise it rejects the request.
+// Deprecated: use PullAiCatalogItems. CatalogItems stays for backward compatibility: clients keep
+// sending these items, so a service or a GitLab that does not pull still gets them.
 message CatalogItems {
+    option deprecated = true;
     // items carries the item declarations for one schema version.
     oneof items {
         // catalog_items_v1 is the v1 schema for catalog item declarations.
@@ -145,6 +148,52 @@ message WorkspaceAgent {
     string prompt = 4;
 }
 
+// PullAiCatalogItems asks for the AI Catalog items the session binds: every item its flow references or,
+// with workspace_agents, its workspace agents.
+message PullAiCatalogItems {
+    // workspace_agents asks for the session's workspace agents instead. Until they are fully part of the
+    // AI Catalog they are requested on their own, because a different side may answer them than the other
+    // items. Once they are, every request returns them and this field is deprecated.
+    bool workspace_agents = 1 [json_name = "workspace_agents"];
+}
+
+// AiCatalogItems answers a PullAiCatalogItems action.
+message AiCatalogItems {
+    // status_code is GitLab's HTTP status when GitLab answered the request, and 0 otherwise. It says
+    // whether a failed pull is worth retrying, not whether the items were served.
+    int32 status_code = 1 [json_name = "status_code"];
+    // error is set when the pull failed, and says why. Empty otherwise.
+    string error = 2;
+    // skipped_reason is set when a setting turned the items off, and names it. The pull did not fail:
+    // the session runs without the items.
+    string skipped_reason = 5 [json_name = "skipped_reason"];
+    // ai_catalog_agents lists the AI Catalog agents the flow references, for a request without
+    // workspace_agents.
+    repeated AiCatalogAgent ai_catalog_agents = 3 [json_name = "ai_catalog_agents"];
+    // workspace_agents lists the session's workspace agents, for a request with workspace_agents. Once they
+    // are fully part of the AI Catalog, they come in ai_catalog_agents and this field is
+    // deprecated.
+    repeated WorkspaceAgent workspace_agents = 4 [json_name = "workspace_agents"];
+}
+
+// AiCatalogAgent is an AI Catalog agent the session's flow references.
+message AiCatalogAgent {
+    // item_id is the agent's AI Catalog item ID.
+    string item_id = 1 [json_name = "item_id"];
+    // version is the version of the agent the flow pins.
+    string version = 2;
+    // name is the agent's name. Empty when the user may not see the agent.
+    string name = 3;
+    // description is what the coordinating agent sees when choosing whom to delegate to.
+    string description = 4;
+    // prompt is the agent's system prompt. Empty when the agent cannot be used.
+    string prompt = 5;
+    // toolset lists the tools the agent may use.
+    repeated string toolset = 6;
+    // error is why the agent cannot be used, set instead of a prompt.
+    string error = 7;
+}
+
 // ActionResponse carries the executor's result for a previously requested action.
 message ActionResponse {
     // requestID matches the Action.requestID this response corresponds to.
@@ -163,6 +212,8 @@ message ActionResponse {
         // Only emit it when the instance is known to support the field (a Workhorse without the
         // bindings silently drops it in transit).
         ImageResponse imageResponse = 6;
+        // aiCatalogItems answers a PullAiCatalogItems action.
+        AiCatalogItems aiCatalogItems = 7;
     };
 }
 
@@ -261,6 +312,9 @@ message Action {
         // scheduleNotification asks the executor to deliver a message into this session
         // once a condition occurs.
         ScheduleNotification scheduleNotification = 17;
+        // pullAiCatalogItems asks for the AI Catalog items the session binds. Workhorse answers it from
+        // GitLab, or passes it to the session's client when the client serves the items asked for.
+        PullAiCatalogItems pullAiCatalogItems = 18;
     };
 }
 
