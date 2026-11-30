@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Annotated, Any, ClassVar, Optional, Self, TypedDict, override
 
 from dependency_injector.wiring import inject
@@ -417,6 +418,10 @@ class SupervisorAgentComponent(AgentComponentBase):
         - delegate_task → supervisor#delegation
         - schema tool call → supervisor#final_response
         - other tools → supervisor#tools
+
+        Unlike a subagent's router, it never redirects while a turn is being recovered. Its agent node is the one that
+        ends a recovery, so by the time this runs the status is no longer ``recovery``. A subagent's agent node steps
+        aside instead, and its own router (``AgentComponent._agent_node_router``) hands control back to this supervisor.
         """
         history_iokey = self._default_conversation_history_key.to_iokey(state)
         history: list[BaseMessage] = history_iokey.value_from_state(state) or []
@@ -836,7 +841,7 @@ class SupervisorAgentComponent(AgentComponentBase):
         # Final response → external router
         graph.add_conditional_edges(
             node_final_response.name,
-            router.route,
+            partial(self._final_response_router, router),
         )
 
         # Delegation → conditional routing to subagent subgraphs
