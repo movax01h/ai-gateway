@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 __all__ = [
     "MAX_REASON_CHARS",
@@ -46,16 +46,23 @@ class ToolApprovalReview:
         verdict: The decision. A plain string such as ``"allow"`` is converted, and any other value raises.
         reason: Why, when the backend explains itself. Shown to the human on an ``ask`` and to the agent on a
             ``deny``. Stripped, cut to ``MAX_REASON_CHARS``, and ``None`` when empty. Decision models don't return one.
+        confidence: The Decisions API's ``confidence``, from 0 to 1: how concentrated the decision model's distribution
+            is, not the probability of its choice. ``None`` for generic LLMs. Only logged: no threshold acts on it.
     """
 
     verdict: ToolApprovalVerdict
     reason: Optional[str] = None
+    confidence: Optional[float] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "verdict", ToolApprovalVerdict(self.verdict))
         if self.reason is not None:
             reason = self.reason.strip()[:MAX_REASON_CHARS]
             object.__setattr__(self, "reason", reason or None)
+        if self.confidence is not None and not 0.0 <= self.confidence <= 1.0:
+            raise ValueError(
+                f"confidence must be between 0 and 1, got {self.confidence}"
+            )
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,11 @@ class ToolApprovalRequest:
             for who writes them.
         recent_actions: The agent's latest tool calls before the pending one, as ``name {args}``, oldest first, each
             bounded. Calls batched with the pending one are included.
+        truncated: Whether the pending call's arguments were cut, per value or as a whole, so a backend saw only part
+            of them. ``ToolApprovalClassifier`` turns an ``allow`` on such a call into ``ask``.
+        flow_context: The calling flow's ``context``, without the calling agent's own entry. A backend that runs a
+            flow component reads its inputs from it, such as the project and the workspace rules. Never render it
+            whole.
     """
 
     tool_name: str
@@ -97,3 +109,5 @@ class ToolApprovalRequest:
     display_message: Optional[str] = None
     user_messages: tuple[str, ...] = field(default_factory=tuple)
     recent_actions: tuple[str, ...] = field(default_factory=tuple)
+    truncated: bool = False
+    flow_context: Mapping[str, Any] = field(default_factory=dict, repr=False)

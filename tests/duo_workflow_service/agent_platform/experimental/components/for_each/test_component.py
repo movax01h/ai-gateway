@@ -23,6 +23,7 @@ from duo_workflow_service.agent_platform.experimental.components import (
 )
 from duo_workflow_service.agent_platform.experimental.components.for_each import (
     BRANCHES_SUBKEY,
+    CONTAINED_EXCEPTIONS,
     ERRORS_SUBKEY,
     FAILED_SUBKEY,
     ITEM_ERROR_SUBKEY,
@@ -50,6 +51,7 @@ from duo_workflow_service.agent_platform.experimental.state import (
     RuntimeIOKey,
 )
 from duo_workflow_service.agent_platform.utils.exceptions import (
+    ModelRefusalError,
     NotifiableAgentException,
 )
 from duo_workflow_service.entities.state import WorkflowStatusEnum
@@ -1279,6 +1281,23 @@ class TestWhatStaysUncontained:
 
         assert error_record(result, 1)["type"] == "RuntimeError"
 
+    def test_a_model_refusal_is_contained(self, identity):
+        """A refusal is a ``NotifiableAgentException``, but only the refused item's content caused it."""
+        refusal = ModelRefusalError(internal_detail="refusal category: cyber")
+
+        result = run_fan_out(failing(identity, {"b": refusal}), ["a", "b", "c"])
+
+        assert collected(result)[0] == {"shout": "A"}
+        assert error_record(result, 1) == {
+            "type": "ModelRefusalError",
+            "message": ModelRefusalError.UI_MESSAGE,
+        }
+        assert collected(result)[2] == {"shout": "C"}
+
+    def test_every_contained_exception_is_a_terminal_one(self):
+        """A contained exception that is not terminal anyway would need no exemption."""
+        assert all(issubclass(exc, TERMINAL_EXCEPTIONS) for exc in CONTAINED_EXCEPTIONS)
+
     def test_a_checkpoint_save_failure_without_access_loss_is_contained(self, identity):
         result = run_fan_out(
             failing(identity, {"b": CheckpointSaveError("500 Internal Server Error")}),
@@ -1324,6 +1343,13 @@ class TestTheAllFailedGuard:
         """
         with pytest.raises(AllItemsFailedError, match="all 1 of its items"):
             run_fan_out(failing(identity, {"a": ValueError("bad")}), ["a"])
+
+    def test_every_item_refused_raises(self, identity):
+        """A contained refusal still counts as a failure, so refusing every item fails the flow."""
+        failures = {item: ModelRefusalError(internal_detail="cyber") for item in "abc"}
+
+        with pytest.raises(AllItemsFailedError, match="raised ModelRefusalError"):
+            run_fan_out(failing(identity, failures), ["a", "b", "c"])
 
     def test_one_surviving_item_is_enough_to_carry_on(self, identity):
         result = run_fan_out(

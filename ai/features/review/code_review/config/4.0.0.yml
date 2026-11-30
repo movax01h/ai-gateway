@@ -211,9 +211,8 @@ routers:
       # See https://gitlab.com/gitlab-com/request-for-help/-/work_items/5233
       #
       # Gating here is sufficient since every downstream
-      # step reads the same value, and correct since otherwise
-      # post_duo_code_review_findings' non-nullable IID would force a placeholder,
-      # posting the review to an unrelated MR.
+      # step reads the same value, and it ends the run early instead of at the last
+      # step, where post_duo_code_review_findings refuses to post without an IID.
       input: "context:build_review_context.execution_result"
       routes:
         "success": "fetch_mr_diffs"

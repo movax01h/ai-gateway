@@ -21,7 +21,10 @@ from ai_gateway.container import ContainerApplication
 from ai_gateway.prompts import BasePromptRegistry, Prompt
 from ai_gateway.response_schemas import BaseResponseSchemaRegistry
 from ai_gateway.response_schemas.registry import BaseAgentOutput
-from duo_workflow_service.agent_platform.constants import NODE_ROLE_SEPARATOR
+from duo_workflow_service.agent_platform.constants import (
+    INTERACTIVE_ENVIRONMENTS,
+    NODE_ROLE_SEPARATOR,
+)
 from duo_workflow_service.agent_platform.experimental.components.agent.nodes import (
     DEFAULT_SESSION_ID_KEY,
     AgentNode,
@@ -155,6 +158,8 @@ class AgentComponentBase(BaseComponent):
     # by the dependency_bump_web_search flag, the client's "web_search"
     # capability, and a model cleared to search natively.
     enable_web_search: bool = False
+    # Group web-search denylist, set by the flow from the workflow config.
+    web_search_blocked_domains: list[str] = Field(default_factory=list)
 
     @field_validator("max_cycles")
     @classmethod
@@ -326,7 +331,12 @@ class AgentComponentBase(BaseComponent):
         """Build the agent prompt with the given tool list and tool choice."""
         extra_params: dict[str, Any] = {}
         if self._web_search_enabled():
-            extra_params["bind_tools_params"] = {"web_search_options": {}}
+            options = (
+                {"blocked_domains": self.web_search_blocked_domains}
+                if self.web_search_blocked_domains
+                else {}
+            )
+            extra_params["bind_tools_params"] = {"web_search_options": options}
         return self.prompt_registry.get_on_behalf(
             self.user,
             self.prompt_id,
@@ -641,14 +651,18 @@ class AgentComponent(AgentComponentBase):
 
         prompt = self._build_prompt(tools=tools, tool_choice=tool_choice)
 
+        tracker = ToolEventTracker(
+            flow_id=self.flow_id,
+            flow_type=self.flow_type,
+            internal_event_client=self.internal_event_client,
+        )
+
         node_agent = AgentNode(
             name=self.__entry_hook__(),
             conversation_history_key=self._conversation_history_key,
             prompt=prompt,
             inputs=self.inputs,
-            flow_id=self.flow_id,
-            flow_type=self.flow_type,
-            internal_event_client=self.internal_event_client,
+            tracker=tracker,
             invoke_config=self._agent_node_invoke_config(),
             optimizer_pipeline=self._build_optimizer_pipeline(),
             response_schema=self._response_schema,
@@ -669,11 +683,6 @@ class AgentComponent(AgentComponentBase):
             response_schema_tool_choice=tool_choice,
             prompt_template_inputs={"tools_enabled": self._tools_enabled(prompt)},
         )
-        tracker = ToolEventTracker(
-            flow_id=self.flow_id,
-            flow_type=self.flow_type,
-            internal_event_client=self.internal_event_client,
-        )
         node_tools = ToolNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}tools",
             conversation_history_key=self._conversation_history_key,
@@ -686,6 +695,7 @@ class AgentComponent(AgentComponentBase):
             ),
             tracker=tracker,
             session_id_key=self._session_id_key,
+            halt_on_denied_tool=self.environment not in INTERACTIVE_ENVIRONMENTS,
         )
         node_final_response = FinalResponseNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}final_response",
@@ -700,9 +710,7 @@ class AgentComponent(AgentComponentBase):
             response_schema=self._response_schema,
             response_schema_tracking=self.response_schema_tracking,
             component_name=self.name,
-            flow_id=self.flow_id,
-            flow_type=self.flow_type,
-            internal_event_client=self.internal_event_client,
+            tracker=tracker,
         )
 
         graph.add_node(self.__entry_hook__(), node_agent.run)
@@ -740,6 +748,7 @@ class AgentComponent(AgentComponentBase):
                 tracker=tracker,
                 approval_requests_key=approval_requests_key,
                 approval_skip_sources_key=approval_skip_sources_key,
+                halt_on_denied_tool=self.environment not in INTERACTIVE_ENVIRONMENTS,
             )
 
             node_tool_approval_fetch = ToolApprovalFetchNode(

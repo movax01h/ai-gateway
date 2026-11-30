@@ -1,36 +1,69 @@
 lint:
   extends: .poetry
   stage: test
-  needs:
-    - install
+  # `install` produces no artifacts, only the dependency cache. On a warm cache
+  # `make lint-code` skips the install; on a cold cache (e.g. a poetry.lock
+  # change) it installs for itself, so don't wait on the build stage.
+  needs: []
+  # Keep the mypy cache between pipelines, so that mypy checks only the
+  # changed files and the files that import them. mypy checks the cache
+  # against the file contents, so an old cache makes it slower, not wrong.
+  cache:
+    - !reference [.poetry, cache]
+    - key:
+        files:
+          - poetry.lock
+        prefix: mypy
+      paths:
+        - .mypy_cache/
+      policy: pull-push
+      when: always
   script:
     - BUF_VERSION=$(grep '^buf ' .tool-versions | awk '{print $2}') && curl -sSL "https://github.com/bufbuild/buf/releases/download/v${BUF_VERSION}/buf-$(uname -s)-$(uname -m)" -o /usr/local/bin/buf && chmod +x /usr/local/bin/buf && sha256sum /usr/local/bin/buf
-    - make lint-code
-    - poetry lock --no-cache
-    - git diff --exit-code
+    # Run every check and fail at the end, so that one run reports all failures.
+    - |
+      status=0
+      make lint-code || status=1
+      # Check that .gitlab/ci/dws-dependencies.yml is up to date. The script uses
+      # only the standard library, so it runs here and not in a separate job.
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        make duo-workflow-service-dependencies || status=1
+        git diff --exit-code .gitlab/ci/dws-dependencies.yml || { echo "ERROR: The dependencies at .gitlab/ci/dws-dependencies.yml are out of date. Run 'make duo-workflow-service-dependencies' locally to update the file."; status=1; }
+      fi
+      # Check that poetry.lock is up to date. Leave out the file that the check
+      # above already reports.
+      poetry lock --no-cache || status=1
+      git diff --exit-code -- . ':!.gitlab/ci/dws-dependencies.yml' || status=1
+      exit $status
   after_script:
     - |
-      # Hint for fixing issues
+      # Hints for fixing issues
       MAGENTA=$(printf '\e[35m')
       BOLD=$(printf '\e[1m')
       RESET=$(printf '\e[0m')
       echo "${MAGENTA}Run ${BOLD}make format${RESET}${MAGENTA} to fix formatting issues.${RESET}"
+      echo "${MAGENTA}If mypy stops with ${BOLD}INTERNAL ERROR${RESET}${MAGENTA}, the mypy cache can be the cause. Ask a Maintainer to clear the runner caches (Build > Pipelines).${RESET}"
 
 # Fast-feedback ruff job: runs in a couple of seconds and emits a GitLab Code
 # Quality report so violations annotate the MR diff inline. The full `lint` job
 # above still runs ruff via `make lint-code` for local/CI parity; this job just
 # fails fast and surfaces findings in the UI.
+# ruff has no Python dependencies, so the job installs only ruff, at the version
+# and with the hashes in poetry.lock, and does not restore the Poetry cache.
 lint:ruff:
-  extends: .poetry
   stage: test
-  needs:
-    - install
+  rules:
+    - !reference [.skip-on-docs-only-mr, rules]
+    - when: on_success
+  needs: []
   variables:
     RUFF_PATHS: "ai_gateway duo_workflow_service lib lints scripts tests integration_tests"
   script:
-    - poetry run ruff check --output-format=gitlab --output-file=gl-code-quality-report.json ${RUFF_PATHS} || true
-    - poetry run ruff check ${RUFF_PATHS}
-    - poetry run ruff format --check ${RUFF_PATHS}
+    - python -m scripts.locked_requirement ruff > ruff-requirements.txt
+    - pip install --require-hashes --no-deps -r ruff-requirements.txt
+    - ruff check --output-format=gitlab --output-file=gl-code-quality-report.json ${RUFF_PATHS} || true
+    - ruff check ${RUFF_PATHS}
+    - ruff format --check ${RUFF_PATHS}
   artifacts:
     when: always
     reports:
@@ -39,8 +72,8 @@ lint:ruff:
 lint:model_config_files:
   stage: test
   extends: .poetry
-  needs:
-    - install
+  # Same as `lint`: start right away, and install the dependencies only on a cold cache.
+  needs: []
   rules:
     - changes:
         - "ai_gateway/model_selection/*.{yml}"
@@ -50,8 +83,8 @@ lint:model_config_files:
 lint:pricing_multipliers:
   stage: test
   extends: .poetry
-  needs:
-    - install
+  # Same as `lint`: start right away, and install the dependencies only on a cold cache.
+  needs: []
   rules:
     - if: $CI_PROJECT_PATH == "gitlab-org/modelops/applied-ml/code-suggestions/ai-assist" && $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH
       changes:
@@ -65,8 +98,8 @@ lint:pricing_multipliers:
 lint:duo_workflow_flow_schema:
   stage: test
   extends: .poetry
-  needs:
-    - install
+  # Same as `lint`: start right away, and install the dependencies only on a cold cache.
+  needs: []
   rules:
     - changes:
         - "duo_workflow_service/agent_platform/v1/flows/flow_config.py"
@@ -80,8 +113,8 @@ lint:duo_workflow_flow_schema:
 lint:legacy_roots:
   stage: test
   extends: .poetry
-  needs:
-    - install
+  # Same as `lint`: start right away, and install the dependencies only on a cold cache.
+  needs: []
   rules:
     - changes:
         - "ai_gateway/prompts/definitions/**/*"
@@ -89,6 +122,7 @@ lint:legacy_roots:
         - "scripts/check_legacy_roots.py"
         - "scripts/legacy_roots_allowlist.txt"
   script:
+    - make install-lint-deps
     - BASE="${CI_MERGE_REQUEST_TARGET_BRANCH_SHA:-$CI_MERGE_REQUEST_DIFF_BASE_SHA}"
     - if [ -n "$BASE" ]; then git fetch origin "$BASE" --depth=1; fi
     - make check-legacy-roots LEGACY_ROOTS_BASE="$BASE"
@@ -96,8 +130,8 @@ lint:legacy_roots:
 lint:include_names:
   stage: test
   extends: .poetry
-  needs:
-    - install
+  # Same as `lint`: start right away, and install the dependencies only on a cold cache.
+  needs: []
   rules:
     - changes:
         - "ai_gateway/prompts/definitions/**/*"
@@ -107,6 +141,7 @@ lint:include_names:
         - "lib/subprompts_index.py"
         - "scripts/check_include_names.py"
   script:
+    - make install-lint-deps
     - BASE="${CI_MERGE_REQUEST_TARGET_BRANCH_SHA:-$CI_MERGE_REQUEST_DIFF_BASE_SHA}"
     - if [ -n "$BASE" ]; then git fetch origin "$BASE" --depth=1; fi
     - make check-include-names INCLUDE_NAMES_BASE="$BASE"
@@ -127,7 +162,14 @@ lint:commit:
   image: ${GITLAB_DEPENDENCY_PROXY_ADDRESS}node:alpine
   needs: []
   variables:
+    # commitlint reads only commit messages. The job needs the full commit
+    # history to find the merge base, so the depth stays 0. The filter leaves
+    # out the file contents of old commits (a blobless partial clone). The
+    # checkout fetches the files of the checked-out commit. The runner default
+    # flags are "--prune --quiet". This variable replaces them, so the value
+    # keeps them.
     GIT_DEPTH: 0
+    GIT_FETCH_EXTRA_FLAGS: "--prune --quiet --filter=blob:none"
   before_script:
     - apk add --no-cache git
     - npm install
@@ -146,8 +188,8 @@ lint:prompt_diff_comment:
   # MR diff only shows the new file. Informational only: never blocks the MR.
   extends: .poetry
   stage: test
-  needs:
-    - install
+  # Same as `lint`: start right away, and install the dependencies only on a cold cache.
+  needs: []
   allow_failure: true
   variables:
     # The project-level GITLAB_TOKEN is protected (unavailable in MR pipelines);
@@ -169,4 +211,5 @@ lint:prompt_diff_comment:
         - "duo_workflow_service/agent_platform/v1/flows/configs/**/*.yml"
         - "duo_workflow_service/agent_platform/experimental/flows/configs/**/*.yml"
   script:
+    - make install-lint-deps
     - poetry run python scripts/prompt_diff_comment.py

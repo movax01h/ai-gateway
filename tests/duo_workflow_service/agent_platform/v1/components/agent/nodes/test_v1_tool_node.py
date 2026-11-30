@@ -37,6 +37,7 @@ from duo_workflow_service.agent_platform.v1.state import (
 )
 from duo_workflow_service.agent_platform.v1.state.base import NoneIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
+from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.security.prompt_security import SecurityException
 from lib.context.orbit import orbit_tool_call_count, total_tool_call_count
 from lib.context.tool_loop import init_tool_loop_counters, tool_loop_stats
@@ -2469,3 +2470,68 @@ async def test_run_list_content_reaches_tool_message_as_list(
     assert isinstance(tool_message, ToolMessage)
     assert tool_message.content == block_list
     assert tool_message.content[1]["base64"] == "aGVsbG8="
+
+
+class TestToolNodeYieldsWhileTheTurnIsBeingRecovered:
+    """The node reads the status the engine writes: no inbox is involved."""
+
+    @staticmethod
+    def _recovering(state):
+        return {**state, FlowStateKeys.STATUS: WorkflowStatusEnum.RECOVERY}
+
+    @pytest.fixture(name="settler")
+    def settler_fixture(self, mock_tool_call):
+        # What a component builds: the node asks it to log into the node's own history. What it settles is tested with
+        # the settler.
+        settler = Mock()
+        settler.open_calls.return_value = [mock_tool_call]
+        return settler
+
+    @pytest.mark.asyncio
+    async def test_it_runs_no_tool_and_returns_what_its_history_queued(
+        self,
+        build_tool_node,
+        flow_state_with_tool_calls,
+        mock_tool,
+        mock_toolset,
+        settler,
+        ui_history,
+    ):
+        mock_toolset.get.return_value = mock_tool
+        tool_node = build_tool_node(interrupted_call_settler=settler)
+        state = self._recovering(flow_state_with_tool_calls)
+
+        result = await tool_node.run(state)
+
+        mock_tool.ainvoke.assert_not_called()
+        # The settler logs into the node's own history, and the node returns what that history queued. The conversation
+        # history is not written at all: the agent closes each open call as interrupted when it renders it.
+        settler.settle.assert_called_once_with(state, ui_history)
+        assert result == ui_history.pop_state_updates.return_value
+
+    @pytest.mark.asyncio
+    async def test_it_runs_no_tool_when_it_has_no_settler(
+        self, tool_node, flow_state_with_tool_calls, mock_tool
+    ):
+        result = await tool_node.run(self._recovering(flow_state_with_tool_calls))
+
+        mock_tool.ainvoke.assert_not_called()
+        assert result == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status",
+        [
+            WorkflowStatusEnum.EXECUTION,
+            WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED,
+            WorkflowStatusEnum.IDLE,
+        ],
+    )
+    async def test_it_runs_the_tools_under_any_other_status(
+        self, tool_node, flow_state_with_tool_calls, mock_tool, status
+    ):
+        state = {**flow_state_with_tool_calls, FlowStateKeys.STATUS: status}
+
+        await tool_node.run(state)
+
+        mock_tool.ainvoke.assert_called_once()

@@ -20,7 +20,7 @@ ai-gateway-eks:
       AIGW_CUSTOMER_PORTAL_URL: "https://customers.gitlab.com"
       AIGW_GLGO_BASE_URL: "https://auth.aws.gitlab.com"
       AIGW_GOOGLE_CLOUD_PLATFORM__PROJECT: "gitlab-ai-framework-leg-prod"
-      AIGW_VERTEX_SEARCH__FALLBACK_DATASTORE_VERSION: "18.9"
+      AIGW_VERTEX_SEARCH__FALLBACK_DATASTORE_VERSION: "19.6"
       AIGW_SNOWPLOW__ENABLED: "true"
       AIGW_SNOWPLOW__ENDPOINT: "https://events.gitlab.net"
       AIGW_SNOWPLOW__BATCH_SIZE: "1"
@@ -43,8 +43,13 @@ ai-gateway-eks:
       # Per-actor in-flight limits. Code suggestions run in log mode: serve every request and
       # record which ones the current limits would reject. Prompts run in enforce mode: answer
       # 429 when a limit is hit.
+      # Proxy routes run in log mode: serve every request and log the ones a limit would reject.
+      # Proxy users get a higher per-user limit, because the busiest proxy user already reaches 5
+      # requests in flight on one instance.
       AIGW_CODE_SUGGESTIONS__ACTOR_LIMIT_MODE: "log"
       AIGW_PROMPTS__ACTOR_LIMIT_MODE: "enforce"
+      AIGW_PROXY_ENDPOINTS__ACTOR_LIMIT_MODE: "log"
+      AIGW_PROXY_ENDPOINTS__USER_LIMIT: "10"
       # Paid credit models gate, enforce: reject models marked requires_paid_credits for
       # self-managed trials without purchased GitLab Credits. Keep AI Gateway and DWS in sync.
       AIGW_MODEL_SELECTION__PAID_CREDIT_MODELS_GATE_MODE: "enforce"

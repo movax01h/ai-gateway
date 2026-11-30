@@ -313,8 +313,16 @@ REVIEWER_ANSWER = {
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("local_tool", "local_arguments"),
+    [
+        (FinalizeCodeReviewFindings, {}),
+        (PostDuoCodeReviewFindings, {"surface": "checkout"}),
+    ],
+    ids=["finalize_step", "posting_tool_on_a_checkout"],
+)
 async def test_local_step_matches_the_posting_tool_on_the_same_answer(
-    gitlab_client_mock, metadata, untouched_metadata
+    gitlab_client_mock, metadata, untouched_metadata, local_tool, local_arguments
 ):
     """The acceptance criterion: same gate, same order, same anchors, same summary, header the only delta."""
     gitlab_client_mock.apost = AsyncMock(
@@ -324,20 +332,15 @@ async def test_local_step_matches_the_posting_tool_on_the_same_answer(
         )
     )
     posting = PostDuoCodeReviewFindings(metadata=metadata)
-    local = FinalizeCodeReviewFindings(metadata=untouched_metadata)
+    local = local_tool(metadata=untouched_metadata)
+    answer = {**REVIEWER_ANSWER, "min_confidence": "7"}
 
     posted_receipt = json.loads(
-        await posting.ainvoke(
-            {
-                "project_id": 1,
-                "merge_request_iid": 2,
-                **REVIEWER_ANSWER,
-                "min_confidence": "7",
-            }
-        )
+        await posting.ainvoke({"project_id": 1, "merge_request_iid": 2, **answer})
     )
-    local_result = await local.ainvoke({**REVIEWER_ANSWER, "min_confidence": "7"})
+    local_result = await local.ainvoke({**answer, **local_arguments})
 
+    assert untouched_metadata["gitlab_client"].mock_calls == []
     body = json.loads(gitlab_client_mock.apost.call_args.kwargs["body"])
     posted = json.loads(body["review_output"])
 

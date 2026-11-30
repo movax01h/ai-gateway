@@ -2,7 +2,7 @@
 import base64
 import json
 import re
-from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch
 from uuid import UUID
 
 import pytest
@@ -11,7 +11,8 @@ from gitlab_cloud_connector import CloudConnectorUser, UserClaims, WrongUnitPrim
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.errors import GraphRecursionError
-from langgraph.types import Overwrite
+from langgraph.types import Command, Overwrite
+from structlog.testing import capture_logs
 
 from ai_gateway.model_metadata import TypeModelMetadata
 from ai_gateway.prompts.config.base import PromptConfig
@@ -26,10 +27,14 @@ from duo_workflow_service.agent_platform.v1.catalog import (
 )
 from duo_workflow_service.agents.chat_agent import ChatAgent
 from duo_workflow_service.agents.prompt_adapter import BasePromptAdapter
+from duo_workflow_service.agents.tools_executor import SKIPPED_TOOL_CALL_TEMPLATE
 from duo_workflow_service.checkpointer.gitlab_workflow import WorkflowStatusEventEnum
 from duo_workflow_service.checkpointer.gitlab_workflow_utils import compress_checkpoint
 from duo_workflow_service.checkpointer.notifier import UserInterface
-from duo_workflow_service.components.tools_registry import ToolsRegistry
+from duo_workflow_service.components.tools_registry import (
+    ToolSelector,
+    ToolsRegistry,
+)
 from duo_workflow_service.entities import (
     MessageTypeEnum,
     ToolStatus,
@@ -40,6 +45,7 @@ from duo_workflow_service.entities.state import (
     ApprovalStateRejection,
     ChatWorkflowState,
     UiChatLog,
+    tool_calls_to_run,
 )
 from duo_workflow_service.errors.typing import (
     NotifiableException,
@@ -64,6 +70,8 @@ from duo_workflow_service.workflows.chat.workflow import (
     CHAT_UTILITY_TOOLS,
     NATIVE_TOOLS_REPLACED_BY_MCP_SERVER_TOOLS,
     RUN_COMMAND_TOOLS,
+    TOOL_CALL_LIMIT_REACHED_REPLY,
+    TOOL_CALL_WRAP_UP_NOTICE,
     Routes,
     Workflow,
     _resolve_additional_context_vars,
@@ -78,7 +86,11 @@ from lib.context.approval_sources import (
     record_approval_source,
 )
 from lib.events import GLReportingEventContext
-from lib.feature_flags import current_feature_flag_context
+from lib.feature_flags import (
+    FeatureFlag,
+    current_feature_flag_context,
+    is_feature_enabled,
+)
 from lib.internal_events import InternalEventAdditionalProperties
 from lib.mcp_server_tools.context import set_enabled_mcp_server_tools
 
@@ -1218,6 +1230,80 @@ async def test_get_graph_input_resume_with_approval(workflow_with_approval):
     assert "ui_chat_log" not in result.update
 
 
+@pytest.fixture(name="workflow_with_rejection")
+def workflow_with_rejection_fixture(workflow_with_project):
+    workflow_with_project._approval = contract_pb2.Approval(
+        rejection=contract_pb2.Approval.Rejected(message="Use a different file")
+    )
+    return workflow_with_project
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_fixture", "goal", "status_event", "checkpoint", "expected"),
+    [
+        (
+            "workflow_with_project",
+            "Test goal",
+            WorkflowStatusEventEnum.START,
+            None,
+            {"tool_call_budget": {"used": 0, "wrap_up_notices": 0}},
+        ),
+        (
+            "workflow_with_project",
+            "New input",
+            WorkflowStatusEventEnum.RESUME,
+            EXISTING_CHECKPOINT,
+            {
+                "tool_call_budget": {"used": 0, "wrap_up_notices": 0},
+                "max_tool_calls": None,
+            },
+        ),
+        (
+            "workflow_with_approval",
+            "",
+            WorkflowStatusEventEnum.RESUME,
+            EXISTING_CHECKPOINT,
+            {},
+        ),
+        (
+            "workflow_with_rejection",
+            "",
+            WorkflowStatusEventEnum.RESUME,
+            EXISTING_CHECKPOINT,
+            {},
+        ),
+        (
+            "workflow_with_project",
+            "",
+            WorkflowStatusEventEnum.RETRY,
+            EXISTING_CHECKPOINT,
+            {},
+        ),
+    ],
+    ids=[
+        "new_session",
+        "new_user_message",
+        "approval_resume",
+        "rejection_with_feedback",
+        "reconnect",
+    ],
+)
+async def test_get_graph_input_resets_the_tool_call_budget_only_for_a_new_user_message(
+    request, workflow_fixture, goal, status_event, checkpoint, expected
+):
+    workflow = request.getfixturevalue(workflow_fixture)
+
+    result = await workflow.get_graph_input(goal, status_event, checkpoint)
+
+    update = result.update if checkpoint else result
+    assert {
+        key: update[key]
+        for key in ("tool_call_budget", "max_tool_calls")
+        if key in update
+    } == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "rejection_message", ["", "null", "Rejected the tool usage because it's not safe"]
@@ -1673,6 +1759,57 @@ async def test_agent_run_with_cancel_tool_message(
     ]
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected_flow_id", "expected_metadata_only"),
+    [
+        ({}, None, False),
+        ({"registry_flow_id": None}, None, False),
+        ({"registry_flow_id": "support_assistant"}, "support_assistant", False),
+        ({"registry_flow_id": "bl_security"}, "bl_security", True),
+    ],
+    ids=["default_chat", "inline_config", "registry_config", "metadata_only_flow"],
+)
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+def test_registry_flow_id_comes_from_the_registry_load(
+    flow_type: GLReportingEventContext,
+    kwargs,
+    expected_flow_id,
+    expected_metadata_only,
+):
+    workflow = Workflow(
+        workflow_id="test-id",
+        workflow_metadata={},
+        workflow_type=flow_type,
+        **kwargs,
+    )
+
+    assert workflow._registry_flow_id() == expected_flow_id
+    assert workflow._is_metadata_only() is expected_metadata_only
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_durability"),
+    [
+        ({}, None),
+        ({"registry_flow_id": "support_assistant"}, None),
+        ({"registry_flow_id": "bl_security"}, "sync"),
+    ],
+    ids=["default_chat", "support_assistant", "sync_checkpoint_flow"],
+)
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+def test_registry_flow_id_only_changes_flow_keyed_behavior_for_listed_flows(
+    flow_type: GLReportingEventContext, kwargs, expected_durability
+):
+    workflow = Workflow(
+        workflow_id="test-id",
+        workflow_metadata={},
+        workflow_type=flow_type,
+        **kwargs,
+    )
+
+    assert workflow._checkpoint_durability() == expected_durability
+
+
 @pytest.mark.asyncio
 async def test_workflow_with_approval_object(flow_type: GLReportingEventContext):
     """Test creating a workflow with an approval object."""
@@ -1742,6 +1879,58 @@ async def test_compile_with_tools_override_and_flow_config(
     # Chat-partial agents get exactly their toolset; web search only if it lists `web_search`.
     tools_registry.toolset.assert_called_once_with(["tool1", "tool2"])
     mock_get_tools.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@patch("duo_workflow_service.workflows.chat.workflow.StateGraph")
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+@pytest.mark.parametrize(
+    "selectors, selected",
+    [
+        # A tools: agent gets only the tools its selectors name.
+        (
+            [ToolSelector("gitlab", ["read_file", "get_merge_request"])],
+            ["read_file", "gitlab_get_merge_request"],
+        ),
+        # `tools: []` must not fall back to the default chat tools.
+        ([], []),
+    ],
+)
+async def test_compile_with_selectors_adds_no_default_or_automatic_tools(
+    mock_state_graph,
+    selectors,
+    selected,
+    flow_type: GLReportingEventContext,
+    mock_checkpointer,
+):
+    tools_registry = MagicMock()
+    tools_registry.toolset.return_value = MagicMock(bindable=[])
+    tools_registry.mcp_tool_names.return_value = ["gitlab_get_issue"]
+    tools_registry.select_tools.return_value = selected
+    mock_state_graph.return_value = MagicMock()
+    user = CloudConnectorUser(
+        authenticated=True,
+        claims=UserClaims(
+            scopes=["duo_chat", "duo_agent_platform"],
+            issuer="gitlab-duo-workflow-service",
+        ),
+    )
+
+    workflow = Workflow(
+        workflow_id="test-id",
+        workflow_metadata={},
+        workflow_type=flow_type,
+        user=user,
+        tool_selectors_override=selectors,
+    )
+    with patch.object(Workflow, "_get_tools") as mock_get_tools:
+        workflow._compile("Test goal", tools_registry, mock_checkpointer)
+
+    mock_get_tools.assert_not_called()
+    tools_registry.mcp_tool_names.assert_not_called()
+    tools_registry.select_tools.assert_called_once_with(selectors)
+    tools_registry.toolset.assert_called_once_with(selected)
 
 
 @pytest.mark.asyncio
@@ -2703,6 +2892,93 @@ class TestChatAttachments:
         assert image["base64"] == PNG_B64
         assert image["mime_type"] == "image/png"
 
+    async def _user_entry(self, workflow, turn):
+        """The user message and its chat log entry, for the first turn of a chat or a later one."""
+        if turn == "first":
+            state = await workflow.get_graph_input(
+                "what is in this screenshot?", WorkflowStatusEventEnum.START, None
+            )
+        else:
+            state = (await self._later_turn(workflow)).update
+        return state["conversation_history"]["test_prompt"][0], state["ui_chat_log"][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("turn", ["first", "later"])
+    async def test_a_session_file_gets_a_chat_log_reference_built_by_the_server(
+        self, workflow_with_project, workflow_id, turn
+    ):
+        url = f"/api/v4/ai/duo_workflows/workflows/{workflow_id}/session_files/5"
+        # The web client's shape: no id and empty metadata.
+        workflow_with_project._additional_context = [
+            AdditionalContext(
+                category="attachments",
+                content=json.dumps({"url": url, "filename": "screenshot.png"}),
+                metadata={},
+            )
+        ]
+        workflow_with_project._http_client.aget = AsyncMock(
+            return_value=GitLabHttpResponse(
+                status_code=200, body={"content_type": "image/png", "data": PNG_B64}
+            )
+        )
+
+        message, user_log = await self._user_entry(workflow_with_project, turn)
+
+        assert message.additional_kwargs["additional_context"] is None
+        assert message.additional_kwargs["attachments"] == [
+            {
+                "id": "attachment-1",
+                "url": url,
+                "filename": "screenshot.png",
+                "mime_type": "image/png",
+            }
+        ]
+        assert {"type": "text", "text": "[attachment 1: screenshot.png]"} in (
+            message.content
+        )
+        (reference,) = user_log["additional_context"]
+        assert reference.id == "attachment-1"
+        assert reference.metadata["title"] == "screenshot.png"
+        assert reference.metadata["secondaryText"] == "image/png"
+        assert json.loads(reference.content) == {
+            "url": url,
+            "filename": "screenshot.png",
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_mixed_turn_gives_each_attachment_its_own_chat_log_reference(
+        self, workflow_with_project, workflow_id
+    ):
+        # The client sends either all references or all inline files, so a mixed turn
+        # is not expected. This pins what happens if one arrives anyway.
+        url = f"/api/v4/ai/duo_workflows/workflows/{workflow_id}/session_files/5"
+        workflow_with_project._additional_context = [
+            AdditionalContext(
+                category="attachments",
+                content=json.dumps({"url": url, "filename": "screenshot.png"}),
+            ),
+            attachment_envelope(filename="inline.png"),
+        ]
+        workflow_with_project._http_client.aget = AsyncMock(
+            return_value=GitLabHttpResponse(
+                status_code=200, body={"content_type": "image/png", "data": PNG_B64}
+            )
+        )
+
+        result = await self._later_turn(workflow_with_project)
+
+        message = result.update["conversation_history"]["test_prompt"][0]
+        assert len(image_blocks(message)) == 2
+        references = result.update["ui_chat_log"][0]["additional_context"]
+        assert [reference.metadata["title"] for reference in references] == [
+            "screenshot.png",
+            "inline.png",
+        ]
+        assert [reference.content for reference in references] == [
+            json.dumps({"url": url, "filename": "screenshot.png"}),
+            "",
+        ]
+
     @pytest.fixture(name="workflow_with_session_file")
     def workflow_with_session_file_fixture(self, workflow_with_project, workflow_id):
         url = f"/api/v4/ai/duo_workflows/workflows/{workflow_id}/session_files/5"
@@ -2753,6 +3029,179 @@ class TestChatAttachments:
         await self._later_turn(workflow_with_session_file)
 
         workflow_with_session_file._http_client.aget.assert_not_awaited()
+
+    def _checkpointed_user_message(self, workflow_id) -> HumanMessage:
+        url = f"/api/v4/ai/duo_workflows/workflows/{workflow_id}/session_files/5"
+        return HumanMessage(
+            content=[
+                {"type": "text", "text": "comment, then describe this"},
+                {"type": "text", "text": "[attachment 1: shot.png]"},
+                {
+                    "type": "text",
+                    "text": "[image/png removed from history after its turn]",
+                },
+            ],
+            additional_kwargs={
+                "additional_context": None,
+                "attachments": [
+                    {
+                        "id": "attachment-1",
+                        "url": url,
+                        "filename": "shot.png",
+                        "mime_type": "image/png",
+                    }
+                ],
+            },
+        )
+
+    def _resumed_state(self, *history) -> dict:
+        return {"conversation_history": {"test_prompt": list(history)}}
+
+    @pytest.fixture(name="agent_run")
+    def agent_run_fixture(self, workflow_with_project):
+        workflow_with_project._agent.name = "test_prompt"
+        workflow_with_project._agent.run = AsyncMock(return_value={})
+        workflow_with_project._http_client.aget = AsyncMock(
+            return_value=GitLabHttpResponse(
+                status_code=200, body={"content_type": "image/png", "data": PNG_B64}
+            )
+        )
+        return workflow_with_project._agent.run
+
+    @pytest.mark.asyncio
+    async def test_a_resumed_turn_gives_the_agent_its_session_file_back(
+        self, workflow_with_project, workflow_id, agent_run
+    ):
+        tool_call = {"id": "call-1", "name": "create_work_item_note", "args": {}}
+        state = self._resumed_state(
+            self._checkpointed_user_message(workflow_id),
+            AIMessage(content="", tool_calls=[tool_call]),
+            ToolMessage(content="done", tool_call_id="call-1"),
+        )
+
+        await workflow_with_project._run_agent_with_session_files(state)
+
+        (sent_state,) = agent_run.await_args.args
+        sent_message = sent_state["conversation_history"]["test_prompt"][0]
+        (image,) = image_blocks(sent_message)
+        assert image["base64"] == PNG_B64
+        assert not image_blocks(state["conversation_history"]["test_prompt"][0])
+
+    @pytest.mark.asyncio
+    async def test_a_rejection_resume_keeps_the_image_out_of_the_channel(
+        self, workflow_with_project, workflow_id
+    ):
+        workflow_with_project._http_client.aget = AsyncMock(
+            return_value=GitLabHttpResponse(
+                status_code=200, body={"content_type": "image/png", "data": PNG_B64}
+            )
+        )
+        stripped_message = self._checkpointed_user_message(workflow_id)
+        tool_call = {"id": "call-1", "name": "create_work_item_note", "args": {}}
+        state = ChatWorkflowState(
+            plan={"steps": []},
+            status=WorkflowStatusEnum.EXECUTION,
+            conversation_history={
+                "test_prompt": [
+                    stripped_message,
+                    AIMessage(content="", tool_calls=[tool_call]),
+                ]
+            },
+            ui_chat_log=[],
+            last_human_input=None,
+            project=None,
+            approval=ApprovalStateRejection(message="not that one"),
+        )
+        get_response = AsyncMock(return_value=AIMessage(content="Ok, I won't."))
+
+        with patch.object(
+            workflow_with_project._agent.prompt_adapter, "get_response", get_response
+        ):
+            result = await workflow_with_project._run_agent_with_session_files(state)
+
+        prompt_state = get_response.await_args.args[0]
+        (image,) = image_blocks(prompt_state["conversation_history"]["test_prompt"][0])
+        assert image["base64"] == PNG_B64
+
+        update = result["conversation_history"]
+        assert isinstance(update, Overwrite)
+        assert update.value["test_prompt"][0] is stripped_message
+        assert not any(image_blocks(message) for message in update.value["test_prompt"])
+
+    @pytest.mark.asyncio
+    async def test_an_appended_reply_is_returned_unchanged(
+        self, workflow_with_project, workflow_id, agent_run
+    ):
+        state = self._resumed_state(self._checkpointed_user_message(workflow_id))
+        agent_result = {
+            "conversation_history": {"test_prompt": [AIMessage(content="A chart.")]}
+        }
+        agent_run.return_value = agent_result
+
+        result = await workflow_with_project._run_agent_with_session_files(state)
+
+        assert result is agent_result
+
+    @pytest.mark.asyncio
+    async def test_an_earlier_turn_is_not_fetched_again(
+        self, workflow_with_project, workflow_id, agent_run
+    ):
+        state = self._resumed_state(
+            self._checkpointed_user_message(workflow_id),
+            AIMessage(content="It shows a chart."),
+            HumanMessage(content="thanks"),
+        )
+
+        await workflow_with_project._run_agent_with_session_files(state)
+
+        agent_run.assert_awaited_once_with(state)
+        workflow_with_project._http_client.aget.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_finished_turn_is_not_fetched_again(
+        self, workflow_with_project, workflow_id, agent_run
+    ):
+        # A retry after the reply was written: the agent returns without calling the
+        # model, so the image would go unused.
+        state = self._resumed_state(
+            self._checkpointed_user_message(workflow_id),
+            AIMessage(content="It shows a chart."),
+        )
+
+        await workflow_with_project._run_agent_with_session_files(state)
+
+        agent_run.assert_awaited_once_with(state)
+        workflow_with_project._http_client.aget.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_history_without_a_user_message_is_passed_on_unchanged(
+        self, workflow_with_project, agent_run
+    ):
+        tool_call = {"id": "call-1", "name": "create_work_item_note", "args": {}}
+        state = self._resumed_state(
+            AIMessage(content="", tool_calls=[tool_call]),
+            ToolMessage(content="done", tool_call_id="call-1"),
+        )
+
+        await workflow_with_project._run_agent_with_session_files(state)
+
+        agent_run.assert_awaited_once_with(state)
+        workflow_with_project._http_client.aget.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_fetched_when_attachments_are_not_allowed(
+        self, workflow_with_project, workflow_id, agent_run
+    ):
+        workflow_with_project._workflow_config = {
+            **workflow_with_project._workflow_config,
+            "file_attachments_allowed": False,
+        }
+        state = self._resumed_state(self._checkpointed_user_message(workflow_id))
+
+        await workflow_with_project._run_agent_with_session_files(state)
+
+        agent_run.assert_awaited_once_with(state)
+        workflow_with_project._http_client.aget.assert_not_awaited()
 
     def test_every_attachment_becomes_its_own_block(self, workflow_with_project):
         workflow_with_project._additional_context = [
@@ -3691,14 +4140,35 @@ def compile_graph_recording_visited_nodes(
     async def run_agent(state):
         visited.append("agent")
         reply = next(scripted, AIMessage(content="done"))
-        return {"conversation_history": {"test_prompt": [reply]}}
+        # Stores the limit for the response the way ChatAgent does.
+        max_tool_calls = (
+            tool_calls_to_run(state.get("tool_call_budget"))
+            if is_feature_enabled(FeatureFlag.DUO_CHAT_TOOL_CALL_LIMITS)
+            else None
+        )
+        return {
+            "conversation_history": {"test_prompt": [reply]},
+            "max_tool_calls": max_tool_calls,
+        }
 
-    async def run_tools(state):
+    async def run_tools(state, max_tool_calls=None, skipped_tool_call_notice=None):
         visited.append("run_tools")
         last_message = state["conversation_history"]["test_prompt"][-1]
         results = []
         cards = []
-        for tool_call in getattr(last_message, "tool_calls", []):
+        for index, tool_call in enumerate(getattr(last_message, "tool_calls", [])):
+            if max_tool_calls is not None and index >= max_tool_calls:
+                results.append(
+                    ToolMessage(
+                        content=skipped_tool_call_notice
+                        or SKIPPED_TOOL_CALL_TEMPLATE.format(
+                            max_tool_calls=max_tool_calls
+                        ),
+                        tool_call_id=tool_call["id"],
+                    )
+                )
+                continue
+
             tools_run.append(tool_call["name"])
 
             if tool_call["name"] not in tool_names:
@@ -3726,11 +4196,13 @@ def compile_graph_recording_visited_nodes(
                     tool_name=tool_call["name"],
                 )
             )
-        return {
-            "conversation_history": {"test_prompt": results},
-            "ui_chat_log": cards,
-            "status": WorkflowStatusEnum.EXECUTION,
-        }
+        # The shape ToolsExecutor.run returns: one update per result, then a Command.
+        return [
+            {"conversation_history": {"test_prompt": results}},
+            Command(
+                update={"ui_chat_log": cards, "status": WorkflowStatusEnum.EXECUTION}
+            ),
+        ]
 
     agent = MagicMock()
     agent.name = "test_prompt"
@@ -3974,14 +4446,228 @@ async def test_a_tool_the_model_chose_still_returns_to_it(
     assert state.next == ()
 
 
+@pytest.fixture(name="tool_call_limits_enabled")
+def tool_call_limits_enabled_fixture():
+    token = current_feature_flag_context.set(
+        {FeatureFlag.DUO_CHAT_TOOL_CALL_LIMITS.value}
+    )
+    yield
+    current_feature_flag_context.reset(token)
+
+
+def tool_calling_reply(reply_id, call_count=1):
+    return AIMessage(
+        content="",
+        id=f"reply-{reply_id}",
+        tool_calls=[
+            {
+                "name": "gitlab_list_duo_agents_and_flows",
+                "args": {},
+                "id": f"call-{reply_id}-{index}",
+                "type": "tool_call",
+            }
+            for index in range(call_count)
+        ],
+    )
+
+
+def model_that_never_stops_calling_tools():
+    reply_id = 0
+    while True:
+        reply_id += 1
+        yield tool_calling_reply(reply_id)
+
+
+async def drain_within_recursion_limit(graph, workflow, graph_input, thread_id):
+    config = {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": workflow._recursion_limit(),
+    }
+    async for _ in graph.astream(graph_input, config=config):
+        pass
+    return await graph.aget_state(config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("tool_call_limits_enabled")
+@patch("duo_workflow_service.entities.state.MAX_TOOL_CALLS_PER_MODEL_CALL", 3)
+@patch("duo_workflow_service.entities.state.MAX_TOOL_CALLS_PER_USER_MESSAGE", 10)
+@patch("duo_workflow_service.workflows.chat.workflow.create_agent")
+@patch("duo_workflow_service.workflows.chat.workflow.ToolsExecutor")
+async def test_skipped_tool_calls_do_not_spend_the_user_message_budget(
+    mock_tools_executor, mock_create_agent, workflow_with_project
+):
+    graph, _visited, tools_run = compile_graph_recording_visited_nodes(
+        workflow_with_project,
+        mock_tools_executor,
+        mock_create_agent,
+        agent_replies=[
+            tool_calling_reply("first", call_count=8),
+            tool_calling_reply("second", call_count=3),
+            tool_calling_reply("third", call_count=3),
+        ],
+    )
+    graph_input = await workflow_with_project.get_graph_input(
+        "summarize issues 1 to 8", WorkflowStatusEventEnum.START, None
+    )
+
+    state = await drain_within_recursion_limit(
+        graph, workflow_with_project, graph_input, "budget-skipped"
+    )
+
+    assert len(tools_run) == 9
+    assert state.values["tool_call_budget"] == {"used": 9, "wrap_up_notices": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("tool_call_limits_enabled")
+@patch("duo_workflow_service.entities.state.MAX_TOOL_CALLS_PER_USER_MESSAGE", 3)
+@patch("duo_workflow_service.workflows.chat.workflow.create_agent")
+@patch("duo_workflow_service.workflows.chat.workflow.ToolsExecutor")
+async def test_a_model_call_past_the_user_message_limit_runs_only_what_is_left(
+    mock_tools_executor, mock_create_agent, workflow_with_project
+):
+    graph, visited, tools_run = compile_graph_recording_visited_nodes(
+        workflow_with_project,
+        mock_tools_executor,
+        mock_create_agent,
+        agent_replies=[tool_calling_reply("many", call_count=5)],
+    )
+    graph_input = await workflow_with_project.get_graph_input(
+        "list my flows", WorkflowStatusEventEnum.START, None
+    )
+
+    state = await drain_within_recursion_limit(
+        graph, workflow_with_project, graph_input, "budget-2"
+    )
+
+    assert visited == ["agent", "run_tools", "agent"]
+    assert len(tools_run) == 3
+    history = state.values["conversation_history"]["test_prompt"]
+    assert [message.content for message in history[-3:-1]] == [
+        TOOL_CALL_WRAP_UP_NOTICE,
+        TOOL_CALL_WRAP_UP_NOTICE,
+    ]
+    assert state.values["tool_call_budget"] == {"used": 3, "wrap_up_notices": 1}
+    assert state.next == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("tool_call_limits_enabled")
+@patch("duo_workflow_service.entities.state.MAX_TOOL_CALLS_PER_USER_MESSAGE", 3)
+@patch("duo_workflow_service.workflows.chat.workflow.create_agent")
+@patch("duo_workflow_service.workflows.chat.workflow.ToolsExecutor")
+async def test_a_model_that_never_stops_calling_tools_ends_its_answer(
+    mock_tools_executor, mock_create_agent, workflow_with_project
+):
+    graph, visited, tools_run = compile_graph_recording_visited_nodes(
+        workflow_with_project,
+        mock_tools_executor,
+        mock_create_agent,
+        agent_replies=model_that_never_stops_calling_tools(),
+    )
+    graph_input = await workflow_with_project.get_graph_input(
+        "list my flows", WorkflowStatusEventEnum.START, None
+    )
+
+    state = await drain_within_recursion_limit(
+        graph, workflow_with_project, graph_input, "budget-3"
+    )
+
+    assert len(tools_run) == 3
+    assert visited == ["agent", "run_tools"] * 5
+    assert state.values["tool_call_budget"] == {"used": 3, "wrap_up_notices": 2}
+    assert state.values["status"] == WorkflowStatusEnum.INPUT_REQUIRED
+    last_message = state.values["conversation_history"]["test_prompt"][-1]
+    assert last_message.content == TOOL_CALL_LIMIT_REACHED_REPLY
+    assert state.values["ui_chat_log"][-1]["content"] == TOOL_CALL_LIMIT_REACHED_REPLY
+    assert state.next == ()
+
+
+def test_tool_call_limit_reached_leaves_a_failed_turn_alone(workflow_with_project):
+    """Overwriting ERROR with INPUT_REQUIRED would report a failed turn to Rails as one waiting on the user."""
+    workflow_with_project._agent = MagicMock()
+    workflow_with_project._agent.name = "test_prompt"
+    state = ChatWorkflowState(
+        conversation_history={"test_prompt": []}, status=WorkflowStatusEnum.ERROR
+    )
+
+    assert workflow_with_project._tool_call_limit_reached(state) == {}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("max_tool_calls", "expected_kwargs"),
-    [(2, {"max_tool_calls": 2}), (None, {})],
-    ids=["limit", "no_limit"],
+    (
+        "max_tool_calls",
+        "requested",
+        "used",
+        "wrap_up_notices",
+        "expected_kwargs",
+        "expected_metric_calls",
+    ),
+    [
+        (
+            2,
+            3,
+            0,
+            0,
+            {"max_tool_calls": 2, "skipped_tool_call_notice": None},
+            0,
+        ),
+        (
+            1,
+            3,
+            9,
+            0,
+            {
+                "max_tool_calls": 1,
+                "skipped_tool_call_notice": TOOL_CALL_WRAP_UP_NOTICE,
+            },
+            1,
+        ),
+        (
+            2,
+            3,
+            8,
+            0,
+            {
+                "max_tool_calls": 2,
+                "skipped_tool_call_notice": TOOL_CALL_WRAP_UP_NOTICE,
+            },
+            1,
+        ),
+        (
+            0,
+            1,
+            10,
+            1,
+            {
+                "max_tool_calls": 0,
+                "skipped_tool_call_notice": TOOL_CALL_WRAP_UP_NOTICE,
+            },
+            0,
+        ),
+        (None, 3, 0, 0, {}, 0),
+    ],
+    ids=[
+        "over_model_call_limit",
+        "budget_runs_out",
+        "budget_runs_out_at_the_model_call_limit",
+        "budget_already_out",
+        "no_limit",
+    ],
 )
+@patch("duo_workflow_service.entities.state.MAX_TOOL_CALLS_PER_USER_MESSAGE", 10)
+@patch("duo_workflow_service.workflows.chat.workflow.duo_workflow_metrics")
 async def test_run_tools_applies_the_limit_stored_for_the_response(
-    workflow_with_project, max_tool_calls, expected_kwargs
+    mock_metrics,
+    workflow_with_project,
+    max_tool_calls,
+    requested,
+    used,
+    wrap_up_notices,
+    expected_kwargs,
+    expected_metric_calls,
 ):
     """The stored limit applies with the flag off too, so turning it off after an approval cannot run more calls."""
     workflow_with_project._agent = MagicMock()
@@ -3994,12 +4680,13 @@ async def test_run_tools_applies_the_limit_stored_for_the_response(
                     content="",
                     tool_calls=[
                         {"name": "read_file", "args": {}, "id": f"call-{index}"}
-                        for index in range(3)
+                        for index in range(requested)
                     ],
                 )
             ]
         },
         max_tool_calls=max_tool_calls,
+        tool_call_budget={"used": used, "wrap_up_notices": wrap_up_notices},
     )
 
     await workflow_with_project._run_tools(state)
@@ -4007,10 +4694,78 @@ async def test_run_tools_applies_the_limit_stored_for_the_response(
     workflow_with_project._tools_executor.run.assert_awaited_once_with(
         state, **expected_kwargs
     )
+    assert (
+        mock_metrics.count_chat_tool_call_budget_exhausted.call_args_list
+        == [call(flow_type=workflow_with_project._workflow_type.value)]
+        * expected_metric_calls
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "expected_entity"),
+    [
+        ({"project": {"id": 7}, "namespace": {"id": 3}}, (7, "Project")),
+        ({"project": None, "namespace": {"id": 3}}, (3, "Namespace")),
+    ],
+    ids=["project", "namespace"],
+)
+@patch("duo_workflow_service.workflows.chat.workflow.duo_workflow_metrics")
+async def test_running_out_of_the_tool_call_budget_logs_a_security_event(
+    _mock_metrics, workflow_with_project, scope, expected_entity
+):
+    workflow_with_project._agent = MagicMock()
+    workflow_with_project._agent.name = "test_prompt"
+    workflow_with_project._tools_executor = MagicMock(run=AsyncMock(return_value=[]))
+    state = ChatWorkflowState(
+        conversation_history={
+            "test_prompt": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "read_file", "args": {}, "id": f"call-{index}"}
+                        for index in range(2)
+                    ],
+                )
+            ]
+        },
+        max_tool_calls=1,
+        tool_call_budget={"used": 999, "wrap_up_notices": 0},
+        **scope,
+    )
+
+    workflow_with_project._user = CloudConnectorUser(
+        authenticated=True, global_user_id="user-1"
+    )
+
+    with capture_logs() as cap_logs:
+        await workflow_with_project._run_tools(state)
+
+    events = [log for log in cap_logs if log.get("event_type")]
+    assert events == [
+        {
+            "event": "Chat tool call budget exhausted",
+            "log_level": "warning",
+            "event_type": "security.rate_limit.block",
+            "author_id": "user-1",
+            "entity_id": expected_entity[0],
+            "entity_type": expected_entity[1],
+            "workflow_id": workflow_with_project._workflow_id,
+            "details": {"outcome": "failure", "reason": "rate_limited"},
+            "gitlab": {
+                "control_name": "chat_tool_call_budget",
+                "control_type": "rate_limit",
+                "threshold": 1000,
+            },
+        }
+    ]
 
 
 @pytest.mark.parametrize(
-    ("tools_override", "expected_settings"),
+    "selects_with_tools_key", [False, True], ids=["toolset", "tools"]
+)
+@pytest.mark.parametrize(
+    ("tools", "expected_settings"),
     [
         (["tool1", "web_search"], (True, True)),
         # Not listed: no web search, so the prompt must not point the user at the toggle.
@@ -4021,21 +4776,29 @@ async def test_run_tools_applies_the_limit_stored_for_the_response(
 @patch("duo_workflow_service.workflows.chat.workflow.create_agent")
 @patch("duo_workflow_service.workflows.chat.workflow.StateGraph")
 def test_chat_partial_web_search_follows_its_toolset(
-    mock_state_graph, mock_create_agent, tools_override, expected_settings
+    mock_state_graph,
+    mock_create_agent,
+    tools,
+    expected_settings,
+    selects_with_tools_key,
 ):
+    tools_registry = MagicMock(spec=ToolsRegistry)
+    tools_registry.mcp_tool_names.return_value = []
+    if selects_with_tools_key:
+        tools_args = {"tool_selectors_override": [ToolSelector("gitlab", tools)]}
+    else:
+        tools_args = {"tools_override": tools}
     workflow = Workflow(
         workflow_id="test-id",
         workflow_metadata={},
         workflow_type=GLReportingEventContext.from_workflow_definition("chat"),
         user=CloudConnectorUser(authenticated=True),
-        tools_override=tools_override,
+        **tools_args,
     )
     workflow._workflow_config = {
         "web_search_enabled": True,
         "web_search_allowed_for_group": True,
     }
-    tools_registry = MagicMock(spec=ToolsRegistry)
-    tools_registry.mcp_tool_names.return_value = []
 
     workflow._compile("Test goal", tools_registry, MagicMock())
 
@@ -4044,3 +4807,62 @@ def test_chat_partial_web_search_follows_its_toolset(
         kwargs["web_search_enabled"],
         kwargs["web_search_allowed_for_group"],
     ) == expected_settings
+
+
+@pytest.fixture(name="web_search_client")
+def web_search_client_fixture():
+    """A client that supports web search, with the web search feature flag on."""
+    with (
+        patch(
+            "duo_workflow_service.components.tools_registry.is_client_capable",
+            return_value=True,
+        ),
+        patch(
+            "duo_workflow_service.tools.web_search.is_client_capable",
+            return_value=True,
+        ),
+    ):
+        token = current_feature_flag_context.set({FeatureFlag.DAP_WEB_SEARCH.value})
+        yield
+        current_feature_flag_context.reset(token)
+
+
+@pytest.mark.usefixtures("web_search_client")
+@pytest.mark.parametrize(
+    "tools_args",
+    [
+        {"tools_override": ["web_search"]},
+        {"tool_selectors_override": [ToolSelector("gitlab", ["web_search"])]},
+    ],
+    ids=["toolset", "tools"],
+)
+@patch("duo_workflow_service.workflows.chat.workflow.create_agent")
+@patch("duo_workflow_service.workflows.chat.workflow.StateGraph")
+def test_chat_partial_web_search_toggle_off_still_reaches_the_prompt(
+    mock_state_graph, mock_create_agent, tools_args, tool_metadata
+):
+    # With the user's toggle off the registry doesn't enable web_search, so the tools that resolve exclude it.
+    # The agent still lists it, and the prompt must say it is off while the group allows it.
+    config = {"web_search_enabled": False, "web_search_allowed_for_group": True}
+    tools_registry = ToolsRegistry(
+        enabled_tools=[],
+        preapproved_tools=[],
+        tool_metadata=tool_metadata,
+        workflow_config=config,
+    )
+    workflow = Workflow(
+        workflow_id="test-id",
+        workflow_metadata={},
+        workflow_type=GLReportingEventContext.from_workflow_definition("chat"),
+        user=CloudConnectorUser(authenticated=True),
+        **tools_args,
+    )
+    workflow._workflow_config = config
+
+    workflow._compile("Test goal", tools_registry, MagicMock())
+
+    kwargs = mock_create_agent.call_args.kwargs
+    assert (
+        kwargs["web_search_enabled"],
+        kwargs["web_search_allowed_for_group"],
+    ) == (False, True)

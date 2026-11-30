@@ -63,6 +63,22 @@ RETIRED_INCLUDE_NAMES: frozenset[str] = frozenset(
         "project_activity_fetch_merge_requests_updated/user/1.0.0.jinja",
         "project_activity_summarize_project_activity/system/1.0.0.jinja",
         "project_activity_summarize_project_activity/user/1.0.0.jinja",
+        "recommend_reviewers_assign/system/3.0.0-dev.jinja",
+        "recommend_reviewers_assign/user/3.0.0-dev.jinja",
+        "review/recommend_reviewers_assign/system/3.0.0-dev.jinja",
+        "review/recommend_reviewers_assign/user/3.0.0-dev.jinja",
+        "review/risk_classification/system/1.0.0.jinja",
+        "review/risk_classification/system/2.0.0.jinja",
+        "review/risk_classification/user/1.0.0.jinja",
+        "review/risk_classification/user/2.0.0.jinja",
+        "review/submit_risk_classification/system/1.0.0.jinja",
+        "review/submit_risk_classification/user/1.0.0.jinja",
+        "risk_classification/system/1.0.0.jinja",
+        "risk_classification/system/2.0.0.jinja",
+        "risk_classification/user/1.0.0.jinja",
+        "risk_classification/user/2.0.0.jinja",
+        "submit_risk_classification/system/1.0.0.jinja",
+        "submit_risk_classification/user/1.0.0.jinja",
     }
 )
 

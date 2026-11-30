@@ -74,6 +74,7 @@ from duo_workflow_service.client_capabilities import (
 from duo_workflow_service.components import ToolsRegistry
 from duo_workflow_service.components.tools_registry import ceiling_exempt_tool_names
 from duo_workflow_service.entities import DuoWorkflowStateType, WorkflowStatusEnum
+from duo_workflow_service.entities.server_tool_blocks import web_search_denied_domains
 from duo_workflow_service.entities.state import (
     ApprovalSource,
     MessageTypeEnum,
@@ -135,6 +136,7 @@ from duo_workflow_service.workflows.type_definitions import (
     AdditionalContext,
 )
 from lib.context import agent_mode, client_type
+from lib.context.model import current_model_metadata_context
 from lib.context.orbit import is_orbit_tool
 from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag, is_feature_enabled
@@ -749,6 +751,15 @@ class AbstractWorkflow(ABC):
         namespace_url = self._namespace.get("web_url", "") if self._namespace else ""
         gitlab_web_url.set(project_url or namespace_url)
 
+    def _publish_config_to_context(self) -> None:
+        """Set the context variables the checkpointer and nodes read."""
+        incremental_checkpoints_enabled.set(
+            self._workflow_config.get("incremental_checkpoints_enabled", False)
+        )
+        web_search_denied_domains.set(
+            self._workflow_config.get("web_search_denied_domains", [])
+        )
+
     def _merge_jwt_governance_claims(self) -> bool:
         """Apply the policy claim, and return whether the token carried one."""
         policies = self._claimed_tool_access_policies
@@ -1085,9 +1096,7 @@ class AbstractWorkflow(ABC):
 
             await self._merge_governance_policies()
 
-            incremental_checkpoints_enabled.set(
-                self._workflow_config.get("incremental_checkpoints_enabled", False)
-            )
+            self._publish_config_to_context()
 
             # Update monitoring context with prompt injection protection level
             monitoring_context = current_monitoring_context.get()
@@ -1463,6 +1472,10 @@ class AbstractWorkflow(ABC):
             self._prompt_registry,
         )
         if decision:
+            # Routing can replace the default model, so record the model that runs.
+            current_monitoring_context.get().set_model_identifier(
+                current_model_metadata_context.get()
+            )
             track_routing_decision(
                 decision, self._workflow_id, self._internal_event_client
             )

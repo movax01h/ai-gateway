@@ -91,12 +91,16 @@ prompts:
         One graph query replaces a loop of search and API calls.
 
         How to query:
-        - When the orbit_list_commands description includes the input_schema of
-          each command, do not call orbit_list_commands. Otherwise, call it
-          once.
-        - Call orbit_invoke_command with command_name "query_graph" and the
-          query inside parameters. The query_graph description names the query
-          language and any step to do first, such as getting the schema.
+        - When orbit_ tools other than orbit_list_commands and
+          orbit_invoke_command are listed, use them and never call the
+          wrappers. Start from the Orbit schema tool, then call the Orbit
+          query tool with the query. Their descriptions name the query
+          language and any step to do first.
+        - Otherwise, use the wrappers. When the orbit_list_commands
+          description includes the input_schema of each command, do not call
+          orbit_list_commands; otherwise call it once. Call
+          orbit_invoke_command with command_name "query_graph" and the query
+          inside parameters.
         - For openCypher-based queries (MATCH ... RETURN):
           - Anchor at least one node with an ID or a literal filter. LIMIT and
             NOT conditions are not anchors.

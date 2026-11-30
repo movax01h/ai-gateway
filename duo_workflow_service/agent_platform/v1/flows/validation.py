@@ -139,7 +139,20 @@ class _StubPromptRegistry(BasePromptRegistry):
         return _StubPrompt()
 
 
-def _make_validation_tools_registry() -> ToolsRegistry:
+class _ValidationToolsRegistry(ToolsRegistry):
+    """A ``ToolsRegistry`` that ignores deployment gates (``is_deployed``).
+
+    Validation asks whether a tool exists, not whether this deployment offers it, so a config naming an opt-in tool
+    validates the same on every deployment.
+    """
+
+    def _is_deployed(self, tool_cls_or_config: Any) -> bool:
+        return True
+
+
+def _make_validation_tools_registry(
+    registry_flow_id: Optional[str] = None,
+) -> ToolsRegistry:
     """Build a real ``ToolsRegistry`` suitable for dry-run flow validation.
 
     All agent privileges are granted so every named tool resolves correctly.
@@ -152,6 +165,12 @@ def _make_validation_tools_registry() -> ToolsRegistry:
         certain capabilities. A config that relies on a capability-dependent
         tool will pass validation here even though it would fail at runtime on
         an instance that does not advertise the required capability.
+
+    ``registry_flow_id`` is the Flow Registry id of the config being validated, so a tool limited to that flow stays in
+    the registry as it does in production. ``None`` (an inline config) drops every flow-limited tool.
+
+    Deployment gates (``is_deployed``) are ignored (see ``_ValidationToolsRegistry``), so a config that names a tool a
+    deployment can opt out of still validates on a deployment that did not opt in.
 
     ``ToolMetadata`` fields that require live infrastructure (gitlab client,
     project) are ``None`` — tool instances store but never access them until
@@ -182,7 +201,7 @@ def _make_validation_tools_registry() -> ToolsRegistry:
     flags_token = current_feature_flag_context.set({FeatureFlag.DAP_WEB_SEARCH.value})
     try:
         all_privileges = list(_AGENT_PRIVILEGES.keys())
-        return ToolsRegistry(
+        return _ValidationToolsRegistry(
             enabled_tools=all_privileges,
             preapproved_tools=all_privileges,
             tool_metadata=stub_metadata,
@@ -191,6 +210,7 @@ def _make_validation_tools_registry() -> ToolsRegistry:
                 "web_search_enabled": True,
                 "web_search_allowed_for_group": True,
             },
+            registry_flow_id=registry_flow_id,
         )
     finally:
         gitlab_version.reset(version_token)
@@ -286,7 +306,9 @@ class DryRunFlowValidator(Flow):
         try:
             self._compile(
                 goal="",
-                tools_registry=_make_validation_tools_registry(),
+                tools_registry=_make_validation_tools_registry(
+                    registry_flow_id=self._registry_flow_id()
+                ),
                 checkpointer=MemorySaver(),
             )
         except PydanticValidationError as exc:

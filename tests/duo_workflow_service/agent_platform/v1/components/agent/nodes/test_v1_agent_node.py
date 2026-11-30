@@ -12,6 +12,7 @@ from anthropic import APIStatusError
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Overwrite
 
@@ -37,6 +38,15 @@ from duo_workflow_service.agent_platform.core.inbox.message import (
     inbound_message,
 )
 from duo_workflow_service.agent_platform.utils.exceptions import ModelRefusalError
+from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
+    WorkflowEventTracker,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    InterruptedCallSettler,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
+    DEFAULT_SESSION_ID_KEY,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node import (
     _LITELLM_EMPTY_CONTENT_PLACEHOLDER,
     AgentFinalOutput,
@@ -70,7 +80,12 @@ from duo_workflow_service.conversation.history_optimizer.pipeline import (
 from duo_workflow_service.conversation.history_optimizer.schema import (
     CompactionResult,
 )
-from duo_workflow_service.entities import MessageTypeEnum, ToolStatus, UiChatLog
+from duo_workflow_service.entities import (
+    MessageTypeEnum,
+    ToolStatus,
+    UiChatLog,
+    WorkflowStatusEnum,
+)
 from duo_workflow_service.entities.image_blocks import (
     IMAGE_LIMIT_LATEST_MESSAGE,
     IMAGE_LIMIT_SEEN_MESSAGE,
@@ -137,9 +152,12 @@ def agent_node_fixture(
 ):
     """Fixture for AgentNode instance (default, no response schema)."""
     return AgentNode(
-        flow_id=flow_id,
-        flow_type=GLReportingEventContext.from_workflow_definition(
-            "software_development"
+        tracker=WorkflowEventTracker(
+            flow_id=flow_id,
+            flow_type=GLReportingEventContext.from_workflow_definition(
+                "software_development"
+            ),
+            internal_event_client=mock_internal_event_client,
         ),
         name="test_agent_node",
         prompt=mock_prompt,
@@ -147,7 +165,6 @@ def agent_node_fixture(
         conversation_history_key=RuntimeIOKey(
             alias="conversation_history", factory=lambda _: conversation_history_key
         ),
-        internal_event_client=mock_internal_event_client,
         invoke_config={},
         optimizer_pipeline=optimizer_pipeline,
     )
@@ -164,9 +181,12 @@ def agent_node_with_schema_fixture(
 ):
     """Fixture for AgentNode instance with AgentFinalOutput response schema."""
     return AgentNode(
-        flow_id=flow_id,
-        flow_type=GLReportingEventContext.from_workflow_definition(
-            "software_development"
+        tracker=WorkflowEventTracker(
+            flow_id=flow_id,
+            flow_type=GLReportingEventContext.from_workflow_definition(
+                "software_development"
+            ),
+            internal_event_client=mock_internal_event_client,
         ),
         name="test_agent_node",
         prompt=mock_prompt,
@@ -174,7 +194,6 @@ def agent_node_with_schema_fixture(
         conversation_history_key=RuntimeIOKey(
             alias="conversation_history", factory=lambda _: conversation_history_key
         ),
-        internal_event_client=mock_internal_event_client,
         invoke_config={},
         optimizer_pipeline=optimizer_pipeline,
         response_schema=AgentFinalOutput,
@@ -287,9 +306,12 @@ class TestAgentNode:
         """Build-time `prompt_template_inputs` (e.g. `tools_enabled`) are merged into every prompt invocation so the
         template can branch on them."""
         node = AgentNode(
-            flow_id=flow_id,
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
+            tracker=WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition(
+                    "software_development"
+                ),
+                internal_event_client=mock_internal_event_client,
             ),
             name="test_agent_node",
             prompt=mock_prompt,
@@ -297,7 +319,6 @@ class TestAgentNode:
             conversation_history_key=RuntimeIOKey(
                 alias="conversation_history", factory=lambda _: conversation_history_key
             ),
-            internal_event_client=mock_internal_event_client,
             invoke_config={},
             optimizer_pipeline=optimizer_pipeline,
             prompt_template_inputs={"tools_enabled": {"web_search": True}},
@@ -478,9 +499,12 @@ class TestAgentNode:
             mock_error_handler.handle_error = AsyncMock()
 
             agent_node = AgentNode(
-                flow_id=flow_id,
-                flow_type=GLReportingEventContext.from_workflow_definition(
-                    "software_development"
+                tracker=WorkflowEventTracker(
+                    flow_id=flow_id,
+                    flow_type=GLReportingEventContext.from_workflow_definition(
+                        "software_development"
+                    ),
+                    internal_event_client=mock_internal_event_client,
                 ),
                 name="test_agent_node",
                 prompt=mock_prompt,
@@ -489,7 +513,6 @@ class TestAgentNode:
                     alias="conversation_history",
                     factory=lambda _: conversation_history_key,
                 ),
-                internal_event_client=mock_internal_event_client,
                 invoke_config={},
                 optimizer_pipeline=optimizer_pipeline,
             )
@@ -544,9 +567,12 @@ class TestAgentNode:
             mock_error_handler.handle_error = AsyncMock()
 
             agent_node = AgentNode(
-                flow_id=flow_id,
-                flow_type=GLReportingEventContext.from_workflow_definition(
-                    "software_development"
+                tracker=WorkflowEventTracker(
+                    flow_id=flow_id,
+                    flow_type=GLReportingEventContext.from_workflow_definition(
+                        "software_development"
+                    ),
+                    internal_event_client=mock_internal_event_client,
                 ),
                 name="test_agent_node",
                 prompt=mock_prompt,
@@ -555,7 +581,6 @@ class TestAgentNode:
                     alias="conversation_history",
                     factory=lambda _: conversation_history_key,
                 ),
-                internal_event_client=mock_internal_event_client,
                 invoke_config={},
                 optimizer_pipeline=optimizer_pipeline,
             )
@@ -854,9 +879,12 @@ class TestAgentNodeContextLimits:
     ):
         """AgentNode constructed with an explicit per-agent max_context_tokens."""
         return AgentNode(
-            flow_id=flow_id,
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
+            tracker=WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition(
+                    "software_development"
+                ),
+                internal_event_client=mock_internal_event_client,
             ),
             name="test_agent_node",
             prompt=mock_prompt,
@@ -865,7 +893,6 @@ class TestAgentNodeContextLimits:
                 alias="conversation_history",
                 factory=lambda _: conversation_history_key,
             ),
-            internal_event_client=mock_internal_event_client,
             invoke_config={},
             optimizer_pipeline=optimizer_pipeline,
             max_context_tokens=64000,
@@ -1119,9 +1146,12 @@ class TestAgentNodeHistoryOptimization:
         )
 
         node = AgentNode(
-            flow_id=flow_id,
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
+            tracker=WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition(
+                    "software_development"
+                ),
+                internal_event_client=mock_internal_event_client,
             ),
             name="test_agent_node",
             prompt=mock_prompt,
@@ -1129,7 +1159,6 @@ class TestAgentNodeHistoryOptimization:
             conversation_history_key=RuntimeIOKey(
                 alias="conversation_history", factory=lambda _: conversation_history_key
             ),
-            internal_event_client=mock_internal_event_client,
             invoke_config={},
             optimizer_pipeline=optimizer_pipeline,
             ui_history=ui_history,
@@ -1351,9 +1380,12 @@ class TestAgentNodeServerToolCards:
     ):
         mock_prompt.ainvoke = AsyncMock(return_value=self._searching_turn())
         node = AgentNode(
-            flow_id=flow_id,
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
+            tracker=WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition(
+                    "software_development"
+                ),
+                internal_event_client=mock_internal_event_client,
             ),
             name="developer_agent#agent",
             prompt=mock_prompt,
@@ -1361,7 +1393,6 @@ class TestAgentNodeServerToolCards:
             conversation_history_key=RuntimeIOKey(
                 alias="conversation_history", factory=lambda _: conversation_history_key
             ),
-            internal_event_client=mock_internal_event_client,
             invoke_config={},
             optimizer_pipeline=optimizer_pipeline,
             ui_history=UIHistory(
@@ -1966,9 +1997,12 @@ class TestAgentNodeReasoning:
     ):
         """Fixture for AgentNode with ui_history enabled."""
         return AgentNode(
-            flow_id=flow_id,
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
+            tracker=WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition(
+                    "software_development"
+                ),
+                internal_event_client=mock_internal_event_client,
             ),
             name="test_agent_node",
             prompt=mock_prompt,
@@ -1976,7 +2010,6 @@ class TestAgentNodeReasoning:
             conversation_history_key=RuntimeIOKey(
                 alias="conversation_history", factory=lambda _: conversation_history_key
             ),
-            internal_event_client=mock_internal_event_client,
             invoke_config={},
             optimizer_pipeline=optimizer_pipeline,
             ui_history=ui_history_with_reasoning,
@@ -2244,9 +2277,12 @@ class TestAgentNodeReasoning:
             writer_class=agent_tools_ui_log_writer_class(component_name="test_agent"),
         )
         node = AgentNode(
-            flow_id=flow_id,
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
+            tracker=WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition(
+                    "software_development"
+                ),
+                internal_event_client=mock_internal_event_client,
             ),
             name="test_agent_node",
             prompt=mock_prompt,
@@ -2254,7 +2290,6 @@ class TestAgentNodeReasoning:
             conversation_history_key=RuntimeIOKey(
                 alias="conversation_history", factory=lambda _: conversation_history_key
             ),
-            internal_event_client=mock_internal_event_client,
             invoke_config={},
             optimizer_pipeline=optimizer_pipeline,
             ui_history=ui_history_no_reasoning,
@@ -2333,9 +2368,12 @@ class TestAgentNodeReasoning:
         schema = Mock()
         schema.tool_title = "structured_response"
         node = AgentNode(
-            flow_id=flow_id,
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
+            tracker=WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition(
+                    "software_development"
+                ),
+                internal_event_client=mock_internal_event_client,
             ),
             name="test_agent_node",
             prompt=mock_prompt,
@@ -2343,7 +2381,6 @@ class TestAgentNodeReasoning:
             conversation_history_key=RuntimeIOKey(
                 alias="conversation_history", factory=lambda _: conversation_history_key
             ),
-            internal_event_client=mock_internal_event_client,
             invoke_config={},
             optimizer_pipeline=optimizer_pipeline,
             ui_history=ui_history_with_reasoning,
@@ -2446,9 +2483,12 @@ class TestAgentNodeInvokeConfig:
         """invoke_config is passed as config= to every ainvoke call."""
         config = {"tags": ["some tag"]}
         node = AgentNode(
-            flow_id=flow_id,
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
+            tracker=WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition(
+                    "software_development"
+                ),
+                internal_event_client=mock_internal_event_client,
             ),
             name="test_agent_node",
             prompt=mock_prompt,
@@ -2457,7 +2497,6 @@ class TestAgentNodeInvokeConfig:
                 alias="conversation_history",
                 factory=lambda _: conversation_history_key,
             ),
-            internal_event_client=mock_internal_event_client,
             invoke_config=config,
             optimizer_pipeline=optimizer_pipeline,
         )
@@ -2513,15 +2552,17 @@ def make_agent_node_fixture(
             if name in budget_field_names
         }
         kwargs = {
-            "flow_id": flow_id,
-            "flow_type": GLReportingEventContext.from_workflow_definition("developer"),
+            "tracker": WorkflowEventTracker(
+                flow_id=flow_id,
+                flow_type=GLReportingEventContext.from_workflow_definition("developer"),
+                internal_event_client=mock_internal_event_client,
+            ),
             "name": "test_agent_node",
             "prompt": mock_prompt,
             "inputs": inputs,
             "conversation_history_key": RuntimeIOKey(
                 alias="conversation_history", factory=lambda _: conversation_history_key
             ),
-            "internal_event_client": mock_internal_event_client,
             "invoke_config": {},
             "optimizer_pipeline": optimizer_pipeline,
             "cycle_budget": replace(default_budget, **budget_overrides),
@@ -2788,6 +2829,32 @@ class TestAgentNodeMaxCycles:
 
         _, kwargs = mock_internal_event_client.track_event.call_args
         assert kwargs["additional_properties"].label == "fix_pipeline_execution"
+
+    @pytest.mark.asyncio
+    async def test_soft_limit_event_has_no_label_when_the_node_name_carries_no_component(
+        self,
+        make_agent_node,
+        base_flow_state,
+        component_name,
+        mock_internal_event_client,
+    ):
+        """A node named with nothing reports the event unlabelled, and still reports it."""
+        state = copy.deepcopy(base_flow_state)
+        state["context"].setdefault(component_name, {})["cycle_count"] = 2
+        agent_node = make_agent_node(name="")
+
+        await agent_node.run(state)
+
+        mock_internal_event_client.track_event.assert_called_once()
+        properties = mock_internal_event_client.track_event.call_args.kwargs[
+            "additional_properties"
+        ]
+        assert properties.label is None
+        assert (properties.property, properties.value) == (
+            "workflow_id",
+            "test_flow_id",
+        )
+        assert properties.extra == {"max_cycles": 3, "cycle_count": 3}
 
 
 class TestAgentNodeIterationWarning:
@@ -3405,6 +3472,53 @@ class TestAgentNodeTextOnlyTurns:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stop_details", "expected_category"),
+        [({"type": "refusal", "category": "cyber"}, "cyber"), (None, "unknown")],
+        ids=["anthropic_refusal", "no_category"],
+    )
+    async def test_content_filter_reply_to_the_wrap_up_instruction_raises_refusal(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        mock_prompt,
+        auto_node,
+        base_flow_state,
+        component_name,
+        stop_details,
+        expected_category,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        """A content filter that also blocks the wrap-up turn is a refusal, not a stuck agent."""
+        filtered = AIMessage(content="")
+        filtered.response_metadata = {
+            "finish_reason": "content_filter",
+            **({"stop_details": stop_details} if stop_details else {}),
+        }
+        mock_prompt.ainvoke = AsyncMock(return_value=filtered)
+        state = self._state(
+            base_flow_state,
+            component_name,
+            [
+                HumanMessage(content="go"),
+                _text_only_completion(),
+                _nudge(),
+                _text_only_completion(),
+                _nudge(),
+                _text_only_completion(),
+            ],
+        )
+
+        with pytest.raises(ModelRefusalError) as exc_info:
+            await auto_node.run(state)
+
+        assert mock_prompt.ainvoke.call_count == 1
+        assert exc_info.value.ui_message == ModelRefusalError.UI_MESSAGE
+        assert exc_info.value.internal_detail == (
+            f"The model refused (refusal category: {expected_category}) "
+            "for agent test_agent_node"
+        )
+
+    @pytest.mark.asyncio
     async def test_text_only_turn_is_followed_by_a_persisted_nudge(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         mock_prompt,
@@ -3736,7 +3850,7 @@ class TestAgentNodeImageLimitFallback:
         assert is_image_content_block(saved[4].content[1])
         assert saved[0].content[1] == {
             "type": "text",
-            "text": "[image/png omitted from history]",
+            "text": "[image/png removed from history after its turn]",
         }
         assert saved[2].content[1]["type"] == "text"
         assert saved[-2] == HumanMessage(content=IMAGE_LIMIT_SEEN_MESSAGE)
@@ -4412,7 +4526,7 @@ class TestAgentNodeImageFallbackCounter:
             await agent_node.run(base_flow_state)
 
         metrics.count_image_fallback.assert_called_once_with(
-            flow_type=agent_node._flow_type.value,
+            flow_type=agent_node._tracker.flow_type.value,
             kind=kind,
             model_name="Mistral-7B-Instruct-v0.3",
             model_vendor="custom_openai",
@@ -4699,13 +4813,15 @@ def _inbox(*messages: InboundMessage) -> RunInbox:
     return inbox
 
 
-def _prompt(template: dict[str, Any]) -> Prompt:
+def _prompt(
+    template: dict[str, Any], reply: AIMessage = AIMessage(content="answer")
+) -> Prompt:
     config = PromptConfig(
         name="test_prompt",
         unit_primitive="duo_agent_platform",
         template=Template(**template),
     )
-    model = _FakeModel(responses=[AIMessage(content="answer")])
+    model = _FakeModel(responses=[reply])
 
     return Prompt(
         model_provider=ModelClassProvider.ANTHROPIC,
@@ -4717,32 +4833,42 @@ def _prompt(template: dict[str, Any]) -> Prompt:
 class TestTheAgentRendersWhatItReceives:
     """The agent is attached to a real `StateGraph`, and the inbox reaches it as the run's runtime context."""
 
-    @pytest.fixture(name="node")
-    def node_fixture(self, prompt):
-        node = AgentNode(
-            flow_id="flow-1",
-            flow_type=GLReportingEventContext.from_workflow_definition(
-                "software_development"
-            ),
-            name="agent#agent",
-            prompt=prompt,
-            inputs=[],
-            conversation_history_key=RuntimeIOKey(
-                alias="conversation_history",
-                factory=lambda _: IOKey(
-                    target="conversation_history", subkeys=["agent"]
+    @pytest.fixture(name="build_node")
+    def build_node_fixture(self, prompt):
+        def build(**kwargs):
+            kwargs.setdefault("prompt", prompt)
+            node = AgentNode(
+                tracker=WorkflowEventTracker(
+                    flow_id="flow-1",
+                    flow_type=GLReportingEventContext.from_workflow_definition(
+                        "software_development"
+                    ),
+                    internal_event_client=None,
                 ),
-            ),
-            internal_event_client=None,
-            invoke_config={},
-            optimizer_pipeline=_NoOptimizer(),
-        )
-        # What a top-level component gives its agent.
-        node.claimant = lambda _state: Claimant(
-            recipient=Address.of("agent"), accepts_unaddressed=True
-        )
+                name="agent#agent",
+                inputs=[],
+                conversation_history_key=RuntimeIOKey(
+                    alias="conversation_history",
+                    factory=lambda _: IOKey(
+                        target="conversation_history", subkeys=["agent"]
+                    ),
+                ),
+                invoke_config={},
+                optimizer_pipeline=_NoOptimizer(),
+                **kwargs,
+            )
+            # What a top-level component gives its agent.
+            node.claimant = lambda _state: Claimant(
+                recipient=Address.of("agent"), accepts_unaddressed=True
+            )
 
-        return node
+            return node
+
+        return build
+
+    @pytest.fixture(name="node")
+    def node_fixture(self, build_node):
+        return build_node()
 
     @pytest.fixture(name="prompt")
     def prompt_fixture(self):
@@ -4793,18 +4919,173 @@ class TestTheAgentRendersWhatItReceives:
             "answer",
         ]
 
+    @staticmethod
+    def _recovering(history: list[Any]) -> dict[str, Any]:
+        return {
+            **TestTheAgentRendersWhatItReceives._state(history),
+            FlowStateKeys.STATUS: WorkflowStatusEnum.RECOVERY,
+        }
+
     @pytest.mark.asyncio
-    async def test_an_agent_that_does_not_take_unaddressed_messages_leaves_one(
+    async def test_a_subagent_yields_while_the_turn_is_being_recovered(self, node):
+        # The component says it is a subagent: the message that recovers the turn is its supervisor's.
+        node.is_subagent = True
+        inbox = _inbox(*_messages("fix the pipeline"))
+
+        result = await self._run(
+            node, self._recovering([HumanMessage(content="hi")]), inbox
+        )
+
+        # It did not call the model, and it wrote nothing: its history is as it was and nothing was claimed.
+        assert result[FlowStateKeys.CONVERSATION_HISTORY]["agent"][0].text == "hi"
+        assert len(result[FlowStateKeys.CONVERSATION_HISTORY]["agent"]) == 1
+        assert result[FlowStateKeys.STATUS] == WorkflowStatusEnum.RECOVERY
+        assert inbox.claim(TaskId("later"), Claimant(accepts_unaddressed=True))
+
+    @pytest.mark.asyncio
+    async def test_an_agent_that_is_not_a_subagent_reads_the_message_and_ends_the_recovery(
         self, node
     ):
-        # A subagent: the user's message isn't its to take.
-        node.claimant = lambda _state: Claimant(recipient=Address.of("agent"))
+        # It is the next agent to run, so the message is its own: it claims it, answers, and the turn is running again.
+        # The node has no cycle budget, so ending the recovery is the agent's own step and not a side effect of counting.
+        node.is_subagent = False
         inbox = _inbox(*_messages("fix the pipeline"))
+
+        result = await self._run(
+            node, self._recovering([HumanMessage(content="hi")]), inbox
+        )
+
+        assert self._texts(result) == ["hi", "<msg>fix the pipeline</msg>", "answer"]
+        assert result[FlowStateKeys.STATUS] == WorkflowStatusEnum.EXECUTION
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_that_is_not_recovering_runs_as_before(self, node):
+        # The status is what says so, and a waiting message in the inbox isn't: a steer is for whoever claims it.
+        node.is_subagent = True
+        node.claimant = lambda _state: Claimant(recipient=Address.of("agent"))
+        inbox = _inbox(*_messages("use bar"))
 
         result = await self._run(node, self._state([HumanMessage(content="hi")]), inbox)
 
         assert self._texts(result) == ["hi", "answer"]
-        assert inbox.claim(TaskId("later"), Claimant(accepts_unaddressed=True))
+
+    @staticmethod
+    def _open_call() -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[{"id": "call-1", "name": "a_tool", "args": {"body": "foo"}}],
+        )
+
+    @staticmethod
+    def _ui_history() -> UIHistory:
+        """The node's own history, which the settler logs into."""
+        return UIHistory(
+            events=[UILogEventsAgent.ON_TOOL_EXECUTION_FAILED],
+            writer_class=agent_tools_ui_log_writer_class(component_name="agent"),
+        )
+
+    @staticmethod
+    def _settler() -> InterruptedCallSettler:
+        """The settler a component builds for the chat surface, over the keys the node reads its history through."""
+        tool = Mock(spec=BaseTool)
+        tool.name = "a_tool"
+        return InterruptedCallSettler(
+            toolset={tool.name: tool},
+            conversation_history_key=RuntimeIOKey(
+                alias="conversation_history",
+                factory=lambda _: IOKey(
+                    target="conversation_history", subkeys=["agent"]
+                ),
+            ),
+            session_id_key=DEFAULT_SESSION_ID_KEY,
+            ui_chat_log_key=IOKey(target="ui_chat_log", optional=True),
+        )
+
+    @staticmethod
+    def _cards(result: dict[str, Any]) -> list[tuple[str, ToolStatus]]:
+        return [
+            (entry["message_id"], entry["status"])
+            for entry in result.get(FlowStateKeys.UI_CHAT_LOG, [])
+            if entry["message_type"] == MessageTypeEnum.TOOL
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status,settled",
+        [
+            # The stop landed before any node touched the call, so its card is still pending: the agent settles it.
+            (WorkflowStatusEnum.RECOVERY, True),
+            # A call that is open while the turn runs is the tool node's to answer.
+            (WorkflowStatusEnum.EXECUTION, False),
+        ],
+        ids=["recovering", "not_recovering"],
+    )
+    async def test_the_agent_settles_the_cards_of_calls_the_stopped_turn_left_open_only_when_recovering(
+        self, build_node, status, settled
+    ):
+        node = build_node(
+            ui_history=self._ui_history(), interrupted_call_settler=self._settler()
+        )
+        state = {
+            **self._state([HumanMessage(content="hi"), self._open_call()]),
+            FlowStateKeys.STATUS: status,
+        }
+
+        result = await self._run(node, state, _inbox(*_messages("use bar")))
+
+        assert self._cards(result) == (
+            [("call-1", ToolStatus.FAILURE)] if settled else []
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_settled_cards_come_before_what_the_agent_logs_for_its_own_reply(
+        self, build_node
+    ):
+        # Settling closes the last cycle of the turn that stopped, so it is the first thing a recovering agent does.
+        ui_history = self._ui_history()
+        ui_history.events.append(UILogEventsAgent.ON_AGENT_REASONING)
+        node = build_node(
+            prompt=_prompt(
+                {"system": "instructions", "message": "{{ inbound_messages.text }}"},
+                AIMessage(
+                    content="thinking",
+                    tool_calls=[{"id": "call-2", "name": "a_tool", "args": {}}],
+                ),
+            ),
+            ui_history=ui_history,
+            interrupted_call_settler=self._settler(),
+        )
+        state = self._recovering([HumanMessage(content="hi"), self._open_call()])
+
+        result = await self._run(node, state, _inbox(*_messages("use bar")))
+
+        entries = result[FlowStateKeys.UI_CHAT_LOG]
+        assert (entries[0]["message_type"], entries[0]["message_id"]) == (
+            MessageTypeEnum.TOOL,
+            "call-1",
+        )
+        assert [e["message_type"] for e in entries[1:]] == [MessageTypeEnum.AGENT]
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_settles_the_cards_when_it_steps_aside(self, build_node):
+        # It leaves the message to its supervisor and never reaches the model, so nothing else would settle them.
+        node = build_node(
+            ui_history=self._ui_history(), interrupted_call_settler=self._settler()
+        )
+        node.is_subagent = True
+        state = self._recovering([HumanMessage(content="hi"), self._open_call()])
+
+        result = await self._run(node, state, _inbox(*_messages("use bar")))
+
+        assert self._cards(result) == [("call-1", ToolStatus.FAILURE)]
+
+    @pytest.mark.asyncio
+    async def test_an_agent_that_was_not_recovering_leaves_the_status_alone(self, node):
+        result = await self._run(
+            node, self._state([HumanMessage(content="hi")]), _inbox()
+        )
+
+        assert result[FlowStateKeys.STATUS] == "Execution"
 
     @pytest.mark.asyncio
     async def test_an_agent_no_component_gave_a_claimant_fails_the_run(self, node):

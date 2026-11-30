@@ -183,6 +183,10 @@ export interface StartWorkflowRequest {
  * CatalogItems is a versioned envelope for the catalog items carried by one workflow run.
  * The version is a oneof so a new schema can be added without breaking existing clients. Exactly
  * one version is set; a server that does not recognise it rejects the request.
+ * Deprecated: use PullAiCatalogItems. CatalogItems stays for backward compatibility: clients keep
+ * sending these items, so a service or a GitLab that does not pull still gets them.
+ *
+ * @deprecated
  */
 export interface CatalogItems {
   /** catalog_items_v1 is the v1 schema for catalog item declarations. */
@@ -214,6 +218,64 @@ export interface WorkspaceAgent {
   prompt: string;
 }
 
+/**
+ * PullAiCatalogItems asks for the AI Catalog items the session binds: every item its flow references or,
+ * with workspace_agents, its workspace agents.
+ */
+export interface PullAiCatalogItems {
+  /**
+   * workspace_agents asks for the session's workspace agents instead. Until they are fully part of the
+   * AI Catalog they are requested on their own, because a different side may answer them than the other
+   * items. Once they are, every request returns them and this field is deprecated.
+   */
+  workspace_agents: boolean;
+}
+
+/** AiCatalogItems answers a PullAiCatalogItems action. */
+export interface AiCatalogItems {
+  /**
+   * status_code is GitLab's HTTP status when GitLab answered the request, and 0 otherwise. It says
+   * whether a failed pull is worth retrying, not whether the items were served.
+   */
+  status_code: number;
+  /** error is set when the pull failed, and says why. Empty otherwise. */
+  error: string;
+  /**
+   * skipped_reason is set when a setting turned the items off, and names it. The pull did not fail:
+   * the session runs without the items.
+   */
+  skipped_reason: string;
+  /**
+   * ai_catalog_agents lists the AI Catalog agents the flow references, for a request without
+   * workspace_agents.
+   */
+  ai_catalog_agents: AiCatalogAgent[];
+  /**
+   * workspace_agents lists the session's workspace agents, for a request with workspace_agents. Once they
+   * are fully part of the AI Catalog, they come in ai_catalog_agents and this field is
+   * deprecated.
+   */
+  workspace_agents: WorkspaceAgent[];
+}
+
+/** AiCatalogAgent is an AI Catalog agent the session's flow references. */
+export interface AiCatalogAgent {
+  /** item_id is the agent's AI Catalog item ID. */
+  item_id: string;
+  /** version is the version of the agent the flow pins. */
+  version: string;
+  /** name is the agent's name. Empty when the user may not see the agent. */
+  name: string;
+  /** description is what the coordinating agent sees when choosing whom to delegate to. */
+  description: string;
+  /** prompt is the agent's system prompt. Empty when the agent cannot be used. */
+  prompt: string;
+  /** toolset lists the tools the agent may use. */
+  toolset: string[];
+  /** error is why the agent cannot be used, set instead of a prompt. */
+  error: string;
+}
+
 /** ActionResponse carries the executor's result for a previously requested action. */
 export interface ActionResponse {
   /** requestID matches the Action.requestID this response corresponds to. */
@@ -235,7 +297,11 @@ export interface ActionResponse {
    * Only emit it when the instance is known to support the field (a Workhorse without the
    * bindings silently drops it in transit).
    */
-  imageResponse?: ImageResponse | undefined;
+  imageResponse?:
+    | ImageResponse
+    | undefined;
+  /** aiCatalogItems answers a PullAiCatalogItems action. */
+  aiCatalogItems?: AiCatalogItems | undefined;
 }
 
 /** HeartbeatRequest is sent periodically by the client to keep the session alive. */
@@ -377,7 +443,14 @@ export interface Action {
    * scheduleNotification asks the executor to deliver a message into this session
    * once a condition occurs.
    */
-  scheduleNotification?: ScheduleNotification | undefined;
+  scheduleNotification?:
+    | ScheduleNotification
+    | undefined;
+  /**
+   * pullAiCatalogItems asks for the AI Catalog items the session binds. Workhorse answers it from
+   * GitLab, or passes it to the session's client when the client serves the items asked for.
+   */
+  pullAiCatalogItems?: PullAiCatalogItems | undefined;
 }
 
 /**
@@ -1706,6 +1779,348 @@ export const WorkspaceAgent: MessageFns<WorkspaceAgent> = {
   },
 };
 
+function createBasePullAiCatalogItems(): PullAiCatalogItems {
+  return { workspace_agents: false };
+}
+
+export const PullAiCatalogItems: MessageFns<PullAiCatalogItems> = {
+  encode(message: PullAiCatalogItems, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.workspace_agents !== false) {
+      writer.uint32(8).bool(message.workspace_agents);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): PullAiCatalogItems {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBasePullAiCatalogItems();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.workspace_agents = reader.bool();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): PullAiCatalogItems {
+    return { workspace_agents: isSet(object.workspace_agents) ? globalThis.Boolean(object.workspace_agents) : false };
+  },
+
+  toJSON(message: PullAiCatalogItems): unknown {
+    const obj: any = {};
+    if (message.workspace_agents !== false) {
+      obj.workspace_agents = message.workspace_agents;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<PullAiCatalogItems>, I>>(base?: I): PullAiCatalogItems {
+    return PullAiCatalogItems.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<PullAiCatalogItems>, I>>(object: I): PullAiCatalogItems {
+    const message = createBasePullAiCatalogItems();
+    message.workspace_agents = object.workspace_agents ?? false;
+    return message;
+  },
+};
+
+function createBaseAiCatalogItems(): AiCatalogItems {
+  return { status_code: 0, error: "", skipped_reason: "", ai_catalog_agents: [], workspace_agents: [] };
+}
+
+export const AiCatalogItems: MessageFns<AiCatalogItems> = {
+  encode(message: AiCatalogItems, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.status_code !== 0) {
+      writer.uint32(8).int32(message.status_code);
+    }
+    if (message.error !== "") {
+      writer.uint32(18).string(message.error);
+    }
+    if (message.skipped_reason !== "") {
+      writer.uint32(42).string(message.skipped_reason);
+    }
+    for (const v of message.ai_catalog_agents) {
+      AiCatalogAgent.encode(v!, writer.uint32(26).fork()).join();
+    }
+    for (const v of message.workspace_agents) {
+      WorkspaceAgent.encode(v!, writer.uint32(34).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AiCatalogItems {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseAiCatalogItems();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.status_code = reader.int32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.error = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.skipped_reason = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.ai_catalog_agents.push(AiCatalogAgent.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.workspace_agents.push(WorkspaceAgent.decode(reader, reader.uint32()));
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): AiCatalogItems {
+    return {
+      status_code: isSet(object.status_code) ? globalThis.Number(object.status_code) : 0,
+      error: isSet(object.error) ? globalThis.String(object.error) : "",
+      skipped_reason: isSet(object.skipped_reason) ? globalThis.String(object.skipped_reason) : "",
+      ai_catalog_agents: globalThis.Array.isArray(object?.ai_catalog_agents)
+        ? object.ai_catalog_agents.map((e: any) => AiCatalogAgent.fromJSON(e))
+        : [],
+      workspace_agents: globalThis.Array.isArray(object?.workspace_agents)
+        ? object.workspace_agents.map((e: any) => WorkspaceAgent.fromJSON(e))
+        : [],
+    };
+  },
+
+  toJSON(message: AiCatalogItems): unknown {
+    const obj: any = {};
+    if (message.status_code !== 0) {
+      obj.status_code = Math.round(message.status_code);
+    }
+    if (message.error !== "") {
+      obj.error = message.error;
+    }
+    if (message.skipped_reason !== "") {
+      obj.skipped_reason = message.skipped_reason;
+    }
+    if (message.ai_catalog_agents?.length) {
+      obj.ai_catalog_agents = message.ai_catalog_agents.map((e) => AiCatalogAgent.toJSON(e));
+    }
+    if (message.workspace_agents?.length) {
+      obj.workspace_agents = message.workspace_agents.map((e) => WorkspaceAgent.toJSON(e));
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<AiCatalogItems>, I>>(base?: I): AiCatalogItems {
+    return AiCatalogItems.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<AiCatalogItems>, I>>(object: I): AiCatalogItems {
+    const message = createBaseAiCatalogItems();
+    message.status_code = object.status_code ?? 0;
+    message.error = object.error ?? "";
+    message.skipped_reason = object.skipped_reason ?? "";
+    message.ai_catalog_agents = object.ai_catalog_agents?.map((e) => AiCatalogAgent.fromPartial(e)) || [];
+    message.workspace_agents = object.workspace_agents?.map((e) => WorkspaceAgent.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseAiCatalogAgent(): AiCatalogAgent {
+  return { item_id: "", version: "", name: "", description: "", prompt: "", toolset: [], error: "" };
+}
+
+export const AiCatalogAgent: MessageFns<AiCatalogAgent> = {
+  encode(message: AiCatalogAgent, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.item_id !== "") {
+      writer.uint32(10).string(message.item_id);
+    }
+    if (message.version !== "") {
+      writer.uint32(18).string(message.version);
+    }
+    if (message.name !== "") {
+      writer.uint32(26).string(message.name);
+    }
+    if (message.description !== "") {
+      writer.uint32(34).string(message.description);
+    }
+    if (message.prompt !== "") {
+      writer.uint32(42).string(message.prompt);
+    }
+    for (const v of message.toolset) {
+      writer.uint32(50).string(v!);
+    }
+    if (message.error !== "") {
+      writer.uint32(58).string(message.error);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AiCatalogAgent {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseAiCatalogAgent();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.item_id = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.version = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.name = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.description = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.prompt = reader.string();
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.toolset.push(reader.string());
+          continue;
+        }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.error = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): AiCatalogAgent {
+    return {
+      item_id: isSet(object.item_id) ? globalThis.String(object.item_id) : "",
+      version: isSet(object.version) ? globalThis.String(object.version) : "",
+      name: isSet(object.name) ? globalThis.String(object.name) : "",
+      description: isSet(object.description) ? globalThis.String(object.description) : "",
+      prompt: isSet(object.prompt) ? globalThis.String(object.prompt) : "",
+      toolset: globalThis.Array.isArray(object?.toolset) ? object.toolset.map((e: any) => globalThis.String(e)) : [],
+      error: isSet(object.error) ? globalThis.String(object.error) : "",
+    };
+  },
+
+  toJSON(message: AiCatalogAgent): unknown {
+    const obj: any = {};
+    if (message.item_id !== "") {
+      obj.item_id = message.item_id;
+    }
+    if (message.version !== "") {
+      obj.version = message.version;
+    }
+    if (message.name !== "") {
+      obj.name = message.name;
+    }
+    if (message.description !== "") {
+      obj.description = message.description;
+    }
+    if (message.prompt !== "") {
+      obj.prompt = message.prompt;
+    }
+    if (message.toolset?.length) {
+      obj.toolset = message.toolset;
+    }
+    if (message.error !== "") {
+      obj.error = message.error;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<AiCatalogAgent>, I>>(base?: I): AiCatalogAgent {
+    return AiCatalogAgent.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<AiCatalogAgent>, I>>(object: I): AiCatalogAgent {
+    const message = createBaseAiCatalogAgent();
+    message.item_id = object.item_id ?? "";
+    message.version = object.version ?? "";
+    message.name = object.name ?? "";
+    message.description = object.description ?? "";
+    message.prompt = object.prompt ?? "";
+    message.toolset = object.toolset?.map((e) => e) || [];
+    message.error = object.error ?? "";
+    return message;
+  },
+};
+
 function createBaseActionResponse(): ActionResponse {
   return {
     requestID: "",
@@ -1713,6 +2128,7 @@ function createBaseActionResponse(): ActionResponse {
     httpResponse: undefined,
     scheduleNotificationResponse: undefined,
     imageResponse: undefined,
+    aiCatalogItems: undefined,
   };
 }
 
@@ -1732,6 +2148,9 @@ export const ActionResponse: MessageFns<ActionResponse> = {
     }
     if (message.imageResponse !== undefined) {
       ImageResponse.encode(message.imageResponse, writer.uint32(50).fork()).join();
+    }
+    if (message.aiCatalogItems !== undefined) {
+      AiCatalogItems.encode(message.aiCatalogItems, writer.uint32(58).fork()).join();
     }
     return writer;
   },
@@ -1783,6 +2202,14 @@ export const ActionResponse: MessageFns<ActionResponse> = {
           message.imageResponse = ImageResponse.decode(reader, reader.uint32());
           continue;
         }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.aiCatalogItems = AiCatalogItems.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1803,6 +2230,7 @@ export const ActionResponse: MessageFns<ActionResponse> = {
         ? ScheduleNotificationResponse.fromJSON(object.scheduleNotificationResponse)
         : undefined,
       imageResponse: isSet(object.imageResponse) ? ImageResponse.fromJSON(object.imageResponse) : undefined,
+      aiCatalogItems: isSet(object.aiCatalogItems) ? AiCatalogItems.fromJSON(object.aiCatalogItems) : undefined,
     };
   },
 
@@ -1822,6 +2250,9 @@ export const ActionResponse: MessageFns<ActionResponse> = {
     }
     if (message.imageResponse !== undefined) {
       obj.imageResponse = ImageResponse.toJSON(message.imageResponse);
+    }
+    if (message.aiCatalogItems !== undefined) {
+      obj.aiCatalogItems = AiCatalogItems.toJSON(message.aiCatalogItems);
     }
     return obj;
   },
@@ -1844,6 +2275,9 @@ export const ActionResponse: MessageFns<ActionResponse> = {
         : undefined;
     message.imageResponse = (object.imageResponse !== undefined && object.imageResponse !== null)
       ? ImageResponse.fromPartial(object.imageResponse)
+      : undefined;
+    message.aiCatalogItems = (object.aiCatalogItems !== undefined && object.aiCatalogItems !== null)
+      ? AiCatalogItems.fromPartial(object.aiCatalogItems)
       : undefined;
     return message;
   },
@@ -2431,6 +2865,7 @@ function createBaseAction(): Action {
     runShellCommand: undefined,
     trackLlmCallForSelfHosted: undefined,
     scheduleNotification: undefined,
+    pullAiCatalogItems: undefined,
   };
 }
 
@@ -2486,6 +2921,9 @@ export const Action: MessageFns<Action> = {
     }
     if (message.scheduleNotification !== undefined) {
       ScheduleNotification.encode(message.scheduleNotification, writer.uint32(138).fork()).join();
+    }
+    if (message.pullAiCatalogItems !== undefined) {
+      PullAiCatalogItems.encode(message.pullAiCatalogItems, writer.uint32(146).fork()).join();
     }
     return writer;
   },
@@ -2633,6 +3071,14 @@ export const Action: MessageFns<Action> = {
           message.scheduleNotification = ScheduleNotification.decode(reader, reader.uint32());
           continue;
         }
+        case 18: {
+          if (tag !== 146) {
+            break;
+          }
+
+          message.pullAiCatalogItems = PullAiCatalogItems.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2664,6 +3110,9 @@ export const Action: MessageFns<Action> = {
         : undefined,
       scheduleNotification: isSet(object.scheduleNotification)
         ? ScheduleNotification.fromJSON(object.scheduleNotification)
+        : undefined,
+      pullAiCatalogItems: isSet(object.pullAiCatalogItems)
+        ? PullAiCatalogItems.fromJSON(object.pullAiCatalogItems)
         : undefined,
     };
   },
@@ -2721,6 +3170,9 @@ export const Action: MessageFns<Action> = {
     if (message.scheduleNotification !== undefined) {
       obj.scheduleNotification = ScheduleNotification.toJSON(message.scheduleNotification);
     }
+    if (message.pullAiCatalogItems !== undefined) {
+      obj.pullAiCatalogItems = PullAiCatalogItems.toJSON(message.pullAiCatalogItems);
+    }
     return obj;
   },
 
@@ -2774,6 +3226,9 @@ export const Action: MessageFns<Action> = {
         : undefined;
     message.scheduleNotification = (object.scheduleNotification !== undefined && object.scheduleNotification !== null)
       ? ScheduleNotification.fromPartial(object.scheduleNotification)
+      : undefined;
+    message.pullAiCatalogItems = (object.pullAiCatalogItems !== undefined && object.pullAiCatalogItems !== null)
+      ? PullAiCatalogItems.fromPartial(object.pullAiCatalogItems)
       : undefined;
     return message;
   },

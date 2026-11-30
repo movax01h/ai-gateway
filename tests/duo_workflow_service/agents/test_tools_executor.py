@@ -23,7 +23,10 @@ from pydantic import BaseModel, Field, ValidationError
 
 from contract import contract_pb2
 from duo_workflow_service.agents import ToolsExecutor
-from duo_workflow_service.agents.tools_executor import SKIPPED_TOOL_CALL_TEMPLATE
+from duo_workflow_service.agents.tools_executor import (
+    SKIPPED_TOOL_CALL_CARD_TEXT,
+    SKIPPED_TOOL_CALL_TEMPLATE,
+)
 from duo_workflow_service.entities.state import (
     TOOL_RESPONSE_MAX_DISPLAY_MSG,
     MessageTypeEnum,
@@ -38,9 +41,13 @@ from duo_workflow_service.entities.state import (
 from duo_workflow_service.errors.typing import TierAccessDeniedException
 from duo_workflow_service.executor.action import ToolExceptionWithResponse
 from duo_workflow_service.executor.outbox import Outbox
+from duo_workflow_service.policies.target_tool_governance import (
+    TargetToolGovernanceUnavailable,
+    ToolCallDeniedByTargetRules,
+)
 from duo_workflow_service.security.prompt_scanner import DetectionType, ScanResult
 from duo_workflow_service.security.scanner_factory import PromptInjectionDetectedError
-from duo_workflow_service.tools import RunCommand, Toolset
+from duo_workflow_service.tools import DuoBaseTool, RunCommand, Toolset
 from duo_workflow_service.tools.planner import (
     AddNewTask,
     AddNewTaskInput,
@@ -1750,10 +1757,52 @@ async def test_tool_calls_past_max_tool_calls_are_answered_without_running(
     card = result["ui_chat_log"][-1]
     assert card["message_id"] == "call-b"
     assert card["status"] == ToolStatus.FAILURE
-    assert card["tool_info"]["error"]["message"] == SKIPPED_TOOL_CALL_TEMPLATE.format(
-        max_tool_calls=1
-    )
+    assert card["tool_info"]["error"]["message"] == SKIPPED_TOOL_CALL_CARD_TEXT
+    assert card["tool_info"]["tool_response"].content == SKIPPED_TOOL_CALL_CARD_TEXT
     assert_client_valid_tool_info(card["tool_info"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "all_tools",
+    [
+        {
+            "a": mock_tool(name="a", content="tool a"),
+            "b": mock_tool(name="b", content="tool b"),
+        }
+    ],
+)
+async def test_skipped_tool_calls_get_the_given_notice(
+    workflow_state, tools_executor, all_tools
+):
+    graph_builder = StateGraph(WorkflowState)
+    graph_builder.add_node(
+        "exec",
+        partial(
+            tools_executor.run,
+            max_tool_calls=1,
+            skipped_tool_call_notice="Skipped: limit reached.",
+        ),
+    )
+    graph_builder.set_entry_point("exec")
+    graph_builder.set_finish_point("exec")
+    workflow_state["conversation_history"]["planner"] = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "call-a", "name": "a", "args": {}},
+                {"id": "call-b", "name": "b", "args": {}},
+            ],
+        )
+    ]
+
+    result = await graph_builder.compile().ainvoke(workflow_state)
+
+    assert result["conversation_history"]["planner"][-1] == ToolMessage(
+        content="Skipped: limit reached.", tool_call_id="call-b"
+    )
+    card = result["ui_chat_log"][-1]
+    assert card["tool_info"]["error"]["message"] == SKIPPED_TOOL_CALL_CARD_TEXT
 
 
 @pytest.mark.asyncio
@@ -2435,6 +2484,46 @@ def test_create_tool_ui_chat_log_omits_version_when_tool_absent():
     assert "tool_version" not in log["tool_info"]
 
 
+def _card_for(tool) -> ToolInfo:
+    toolset = MagicMock(spec=Toolset)
+    toolset.__contains__ = MagicMock(return_value=True)
+    toolset.__getitem__ = MagicMock(return_value=tool)
+
+    log = _executor_with_toolset(toolset)._create_tool_ui_chat_log(
+        {"name": "web_search", "args": {"query": "gitlab"}, "id": "c1"},
+        tool_response=ToolMessage(content="search output", tool_call_id="c1"),
+    )
+    return log["tool_info"]
+
+
+@pytest.mark.usefixtures("mock_datetime")
+def test_create_tool_ui_chat_log_adds_display_sources():
+    links = [{"title": "GitLab Docs", "url": "https://docs.gitlab.com/"}]
+    tool = MagicMock(spec=DuoBaseTool)
+    tool.tool_version = None
+    tool.display_sources.return_value = links
+
+    assert _card_for(tool)["sources"] == links
+    tool.display_sources.assert_called_once_with("search output")
+
+
+@pytest.mark.usefixtures("mock_datetime")
+def test_create_tool_ui_chat_log_omits_empty_display_sources():
+    tool = MagicMock(spec=DuoBaseTool)
+    tool.tool_version = None
+    tool.display_sources.return_value = []
+
+    assert "sources" not in _card_for(tool)
+
+
+@pytest.mark.usefixtures("mock_datetime")
+def test_create_tool_ui_chat_log_omits_sources_for_non_duo_tools():
+    tool = mock_tool(name="web_search")
+    tool.tool_version = None
+
+    assert "sources" not in _card_for(tool)
+
+
 def _governance_executor(
     toolset: Toolset,
     internal_event_client: Mock,
@@ -2597,7 +2686,7 @@ class TestStructuredContentInToolCard:
 
         assert response.content == (
             "Read image file: ./shot.png (image/png, 6 KB).\n"
-            "[image/png omitted from history]"
+            "[image/png removed from history after its turn]"
         )
         assert payload not in response.content
 
@@ -2654,3 +2743,87 @@ class TestStructuredContentInToolCard:
 
         assert isinstance(card, ToolMessage)
         assert card.name == "read_file"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_datetime")
+@patch("duo_workflow_service.agents.tools_executor.log_exception")
+async def test_a_target_rules_denial_is_tracked_as_a_block_not_an_exception(
+    mock_log_exception,
+    workflow_state,
+    internal_event_client: Mock,
+    flow_type: GLReportingEventContext,
+):
+    tool = mock_tool(
+        side_effect=ToolCallDeniedByTargetRules(
+            "test_tool is denied by the AI tool rules of group-b/project."
+        )
+    )
+    mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.__contains__ = MagicMock(return_value=True)
+    mock_toolset.__getitem__ = MagicMock(return_value=tool)
+    tools_executor = ToolsExecutor(
+        tools_agent_name="planner",
+        toolset=mock_toolset,
+        workflow_id="123",
+        workflow_type=flow_type,
+        internal_event_client=internal_event_client,
+    )
+    state = _tool_call_state(workflow_state, "test_tool", {})
+
+    result = await tools_executor.run(state)
+
+    mock_log_exception.assert_not_called()
+    tracked = [
+        call.kwargs.get("event_name")
+        for call in internal_event_client.track_event.call_args_list
+    ]
+    assert EventEnum.WORKFLOW_TOOL_FAILURE.value not in tracked
+    internal_event_client.track_event.assert_any_call(
+        event_name=EventEnum.WORKFLOW_TOOL_BLOCKED.value,
+        additional_properties=InternalEventAdditionalProperties(
+            label=flow_type.value,
+            property="test_tool",
+            value="123",
+            tool_name="test_tool",
+        ),
+        category=flow_type.value,
+    )
+    assert "denied by the AI tool rules of group-b/project" in str(
+        cast(dict, result[0])["conversation_history"]["planner"][0].content
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_datetime")
+@patch("duo_workflow_service.agents.tools_executor.log_exception")
+async def test_a_failed_target_rules_check_is_reported_as_an_exception(
+    mock_log_exception,
+    workflow_state,
+    internal_event_client: Mock,
+    flow_type: GLReportingEventContext,
+):
+    error = TargetToolGovernanceUnavailable(
+        "test_tool was not run because GitLab could not check the AI tool rules of its target."
+    )
+    tool = mock_tool(side_effect=error)
+    mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.__contains__ = MagicMock(return_value=True)
+    mock_toolset.__getitem__ = MagicMock(return_value=tool)
+    tools_executor = ToolsExecutor(
+        tools_agent_name="planner",
+        toolset=mock_toolset,
+        workflow_id="123",
+        workflow_type=flow_type,
+        internal_event_client=internal_event_client,
+    )
+    state = _tool_call_state(workflow_state, "test_tool", {})
+
+    await tools_executor.run(state)
+
+    mock_log_exception.assert_called_once()
+    tracked = [
+        call.kwargs.get("event_name")
+        for call in internal_event_client.track_event.call_args_list
+    ]
+    assert EventEnum.WORKFLOW_TOOL_BLOCKED.value not in tracked

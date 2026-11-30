@@ -97,19 +97,59 @@ class WorkspaceAgent(_message.Message):
     prompt: str
     def __init__(self, name: _Optional[str] = ..., description: _Optional[str] = ..., toolset: _Optional[_Iterable[str]] = ..., prompt: _Optional[str] = ...) -> None: ...
 
+class PullAiCatalogItems(_message.Message):
+    __slots__ = ("workspace_agents",)
+    WORKSPACE_AGENTS_FIELD_NUMBER: _ClassVar[int]
+    workspace_agents: bool
+    def __init__(self, workspace_agents: bool = ...) -> None: ...
+
+class AiCatalogItems(_message.Message):
+    __slots__ = ("status_code", "error", "skipped_reason", "ai_catalog_agents", "workspace_agents")
+    STATUS_CODE_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    SKIPPED_REASON_FIELD_NUMBER: _ClassVar[int]
+    AI_CATALOG_AGENTS_FIELD_NUMBER: _ClassVar[int]
+    WORKSPACE_AGENTS_FIELD_NUMBER: _ClassVar[int]
+    status_code: int
+    error: str
+    skipped_reason: str
+    ai_catalog_agents: _containers.RepeatedCompositeFieldContainer[AiCatalogAgent]
+    workspace_agents: _containers.RepeatedCompositeFieldContainer[WorkspaceAgent]
+    def __init__(self, status_code: _Optional[int] = ..., error: _Optional[str] = ..., skipped_reason: _Optional[str] = ..., ai_catalog_agents: _Optional[_Iterable[_Union[AiCatalogAgent, _Mapping]]] = ..., workspace_agents: _Optional[_Iterable[_Union[WorkspaceAgent, _Mapping]]] = ...) -> None: ...
+
+class AiCatalogAgent(_message.Message):
+    __slots__ = ("item_id", "version", "name", "description", "prompt", "toolset", "error")
+    ITEM_ID_FIELD_NUMBER: _ClassVar[int]
+    VERSION_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    DESCRIPTION_FIELD_NUMBER: _ClassVar[int]
+    PROMPT_FIELD_NUMBER: _ClassVar[int]
+    TOOLSET_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    item_id: str
+    version: str
+    name: str
+    description: str
+    prompt: str
+    toolset: _containers.RepeatedScalarFieldContainer[str]
+    error: str
+    def __init__(self, item_id: _Optional[str] = ..., version: _Optional[str] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., prompt: _Optional[str] = ..., toolset: _Optional[_Iterable[str]] = ..., error: _Optional[str] = ...) -> None: ...
+
 class ActionResponse(_message.Message):
-    __slots__ = ("requestID", "plainTextResponse", "httpResponse", "scheduleNotificationResponse", "imageResponse")
+    __slots__ = ("requestID", "plainTextResponse", "httpResponse", "scheduleNotificationResponse", "imageResponse", "aiCatalogItems")
     REQUESTID_FIELD_NUMBER: _ClassVar[int]
     PLAINTEXTRESPONSE_FIELD_NUMBER: _ClassVar[int]
     HTTPRESPONSE_FIELD_NUMBER: _ClassVar[int]
     SCHEDULENOTIFICATIONRESPONSE_FIELD_NUMBER: _ClassVar[int]
     IMAGERESPONSE_FIELD_NUMBER: _ClassVar[int]
+    AICATALOGITEMS_FIELD_NUMBER: _ClassVar[int]
     requestID: str
     plainTextResponse: PlainTextResponse
     httpResponse: HttpResponse
     scheduleNotificationResponse: ScheduleNotificationResponse
     imageResponse: ImageResponse
-    def __init__(self, requestID: _Optional[str] = ..., plainTextResponse: _Optional[_Union[PlainTextResponse, _Mapping]] = ..., httpResponse: _Optional[_Union[HttpResponse, _Mapping]] = ..., scheduleNotificationResponse: _Optional[_Union[ScheduleNotificationResponse, _Mapping]] = ..., imageResponse: _Optional[_Union[ImageResponse, _Mapping]] = ...) -> None: ...
+    aiCatalogItems: AiCatalogItems
+    def __init__(self, requestID: _Optional[str] = ..., plainTextResponse: _Optional[_Union[PlainTextResponse, _Mapping]] = ..., httpResponse: _Optional[_Union[HttpResponse, _Mapping]] = ..., scheduleNotificationResponse: _Optional[_Union[ScheduleNotificationResponse, _Mapping]] = ..., imageResponse: _Optional[_Union[ImageResponse, _Mapping]] = ..., aiCatalogItems: _Optional[_Union[AiCatalogItems, _Mapping]] = ...) -> None: ...
 
 class HeartbeatRequest(_message.Message):
     __slots__ = ("timestamp",)
@@ -169,7 +209,7 @@ class ImageResponse(_message.Message):
     def __init__(self, mime_type: _Optional[str] = ..., data: _Optional[bytes] = ...) -> None: ...
 
 class Action(_message.Message):
-    __slots__ = ("requestID", "runCommand", "runHTTPRequest", "runReadFile", "runWriteFile", "runGitCommand", "runEditFile", "newCheckpoint", "listDirectory", "grep", "findFiles", "runMCPTool", "mkdir", "runReadFiles", "runShellCommand", "trackLlmCallForSelfHosted", "scheduleNotification")
+    __slots__ = ("requestID", "runCommand", "runHTTPRequest", "runReadFile", "runWriteFile", "runGitCommand", "runEditFile", "newCheckpoint", "listDirectory", "grep", "findFiles", "runMCPTool", "mkdir", "runReadFiles", "runShellCommand", "trackLlmCallForSelfHosted", "scheduleNotification", "pullAiCatalogItems")
     REQUESTID_FIELD_NUMBER: _ClassVar[int]
     RUNCOMMAND_FIELD_NUMBER: _ClassVar[int]
     RUNHTTPREQUEST_FIELD_NUMBER: _ClassVar[int]
@@ -187,6 +227,7 @@ class Action(_message.Message):
     RUNSHELLCOMMAND_FIELD_NUMBER: _ClassVar[int]
     TRACKLLMCALLFORSELFHOSTED_FIELD_NUMBER: _ClassVar[int]
     SCHEDULENOTIFICATION_FIELD_NUMBER: _ClassVar[int]
+    PULLAICATALOGITEMS_FIELD_NUMBER: _ClassVar[int]
     requestID: str
     runCommand: RunCommandAction
     runHTTPRequest: RunHTTPRequest
@@ -204,7 +245,8 @@ class Action(_message.Message):
     runShellCommand: RunShellCommand
     trackLlmCallForSelfHosted: TrackLlmCallForSelfHosted
     scheduleNotification: ScheduleNotification
-    def __init__(self, requestID: _Optional[str] = ..., runCommand: _Optional[_Union[RunCommandAction, _Mapping]] = ..., runHTTPRequest: _Optional[_Union[RunHTTPRequest, _Mapping]] = ..., runReadFile: _Optional[_Union[ReadFile, _Mapping]] = ..., runWriteFile: _Optional[_Union[WriteFile, _Mapping]] = ..., runGitCommand: _Optional[_Union[RunGitCommand, _Mapping]] = ..., runEditFile: _Optional[_Union[EditFile, _Mapping]] = ..., newCheckpoint: _Optional[_Union[NewCheckpoint, _Mapping]] = ..., listDirectory: _Optional[_Union[ListDirectory, _Mapping]] = ..., grep: _Optional[_Union[Grep, _Mapping]] = ..., findFiles: _Optional[_Union[FindFiles, _Mapping]] = ..., runMCPTool: _Optional[_Union[RunMCPTool, _Mapping]] = ..., mkdir: _Optional[_Union[Mkdir, _Mapping]] = ..., runReadFiles: _Optional[_Union[ReadFiles, _Mapping]] = ..., runShellCommand: _Optional[_Union[RunShellCommand, _Mapping]] = ..., trackLlmCallForSelfHosted: _Optional[_Union[TrackLlmCallForSelfHosted, _Mapping]] = ..., scheduleNotification: _Optional[_Union[ScheduleNotification, _Mapping]] = ...) -> None: ...
+    pullAiCatalogItems: PullAiCatalogItems
+    def __init__(self, requestID: _Optional[str] = ..., runCommand: _Optional[_Union[RunCommandAction, _Mapping]] = ..., runHTTPRequest: _Optional[_Union[RunHTTPRequest, _Mapping]] = ..., runReadFile: _Optional[_Union[ReadFile, _Mapping]] = ..., runWriteFile: _Optional[_Union[WriteFile, _Mapping]] = ..., runGitCommand: _Optional[_Union[RunGitCommand, _Mapping]] = ..., runEditFile: _Optional[_Union[EditFile, _Mapping]] = ..., newCheckpoint: _Optional[_Union[NewCheckpoint, _Mapping]] = ..., listDirectory: _Optional[_Union[ListDirectory, _Mapping]] = ..., grep: _Optional[_Union[Grep, _Mapping]] = ..., findFiles: _Optional[_Union[FindFiles, _Mapping]] = ..., runMCPTool: _Optional[_Union[RunMCPTool, _Mapping]] = ..., mkdir: _Optional[_Union[Mkdir, _Mapping]] = ..., runReadFiles: _Optional[_Union[ReadFiles, _Mapping]] = ..., runShellCommand: _Optional[_Union[RunShellCommand, _Mapping]] = ..., trackLlmCallForSelfHosted: _Optional[_Union[TrackLlmCallForSelfHosted, _Mapping]] = ..., scheduleNotification: _Optional[_Union[ScheduleNotification, _Mapping]] = ..., pullAiCatalogItems: _Optional[_Union[PullAiCatalogItems, _Mapping]] = ...) -> None: ...
 
 class ScheduleNotification(_message.Message):
     __slots__ = ("task_id", "condition", "message")

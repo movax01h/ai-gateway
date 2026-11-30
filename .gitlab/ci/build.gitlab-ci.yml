@@ -6,12 +6,24 @@
     when: never
   - when: on_success
 
+# install, the model gateway image builds and the FIPS base image builds use
+# only the repository, so they set `needs: []` and do not wait for the .pre
+# stage. Security policies add a dependency resolution job there, which takes
+# about 30 seconds.
 install:
   extends: .poetry
   stage: build
+  needs: []
   rules: *skip-on-version-tag-rules
   cache:
     policy: push
+  # Install Poetry in its own virtualenv, so the cache keeps it for the other jobs.
+  before_script:
+    - python -m venv --without-pip "$CACHED_POETRY_DIR/venv"
+    - pip --python "$CACHED_POETRY_DIR/venv/bin/python" install poetry==${POETRY_VERSION}
+    - mkdir -p "$CACHED_POETRY_DIR/bin"
+    - ln -sf ../venv/bin/poetry "$CACHED_POETRY_DIR/bin/poetry"
+    - export PATH="$CACHED_POETRY_DIR/bin:$PATH"
   script:
     - poetry install --with lint,test
 
@@ -37,6 +49,8 @@ install:
 .docker-manifest:
   extends:
     - .docker
+  variables:
+    GIT_STRATEGY: none  # The script reads only the registry, not the repository.
   script:
     - docker manifest create ${MANIFEST_TAG}
         ${MANIFEST_TAG}-amd64
@@ -47,7 +61,10 @@ build-docker-model-gateway-arch:
   stage: build
   extends:
     - .docker-build-arch
-  rules: *skip-on-version-tag-rules
+  needs: []  # Do not wait for .pre. See the comment above install.
+  rules:
+    - !reference [.skip-on-docs-only-mr, rules]
+    - *skip-on-version-tag-rules
   variables:
     BUILD_TAG: "${TARGET_IMAGE}"
     BUILD_EXTRA_ARGS: "--secret id=gitlab_api_token,env=GITLAB_API_TOKEN"
@@ -56,7 +73,9 @@ build-docker-model-gateway:
   stage: build
   extends:
     - .docker-manifest
-  rules: *skip-on-version-tag-rules
+  rules:
+    - !reference [.skip-on-docs-only-mr, rules]
+    - *skip-on-version-tag-rules
   variables:
     MANIFEST_TAG: "${TARGET_IMAGE}"
   needs:
@@ -85,6 +104,7 @@ sign:model-gateway:
       aud: sigstore
   variables:
     COSIGN_YES: "true"
+    GIT_STRATEGY: none  # The script reads only the image-digest artifact.
   script:
     - apk add --no-cache cosign
     # Sign the digest, not the tag, and bind the commit so an older signed
@@ -102,6 +122,29 @@ sign:model-gateway:
       when: never
     - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
+# Files that can change the ingest image or the ingest jobs. This file is always
+# included, so the ingest jobs in ingest.gitlab-ci.yml can reference the list too.
+.ingest-changes:
+  changes:
+    - scripts/ingest/**/*
+    - Makefile
+    - poetry.lock
+    - pyproject.toml
+    - .tool-versions
+    - .gitlab/ci/build.gitlab-ci.yml
+    - .gitlab/ci/ingest.gitlab-ci.yml
+
+# On merge requests and pushes to the default branch, build only when an ingest
+# file changes. The daily ingest schedule and manual ingest pipelines always build.
+.ingest-rules:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: !reference [.ingest-changes, changes]
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: !reference [.ingest-changes, changes]
+    - if: $CI_PIPELINE_SOURCE != "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "ingest"
+
 build:ingest-image:
   stage: build
   extends:
@@ -112,16 +155,7 @@ build:ingest-image:
         --tag "${INGEST_IMAGE}"
         --push
         .
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes:
-        - scripts/ingest/**/*
-        - Makefile
-        - poetry.lock
-        - pyproject.toml
-        - .tool-versions
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "ingest"
+  rules: !reference [.ingest-rules, rules]
 
 build:self-hosted-ai-gateway-image-arch:
   stage: build
@@ -176,6 +210,7 @@ build:self-hosted-ai-gateway-latest-image:
   stage: build
   extends:
     - .docker-build-arch
+  needs: []  # Do not wait for .pre. See the comment above install.
   variables:
     BUILD_FILE: docker/fips/Dockerfile
     BUILD_TAG: "${FIPS_TARGET_IMAGE}"

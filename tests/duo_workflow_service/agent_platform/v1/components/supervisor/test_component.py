@@ -14,8 +14,12 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
     MaxCyclesConfig,
     RoutingError,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    InterruptedCallSettler,
+)
 from duo_workflow_service.agent_platform.v1.state import FlowState, FlowStateKeys
 from duo_workflow_service.agent_platform.v1.state.base import RuntimeIOKey
+from duo_workflow_service.entities.state import WorkflowStatusEnum
 from duo_workflow_service.tracking.subagent_delegation import (
     DelegationRejectionReason,
     SubagentDelegationTracker,
@@ -669,6 +673,50 @@ class TestSupervisorExecutionFlow:
         nodes["tools"].run.assert_not_called()
         mock_router.route.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("status", "expected_agent_runs"),
+        [
+            # Recovering: finishing would end the turn with the message that recovers it unread, so the turn goes back to
+            # the agent, which reads the message and ends the recovery.
+            (WorkflowStatusEnum.RECOVERY, 2),
+            # Any other status: the turn finishes through the outgoing router, as before.
+            (WorkflowStatusEnum.EXECUTION, 1),
+        ],
+        ids=["recovering", "not_recovering"],
+    )
+    def test_final_response_goes_back_to_the_agent_only_while_the_turn_is_being_recovered(
+        self,
+        all_node_mocks,
+        mock_router,
+        base_flow_state,
+        supervisor_name,
+        make_supervisor,
+        status,
+        expected_agent_runs,
+    ):
+        nodes = all_node_mocks
+        supervisor = make_supervisor()
+        answered = {
+            **base_flow_state,
+            FlowStateKeys.CONVERSATION_HISTORY: {
+                supervisor_name: [AIMessage(content="All done.", tool_calls=[])]
+            },
+        }
+        nodes["agent"].run.return_value = answered
+        # The first pass through the final response is the one the stop interrupted. The agent that reads the message
+        # ends the recovery, so the second pass is a normal one.
+        nodes["final_response"].run.side_effect = [
+            {**answered, FlowStateKeys.STATUS: status},
+            {**answered, FlowStateKeys.STATUS: WorkflowStatusEnum.EXECUTION},
+        ]
+        mock_router.route.return_value = END
+
+        _compile(supervisor, mock_router).invoke(base_flow_state)
+
+        assert nodes["agent"].run.call_count == expected_agent_runs
+        assert nodes["final_response"].run.call_count == expected_agent_runs
+        mock_router.route.assert_called_once()
+
     def test_routing_errors_propagate(
         self,
         all_node_mocks,
@@ -692,6 +740,27 @@ class TestSupervisorExecutionFlow:
 
 class TestSupervisorMaxCycles:
     """Tests for max_cycles soft limit on SupervisorAgentComponent."""
+
+    @pytest.mark.usefixtures(
+        "mock_final_response_node_cls",
+        "mock_delegation_node_cls",
+        "mock_subagent_return_node_cls",
+    )
+    def test_the_agent_and_tool_nodes_share_one_interrupted_call_settler(
+        self,
+        mock_agent_node_cls,
+        mock_router,
+        make_supervisor,
+        mock_state_graph,
+        mock_tool_node_cls,
+    ):
+        """Both nodes settle the cards of the calls a stopped turn left open, so they settle them alike."""
+        supervisor = make_supervisor()
+        supervisor.attach(mock_state_graph, mock_router)
+
+        settler = mock_agent_node_cls.call_args[1]["interrupted_call_settler"]
+        assert isinstance(settler, InterruptedCallSettler)
+        assert mock_tool_node_cls.call_args[1]["interrupted_call_settler"] is settler
 
     @pytest.mark.usefixtures(
         "mock_tool_node_cls",

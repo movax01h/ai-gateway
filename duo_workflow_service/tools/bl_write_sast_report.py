@@ -33,6 +33,7 @@ from duo_workflow_service.bl_security.findings import (
     Finding,
     coerce_to_list,
     findings_input,
+    json_or_none,
 )
 from duo_workflow_service.bl_security.model_text import model_impact, model_title
 from duo_workflow_service.bl_security.target_files import resolve_target_files
@@ -129,13 +130,28 @@ def _collapse_contained_excerpts(findings: List[Finding]) -> List[Finding]:
             continue
         line_sets = {i: _excerpt_line_set(findings[i]) for i in idxs}
         # Fullest quote first; input order breaks ties, so of two equal line-sets the earlier wins.
+        # A finding matched to a known one takes its container's place instead of being dropped; two never merge.
         kept: List[int] = []
+        replaced: list = []  # line sets of hosts a matched quote replaced; they still contain later quotes
         for i in sorted(idxs, key=lambda i: (-len(line_sets[i]), i)):
-            contained = any(line_sets[i] <= line_sets[k] for k in kept)
-            if contained and _has_substantive_line(line_sets[i]):
+            if (
+                not _is_known(findings[i])
+                and _has_substantive_line(line_sets[i])
+                and any(line_sets[i] <= r for r in replaced)
+            ):
                 dropped.add(i)
-            else:
+                continue
+            host = next((k for k in kept if line_sets[i] <= line_sets[k]), None)
+            if host is None or not _has_substantive_line(line_sets[i]):
                 kept.append(i)
+            elif _is_known(findings[i]) and _is_known(findings[host]):
+                kept.append(i)
+            elif _is_known(findings[i]):
+                kept[kept.index(host)] = i
+                dropped.add(host)
+                replaced.append(line_sets[host])
+            else:
+                dropped.add(i)
 
     return [f for i, f in enumerate(findings) if i not in dropped]
 
@@ -169,6 +185,9 @@ def _merge_overlapping_spans(findings: List[Finding], contents: dict) -> List[Fi
         if hit is None:
             hit = len(kept)
             kept.append(f)
+        elif _is_known(f) and _is_known(kept[hit]):
+            hit = len(kept)
+            kept.append(f)
         elif _merge_rank(f) < _merge_rank(kept[hit]):
             kept[hit] = f
         owner.update(dict.fromkeys(keys, hit))
@@ -176,7 +195,11 @@ def _merge_overlapping_spans(findings: List[Finding], contents: dict) -> List[Fi
 
 
 def _merge_rank(finding: Finding) -> tuple:
-    return (finding.anchor_status != _ANCHOR_VERIFIED, finding.line)
+    return (
+        not _is_known(finding),
+        finding.anchor_status != _ANCHOR_VERIFIED,
+        finding.line,
+    )
 
 
 def _collapse_after_reanchor(
@@ -197,12 +220,17 @@ def _collapse_after_reanchor(
     Findings whose excerpt was never located stay `unverified` on their claimed lines and are likewise left alone.
     """
     kept: List[Finding] = []
-    seen: set = set()
+    seen: dict = {}
     for f in findings:
         key = f.dedup_key()
         if key in seen:
+            # A copy matched to a known finding replaces an unmatched one; two matched copies are kept apart.
+            if _is_known(f) and _is_known(kept[seen[key]]):
+                kept.append(f)
+            elif _is_known(f):
+                kept[seen[key]] = f
             continue
-        seen.add(key)
+        seen[key] = len(kept)
         kept.append(f)
     # Second pass over the exact-key survivors: re-reports that quote a longer or shorter span of
     # the same site keep distinct exact keys, so only line-set containment can see them as one.
@@ -272,24 +300,168 @@ def _enclosing_function(text: str, line: int) -> str:
     return _MODULE_SCOPE
 
 
-def _tracking_signatures(findings: List[Finding], sources: dict) -> List[Optional[str]]:
-    """Each finding's ``scope_offset`` value, ``<file>|<function>[<k>]:<cwe>``; ``None`` when its file was not read.
+def _is_known(finding: Finding) -> bool:
+    """True when the writer matched ``finding`` to a known finding (see `_match_known`)."""
+    return "_known" in finding.raw
 
-    ``k`` numbers the same-CWE findings in one function by anchored line, never by model output order.
+
+def _match_one(
+    f: Finding,
+    file: str,
+    fn: str,
+    signature: Optional[str],
+    known: List[dict],
+    used: set,
+    tier: int,
+) -> Finding:
+    """Link ``f`` to the first unused known finding its tier matches, by code and never by the model's wording.
+
+    Tier 0 is the same normalized excerpt in the same file and enclosing function with the same ``scope_offset``
+    signature, tier 1 the excerpt alone, tier 2 the signature alone. Each names one site, so a similar finding
+    elsewhere never matches. Returns ``f`` itself when nothing matches, else a copy carrying ``known_finding_id`` and
+    the private ``_known`` entry.
     """
+    excerpt = f.norm_excerpt
+
+    def same_code(k: dict) -> bool:
+        return bool(
+            excerpt
+            and Finding.from_dict(k).norm_excerpt == excerpt
+            and k.get("function") == fn
+        )
+
+    def same_site(k: dict) -> bool:
+        return bool(signature and k.get("signature") == signature)
+
+    rule = (lambda k: same_code(k) and same_site(k), same_code, same_site)[tier]
+    hits = [
+        k
+        for k in known
+        if id(k) not in used and k.get("id") and k.get("file") == file and rule(k)
+    ]
+    if not hits:
+        return f
+    hit = min(hits, key=lambda k: k.get("signature") != signature)
+    used.add(id(hit))
+    return Finding.from_dict({**f.raw, "known_finding_id": hit["id"], "_known": hit})
+
+
+def _match_known(
+    findings: List[Finding], sources: dict, known: List[dict]
+) -> List[Finding]:
+    """The findings with ``known_finding_id`` set on each located one that matches a ``known`` one.
+
+    Runs right after anchor verification and before any merge, so a merge can see which findings are known. Each tier
+    runs over every located finding before the next, so neither a finding inserted above a known one nor the order of
+    the model's output decides who takes an entry.
+    """
+    located = _located(findings, sources)
+    # Only the first of each exact group is numbered and matched, so a re-report never claims a second entry.
+    first: list = []
+    seen: set = set()
+    for t in located:
+        key = findings[t[3]].dedup_key()
+        if key not in seen:
+            seen.add(key)
+            first.append(t)
+    provisional = _number_signatures(findings, first)
+    used: set = set()
+    out = list(findings)
+    for tier in (0, 1, 2):
+        for file, fn, _, i in first:
+            if not _is_known(out[i]):
+                out[i] = _match_one(out[i], file, fn, provisional[i], known, used, tier)
+    return out
+
+
+def _apply_pins(findings: List[Finding]) -> List[Finding]:
+    """Each matched finding with its title, severity, CWE and ``[k]`` pinned to its known finding; the CWE changes only
+    when the finding states ``cwe_change_reason``."""
+    out: List[Finding] = []
+    for f in findings:
+        hit = f.raw.get("_known")
+        if not hit:
+            out.append(f)
+            continue
+        pins: dict = {}
+        m = re.search(r"\[(\d+)\]:\w*$", str(hit.get("signature") or ""))
+        if m:
+            pins["_pinned_k"] = int(m.group(1))
+        for field in ("title", "severity"):
+            if hit.get(field):
+                pins[field] = hit[field]
+        cwe = Finding.from_dict(hit).cwe
+        if cwe and not f.raw.get("cwe_change_reason"):
+            pins["cwe"] = f"CWE-{cwe}"
+        out.append(Finding.from_dict({**f.raw, **pins}))
+    return out
+
+
+def _usable_known(raw: Any) -> List[dict]:
+    """The known findings with a string or int id, file and function, one per id in order of first appearance (the last
+    entry of an id wins its slot); the rest are counted in the log, not raised."""
+    items = coerce_to_list(raw)
+    usable: dict = {}
+    for k in items:
+        kid = k.get("id") if isinstance(k, dict) else None
+        if (
+            kid
+            and isinstance(kid, (str, int))
+            and not isinstance(kid, bool)
+            and k.get("file")
+            and k.get("function")
+        ):
+            usable[str(kid)] = {**k, "id": str(kid)}
+    empty = isinstance(raw, str) and json_or_none(raw) in ([], {})
+    dropped = len(items) - len(usable) or (bool(raw) and not items and not empty)
+    if dropped:
+        _log.info("bl_write_sast_report known_findings dropped", count=int(dropped))
+    return list(usable.values())
+
+
+def _number_signatures(findings: List[Finding], located: list) -> List[Optional[str]]:
+    """The signatures of the ``located`` (file, function, line, index) findings; a pinned ``[k]`` overrides the
+    count."""
+    out: List[Optional[str]] = [None] * len(findings)
+    keys = {i: (file, fn, findings[i].cwe) for file, fn, _, i in located}
+    taken = {
+        (keys[i], findings[i].raw["_pinned_k"])
+        for *_, i in located
+        if findings[i].raw.get("_pinned_k") is not None
+    }
+    seen: Counter = Counter()
+    for _, _, _, i in sorted(
+        located, key=lambda t: (keys[t[3]], t[2], _fingerprint_of(findings[t[3]]), t[3])
+    ):
+        key = keys[i]
+        k = findings[i].raw.get("_pinned_k")
+        if k is None:
+            while (key, seen[key]) in taken:
+                seen[key] += 1
+            k = seen[key]
+            seen[key] += 1
+        out[i] = f"{key[0]}|{key[1]}[{k}]:{key[2]}"
+    return out
+
+
+def _located(findings: List[Finding], sources: dict) -> list:
+    """(file, function, line, index) of each finding whose anchor was located in a file that was read."""
     located = []
     for i, f in enumerate(findings):
         text = sources.get(f.file)
         # An unlocated quote has no reliable line, so no stable scope either.
         if text and _anchor_status_of(f) in (_ANCHOR_VERIFIED, _ANCHOR_CORRECTED):
-            key = (f.file, _enclosing_function(text, f.line), f.cwe)
-            located.append((key, f.line, _fingerprint_of(f), i))
-    out: List[Optional[str]] = [None] * len(findings)
-    seen: Counter = Counter()
-    for key, _, _, i in sorted(located):
-        out[i] = f"{key[0]}|{key[1]}[{seen[key]}]:{key[2]}"
-        seen[key] += 1
-    return out
+            located.append((f.file, _enclosing_function(text, f.line), f.line, i))
+    return located
+
+
+def _tracking_signatures(findings: List[Finding], sources: dict) -> List[Optional[str]]:
+    """Each finding's ``scope_offset`` value, ``<file>|<function>[<k>]:<cwe>``; ``None`` when its file was not read.
+
+    ``k`` numbers the same-CWE findings in one function by anchored line, never by model output order. Findings
+    matched earlier by `_match_known` carry a pinned ``k`` (see `_apply_pins`) that the numbering keeps.
+    """
+    return _number_signatures(findings, _located(findings, sources))
 
 
 def _shared_fingerprints(findings: List[Finding]) -> set:
@@ -605,6 +777,11 @@ def _audit_record(finding: Finding) -> dict:
 # tool. This layer words them and decides the level: what a stage covered is
 # `info`, a cap that actually bound is `warn`. When no stage reported at all,
 # the report says THAT rather than stay silent and read as complete.
+#
+# WHAT WAS LOOKED AT. Every scan whose reviewed set is known lists it in
+# `scan.reviewed_files`, an extra array the 15.2.x schema permits (`[]` when
+# nothing was reviewed; omitted when unknown). Only `target_files` scans also set
+# `partial_scan`. GitLab honors the list for the BLSA scanner only.
 # --------------------------------------------------------------------------- #
 
 _COVERAGE_UNAVAILABLE = (
@@ -715,8 +892,16 @@ class BlWriteSastReportInput(BaseModel):
         description="The scoped-scan file list the flow gave discovery (on MR pipelines, "
         "the MR's changed files). When it names any file, only those files were "
         "reviewed and the report sets `scan.partial_scan` (mode `differential`), "
-        "like diff-based GitLab Advanced SAST, so GitLab does not resolve "
-        "vulnerabilities in files the scan never looked at.",
+        "like diff-based GitLab Advanced SAST; GitLab uses that only when "
+        "comparing MR results. Only this sets `partial_scan`; every scan with a "
+        "known reviewed set also lists it in `scan.reviewed_files`.",
+    )
+    reviewed_units: Optional[Any] = Field(
+        default=None,
+        description="The review units the fan-out was given "
+        "(context:<prep>.tool_responses.units). Their `files` become "
+        "`scan.reviewed_files`: repo-relative paths with '/' separators; an empty "
+        "list means nothing was reviewed. Omitted when unknown.",
     )
     review_coverage: Optional[Any] = Field(
         default=None,
@@ -733,10 +918,109 @@ class BlWriteSastReportInput(BaseModel):
         description="Coverage record of the triage fan-out over findings "
         "(context:<map>.coverage), disclosed in the report's scan.messages.",
     )
+    known_findings: Optional[Any] = Field(
+        default=None,
+        description="Optional findings already known for this project (a JSON array or string), each with `id`, "
+        "`file`, `function`, `cwe`, `title`, `severity`, `code_excerpt`, `signature` (`status` is accepted but "
+        "unused). A finding the model re-reports at the same code keeps the known id, title, severity, CWE and "
+        "signature counter. Findings whose anchor was not located or whose file was not read are never pinned.",
+    )
 
 
 # Path-repair lookups per report; each is one findFiles call.
 _MAX_PATH_LOOKUPS = 20
+
+
+class _AnchorVerifier:
+    """One anchor-verification pass: the files read, the paths listed, and the outcome counts.
+
+    The caller holds the verifier, so the files read so far outlive a pass that raises.
+    """
+
+    def __init__(self, tool: "BlWriteSastReport") -> None:
+        self.tool = tool
+        self.cache: dict = {}
+        self.counts = dict.fromkeys(_ANCHOR_STATES, 0)
+        self.listed: dict = {}
+        self.policy = FileExclusionPolicy(tool.project)
+
+    def record(
+        self,
+        finding: Finding,
+        status: str,
+        reason: str = "",
+        claimed: Optional[int] = None,
+    ) -> Finding:
+        marked = _mark_anchor(finding, status, reason, claimed)
+        self.counts[status] += 1
+        return marked
+
+    def allowed(self, path: str) -> bool:
+        # The file comes from model output: apply the project's rules AND the
+        # always-on denylist and traversal guard, as ReadFile does.
+        try:
+            validate_duo_context_exclusions(path)
+        except ToolException:
+            return False
+        return self.policy.is_allowed(path)
+
+    async def read(self, path: str) -> Optional[str]:
+        if path not in self.cache:
+            try:
+                # MUST follow read pagination: against a prefix, every
+                # quote below the cut is either a false "not present" or
+                # is matched to a lookalike inside the prefix and MOVED.
+                resp = await _read_file_fully(
+                    self.tool.metadata or {}, path, execute=_execute_action
+                )
+                self.cache[path] = resp if isinstance(resp, str) else None
+            except Exception as exc_err:
+                _log.info("bl_anchor read failed", file=path, err=str(exc_err))
+                self.cache[path] = None
+        return self.cache.get(path)
+
+    def reject_reason(self, f: Finding) -> str:
+        """Why the finding's anchor cannot be checked at all, or ``""`` when it can."""
+        if not f.file:
+            return _ANCHOR_NO_FILE
+        if not f.excerpt.strip():
+            # No quote was ever emitted, so this anchor is uncheckable
+            # by construction, not merely unchecked.
+            return _ANCHOR_NO_EXCERPT
+        if not self.allowed(f.file):
+            return _ANCHOR_EXCLUDED
+        return ""
+
+    async def check(self, f: Finding) -> Finding:
+        """The finding annotated with its anchor outcome, relocated or repaired where the check could."""
+        try:
+            if reason := self.reject_reason(f):
+                return self.record(f, _ANCHOR_UNVERIFIED, reason)
+            file = f.file
+            content = await self.read(file)
+            repaired = (
+                "" if content else await self.tool._repair_path(file, self.listed)
+            )
+            if repaired and self.allowed(repaired) and await self.read(repaired):
+                f = f.with_changes(claimed_file=file, file=repaired)
+                content = self.cache[repaired]
+            if not content:
+                return self.record(f, _ANCHOR_UNVERIFIED, _ANCHOR_UNREADABLE)
+            claimed = f.line
+            ln = _find_excerpt_line(content, f.excerpt, hint=claimed)
+            if not ln:
+                return self.record(f, _ANCHOR_UNVERIFIED, _ANCHOR_NOT_PRESENT)
+            if ln == claimed:
+                return self.record(f, _ANCHOR_VERIFIED)
+            return self.record(
+                f.with_changes(new_line=ln),
+                _ANCHOR_CORRECTED,
+                "" if claimed else _ANCHOR_NO_CLAIM,
+                claimed,
+            )
+        except Exception as loop_err:
+            _log.info("bl_anchor finding skipped", err=str(loop_err))
+            return self.record(f, _ANCHOR_UNVERIFIED, _ANCHOR_RAISED)
 
 
 class BlWriteSastReport(DuoBaseTool):
@@ -764,7 +1048,7 @@ class BlWriteSastReport(DuoBaseTool):
         return f"Writing SAST report for {count} findings"
 
     async def _verify_anchors(
-        self, findings: List[Finding], cache: Optional[dict] = None
+        self, findings: List[Finding], verifier: Optional[_AnchorVerifier] = None
     ) -> dict:
         """Check every finding's line against the file, and RECORD WHICH of the three outcomes it was.
 
@@ -783,87 +1067,13 @@ class BlWriteSastReport(DuoBaseTool):
         check the first page only and it would relocate quotes onto lookalikes in that prefix. Best-effort: it MUST
         NEVER fail report generation, so every step is defensively guarded - but a guard that fires yields
         ``unverified`` rather than silence. Replaces each finding in the list with its annotated copy; returns the
-        per-outcome counts. The file contents it read are left in ``cache``.
+        per-outcome counts. The file contents it read are left in ``verifier.cache``; ``_execute`` passes its own
+        verifier, so they survive a raise and it still hands them to ``_collapse_after_reanchor``.
         """
-        cache = {} if cache is None else cache
-        counts = dict.fromkeys(_ANCHOR_STATES, 0)
-
-        def _record(
-            i: int, status: str, reason: str = "", claimed: Optional[int] = None
-        ) -> None:
-            findings[i] = _mark_anchor(findings[i], status, reason, claimed)
-            counts[status] += 1
-
-        listed: dict = {}
-        policy = FileExclusionPolicy(self.project)
-
-        def _allowed(path: str) -> bool:
-            # The file comes from model output: apply the project's rules AND the
-            # always-on denylist and traversal guard, as ReadFile does.
-            try:
-                validate_duo_context_exclusions(path)
-            except ToolException:
-                return False
-            return policy.is_allowed(path)
-
-        async def _read(path: str) -> Optional[str]:
-            if path not in cache:
-                try:
-                    # MUST follow read pagination: against a prefix, every
-                    # quote below the cut is either a false "not present" or
-                    # is matched to a lookalike inside the prefix and MOVED.
-                    resp = await _read_file_fully(
-                        self.metadata or {}, path, execute=_execute_action
-                    )
-                    cache[path] = resp if isinstance(resp, str) else None
-                except Exception as exc_err:
-                    _log.info("bl_anchor read failed", file=path, err=str(exc_err))
-                    cache[path] = None
-            return cache.get(path)
-
+        verifier = verifier or _AnchorVerifier(self)
         for i, f in enumerate(findings):
-            try:
-                exc = f.excerpt
-                file = f.file
-                if not file:
-                    _record(i, _ANCHOR_UNVERIFIED, _ANCHOR_NO_FILE)
-                    continue
-                if not exc.strip():
-                    # No quote was ever emitted, so this anchor is uncheckable
-                    # by construction, not merely unchecked.
-                    _record(i, _ANCHOR_UNVERIFIED, _ANCHOR_NO_EXCERPT)
-                    continue
-                if not _allowed(file):
-                    _record(i, _ANCHOR_UNVERIFIED, _ANCHOR_EXCLUDED)
-                    continue
-                content = await _read(file)
-                repaired = "" if content else await self._repair_path(file, listed)
-                if repaired and _allowed(repaired) and await _read(repaired):
-                    f = findings[i] = f.with_changes(claimed_file=file, file=repaired)
-                    file = repaired
-                    content = cache[file]
-                if not content:
-                    _record(i, _ANCHOR_UNVERIFIED, _ANCHOR_UNREADABLE)
-                    continue
-                claimed = f.line
-                ln = _find_excerpt_line(content, exc, hint=claimed)
-                if not ln:
-                    _record(i, _ANCHOR_UNVERIFIED, _ANCHOR_NOT_PRESENT)
-                elif ln == claimed:
-                    _record(i, _ANCHOR_VERIFIED)
-                else:
-                    findings[i] = f.with_changes(new_line=ln)
-                    _record(
-                        i,
-                        _ANCHOR_CORRECTED,
-                        "" if claimed else _ANCHOR_NO_CLAIM,
-                        claimed,
-                    )
-            except Exception as loop_err:
-                _log.info("bl_anchor finding skipped", err=str(loop_err))
-                _record(i, _ANCHOR_UNVERIFIED, _ANCHOR_RAISED)
-                continue
-        return counts
+            findings[i] = await verifier.check(f)
+        return verifier.counts
 
     async def _repair_path(self, file: str, listed: dict) -> str:
         """The one repository path ending in ``/<file>``, or ``""``: a model sometimes drops a leading directory.
@@ -898,11 +1108,13 @@ class BlWriteSastReport(DuoBaseTool):
         coverage: Optional[List[Any]] = None,
         partial: bool = False,
         sources: Optional[dict] = None,
+        reviewed_files: Optional[List[str]] = None,
     ) -> dict:
         """Build the report; `partial` sets `scan.partial_scan` to `{"mode": "differential"}`.
 
-        Only a `target_files` scan is partial, as with diff-based GitLab Advanced SAST. A capped run, or one that lost
-        some units or findings, still ran over the whole repository and stays a full scan.
+        Only a `target_files` scan is partial, as with diff-based GitLab Advanced SAST. Any scan with a known
+        reviewed set lists it in `scan.reviewed_files` (GitLab honors it for BLSA only); `[]` means nothing was
+        reviewed and the field is omitted when the set is unknown.
         """
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
         identity = {
@@ -915,6 +1127,7 @@ class BlWriteSastReport(DuoBaseTool):
         # the same code — their IDs must differ or the ingesting side sees one vuln.
         # This key must stay identical to the id key below; see _shared_fingerprints.
         shared_fp = _shared_fingerprints(findings)
+        findings = _apply_pins(findings)
         signatures = _tracking_signatures(findings, sources or {})
         vulns = []
         for f, signature in zip(findings, signatures):
@@ -936,7 +1149,10 @@ class BlWriteSastReport(DuoBaseTool):
             # free ID.
             if (file, fingerprint) in shared_fp:
                 vid_source = f"{vid_source}|{line}"
-            vid = hashlib.sha256(vid_source.encode("utf-8")).hexdigest()
+            vid = (
+                f.raw.get("known_finding_id")
+                or hashlib.sha256(vid_source.encode("utf-8")).hexdigest()
+            )
             identifiers = []
             if cwe:
                 identifiers.append(
@@ -1016,6 +1232,8 @@ class BlWriteSastReport(DuoBaseTool):
         }
         if partial:
             scan["partial_scan"] = {"mode": "differential"}
+        if reviewed_files is not None:
+            scan["reviewed_files"] = reviewed_files
         return {
             "version": _REPORT_SCHEMA_VERSION,
             "scan": scan,
@@ -1029,15 +1247,23 @@ class BlWriteSastReport(DuoBaseTool):
         sibling_coverage: Optional[Any] = None,
         triage_coverage: Optional[Any] = None,
         target_files: Optional[Any] = None,
+        reviewed_units: Optional[Any] = None,
+        known_findings: Optional[Any] = None,
     ) -> str:
+        known = _usable_known(known_findings)
+        # Only the writer's own pinning may set these; the model's copies are not trusted.
+        untrusted = ("known_finding_id", "_pinned_k", "_known", "cwe_change_reason")
         parsed = [
-            Finding.from_dict(f)
+            Finding.from_dict({k: v for k, v in f.items() if k not in untrusted})
             for f in coerce_to_list(findings_input(findings, "findings"))
             if isinstance(f, dict)
         ]
         sources: dict = {}
         try:
-            anchors = await self._verify_anchors(parsed, sources)
+            # Built inside the guard: its policy compiles the project's rules.
+            verifier = _AnchorVerifier(self)
+            sources = verifier.cache
+            anchors = await self._verify_anchors(parsed, verifier)
         except Exception as e:  # pylint: disable=exception-swallowing-in-tool
             # The pass must never fail report generation - but a report built
             # from findings it never annotated is not a clean one, and
@@ -1056,6 +1282,8 @@ class BlWriteSastReport(DuoBaseTool):
         # Dedup keyed on the lines the MODEL claimed; `_verify_anchors` has just
         # replaced them with the real ones. Re-reports of a single site only look
         # identical now, so this is the first (and last) point they can collapse.
+        if known:
+            parsed = _match_known(parsed, sources, known)
         before_collapse = len(parsed)
         parsed = _collapse_after_reanchor(parsed, sources)
         _log.info(
@@ -1066,10 +1294,31 @@ class BlWriteSastReport(DuoBaseTool):
         )
         # Pipeline order: primary review, sibling pass, then triage. Each
         # stage's coverage record is disclosed in scan.messages. Only a
-        # target_files scan is partial; caps and losses leave it a full scan.
+        # target_files scan is partial; any known reviewed set is listed. Units that
+        # failed or were unreadable are left out; an unknown set stays None.
         coverage = [review_coverage, sibling_coverage, triage_coverage]
         partial = bool(resolve_target_files(target_files))
-        report = self._build_report(parsed, coverage, partial=partial, sources=sources)
+        units = None if reviewed_units is None else coerce_to_list(reviewed_units)
+        read = (_coverage_record(review_coverage) or {}).get("reviewed_indexes")
+        read_idx = set(read) if isinstance(read, list) else set()
+        reviewed = None
+        # An empty list is a known scan of nothing, listed as []; None is unknown.
+        if units is not None and (not units or isinstance(read, list)):
+            reviewed = sorted(
+                {
+                    str(f).removeprefix("./").lstrip("/")
+                    for i, u in enumerate(units)
+                    if i in read_idx and isinstance(u, dict)
+                    for f in u.get("files") or []
+                }
+            )
+        report = self._build_report(
+            parsed,
+            coverage,
+            partial=partial,
+            sources=sources,
+            reviewed_files=reviewed,
+        )
         contents = json.dumps(report, ensure_ascii=False, indent=2)
 
         # One file action, the same runWriteFile `create_file_with_contents`

@@ -16,6 +16,7 @@ from duo_workflow_service.checkpointer.notifier import (
     UserInterface,
     _agent_token_totals,
 )
+from duo_workflow_service.entities.server_tool_blocks import BLOCKED_WEBSITE_MESSAGE
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     ToolStatus,
@@ -247,6 +248,8 @@ async def test_send_event_with_missing_plan_steps(checkpoint_notifier):
 def test_workflow_status_mapping():
     expected_mapping = {
         WorkflowStatusEnum.EXECUTION: "RUNNING",
+        # Rails and the client see a running session: neither has a status for a turn being recovered.
+        WorkflowStatusEnum.RECOVERY: "RUNNING",
         WorkflowStatusEnum.ERROR: "FAILED",
         WorkflowStatusEnum.INPUT_REQUIRED: "INPUT_REQUIRED",
         WorkflowStatusEnum.IDLE: "IDLE",
@@ -1921,6 +1924,108 @@ def test_server_tool_result_flips_pending_card_to_success(checkpoint_notifier):
     assert entry["tool_info"]["tool_response"] == "https://x"
     assert entry["tool_info"]["sources"] == [{"title": "https://x", "url": "https://x"}]
     assert_client_valid_tool_info(entry["tool_info"])
+
+
+def _blocked_fetch_chunks():
+    use = AIMessageChunk(
+        id="resp_1",
+        content=[
+            {
+                "type": "server_tool_use",
+                "id": "srvtu_1",
+                "name": "web_fetch",
+                "input": {"url": "https://docs.example.com/page"},
+                "index": 1,
+            }
+        ],
+    )
+    result = AIMessageChunk(
+        id="resp_1",
+        content=[
+            {
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srvtu_1",
+                "content": {
+                    "type": "web_fetch_tool_result_error",
+                    "error_code": "url_not_allowed",
+                },
+                "index": 2,
+            }
+        ],
+    )
+    return use, result
+
+
+@pytest.mark.parametrize(
+    ("denied_domains", "expected_response", "expected_ids"),
+    [
+        # The client appends unseen ids, so the note must come before later text.
+        pytest.param(
+            ["example.com"],
+            BLOCKED_WEBSITE_MESSAGE,
+            ["srvtu_1", "resp_1:blocked", "resp_1:seg1"],
+            id="on_denylist",
+        ),
+        pytest.param(
+            [], "url_not_allowed", ["srvtu_1", "resp_1:seg1"], id="not_on_denylist"
+        ),
+    ],
+)
+def test_streamed_blocked_fetch_gets_its_note_before_the_next_text(
+    checkpoint_notifier,
+    deny_web_search,
+    denied_domains,
+    expected_response,
+    expected_ids,
+):
+    deny_web_search(denied_domains)
+    chunks = [
+        *_blocked_fetch_chunks(),
+        AIMessageChunk(
+            id="resp_1",
+            content=[{"type": "text", "text": "Found it elsewhere.", "index": 3}],
+        ),
+    ]
+    for chunk in chunks:
+        checkpoint_notifier._append_chunk_to_ui_chat_log(chunk)
+
+    log = checkpoint_notifier.ui_chat_log
+    assert [entry["message_id"] for entry in log] == expected_ids
+    assert log[0]["tool_info"]["tool_response"] == expected_response
+
+
+def test_streamed_note_waits_for_text_after_later_tool_calls(
+    checkpoint_notifier, deny_web_search
+):
+    deny_web_search(["example.com"])
+    chunks = [
+        *_blocked_fetch_chunks(),
+        AIMessageChunk(
+            id="resp_1",
+            content=[
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtu_2",
+                    "name": "web_search",
+                    "input": {"query": "python 3.13"},
+                    "index": 3,
+                }
+            ],
+        ),
+        AIMessageChunk(
+            id="resp_1",
+            content=[{"type": "text", "text": "Found it elsewhere.", "index": 4}],
+        ),
+    ]
+    for chunk in chunks:
+        checkpoint_notifier._append_chunk_to_ui_chat_log(chunk)
+
+    assert [entry["message_id"] for entry in checkpoint_notifier.ui_chat_log] == [
+        "srvtu_1",
+        "srvtu_2",
+        "resp_1:blocked",
+        "resp_1:seg2",
+    ]
 
 
 def test_duplicate_server_tool_use_block_is_idempotent(checkpoint_notifier):

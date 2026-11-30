@@ -24,7 +24,7 @@ fetch-foundational-agents = "duo_workflow_service.scripts.fetch_foundational_age
 verify-pricing-multipliers = "scripts.verify_pricing_multipliers:main"
 
 [tool.poetry.dependencies]
-fastapi = "^0.143.0"
+fastapi = "^0.165.0"
 dependency-injector = "^4.41.0"
 uvicorn = {version = "^0.54.0", extras = ["standard"]}
 requests = "^2.32.3"
@@ -40,7 +40,7 @@ starlette-context = "^0.5.0"
 google-cloud-profiler = "^4.1.0"
 py-grpc-prometheus = "^0.8.0"
 tiktoken = "^0.14.0"
-tree-sitter = "^0.26.0"
+tree-sitter = "^0.27.0"
 transformers = "^5.0.0"
 snowplow-tracker = "^1.0.3"
 anthropic = "^2.0.0"
@@ -94,7 +94,7 @@ aiohttp = "^3.13.5"
 botocore = "^1.43.10"
 jsonschema = "^4.23.0"
 langchain-core = "^1.4.0"
-langsmith = "^0.14.0"
+langsmith = "^0.15.0"
 openai = "^2.37.0"
 ormsgpack = "^1.12.1"
 packaging = "^24.1"
@@ -176,6 +176,10 @@ ignore-multiline-regex = "codespell:ignore-begin.*\n.*codespell:ignore-end"
 
 [tool.pytest.ini_options]
 addopts = "--disable-warnings --import-mode=importlib"
+# Import the packages from this checkout. The editable install in a shared
+# .venv points at the checkout that last ran `poetry install`, so without this,
+# tests in a git worktree import another checkout's code.
+pythonpath = ["."]
 testpaths = ["tests", "ai/features/*/*/tests"]
 filterwarnings = [
   "error::UserWarning",

@@ -14,6 +14,9 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import (
+    BaseAgentComponentNode,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._loop_detection import (
     IDENTICAL_CALL_NUDGE,
     IDENTICAL_CALL_SKIPPED_UI_MESSAGE,
@@ -22,9 +25,11 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._loop_detecti
     inspect_identical_call_chain,
     nudge_message,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    InterruptedCallSettler,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
     DEFAULT_SESSION_ID_KEY,
-    resolve_session_id,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node import (
     AgentStuckError,
@@ -59,7 +64,7 @@ __all__ = ["ToolNode"]
 IDENTICAL_CALL_MAX_NUDGES = 2
 
 
-class ToolNode:
+class ToolNode(BaseAgentComponentNode):
     """LangGraph node that executes tool calls from the last AIMessage in conversation history.
 
     All state interactions are performed exclusively through ``IOKey`` instances,
@@ -84,6 +89,7 @@ class ToolNode:
             constructed with a writer that already has ``component_name`` bound
             (e.g. via ``agent_tools_ui_log_writer_class``).
         session_id_key: ``IOKey`` resolving the active subsession ID.
+        interrupted_call_settler: Settles the card of each call a recovering turn skips. Without one it settles none.
     """
 
     def __init__(
@@ -98,22 +104,26 @@ class ToolNode:
         identical_call_limit: int = 0,
         identical_call_max_wrap_up_retries: int = 3,
         halt_on_denied_tool: bool = True,
+        interrupted_call_settler: Optional[InterruptedCallSettler] = None,
     ):
-        self.name = name
+        super().__init__(
+            name=name,
+            conversation_history_key=conversation_history_key,
+            session_id_key=session_id_key,
+        )
         self._toolset = toolset
         self._logger = structlog.stdlib.get_logger("agent_platform")
         self._ui_history = ui_history
-        self._conversation_history_key = conversation_history_key
         self._tracker = tracker
-        self._session_id_key = session_id_key
         self._identical_call_limit = identical_call_limit
         self._identical_call_max_wrap_up_retries = identical_call_max_wrap_up_retries
         self._halt_on_denied_tool = halt_on_denied_tool
+        self._interrupted_call_settler = interrupted_call_settler
 
-    async def run(self, state: FlowState) -> dict:
-        history_iokey = self._conversation_history_key.to_iokey(state)
+    async def _run(self, state: FlowState, runtime: Any = None) -> dict:
+        history_iokey = self._history_iokey(state)
         conversation_history = history_iokey.value_from_state(state) or []
-        session_id = resolve_session_id(self._session_id_key, state)
+        session_id = self._session_id(state)
 
         # TODO: add ability to register all tool calls in a follow up
         # context = state["context"].get(self.component_name, {})
@@ -190,6 +200,27 @@ class ToolNode:
             **history_iokey.to_nested_dict(conversation_history + tools_responses),
             **context_updates,
         }
+
+    def _skip_for_recovery(self, state: FlowState) -> dict:
+        """Run none of the calls, because the user interrupted them and the turn is being recovered.
+
+        The turn these calls belong to stopped or failed, and the entry continued it from where it ended with
+        ``status = RECOVERY``. A tool that ran now would act on what the user just stepped in to stop, so the node
+        answers nothing and leaves the history as it is: the agent that claims the message closes each open
+        call as interrupted when it renders its history, so the model reads the calls as unanswered and then the
+        message.
+
+        Each call's card is settled, as the agent does for a call no node reached (see ``InterruptedCallSettler``).
+        """
+        settler = self._interrupted_call_settler
+        if settler is None:
+            return {}
+        self._logger.info(
+            "Skipping tool calls: the turn is being recovered",
+            tool_names=", ".join(call["name"] for call in settler.open_calls(state)),
+        )
+        settler.settle(state, self._ui_history)
+        return self._ui_history.pop_state_updates()
 
     def _handle_identical_call_loop(
         self,
@@ -341,7 +372,7 @@ class ToolNode:
     ) -> str:
         try:
             with duo_workflow_metrics.time_tool_call(
-                tool_name=tool.name, flow_type=self._tracker._flow_type.value
+                tool_name=tool.name, flow_type=self._tracker.flow_type.value
             ):
                 # A bare args dict silently yields tool_call_id=None in on_tool_start,
                 # breaking approval_source lookup in the audit callback handler; wrap as a

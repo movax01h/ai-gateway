@@ -30,6 +30,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
     MaxCyclesConfig,
     RoutingError,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    InterruptedCallSettler,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node import (
     AgentStuckError,
 )
@@ -817,6 +820,55 @@ class TestResponseSchemaDefinition:
         ).get_on_behalf.return_value
         assert prompt.ainvoke.await_count == 1
 
+    @pytest.mark.asyncio
+    async def test_content_filter_on_every_turn_stops_with_refusal(
+        self, request, base_flow_state
+    ):
+        """Blocked turns are retried up to the wrap-up turn, then stop the agent as a refusal, not as stuck."""
+        filtered = [
+            AIMessage(content="", response_metadata={"finish_reason": "content_filter"})
+            for _ in range(10)
+        ]
+        with pytest.raises(ModelRefusalError):
+            await self._run_graph_with_replies(
+                filtered,
+                **self._graph_fixtures(request),
+                base_flow_state=base_flow_state,
+            )
+        prompt = request.getfixturevalue(
+            "mock_prompt_registry"
+        ).get_on_behalf.return_value
+        assert prompt.ainvoke.await_count == 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "filtered_turns", [1, 3], ids=["first_retry", "wrap_up_turn"]
+    )
+    async def test_content_filter_then_final_answer_succeed(
+        self, filtered_turns, request, base_flow_state
+    ):
+        """The content filter sometimes lets a retry through, so a later final answer still completes."""
+        final = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "final",
+                    "name": self.INLINE_SCHEMA_ID,
+                    "args": {"summary": "done", "score": 5},
+                }
+            ],
+        )
+        filtered = [
+            AIMessage(content="", response_metadata={"finish_reason": "content_filter"})
+            for _ in range(filtered_turns)
+        ]
+        prompt = await self._run_graph_with_replies(
+            [*filtered, final],
+            **self._graph_fixtures(request),
+            base_flow_state=base_flow_state,
+        )
+        assert prompt.ainvoke.await_count == filtered_turns + 1
+
     @staticmethod
     def _graph_fixtures(request):
         return {
@@ -1039,9 +1091,11 @@ class TestAgentComponentAttachNodes:
             == mock_prompt_registry.get_on_behalf.return_value
         )
         assert agent_call_kwargs["inputs"] == inputs
-        assert agent_call_kwargs["flow_id"] == flow_id
-        assert agent_call_kwargs["flow_type"] == flow_type
-        assert agent_call_kwargs["internal_event_client"] == mock_internal_event_client
+        # The agent reports through the same tracker as the tool and final response nodes of its component.
+        agent_tracker = agent_call_kwargs["tracker"]
+        assert agent_tracker.flow_id == flow_id
+        assert agent_tracker.flow_type == flow_type
+        assert agent_tracker._internal_event_client == mock_internal_event_client
         # Agent Node UI logging
         assert "ui_history" in agent_call_kwargs
         assert isinstance(agent_call_kwargs["ui_history"], UIHistory)
@@ -1070,6 +1124,10 @@ class TestAgentComponentAttachNodes:
         assert "ui_history" in tool_call_kwargs
         assert isinstance(tool_call_kwargs["ui_history"], UIHistory)
         assert tool_call_kwargs["ui_history"].events == ui_log_events
+        # Both settle the cards of the calls a stopped turn left open, so they share the one the component built.
+        settler = agent_call_kwargs["interrupted_call_settler"]
+        assert isinstance(settler, InterruptedCallSettler)
+        assert tool_call_kwargs["interrupted_call_settler"] is settler
 
         # Verify FinalResponseNode creation
         mock_final_response_node_cls.assert_called_once()
@@ -1992,6 +2050,36 @@ class TestAgentComponentClaimant:
             recipient=Address.of(component_name), accepts_unaddressed=False
         )
 
+    @pytest.mark.parametrize("bound", [False, True], ids=["top_level", "bound"])
+    def test_the_component_tells_its_nodes_whether_they_run_for_a_supervisor(
+        self,
+        make_agent_component,
+        mock_agent_node_cls,
+        mock_tool_node_cls,  # pylint: disable=unused-argument  # activates the node mock
+        mock_final_response_node_cls,
+        mock_router,
+        bound,
+    ):
+        component = make_agent_component(description="A test subagent.")
+        if bound:
+            component.bind_to_supervisor(
+                conversation_history_key=RuntimeIOKey(
+                    alias="conversation_history", factory=Mock()
+                ),
+                output_key=RuntimeIOKey(alias="final_answer", factory=Mock()),
+                goal_key=RuntimeIOKey(alias="goal", factory=Mock()),
+                tool_approval_decision_key=RuntimeIOKey(
+                    alias="tool_approval_decision", factory=Mock()
+                ),
+                cycle_count_key=RuntimeIOKey(alias="cycle_count", factory=Mock()),
+            )
+
+        component.attach(StateGraph(FlowState), mock_router)
+
+        # Both nodes decide whether to yield from this one fact, and not from what the claimant would take.
+        assert mock_agent_node_cls.return_value.is_subagent is bound
+        assert mock_final_response_node_cls.return_value.is_subagent is bound
+
 
 class TestAgentComponentBindToSupervisor:
     """Test suite for AgentComponent.bind_to_supervisor functionality."""
@@ -2795,6 +2883,22 @@ class TestAgentComponentToolApprovalExecutionFlow:
         result = agent_component_with_tool_approval._tool_approval_request_router(state)
         assert result == f"{component_name}#{expected_role}"
 
+    def test_attach_forwards_bound_session_key_to_the_agent_node(
+        self,
+        all_node_mocks,  # pylint: disable=unused-argument
+        mock_agent_node_cls,
+        mock_router,
+        agent_component_with_tool_approval,
+        bind_as_subagent,
+    ):
+        """The agent node attributes what it writes to its subagent's subsession, like the component's other nodes."""
+        session_id_key = bind_as_subagent(agent_component_with_tool_approval)
+
+        agent_component_with_tool_approval.attach(StateGraph(FlowState), mock_router)
+
+        call_kwargs = mock_agent_node_cls.call_args[1]
+        assert call_kwargs["session_id_key"] is session_id_key
+
     def test_attach_forwards_bound_session_key_to_approval_node(
         self,
         all_node_mocks,  # pylint: disable=unused-argument
@@ -3429,6 +3533,24 @@ class TestWebSearchBinding:
         else:
             assert "bind_tools_params" not in call_kwargs
 
+    def test_web_search_binding_carries_the_denylist(
+        self, make_agent_component, mock_prompt_registry
+    ):
+        component = make_agent_component(
+            enable_web_search=True, web_search_blocked_domains=["evil.com"]
+        )
+
+        with (
+            patch(f"{self._MODULE}.is_feature_enabled", return_value=True),
+            patch(f"{self._MODULE}.is_client_capable", return_value=True),
+        ):
+            component._build_prompt(tools=[], tool_choice="auto")
+
+        call_kwargs = mock_prompt_registry.get_on_behalf.call_args.kwargs
+        assert call_kwargs["bind_tools_params"] == {
+            "web_search_options": {"blocked_domains": ["evil.com"]}
+        }
+
     def test_web_search_is_not_bound_when_excluded(
         self, make_agent_component, mock_prompt_registry
     ):
@@ -3718,3 +3840,242 @@ class TestServerToolCardsInUiChatLog:
             e for e in notifier.ui_chat_log if e["message_type"] == MessageTypeEnum.TOOL
         )
         assert card["status"] == ToolStatus.SUCCESS
+
+
+class TestAComponentRecoversAStoppedTurn:
+    """A turn stopped after the agent answered, then continued with the status ``recovery``, through a real graph.
+
+    The component and its nodes are real and only the model is scripted. The turn stops the way a stopped turn does: it
+    is checkpointed after the agent node, which is where it first reaches the final response or the approval request. It
+    is then continued from that checkpoint with the status the chat engine writes. A top-level agent reads the message
+    that recovers the turn. A subagent leaves it to its supervisor, so its agent node steps aside too and the turn goes
+    on to the outgoing router.
+    """
+
+    _GOAL = "the goal the supervisor delegated"
+    _ANSWER = AIMessage(content="the model answered")
+    _TOOL_CALL = AIMessage(
+        content="", tool_calls=[{"id": "call-1", "name": "test_tool", "args": {}}]
+    )
+
+    @staticmethod
+    def _component(
+        make_agent_component, mock_prompt_registry, is_subagent, component_name, replies
+    ):
+        prompt = mock_prompt_registry.get_on_behalf.return_value
+        prompt.ainvoke = AsyncMock(side_effect=replies)
+        component = make_agent_component(
+            inputs=["context:user_input"],
+            require_tool_approval=True,
+            pre_approved_tools=[],
+        )
+        if is_subagent:
+            component.description = "subagent under test"
+            # Real keys: a real node reads and writes through them, unlike the shared fixture's placeholders.
+            component.bind_to_supervisor(
+                conversation_history_key=RuntimeIOKey(
+                    alias="conversation_history",
+                    factory=lambda _: IOKey(
+                        target="conversation_history", subkeys=[component_name]
+                    ),
+                ),
+                output_key=RuntimeIOKey(
+                    alias="final_answer",
+                    factory=lambda _: IOKey(
+                        target="context", subkeys=[component_name, "final_answer"]
+                    ),
+                ),
+                goal_key=RuntimeIOKey(
+                    alias="goal",
+                    factory=lambda _: IOKey(target="context", subkeys=["goal"]),
+                ),
+                session_id_key=IOKey(
+                    target="context", subkeys=["supervisor", "active"], optional=True
+                ),
+                tool_approval_decision_key=RuntimeIOKey(
+                    alias="tool_approval_decision",
+                    factory=lambda _: IOKey(
+                        target="context", subkeys=[component_name, "decision"]
+                    ),
+                ),
+                cycle_count_key=RuntimeIOKey(
+                    alias="cycle_count",
+                    factory=lambda _: IOKey(
+                        target="context",
+                        subkeys=[component_name, "cycle_count"],
+                        optional=True,
+                    ),
+                ),
+            )
+        return component
+
+    @classmethod
+    def _start(cls, base_flow_state, component_name, is_subagent):
+        if not is_subagent:
+            return base_flow_state
+        # What a supervisor's delegation gives its subagent: the goal, and a history that starts with it.
+        return {
+            **base_flow_state,
+            "context": {**base_flow_state["context"], "goal": cls._GOAL},
+            "conversation_history": {component_name: [HumanMessage(content=cls._GOAL)]},
+        }
+
+    @staticmethod
+    def _compile(component, router, saver, stop_after_the_agent):
+        graph = StateGraph(FlowState)
+        component.attach(graph, router)
+        graph.set_entry_point(component.__entry_hook__())
+        return graph.compile(
+            checkpointer=saver,
+            interrupt_after=[component.__entry_hook__()]
+            if stop_after_the_agent
+            else [],
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "is_subagent,expected_model_calls,expected_status",
+        [
+            # The agent reads the message that recovers the turn, so the recovery is over.
+            (False, 2, WorkflowStatusEnum.EXECUTION),
+            # The message is its supervisor's: the model was asked once, before the stop, and the turn stays
+            # recovering for the supervisor's agent to end.
+            (True, 1, WorkflowStatusEnum.RECOVERY),
+        ],
+        ids=["top_level", "subagent"],
+    )
+    @pytest.mark.parametrize(
+        "first_reply",
+        [_ANSWER, _TOOL_CALL],
+        ids=[
+            "stopped_before_the_final_response",
+            "stopped_before_the_approval_request",
+        ],
+    )
+    async def test_the_turn_continues_from_where_it_stopped(
+        self,
+        make_agent_component,
+        mock_prompt_registry,
+        base_flow_state,
+        component_name,
+        is_subagent,
+        expected_model_calls,
+        expected_status,
+        first_reply,
+    ):
+        component = self._component(
+            make_agent_component,
+            mock_prompt_registry,
+            is_subagent,
+            component_name,
+            [first_reply, self._ANSWER, self._ANSWER],
+        )
+        prompt = mock_prompt_registry.get_on_behalf.return_value
+        router = Mock()
+        router.route.return_value = END
+        saver = InMemorySaver()
+        config = {
+            "configurable": {"thread_id": "turn"},
+            "recursion_limit": RECURSION_LIMIT,
+        }
+        await self._compile(component, router, saver, True).ainvoke(
+            self._start(base_flow_state, component_name, is_subagent), config
+        )
+        router.route.assert_not_called()
+
+        result = await self._compile(component, router, saver, False).ainvoke(
+            Command(update={"status": WorkflowStatusEnum.RECOVERY}), config
+        )
+
+        # The outgoing router is reached once, and from the end of a run.
+        router.route.assert_called_once()
+        assert prompt.ainvoke.await_count == expected_model_calls
+        assert result["status"] == expected_status
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "is_subagent", [False, True], ids=["top_level", "subagent"]
+    )
+    async def test_a_call_stopped_before_its_approval_was_asked_for_is_settled_once(
+        self,
+        make_agent_component,
+        mock_prompt_registry,
+        base_flow_state,
+        component_name,
+        mock_toolset,
+        mock_tool,
+        is_subagent,
+    ):
+        """The turn stops after the agent asked for a tool, so no node of the turn ever touched the call's card.
+
+        The router sends the recovering turn straight to the agent, which skips the tool node. The card the stopped run
+        streamed as pending would spin, so the agent settles it, and a node that settled it first isn't asked to again.
+        """
+        component = self._component(
+            make_agent_component,
+            mock_prompt_registry,
+            is_subagent,
+            component_name,
+            [self._TOOL_CALL, self._ANSWER, self._ANSWER],
+        )
+        mock_toolset.get.return_value = mock_tool
+        # What the chat surface shows: without the events, nothing reaches the transcript.
+        component.ui_log_events = list(AgentComponent.CHAT_PARTIAL_UI_LOG_EVENTS)
+        router = Mock()
+        router.route.return_value = END
+        saver = InMemorySaver()
+        config = {
+            "configurable": {"thread_id": "turn"},
+            "recursion_limit": RECURSION_LIMIT,
+        }
+        await self._compile(component, router, saver, True).ainvoke(
+            self._start(base_flow_state, component_name, is_subagent), config
+        )
+
+        result = await self._compile(component, router, saver, False).ainvoke(
+            Command(update={"status": WorkflowStatusEnum.RECOVERY}), config
+        )
+
+        cards = [
+            entry
+            for entry in result["ui_chat_log"]
+            if entry["message_type"] == MessageTypeEnum.TOOL
+        ]
+        assert [(card["message_id"], card["status"]) for card in cards] == [
+            ("call-1", ToolStatus.FAILURE)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_that_is_not_recovering_finishes_without_calling_the_agent_again(
+        self,
+        make_agent_component,
+        mock_prompt_registry,
+        base_flow_state,
+        component_name,
+    ):
+        """Control: continued from the same checkpoint under any other status, the turn only finishes."""
+        component = self._component(
+            make_agent_component,
+            mock_prompt_registry,
+            False,
+            component_name,
+            [self._ANSWER, self._ANSWER],
+        )
+        prompt = mock_prompt_registry.get_on_behalf.return_value
+        router = Mock()
+        router.route.return_value = END
+        saver = InMemorySaver()
+        config = {
+            "configurable": {"thread_id": "turn"},
+            "recursion_limit": RECURSION_LIMIT,
+        }
+        await self._compile(component, router, saver, True).ainvoke(
+            base_flow_state, config
+        )
+
+        await self._compile(component, router, saver, False).ainvoke(
+            Command(update={"status": WorkflowStatusEnum.EXECUTION}), config
+        )
+
+        assert prompt.ainvoke.await_count == 1
+        router.route.assert_called_once()

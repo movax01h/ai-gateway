@@ -156,7 +156,7 @@ def test_paid_credits_denial_is_a_restricted_model_denial():
 @pytest.mark.parametrize(
     ("claim", "mode", "large_model"),
     [
-        (False, "enforce", "kimi_k3_fireworks"),
+        (False, "enforce", "kimi_k3_1_pro_fireworks"),
         (False, "log", "claude_opus_5_5"),
         (True, "enforce", "claude_opus_5_5"),
         (None, "enforce", "claude_opus_5_5"),

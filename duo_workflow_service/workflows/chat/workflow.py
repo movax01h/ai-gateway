@@ -2,19 +2,19 @@
 import json
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Dict, List, Mapping, NoReturn, Optional, override
+from typing import Any, Dict, List, Mapping, NoReturn, Optional, cast, override
 from uuid import uuid4
 
 from dependency_injector.wiring import Provide, inject
 from gitlab_cloud_connector import CloudConnectorUser
 from jinja2 import DebugUndefined
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.checkpoint.memory import BaseCheckpointSaver
 from langgraph.errors import (
     GraphRecursionError,
 )
 from langgraph.graph import END, StateGraph
-from langgraph.types import Command
+from langgraph.types import Command, Overwrite
 from structlog import get_logger
 
 from ai_gateway.container import ContainerApplication
@@ -31,7 +31,10 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     WorkflowStatusEventEnum,
     decode_gitlab_checkpoint_payload,
 )
-from duo_workflow_service.components.tools_registry import ToolsRegistry
+from duo_workflow_service.components.tools_registry import (
+    ToolSelector,
+    ToolsRegistry,
+)
 from duo_workflow_service.conversation.history_optimizer.schema import (
     CompactionConfig,
 )
@@ -41,18 +44,23 @@ from duo_workflow_service.entities.attachments import (
     attachment_content_blocks,
     attachment_rejection_block,
     partition_attachment_envelopes,
+    reinline_session_files,
     resolve_attachment_envelopes,
+    session_file_records,
     split_attachment_envelopes,
     with_attachment_references,
 )
 from duo_workflow_service.entities.message_ingestion import assemble_user_message
 from duo_workflow_service.entities.state import (
+    MAX_TOOL_CALLS_PER_USER_MESSAGE,
     ApprovalStateRejection,
     ChatWorkflowState,
     MessageTypeEnum,
+    ToolCallBudget,
     ToolStatus,
     UiChatLog,
     WorkflowStatusEnum,
+    remaining_tool_calls,
     resolve_approval_attribution,
 )
 from duo_workflow_service.errors.typing import (
@@ -61,6 +69,7 @@ from duo_workflow_service.errors.typing import (
 )
 from duo_workflow_service.gitlab.gitlab_api import Checkpoint as GitLabCheckpoint
 from duo_workflow_service.interceptors.route import support_self_hosted_billing
+from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.tracking.errors import log_workflow_failure
 from duo_workflow_service.workflows.abstract_workflow import AbstractWorkflow
 from duo_workflow_service.workflows.chat.commands import (
@@ -132,6 +141,22 @@ class Routes(StrEnum):
     SHOW_AGENT_MESSAGE = "show_agent_message"
     TOOL_USE = "tool_use"
     STOP = "stop"
+    TOOL_CALL_LIMIT = "tool_call_limit"
+
+
+TOOL_CALL_WRAP_UP_NOTICE = (
+    "Skipped: the tool call limit for this user message is reached. Do not call any more tools. "
+    "Answer with what you have, say what you did not get to, and tell the user to reply "
+    '"continue" so you can finish it.'
+)
+TOOL_CALL_LIMIT_REACHED_REPLY = (
+    "I reached the tool call limit for this message, so I stopped before finishing. "
+    'Reply "continue" and I will pick up where I left off.'
+)
+
+
+def _empty_tool_call_budget() -> ToolCallBudget:
+    return ToolCallBudget(used=0, wrap_up_notices=0)
 
 
 # Simple read-only tools that can be replaced by generic gitlab_api_get/gitlab_graphql
@@ -244,6 +269,7 @@ class Workflow(AbstractWorkflow):
     _agent: ChatAgent
     _tools_executor: ToolsExecutor
     _tools_override: list[str]
+    _tool_selectors_override: Optional[list[ToolSelector]] = None
     _workflow_id: str
     _workflow_type: GLReportingEventContext
     _agent_name_override: Optional[str] = None
@@ -270,9 +296,13 @@ class Workflow(AbstractWorkflow):
         **kwargs,
     ):
         self._tools_override = kwargs.pop("tools_override", None)
+        self._tool_selectors_override = kwargs.pop("tool_selectors_override", None)
         self._agent_name_override = kwargs.pop("agent_name_override", None)
         component_inputs_config = kwargs.pop("component_inputs_config", None)
         kwargs.pop("catalog_items", None)
+        self._chat_registry_flow_id: Optional[str] = kwargs.pop(
+            "registry_flow_id", None
+        )
         self._workflow_id = workflow_id
         self._workflow_type = workflow_type
 
@@ -307,6 +337,7 @@ class Workflow(AbstractWorkflow):
             internal_event_client=self._internal_event_client,
         )
 
+        self._reinlined_session_files: dict[str, Optional[dict[str, Any]]] = {}
         self._forced_tool_call = parse_forced_tool_call(self._additional_context)
         # The envelope is machine addressing rather than user-supplied context, so keep
         # it out of both the prompt and the transcript. Stripped whether or not it
@@ -314,6 +345,14 @@ class Workflow(AbstractWorkflow):
         # cannot serialise the category and a persisted one breaks reading the session
         # back.
         self._additional_context = strip_command_context(self._additional_context)
+
+    @override
+    def _registry_flow_id(self) -> Optional[str]:
+        """The Flow Registry id of the chat-partial config this workflow runs.
+
+        ``None`` for the default chat and for inline configs, which have no registry identity.
+        """
+        return self._chat_registry_flow_id
 
     def _forced_tool_call_message(self, forced: ForcedToolCall) -> AIMessage:
         """An assistant turn carrying the tool call the client chose.
@@ -367,7 +406,85 @@ class Workflow(AbstractWorkflow):
         if self._turn_completed_a_forced_call(state):
             return Routes.STOP
 
+        # After the first notice the model gets one more turn to answer without tools.
+        budget = state.get("tool_call_budget") or _empty_tool_call_budget()
+        if budget["wrap_up_notices"] > 1:
+            return Routes.TOOL_CALL_LIMIT
+
         return Routes.CONTINUE
+
+    async def _run_agent_with_session_files(
+        self, state: ChatWorkflowState
+    ) -> Dict[str, Any]:
+        """Run the agent with the session file images of the latest user message put back.
+
+        A tool approval resumes the turn from a checkpoint, which has stripped them, so the model would otherwise lose
+        the image it was asked about once a tool needed approval.
+        """
+        if not self._workflow_config.get(
+            "file_attachments_allowed", False
+        ) or self._agent.awaits_user_input(state):
+            return await self._agent.run(state)
+
+        history = state.get("conversation_history", {}).get(self._agent.name, [])
+        last_human_message_index, latest_human_message = (
+            self._last_human_message_with_index(history)
+        )
+        if last_human_message_index is None or latest_human_message is None:
+            return await self._agent.run(state)
+        message = await reinline_session_files(
+            latest_human_message,
+            self._http_client,
+            self._workflow_id,
+            self._reinlined_session_files,
+        )
+        if message is latest_human_message:
+            return await self._agent.run(state)
+
+        reinlined_history = [
+            *history[:last_human_message_index],
+            message,
+            *history[last_human_message_index + 1 :],
+        ]
+        result = await self._agent.run(
+            cast(
+                ChatWorkflowState,
+                {
+                    **state,
+                    "conversation_history": {
+                        **state["conversation_history"],
+                        self._agent.name: reinlined_history,
+                    },
+                },
+            )
+        )
+        return self._restore_stripped_message(result, message, latest_human_message)
+
+    def _restore_stripped_message(
+        self,
+        result: Dict[str, Any],
+        reinlined_message: HumanMessage,
+        stripped_message: HumanMessage,
+    ) -> Dict[str, Any]:
+        """Put the stripped message back in a history the agent overwrote, so the channel never holds the image.
+
+        Otherwise the overwritten history differs from the checkpointer's baseline, which forces a full rewrite.
+        """
+        update = result.get("conversation_history")
+        if not isinstance(update, Overwrite):
+            return result
+
+        histories = update.value
+        restored_history = [
+            stripped_message if message is reinlined_message else message
+            for message in histories.get(self._agent.name, [])
+        ]
+        return {
+            **result,
+            "conversation_history": Overwrite(
+                {**histories, self._agent.name: restored_history}
+            ),
+        }
 
     async def _run_tools(self, state: ChatWorkflowState) -> list[Any]:
         """Run the requested tool calls, skipping those past the limit ``ChatAgent`` stored for the response."""
@@ -375,18 +492,108 @@ class Workflow(AbstractWorkflow):
         if max_tool_calls is None:
             return await self._tools_executor.run(state)
 
+        budget = state.get("tool_call_budget") or _empty_tool_call_budget()
         last_message = state["conversation_history"][self._agent.name][-1]
-        # Malformed calls never run, so the limit does not count them.
+        # Malformed calls never run, so the limit does not count them. A response with only malformed calls
+        # is not a wrap-up notice either, so the recursion limit ends that loop.
         requested = len(getattr(last_message, "tool_calls", []))
-        if requested > max_tool_calls:
+
+        skipped = max(requested - max_tool_calls, 0)
+        # The user message budget set the limit when it allows no more than the stored one.
+        over_user_message_limit = (
+            skipped > 0 and max_tool_calls >= remaining_tool_calls(budget)
+        )
+        if skipped:
             logger.warning(
                 "Skipping chat tool calls over the limit",
                 workflow_id=self._workflow_id,
                 requested=requested,
                 limit=max_tool_calls,
+                used_this_user_message=budget["used"],
+                user_message_limit_reached=over_user_message_limit,
             )
 
-        return await self._tools_executor.run(state, max_tool_calls=max_tool_calls)
+        responses = await self._tools_executor.run(
+            state,
+            max_tool_calls=max_tool_calls,
+            skipped_tool_call_notice=(
+                TOOL_CALL_WRAP_UP_NOTICE if over_user_message_limit else None
+            ),
+        )
+
+        if over_user_message_limit and budget["wrap_up_notices"] == 0:
+            duo_workflow_metrics.count_chat_tool_call_budget_exhausted(
+                flow_type=self._workflow_type.value
+            )
+            self._log_tool_call_budget_exhausted(state)
+        return [
+            *responses,
+            Command(
+                update={
+                    "tool_call_budget": ToolCallBudget(
+                        used=budget["used"] + requested - skipped,
+                        wrap_up_notices=budget["wrap_up_notices"]
+                        + int(over_user_message_limit),
+                    )
+                }
+            ),
+        ]
+
+    def _log_tool_call_budget_exhausted(self, state: ChatWorkflowState) -> None:
+        """Emit the security event for a user request that ran out of its tool call budget."""
+        entity_type, entity = (
+            ("Project", state.get("project"))
+            if state.get("project")
+            else ("Namespace", state.get("namespace"))
+        )
+        logger.warning(
+            "Chat tool call budget exhausted",
+            event_type="security.rate_limit.block",
+            author_id=self._user.global_user_id,
+            entity_id=entity["id"] if entity else None,
+            entity_type=entity_type if entity else None,
+            workflow_id=self._workflow_id,
+            details={"outcome": "failure", "reason": "rate_limited"},
+            gitlab={
+                "control_name": "chat_tool_call_budget",
+                "control_type": "rate_limit",
+                "threshold": MAX_TOOL_CALLS_PER_USER_MESSAGE,
+            },
+        )
+
+    def _tool_call_limit_reached(self, state: ChatWorkflowState) -> dict[str, Any]:
+        """End the turn with a reply asking the user to continue."""
+        if state["status"] == WorkflowStatusEnum.ERROR:
+            return {}
+
+        budget = state.get("tool_call_budget") or _empty_tool_call_budget()
+        logger.warning(
+            "Ending chat turn at the tool call limit",
+            workflow_id=self._workflow_id,
+            used_this_user_message=budget["used"],
+        )
+        message_id = f"tool-call-limit-{uuid4()!s}"
+        return {
+            "conversation_history": {
+                self._agent.name: [
+                    AIMessage(content=TOOL_CALL_LIMIT_REACHED_REPLY, id=message_id)
+                ]
+            },
+            "ui_chat_log": [
+                UiChatLog(
+                    message_type=MessageTypeEnum.AGENT,
+                    message_sub_type=None,
+                    content=TOOL_CALL_LIMIT_REACHED_REPLY,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    status=ToolStatus.SUCCESS,
+                    correlation_id=None,
+                    tool_info=None,
+                    additional_context=None,
+                    message_id=message_id,
+                )
+            ],
+            "status": WorkflowStatusEnum.INPUT_REQUIRED,
+        }
 
     def _turn_completed_a_forced_call(self, state: ChatWorkflowState) -> bool:
         """Whether the tool results just written answer a call the client chose, and that call succeeded.
@@ -567,6 +774,7 @@ class Workflow(AbstractWorkflow):
                 goal,
                 additional_context,
                 self._attachment_blocks(attachments, rejection),
+                session_file_records(attachments),
             ),
         )
 
@@ -593,6 +801,7 @@ class Workflow(AbstractWorkflow):
             approval=None,
             preapproved_tools=self._preapproved_tools or [],
             denied_tools=self._denied_tools or [],
+            tool_call_budget=_empty_tool_call_budget(),
         )
 
     async def get_graph_input(
@@ -686,6 +895,7 @@ class Workflow(AbstractWorkflow):
                                     goal,
                                     additional_context,
                                     self._attachment_blocks(attachments, rejection),
+                                    session_file_records(attachments),
                                 )
                             ]
 
@@ -700,6 +910,9 @@ class Workflow(AbstractWorkflow):
                             state_update["conversation_history"] = {
                                 self._agent.name: new_messages
                             }
+                            state_update["tool_call_budget"] = _empty_tool_call_budget()
+                            # A forced call skips ChatAgent, so it must not inherit the last response's limit.
+                            state_update["max_tool_calls"] = None
 
                 discarded_log: list[UiChatLog] = []
                 if dropped:
@@ -751,6 +964,17 @@ class Workflow(AbstractWorkflow):
                     )
 
                 return Command(goto=next_step, update=state_update)
+
+    @staticmethod
+    def _last_human_message_with_index(
+        history: List[BaseMessage],
+    ) -> tuple[int, HumanMessage] | tuple[None, None]:
+        """The index of the latest user message in *history* and the message, or ``(None, None)`` if it has none."""
+        for index in range(len(history) - 1, -1, -1):
+            message = history[index]
+            if isinstance(message, HumanMessage):
+                return index, message
+        return None, None
 
     @staticmethod
     def _attachment_blocks(
@@ -925,12 +1149,26 @@ class Workflow(AbstractWorkflow):
         self._goal = goal
         graph = StateGraph(ChatWorkflowState)
 
-        if self._tools_override is not None:
-            tools = self._tools_override
+        if self._tool_selectors_override is not None:
+            # A tools: component gets only the tools its selectors name. `tools` is what the author listed, as
+            # for toolset:, so the web search check below still holds when the user's toggle is off.
+            tools = [
+                name
+                for selector in self._tool_selectors_override
+                if selector.server == "gitlab"
+                for name in selector.names
+            ]
+            agents_toolset = tools_registry.toolset(
+                tools_registry.select_tools(self._tool_selectors_override)
+            )
         else:
-            tools = self._get_tools()
-
-        agents_toolset = tools_registry.toolset(tools + tools_registry.mcp_tool_names())
+            if self._tools_override is not None:
+                tools = self._tools_override
+            else:
+                tools = self._get_tools()
+            agents_toolset = tools_registry.toolset(
+                tools + tools_registry.mcp_tool_names()
+            )
 
         # An agent that doesn't list the tool has no web search at all, so the prompt mustn't
         # suggest the user's toggle would turn it on.
@@ -967,9 +1205,10 @@ class Workflow(AbstractWorkflow):
             skip_agent_msg=True,
         )
 
-        graph.add_node("agent", self._agent.run)
+        graph.add_node("agent", self._run_agent_with_session_files)
         graph.add_node("run_tools", self._run_tools)
         graph.add_node("forced_call_complete", self._forced_call_complete)
+        graph.add_node("tool_call_limit_reached", self._tool_call_limit_reached)
 
         graph.set_conditional_entry_point(
             self._entry_route,
@@ -993,9 +1232,11 @@ class Workflow(AbstractWorkflow):
             {
                 Routes.CONTINUE: "agent",
                 Routes.STOP: "forced_call_complete",
+                Routes.TOOL_CALL_LIMIT: "tool_call_limit_reached",
             },
         )
         graph.add_edge("forced_call_complete", END)
+        graph.add_edge("tool_call_limit_reached", END)
 
         return graph.compile(checkpointer=checkpointer)
 

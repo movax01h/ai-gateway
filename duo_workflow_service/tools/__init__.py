@@ -41,6 +41,7 @@ from .search_system import *
 from .security import *
 from .session_context import *
 from .start_flow import *
+from .support_kb_search import *
 from .testing import *
 from .todo_write import *
 from .toolset import *
@@ -59,15 +60,18 @@ _MOVED_TOOLS = {
     "GetGlqlSchemaInput": "ai.features.insights.analytics_agent.components.get_glql_schema",
     "RunGLQLQuery": "ai.features.insights.analytics_agent.components.run_glql_query",
     "GLQLQueryInput": "ai.features.insights.analytics_agent.components.run_glql_query",
+    "BuildReviewMergeRequestContext": "ai.features.review.code_review.components",
     "DetectReviewContextTruncation": "ai.features.review.code_review.components",
     "FinalizeCodeReviewFindings": "ai.features.review.code_review.components",
     "PostDuoCodeReview": "ai.features.review.code_review.components",
     "PostDuoCodeReviewFindings": "ai.features.review.code_review.components",
-    "RiskClassificationClaimInput": "ai.features.review.risk_classification.components",
-    "SubmitMergeRequestRiskClassification": "ai.features.review.risk_classification.components",
-    "SubmitMergeRequestRiskClassificationInput": "ai.features.review.risk_classification.components",
     "PostSecretFpAnalysisToGitlab": "ai.features.security.secrets_fp_detection.components",
     "PostSastFpAnalysisToGitlab": "ai.features.security.sast_fp_detection.components",
+    "AddMergeRequestReviewers": "ai.features.review.recommend_reviewers.components",
+    "AddMergeRequestReviewersInput": "ai.features.review.recommend_reviewers.components",
+    "PostSuggestedReviewers": "ai.features.review.recommend_reviewers.components",
+    "PostSuggestedReviewersInput": "ai.features.review.recommend_reviewers.components",
+    "SuggestedReviewerInput": "ai.features.review.recommend_reviewers.components",
 }
 
 

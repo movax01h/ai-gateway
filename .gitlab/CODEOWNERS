@@ -11,6 +11,7 @@
 /ai/features/code/developer/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/developer_agent_prompt/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/local_code_review/ @gitlab-org/ai-powered/agent-foundations/agent-developer
+/ai/features/code/tool_approval_decision/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/tool_approval_review/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 
 /ai/features/chat/slack_assistant/ @gitlab-org/ai-powered/agent-foundations/agent-developer
@@ -41,6 +42,7 @@
 # Legacy non-agentic Duo features
 /ai/features/utilities/generate_commit_message @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/ai-platform/ai-core-infra/duo-service-infra
 /ai/features/utilities/generate_description @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/ai-platform/ai-core-infra/duo-service-infra
+/ai/features/utilities/update_description_from_decision @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/ai-platform/ai-core-infra/duo-service-infra
 
 # Model configuration check prompt (self-hosted connection test) is co-owned by AI Model Services
 /ai/features/model_configuration/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/custom-models
@@ -108,6 +110,10 @@
 /ai/shared/code_review_findings/ @kinsingh @wanpol @iamphill @marc_shaw
 /ai/shared/code_review_summary/ @kinsingh @wanpol @iamphill @marc_shaw
 
+# Fix Pipeline shared definitions. Keep below any /ai/shared/ rule,
+# because the last matching rule in a section wins.
+/ai/shared/fix_pipeline_fix_types/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
+
 ^[Development]
 # https://gitlab.com/groups/gitlab-org/maintainers/duo-workflow-service/-/group_members?with_inherited_permissions=exclude
 * @gitlab-org/maintainers/duo-workflow-service
@@ -119,6 +125,7 @@
 /ai/features/code/developer/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/developer_agent_prompt/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/local_code_review/ @gitlab-org/ai-powered/agent-foundations/agent-developer
+/ai/features/code/tool_approval_decision/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/tool_approval_review/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 
 /ai/features/chat/slack_assistant/ @gitlab-org/ai-powered/agent-foundations/agent-developer
@@ -148,6 +155,7 @@
 # Legacy non-agentic Duo features
 /ai/features/utilities/generate_commit_message @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/ai-platform/ai-core-infra/duo-service-infra
 /ai/features/utilities/generate_description @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/ai-platform/ai-core-infra/duo-service-infra
+/ai/features/utilities/update_description_from_decision @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/ai-platform/ai-core-infra/duo-service-infra
 
 # Model configuration check prompt (self-hosted connection test)
 /ai/features/model_configuration/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/custom-models
@@ -215,6 +223,10 @@
 # because the last matching rule in a section wins.
 /ai/shared/code_review_findings/ @kinsingh @wanpol @iamphill @marc_shaw
 /ai/shared/code_review_summary/ @kinsingh @wanpol @iamphill @marc_shaw
+
+# Fix Pipeline shared definitions. Keep below any /ai/shared/ rule,
+# because the last matching rule in a section wins.
+/ai/shared/fix_pipeline_fix_types/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
 
 ^[Model Configuration] @gitlab-org/maintainers/duo-workflow-service
 /ai_gateway/model_selection/models.yml @gitlab-org/fulfillment/utilization

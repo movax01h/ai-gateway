@@ -191,13 +191,22 @@ check-pricing-multipliers:
 	@poetry run verify-pricing-multipliers
 
 .PHONY: format
-format: codespell ruff-format ruff-fix docformatter
+# Run every formatter with --keep-going, so that an error that ruff can't fix
+# does not stop docformatter. The target still fails at the end.
+format:
+	@$(MAKE) --no-print-directory --keep-going codespell ruff-format ruff-fix docformatter
 
+# The lint targets run every check with --keep-going and fail at the end, so one
+# run reports all failures, not only the first one.
 .PHONY: lint
-lint: lint-code lint-doc
+lint:
+	@$(MAKE) --no-print-directory --keep-going lint-code lint-doc
+
+LINT_CODE_CHECKS := check-ruff check-pylint check-mypy check-codespell check-docformatter check-editorconfig check-yamllint check-graphql lint-proto
 
 .PHONY: lint-code
-lint-code: check-ruff check-pylint check-mypy check-codespell check-docformatter check-editorconfig check-yamllint check-graphql lint-proto
+lint-code:
+	@$(MAKE) --no-print-directory --keep-going $(LINT_CODE_CHECKS)
 
 .PHONY: lint-commit
 lint-commit:
@@ -302,9 +311,11 @@ test-litellm-params: install-test-deps
 # `integration_tests/` drives a deployed AI Gateway over HTTP. The Duo Workflow Service tests in
 # `integration_tests/duo_workflow_service/` instead run a gRPC server in-process, reusing fixtures from
 # `tests/` via their conftest. `integration_tests/` is outside pytest's `testpaths`, so `make test` skips them.
+# There are only a few tests, so they run in one process. Each xdist worker imports the app again, which
+# takes longer than the tests.
 test-integration: install-test-deps
 	@echo "Running integration tests..."
-	@poetry run pytest integration_tests/ -n auto
+	@poetry run pytest integration_tests/
 
 .PHONY: test-agents
 # --dist loadgroup keeps tests that score the same cached LLM response on one
@@ -317,7 +328,8 @@ test-agents: install-test-deps
 		$(if $(VALIDATION_MODEL),--validation-model=$(VALIDATION_MODEL))
 
 .PHONY: lint-doc
-lint-doc: vale markdownlint lychee
+lint-doc:
+	@$(MAKE) --no-print-directory --keep-going vale markdownlint lychee
 
 .PHONY: vale
 vale:

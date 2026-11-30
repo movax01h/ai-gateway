@@ -1,3 +1,4 @@
+from functools import partial
 from typing import (
     Annotated,
     Any,
@@ -55,6 +56,14 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes import (
     WrapUpPrompt,
     approval_requests_key_for,
     approval_skip_sources_key_for,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    InterruptedCallSettler,
+    is_recovering,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
+    READ_ONLY_REVIEWER_TOOLS,
+    TOOL_APPROVAL_REVIEW_SCHEMA_ID,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
@@ -127,6 +136,11 @@ RUNTIME_INJECTED_VARS = (
 # `default_iteration_warning_offset`, which uses this for budgets of 20 or more and
 # half the budget below that, never dropping below one cycle.
 _DEFAULT_ITERATION_WARNING_OFFSET: int = 10
+
+
+# Most cycles a tool approval reviewer may run. A review must reach a verdict well inside the classifier's timeout, so
+# its own loop bound, not the timeout, should end it: past it, the agent is told to wrap up and answer.
+MAX_TOOL_APPROVAL_REVIEWER_CYCLES: int = 10
 
 
 def default_iteration_warning_offset(threshold: int) -> Optional[int]:
@@ -240,6 +254,9 @@ class AgentComponentBase(PromptReference, BaseComponent):
         optional=True,
     )
 
+    # The transcript the nodes append to. The settler reads it, and it is the only place a component says which key.
+    _ui_chat_log_key: ClassVar[IOKey] = IOKey(target="ui_chat_log", optional=True)
+
     _outputs: ClassVar[tuple[IOKeyTemplate, ...]] = (
         IOKeyTemplate(
             target="conversation_history",
@@ -278,6 +295,8 @@ class AgentComponentBase(PromptReference, BaseComponent):
     # by the dependency_bump_web_search flag, the client's "web_search"
     # capability, and a model cleared to search natively.
     enable_web_search: bool = False
+    # Group web-search denylist, set by the flow from the workflow config.
+    web_search_blocked_domains: list[str] = Field(default_factory=list)
 
     prompt_registry: BasePromptRegistry = Provide[
         ContainerApplication.pkg_prompts.prompt_registry
@@ -298,6 +317,8 @@ class AgentComponentBase(PromptReference, BaseComponent):
     _iteration_warning_offset: Optional[int] = PrivateAttr()
     # Set for a subagent, whose address its dispatcher makes for each run of it.
     _run_address: Optional[Callable[[FlowState], Address]] = PrivateAttr(default=None)
+    # Set for the auto mode classifier's reviewer, which runs inside another agent's turn.
+    _reviews_tool_approvals: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def initialize_tool_approval_decision_key(self) -> Self:
@@ -490,6 +511,27 @@ class AgentComponentBase(PromptReference, BaseComponent):
                 )
         return self
 
+    def _build_interrupted_call_settler(
+        self,
+        *,
+        conversation_history_key: RuntimeIOKey,
+        session_id_key: BaseIOKey,
+    ) -> InterruptedCallSettler:
+        """Build the settler this component's agent and tool nodes share, with the keys this component owns.
+
+        It logs into the history of whichever node asks, so the cards follow the events that node's flow enables.
+
+        Args:
+            conversation_history_key: The history whose last message holds the open calls.
+            session_id_key: The active subsession, which each card is stamped with.
+        """
+        return InterruptedCallSettler(
+            toolset=self.toolset,
+            conversation_history_key=conversation_history_key,
+            session_id_key=session_id_key,
+            ui_chat_log_key=self._ui_chat_log_key,
+        )
+
     @property
     def _default_conversation_history_key(self) -> RuntimeIOKey:
         """Return a ``RuntimeIOKey`` for this component's conversation history.
@@ -575,7 +617,12 @@ class AgentComponentBase(PromptReference, BaseComponent):
         model_metadata = get_model_metadata(self.model_tags)
         extra_params: dict[str, Any] = {}
         if web_search and self._web_search_enabled():
-            extra_params["bind_tools_params"] = {"web_search_options": {}}
+            options = (
+                {"blocked_domains": self.web_search_blocked_domains}
+                if self.web_search_blocked_domains
+                else {}
+            )
+            extra_params["bind_tools_params"] = {"web_search_options": options}
         return self.prompt_registry.get_on_behalf(
             self.user,
             self.prompt_id,
@@ -596,16 +643,45 @@ class AgentComponentBase(PromptReference, BaseComponent):
     def __entry_hook__(self) -> Annotated[str, "Entry node name"]:
         return f"{self.name}{NODE_ROLE_SEPARATOR}agent"
 
+    def _recovery_route(
+        self, state: FlowState, role: str, *, subagent: Optional[bool] = None
+    ) -> Optional[str]:
+        """Return the node a recovering turn goes to instead, or ``None`` when the router should route as usual.
+
+        A router calls this first, so what it does after is only what a normal turn needs, and this is the one place
+        that says where a recovery goes instead.
+
+        Args:
+            state: The flow state the router runs on.
+            role: The role of the node to go to, as in ``<component name>#<role>``.
+            subagent: Whether the redirect applies only to a component that runs as a subagent (True), only to one that
+                doesn't (False), or to both (the default).
+
+        Returns:
+            The name of the node to go to, or ``None`` while the turn is not being recovered or the redirect doesn't
+            apply to this component.
+        """
+        if is_recovering(state) and subagent in (None, self._is_subagent()):
+            return f"{self.name}{NODE_ROLE_SEPARATOR}{role}"
+        return None
+
     def _tool_approval_request_router(self, state: FlowState) -> str:
         """Route from tool approval request node.
 
         Routes to:
             - fetch: If approval is required (status=TOOL_CALL_APPROVAL_REQUIRED)
             - tools: If all tools pre-approved (status=EXECUTION)
+            - agent: If the turn is being recovered (status=RECOVERY): the node asked for nothing, and the agent
+                closes the interrupted calls. It doesn't go through the tool node, which would only add a checkpoint:
+                the agent settles the cards of the calls the turn left open itself (see ``InterruptedCallSettler``),
+                the way the tool node does when the turn is stopped there.
 
         Raises:
-            RoutingError: If status is neither TOOL_CALL_APPROVAL_REQUIRED nor EXECUTION.
+            RoutingError: If status is none of those.
         """
+        if (redirect := self._recovery_route(state, "agent")) is not None:
+            return redirect
+
         status = IOKey(target="status").value_from_state(state)
 
         if status == WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED:
@@ -635,18 +711,41 @@ class AgentComponentBase(PromptReference, BaseComponent):
 
         raise RoutingError(f"Unexpected approval decision: {decision}")
 
+    def _final_response_router(
+        self, outgoing_router: RouterProtocol, state: FlowState
+    ) -> str:
+        """Route out of the final response node.
+
+        While the turn is being recovered, a top-level agent goes back to its agent node instead. A turn that stopped
+        right before its final response has nothing left to do but finish, and finishing would end the turn with the
+        message that recovers it unread. A subagent goes on to its supervisor, which reads it.
+        """
+        if (
+            redirect := self._recovery_route(state, "agent", subagent=False)
+        ) is not None:
+            return redirect
+        return outgoing_router.route(state)
+
     def _inbox_address(self, state: FlowState) -> Address:
         """Where this component claims from the run's inbox: its own name, or the run its dispatcher started."""
         if self._run_address is not None:
             return self._run_address(state)
         return Address.of(self.name)
 
+    def _is_subagent(self) -> bool:
+        """Whether a supervisor bound or compiled this component to run as its subagent.
+
+        Known once the supervisor has done so, which is before ``attach``.
+        """
+        return self._run_address is not None
+
     def _accepts_unaddressed(self) -> bool:
         """Whether this component takes inbox messages that name no recipient.
 
-        A subagent never does.
+        A subagent never does, and neither does a tool approval reviewer: it runs inside the calling agent's turn, so a
+        message the user sends meanwhile is for that agent.
         """
-        return self._run_address is None
+        return not self._is_subagent() and not self._reviews_tool_approvals
 
     def _claimant(self, state: FlowState) -> Claimant:
         """Which inbox messages this component's agent takes."""
@@ -895,8 +994,9 @@ class AgentComponent(AgentComponentBase):
         return self
 
     @override
-    def _accepts_unaddressed(self) -> bool:
-        return super()._accepts_unaddressed() and not self._is_bound_to_supervisor
+    def _is_subagent(self) -> bool:
+        # Bound to a supervisor that flattens it into its own graph, or compiled for one that dispatches it.
+        return super()._is_subagent() or self._is_bound_to_supervisor
 
     def bind_to_supervisor(
         self,
@@ -1052,6 +1152,59 @@ class AgentComponent(AgentComponentBase):
             )
 
         self._run_address = address
+        return self._compile_standalone()
+
+    def compile_as_tool_approval_reviewer(self) -> CompiledStateGraph:
+        """Compile this component's ReAct loop as the auto mode classifier's reviewer.
+
+        The same isolated graph as ``compile_as_subagent``, with these differences:
+
+        - ``checkpointer=False``: a review is a throwaway run inside ``ToolApprovalRequestNode``, never resumed. So one
+            node can run several reviews, since LangGraph allows only one checkpointed subgraph call per node, and an
+            ``interrupt()`` inside the reviewer, such as an approval for one of its own tools, is an error the
+            classifier treats as no verdict, instead of a pause of the whole flow.
+        - Its toolset must be read-only (``READ_ONLY_REVIEWER_TOOLS``): the reviewer only inspects the workspace.
+        - No ``description`` is needed: nothing delegates to it.
+        - It never takes an inbox message that names no recipient (see ``_accepts_unaddressed``).
+        - ``max_cycles`` must be at most ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, so a review ends on its own loop bound
+            rather than being cancelled by the classifier's timeout.
+        - It must answer through the ``TOOL_APPROVAL_REVIEW_SCHEMA_ID`` response schema, which the LLM backend reads
+            its verdict from. Past ``max_cycles``, only that schema's tool stays bound, so the reviewer must answer.
+
+        Raises:
+            ValueError: If the toolset holds a tool outside ``READ_ONLY_REVIEWER_TOOLS``, ``max_cycles`` is above
+                ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, or the response schema isn't ``TOOL_APPROVAL_REVIEW_SCHEMA_ID``.
+        """
+        writable = sorted(set(self.toolset) - READ_ONLY_REVIEWER_TOOLS)
+        if writable:
+            raise ValueError(
+                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so it may only hold read-only "
+                f"tools ({', '.join(sorted(READ_ONLY_REVIEWER_TOOLS))}), but it holds {', '.join(writable)}."
+            )
+
+        if self.response_schema_id != TOOL_APPROVAL_REVIEW_SCHEMA_ID:
+            raise ValueError(
+                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so its response_schema_id must be "
+                f"'{TOOL_APPROVAL_REVIEW_SCHEMA_ID}', but it is {self.response_schema_id!r}."
+            )
+
+        if self._max_cycles_threshold > MAX_TOOL_APPROVAL_REVIEWER_CYCLES:
+            raise ValueError(
+                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so its max_cycles must be at most "
+                f"{MAX_TOOL_APPROVAL_REVIEWER_CYCLES}, but it is {self._max_cycles_threshold}."
+            )
+
+        self._reviews_tool_approvals = True
+        return self._compile_standalone(checkpointer=False)
+
+    def _compile_standalone(
+        self, checkpointer: Optional[Literal[False]] = None
+    ) -> CompiledStateGraph:
+        """Compile this component as an independent graph, terminated by its own ``EndComponent``.
+
+        ``None`` inherits the parent's checkpointer when the graph is invoked with the parent's config (see
+        ``compile_as_subagent``); ``False`` opts out of checkpointing (see ``compile_as_tool_approval_reviewer``).
+        """
         self._session_id_key = RuntimeIOKey(
             alias="session_id",
             factory=lambda _: IOKey(
@@ -1078,9 +1231,16 @@ class AgentComponent(AgentComponentBase):
         # one.
         Router(from_component=self, to_component=end_component).attach(graph)
         graph.set_entry_point(self.__entry_hook__())
-        return graph.compile()
+        return graph.compile(checkpointer=checkpointer)
 
     def _agent_node_router(self, state: FlowState) -> str:
+        # The agent of a subagent left the message that recovers the turn for its supervisor, so the history ends in a
+        # turn nobody answered. The end of its run is where a subagent hands control back (see `FinalResponseNode`).
+        if (
+            redirect := self._recovery_route(state, "final_response", subagent=True)
+        ) is not None:
+            return redirect
+
         history_iokey = self._conversation_history_key.to_iokey(state)
         history: list[BaseMessage] = history_iokey.value_from_state(state) or []
         if not history:
@@ -1197,14 +1357,22 @@ class AgentComponent(AgentComponentBase):
                 template_inputs={"tools_enabled": self._tools_enabled(wrap_up)},
             )
 
+        tracker = ToolEventTracker(
+            flow_id=self.flow_id,
+            flow_type=self.flow_type,
+            internal_event_client=self.internal_event_client,
+        )
+
+        settler = self._build_interrupted_call_settler(
+            conversation_history_key=self._conversation_history_key,
+            session_id_key=self._session_id_key,
+        )
         node_agent = AgentNode(
             name=self.__entry_hook__(),
             conversation_history_key=self._conversation_history_key,
             prompt=prompt,
             inputs=self.inputs,
-            flow_id=self.flow_id,
-            flow_type=self.flow_type,
-            internal_event_client=self.internal_event_client,
+            tracker=tracker,
             invoke_config=self._agent_node_invoke_config(),
             max_context_tokens=get_model_max_context_token_limit(self.model_tags),
             optimizer_pipeline=self._build_optimizer_pipeline(),
@@ -1220,11 +1388,8 @@ class AgentComponent(AgentComponentBase):
             trim_ui_chat_log=self._trim_ui_chat_log,
             prompt_template_inputs={"tools_enabled": self._tools_enabled(prompt)},
             wrap_up_prompt=wrap_up_prompt,
-        )
-        tracker = ToolEventTracker(
-            flow_id=self.flow_id,
-            flow_type=self.flow_type,
-            internal_event_client=self.internal_event_client,
+            session_id_key=self._session_id_key,
+            interrupted_call_settler=settler,
         )
         node_tools = ToolNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}tools",
@@ -1241,6 +1406,7 @@ class AgentComponent(AgentComponentBase):
             identical_call_limit=self.identical_tool_call_limit,
             identical_call_max_wrap_up_retries=self.max_wrap_up_retries,
             halt_on_denied_tool=self.environment not in INTERACTIVE_ENVIRONMENTS,
+            interrupted_call_settler=settler,
         )
         node_final_response = FinalResponseNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}final_response",
@@ -1259,12 +1425,12 @@ class AgentComponent(AgentComponentBase):
             response_schema_tracking_context=self.response_schema_tracking_context,
             component_name=self.name,
             session_id_key=self._session_id_key,
-            flow_id=self.flow_id,
-            flow_type=self.flow_type,
-            internal_event_client=self.internal_event_client,
+            tracker=tracker,
         )
 
         node_agent.claimant = self._claimant
+        node_agent.is_subagent = self._is_subagent()
+        node_final_response.is_subagent = self._is_subagent()
         graph.add_node(self.__entry_hook__(), node_agent.run)
         graph.add_node(node_tools.name, node_tools.run)
         graph.add_node(node_final_response.name, node_final_response.run)
@@ -1284,5 +1450,5 @@ class AgentComponent(AgentComponentBase):
 
         graph.add_conditional_edges(
             node_final_response.name,
-            router.route,
+            partial(self._final_response_router, router),
         )

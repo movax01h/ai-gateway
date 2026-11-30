@@ -15,7 +15,7 @@ This repository contains two main services:
 
 **Clean Architecture**: The project follows [The Clean Architecture](https://blog.cleancoder.com/uncle-bob/2012/08/13/the-clean-architecture.html) paradigm with clear layer separation and dependencies flowing inward.
 
-**Dependency Injection**: Uses [Dependency Injector](https://python-dependency-injector.ets-labs.org/) framework extensively. Container definitions are in `**/container.py` files. The main application container is `ai_gateway/container.py` with nested containers for different domains (models, prompts, chat, code suggestions, etc.).
+**Dependency Injection**: Uses [Dependency Injector](https://python-dependency-injector.ets-labs.org/) framework extensively. Container definitions are in `**/container.py` files. `ai/platform/container.py` holds the providers that both apps use, and `ai/apps/{aigw,dws}/container.py` add the providers of one app. `ai_gateway/container.py` is the union of both app containers, and the entrypoints still use it.
 
 **LangGraph Abstraction Layers** (Duo Workflow Service):
 
@@ -133,6 +133,31 @@ make test-integration
 # Watch mode (auto-rerun on changes)
 make test-watch
 ```
+
+On merge requests, `tests:unit` also checks that every changed line has test
+coverage (`diff-cover --fail-under=100`), so 100% of the lines you add or change
+must be covered. Run the same check locally before you push:
+
+```shell
+git fetch origin main
+make test-coverage-ci      # full suite; writes .test-reports/coverage.xml
+make test-undercoverage    # lists the uncovered changed lines
+```
+
+`make test-coverage-ci` exits with a non-zero status when a test fails, but it
+still writes the report. Run `make test-undercoverage` anyway.
+
+For a faster check, write the report from only the tests for your change. Lines
+that only other tests cover then show as uncovered, so confirm those with the
+full run.
+
+```shell
+poetry run pytest tests/path/to/test_file.py --cov --cov-report xml:.test-reports/coverage.xml
+make test-undercoverage
+```
+
+To skip the check on an MR, add the
+`pipeline:skip-undercoverage` label.
 
 ### Linting and Formatting
 
@@ -513,8 +538,10 @@ Lefthook automatically runs on commit (skipped on `main`), scoped to staged file
 1. **Proto files** (`contract/*.proto`): `lint-proto` (buf lint)
 1. **Markdown files** (`*.md`): `lint-doc` (vale, markdownlint, lychee)
 1. **All other files**: `check-codespell`, `check-editorconfig`
-1. **Path-scoped checks**: `check-legacy-roots` when legacy prompt or flow roots change, and
-   `check-duo-workflow-flow-schema` when flow config or schema sources change
+1. **Path-scoped checks**: `check-legacy-roots` when legacy prompt or flow roots change,
+   `check-duo-workflow-flow-schema` when flow config or schema sources change, and
+   `check-dws-dependencies` when Duo Workflow Service or `ai_gateway` files change. If
+   `check-dws-dependencies` fails, stage `.gitlab/ci/dws-dependencies.yml` and commit again.
 1. **Pre-push**: `lint-commit` validates commit messages with `commitlint` against `main`
 
 `lint-commit` checks every commit since the merge base, not only the ones you
@@ -609,10 +636,14 @@ Pipelines defined in `.gitlab-ci.yml` and `.gitlab/ci/*.gitlab-ci.yml`:
 - **Build**: Docker images for AI Gateway and Duo Workflow Service
 - **Deploy**: Automatic deployment to staging/production via Runway
 
+Merge requests that change only files under `docs/` and `.gitlab/duo/` run a short pipeline without the image builds,
+the code tests and the scans. The exception is a doc that a test reads, such as `docs/flow_registry/experimental.md`,
+which keeps the full pipeline. See `workflow:rules` in `.gitlab-ci.yml` for the exact paths.
+
 Waiting for a pipeline: `glab ci get` is a point-in-time read — prefer
 `glab ci status --wait --branch <branch>` (or poll the API with backoff) over
 tight `sleep && glab ci get` loops. A parent pipeline stays `running` while a
-`strategy: depend` downstream bridge (e.g. `tests:performance`) runs even when
+`strategy: depend` downstream bridge (e.g. `feature-tests`) runs even when
 all its own jobs have finished; check the bridge status before concluding the
 pipeline is stuck.
 
@@ -621,6 +652,25 @@ your pushed commit, so find them via the MR: `glab ci get --merge-request <iid>`
 or `glab api projects/:id/merge_requests/<iid>/pipelines`. Looking a pipeline up
 by your commit SHA can instead return a `duo_workflow` pipeline
 (`refs/workloads/...`) with only a `workload` job.
+
+Validating a branch's CI config with the lint API: `workflow:rules` allow
+pipelines only for MRs, schedules, `main`, and stable branches, so a dry run in
+the context of a feature branch always fails with `The pipeline did not run`.
+A dry run reads `.gitlab-ci.yml` from `content_ref` (default: `main`), but
+reads local includes (`.gitlab/ci/*.yml`) from `dry_run_ref`.
+
+```shell
+# Static check: reads every file from the branch. Shows syntax errors and all
+# jobs, including jobs in .gitlab/ci/*.yml, without rules evaluated.
+glab api "projects/39903947/ci/lint?content_ref=<branch>&include_jobs=true"
+# Dry run as a main pipeline: rules evaluated, but local includes come from
+# main. Use it only for changes to .gitlab-ci.yml itself.
+glab api "projects/39903947/ci/lint?content_ref=<branch>&dry_run=true&dry_run_ref=main&include_jobs=true"
+```
+
+Don't use `ref=<branch>&dry_run=true`. It reads `.gitlab-ci.yml` from `main`
+and local includes from the branch, so it fails when the two differ. To check
+rules of jobs in `.gitlab/ci/*.yml`, use the MR pipeline.
 
 ## Project-Specific Details
 

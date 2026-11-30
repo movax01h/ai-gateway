@@ -950,9 +950,13 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         mock_agent_class = Mock(return_value=mock_agent_component)
         mock_human_input_class = Mock(return_value=mock_human_input_component)
 
-        # Create mock router instances
-        mock_simple_router = Mock(spec=Router)
-        mock_conditional_router = Mock(spec=Router)
+        # Create mock router instances. The builder reads the two ends of each for its loop check.
+        mock_simple_router = Mock(
+            spec=Router, from_component=Mock(), to_component=Mock()
+        )
+        mock_conditional_router = Mock(
+            spec=Router, from_component=Mock(), to_component=Mock()
+        )
 
         # Setup tools registry mocks
         mock_tools_registry.toolset.return_value = ["read_file", "edit_file"]
@@ -1158,6 +1162,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             )
 
         tools_registry = Mock()
+        flow._workflow_config["web_search_denied_domains"] = ["evil.com"]
 
         with patch(
             "duo_workflow_service.agent_platform.v1.flows.base.FlowGraphBuilder"
@@ -1177,6 +1182,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             "allow_agent_to_request_user": flow._workflow_config.get(
                 "allow_agent_to_request_user", False
             ),
+            "web_search_blocked_domains": ["evil.com"],
         }
 
     def test_inline_response_schemas_are_registered_with_the_flow(

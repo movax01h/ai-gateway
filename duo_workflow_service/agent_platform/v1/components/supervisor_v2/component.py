@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Any, Callable, ClassVar, Optional, Self, TypedDict, override
 
 from dependency_injector.wiring import inject
@@ -514,14 +515,22 @@ class SupervisorAgentComponentV2(AgentComponentBase):
             for e in self.ui_log_events
             if e.name in UILogEventsAgent.__members__
         ]
+        tracker = ToolEventTracker(
+            flow_id=self.flow_id,
+            flow_type=self.flow_type,
+            internal_event_client=self.internal_event_client,
+        )
+
+        settler = self._build_interrupted_call_settler(
+            conversation_history_key=supervisor_history_key,
+            session_id_key=DEFAULT_SESSION_ID_KEY,
+        )
         node_agent = AgentNode(
             name=self.__entry_hook__(),
             conversation_history_key=supervisor_history_key,
             prompt=prompt,
             inputs=self.inputs,
-            flow_id=self.flow_id,
-            flow_type=self.flow_type,
-            internal_event_client=self.internal_event_client,
+            tracker=tracker,
             invoke_config=self._agent_node_invoke_config(),
             max_context_tokens=get_model_max_context_token_limit(self.model_tags),
             optimizer_pipeline=self._build_optimizer_pipeline(),
@@ -533,11 +542,7 @@ class SupervisorAgentComponentV2(AgentComponentBase):
                 ),
             ),
             cycle_budget=self._cycle_budget,
-        )
-        tracker = ToolEventTracker(
-            flow_id=self.flow_id,
-            flow_type=self.flow_type,
-            internal_event_client=self.internal_event_client,
+            interrupted_call_settler=settler,
         )
         node_tools = ToolNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}tools",
@@ -555,6 +560,7 @@ class SupervisorAgentComponentV2(AgentComponentBase):
             identical_call_limit=self.identical_tool_call_limit,
             identical_call_max_wrap_up_retries=self.max_wrap_up_retries,
             halt_on_denied_tool=self.environment not in INTERACTIVE_ENVIRONMENTS,
+            interrupted_call_settler=settler,
         )
         node_final_response = FinalResponseNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}final_response",
@@ -706,7 +712,7 @@ class SupervisorAgentComponentV2(AgentComponentBase):
         # Final response → external router
         graph.add_conditional_edges(
             node_final_response.name,
-            router.route,
+            partial(self._final_response_router, router),
         )
 
         # Delegation prepare needs no edges: it dispatches every valid

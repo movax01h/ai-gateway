@@ -7,6 +7,8 @@ from langchain_core.tools import ToolException
 from packaging.version import InvalidVersion
 from pydantic import ValidationError
 
+from duo_workflow_service.errors.typing import TierAccessDeniedException
+from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.tools.security import (
     ConfirmVulnerability,
     ConfirmVulnerabilityInput,
@@ -22,9 +24,19 @@ from duo_workflow_service.tools.security import (
     ListVulnerabilitiesInput,
     RevertToDetectedVulnerability,
     RevertToDetectedVulnerabilityInput,
+    VulnerabilityDismissalReason,
     VulnerabilityReportType,
     VulnerabilitySeverity,
     VulnerabilityState,
+)
+from duo_workflow_service.tools.security_inputs import (
+    MAX_GITLAB_GLOBAL_ID_LENGTH,
+    MAX_PROJECT_FULL_PATH_LENGTH,
+    MAX_VULNERABILITY_COMMENT_LENGTH,
+    MAX_VULNERABILITY_IDS,
+)
+from duo_workflow_service.tools.tier_access_checker import (
+    LICENSED_FEATURE_SECURITY_DASHBOARD,
 )
 
 
@@ -86,6 +98,21 @@ def vulnerability_data_fixture():
     ]
 
 
+@pytest.fixture(name="empty_vulnerabilities_response")
+def empty_vulnerabilities_response_fixture():
+    """Fixture for a GraphQL response carrying no vulnerabilities."""
+    return {
+        "data": {
+            "project": {
+                "vulnerabilities": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [],
+                }
+            }
+        }
+    }
+
+
 @pytest.fixture(name="gitlab_client_mock")
 def gitlab_client_mock_fixture():
     return Mock()
@@ -117,6 +144,7 @@ class TestListVulnerabilitiesInput:
             "namespace/project",
             "group/subgroup/project",
             "my-group_123/project.name",
+            "g/" + "p" * (MAX_PROJECT_FULL_PATH_LENGTH - 2),
         ]
         for path in valid_paths:
             input_data = ListVulnerabilitiesInput(project_full_path=path)
@@ -127,6 +155,7 @@ class TestListVulnerabilitiesInput:
             "/absolute/path",
             "path/to/project/",
             "ab",
+            "g/" + "p" * (MAX_PROJECT_FULL_PATH_LENGTH - 1),
         ]
         for path in invalid_paths:
             with pytest.raises(ValidationError):
@@ -580,6 +609,336 @@ class TestListVulnerabilities:
         assert len(result["vulnerabilities"]) == 2
         assert gitlab_client_mock.apost.call_count == 1
 
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_empty_results_when_report_access_denied(
+        self,
+        _mock_supports_scope,
+        gitlab_client_mock,
+        metadata,
+        empty_vulnerabilities_response,
+    ):
+        """Test an empty list caused by missing dashboard access raises."""
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=empty_vulnerabilities_response
+        )
+        gitlab_client_mock.aget = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=403, body="403 Forbidden")
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with pytest.raises(ToolException) as exc_info:
+            await tool.arun({"project_full_path": "namespace/project"})
+
+        assert "Vulnerability report access denied: namespace/project" in str(
+            exc_info.value
+        )
+        gitlab_client_mock.aget.assert_awaited_once_with(
+            path="/api/v4/projects/namespace%2Fproject/vulnerabilities",
+            params={"per_page": 1},
+            parse_json=False,
+        )
+
+    @staticmethod
+    def _tier_response(available, required_plan):
+        return {
+            "data": {
+                "project": {
+                    "licensedFeatureAvailability": {
+                        "available": available,
+                        "requiredPlan": required_plan,
+                    }
+                }
+            }
+        }
+
+    @patch(
+        "duo_workflow_service.tools.tier_access_checker.supports_licensed_feature_availability",
+        return_value=True,
+    )
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_report_access_denied_on_licensed_instance(
+        self,
+        _mock_supports_scope,
+        _mock_supports_licensed_feature,
+        gitlab_client_mock,
+        metadata,
+        empty_vulnerabilities_response,
+    ):
+        """Test a 403 on a licensed instance raises the permission error."""
+        gitlab_client_mock.apost = AsyncMock(
+            side_effect=[
+                empty_vulnerabilities_response,
+                self._tier_response(True, None),
+            ]
+        )
+        gitlab_client_mock.aget = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=403, body="403 Forbidden")
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with pytest.raises(ToolException) as exc_info:
+            await tool.arun({"project_full_path": "namespace/project"})
+
+        assert type(exc_info.value) is ToolException
+        assert "Vulnerability report access denied: namespace/project" in str(
+            exc_info.value
+        )
+        assert gitlab_client_mock.apost.await_count == 2
+
+    @patch(
+        "duo_workflow_service.tools.tier_access_checker.supports_licensed_feature_availability",
+        return_value=True,
+    )
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_report_access_denied_on_unlicensed_instance_raises_tier_error(
+        self,
+        _mock_supports_scope,
+        _mock_supports_licensed_feature,
+        gitlab_client_mock,
+        metadata,
+        empty_vulnerabilities_response,
+    ):
+        """Test a 403 on an unlicensed instance surfaces the tier error."""
+        gitlab_client_mock.apost = AsyncMock(
+            side_effect=[
+                empty_vulnerabilities_response,
+                self._tier_response(False, "ULTIMATE"),
+            ]
+        )
+        gitlab_client_mock.aget = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=403, body="403 Forbidden")
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with pytest.raises(TierAccessDeniedException) as exc_info:
+            await tool.arun({"project_full_path": "namespace/project"})
+
+        assert "This feature requires a Ultimate GitLab subscription." in str(
+            exc_info.value
+        )
+        assert exc_info.value.required_plan == "ULTIMATE"
+        assert exc_info.value.feature == LICENSED_FEATURE_SECURITY_DASHBOARD
+        assert gitlab_client_mock.apost.await_count == 2
+
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_redacted_page_stops_pagination(
+        self,
+        _mock_supports_scope,
+        gitlab_client_mock,
+        metadata,
+    ):
+        """Test an empty page with hasNextPage does not fetch further pages."""
+        gitlab_client_mock.apost = AsyncMock(
+            return_value={
+                "data": {
+                    "project": {
+                        "vulnerabilities": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "cursor1"},
+                            "nodes": [],
+                        }
+                    }
+                }
+            }
+        )
+        gitlab_client_mock.aget = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=200, body="[]")
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        response = await tool.arun(
+            {"project_full_path": "namespace/project", "fetch_all_pages": True}
+        )
+
+        assert json.loads(response)["summary"]["total"] == 0
+        assert gitlab_client_mock.apost.await_count == 1
+        gitlab_client_mock.aget.assert_awaited_once()
+
+    @pytest.mark.parametrize("status_code", [401, 500, 503])
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_unexpected_access_check_status_logs_warning(
+        self,
+        _mock_supports_scope,
+        gitlab_client_mock,
+        metadata,
+        empty_vulnerabilities_response,
+        status_code,
+    ):
+        """Test a non-2xx, non-403 probe status fails open with a warning."""
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=empty_vulnerabilities_response
+        )
+        gitlab_client_mock.aget = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=status_code, body="error")
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with patch("duo_workflow_service.tools.security.log") as mock_log:
+            response = await tool.arun({"project_full_path": "namespace/project"})
+
+        assert json.loads(response)["summary"]["total"] == 0
+        mock_log.warning.assert_called_once_with(
+            "Vulnerability report access check returned unexpected status",
+            tool="list_vulnerabilities",
+            status_code=status_code,
+        )
+
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_report_access_denied_logs_warning_with_reason(
+        self,
+        _mock_supports_scope,
+        gitlab_client_mock,
+        metadata,
+        empty_vulnerabilities_response,
+    ):
+        """Test the denial is logged as a warning carrying a queryable reason."""
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=empty_vulnerabilities_response
+        )
+        gitlab_client_mock.aget = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=403, body="403 Forbidden")
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with patch("duo_workflow_service.tools.security.log") as mock_log:
+            with pytest.raises(ToolException):
+                await tool.arun({"project_full_path": "namespace/project"})
+
+        mock_log.warning.assert_called_once_with(
+            "Vulnerability report access denied",
+            tool="list_vulnerabilities",
+            project_full_path="namespace/project",
+            reason="report_access_denied",
+        )
+
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_empty_results_when_report_access_granted(
+        self,
+        _mock_supports_scope,
+        gitlab_client_mock,
+        metadata,
+        empty_vulnerabilities_response,
+    ):
+        """Test a genuinely clean project still returns an empty result."""
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=empty_vulnerabilities_response
+        )
+        gitlab_client_mock.aget = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=200, body="[]")
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        response = await tool.arun({"project_full_path": "namespace/project"})
+        result = json.loads(response)
+
+        assert result["vulnerabilities"] == []
+        assert result["summary"]["total"] == 0
+
+    @pytest.mark.parametrize(
+        "aget_mock",
+        [
+            AsyncMock(side_effect=Exception("Network error")),
+            AsyncMock(return_value={"unexpected": "dict"}),
+        ],
+        ids=["raises", "non_http_response"],
+    )
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_empty_results_when_report_access_check_fails(
+        self,
+        _mock_supports_scope,
+        aget_mock,
+        gitlab_client_mock,
+        metadata,
+        empty_vulnerabilities_response,
+    ):
+        """Test a failing or unexpected access check leaves the empty result untouched."""
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=empty_vulnerabilities_response
+        )
+        gitlab_client_mock.aget = aget_mock
+
+        tool = ListVulnerabilities(metadata=metadata)
+        response = await tool.arun({"project_full_path": "namespace/project"})
+        result = json.loads(response)
+
+        assert result["summary"]["total"] == 0
+
+    @patch(
+        "duo_workflow_service.tools.security.supports_project_vulnerabilities_rest_scope",
+        return_value=True,
+    )
+    async def test_report_access_not_checked_when_results_returned(
+        self,
+        _mock_supports_scope,
+        gitlab_client_mock,
+        metadata,
+        vulnerability_data,
+    ):
+        """Test a non-empty listing skips the access check."""
+        gitlab_client_mock.apost = AsyncMock(
+            return_value={
+                "data": {
+                    "project": {
+                        "vulnerabilities": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": vulnerability_data,
+                        }
+                    }
+                }
+            }
+        )
+        gitlab_client_mock.aget = AsyncMock()
+
+        tool = ListVulnerabilities(metadata=metadata)
+        response = await tool.arun({"project_full_path": "namespace/project"})
+
+        assert len(json.loads(response)["vulnerabilities"]) == 4
+        gitlab_client_mock.aget.assert_not_awaited()
+
+    @patch("duo_workflow_service.tools.version_compatibility.gitlab_version")
+    async def test_report_access_not_checked_on_unsupported_gitlab(
+        self,
+        mock_gitlab_version,
+        gitlab_client_mock,
+        metadata,
+        empty_vulnerabilities_response,
+    ):
+        """Test instances too old for the ai_workflows scope are not probed."""
+        mock_gitlab_version.get.return_value = "18.11.0"
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=empty_vulnerabilities_response
+        )
+        gitlab_client_mock.aget = AsyncMock()
+
+        tool = ListVulnerabilities(metadata=metadata)
+        response = await tool.arun({"project_full_path": "namespace/project"})
+
+        assert json.loads(response)["summary"]["total"] == 0
+        gitlab_client_mock.aget.assert_not_awaited()
+
 
 class TestDisplayMessageFormatting:
     def test_format_display_message(self):
@@ -725,43 +1084,120 @@ async def test_dismiss_vulnerability_with_numeric_id(gitlab_client_mock, metadat
     assert body["variables"]["vulnerabilityId"] == "gid://gitlab/Vulnerability/123"
 
 
+_OVERSIZED_COMMENT = "x" * (MAX_VULNERABILITY_COMMENT_LENGTH + 1)
+
+
 @pytest.mark.asyncio
-async def test_dismiss_vulnerability_invalid_dismissal_reason(
-    gitlab_client_mock, metadata
+@pytest.mark.parametrize(
+    "tool_class,input_data,expected_error",
+    [
+        (
+            DismissVulnerability,
+            {
+                "vulnerability_id": "gid://gitlab/Vulnerability/123",
+                "comment": _OVERSIZED_COMMENT,
+                "dismissal_reason": "FALSE_POSITIVE",
+            },
+            "comment",
+        ),
+        (
+            DismissVulnerability,
+            {
+                "vulnerability_id": "gid://gitlab/Vulnerability/123",
+                "comment": "Test comment",
+                "dismissal_reason": "INVALID_REASON",
+            },
+            "dismissal_reason",
+        ),
+        (
+            ConfirmVulnerability,
+            {"vulnerability_id": "123", "comment": _OVERSIZED_COMMENT},
+            "comment",
+        ),
+        (
+            RevertToDetectedVulnerability,
+            {
+                "vulnerability_id": "gid://gitlab/Vulnerability/123",
+                "comment": _OVERSIZED_COMMENT,
+            },
+            "comment",
+        ),
+    ],
+)
+async def test_state_transition_invalid_inputs_rejected_before_api_call(
+    gitlab_client_mock, metadata, tool_class, input_data, expected_error
 ):
-    tool = DismissVulnerability(metadata=metadata)
+    gitlab_client_mock.apost = AsyncMock()
+    tool = tool_class(metadata=metadata)
 
-    input_data = {
-        "vulnerability_id": "gid://gitlab/Vulnerability/123",
-        "comment": "Test comment",
-        "dismissal_reason": "INVALID_REASON",
-    }
-
-    with pytest.raises(ToolException) as exc_info:
+    with pytest.raises(ValidationError, match=expected_error):
         await tool.arun(input_data)
-
-    assert "Invalid dismissal reason" in str(exc_info.value)
-    assert "INVALID_REASON" in str(exc_info.value)
 
     gitlab_client_mock.apost.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_dismiss_vulnerability_comment_too_long(gitlab_client_mock, metadata):
-    tool = DismissVulnerability(metadata=metadata)
+@pytest.mark.parametrize(
+    "input_class,input_data",
+    [
+        (
+            DismissVulnerabilityInput,
+            {
+                "vulnerability_id": "123",
+                "comment": "x" * MAX_VULNERABILITY_COMMENT_LENGTH,
+                "dismissal_reason": "FALSE_POSITIVE",
+            },
+        ),
+        (
+            ConfirmVulnerabilityInput,
+            {
+                "vulnerability_id": "123",
+                "comment": "x" * MAX_VULNERABILITY_COMMENT_LENGTH,
+            },
+        ),
+        (
+            RevertToDetectedVulnerabilityInput,
+            {
+                "vulnerability_id": "123",
+                "comment": "x" * MAX_VULNERABILITY_COMMENT_LENGTH,
+            },
+        ),
+    ],
+)
+def test_comment_at_limit_accepted(input_class, input_data):
+    assert len(input_class(**input_data).comment) == MAX_VULNERABILITY_COMMENT_LENGTH
 
-    input_data = {
-        "vulnerability_id": "gid://gitlab/Vulnerability/123",
-        "comment": "x" * 50001,  # 50,001 characters (should fail)
-        "dismissal_reason": "FALSE_POSITIVE",
-    }
 
-    with pytest.raises(ToolException) as exc_info:
-        await tool.arun(input_data)
+@pytest.mark.parametrize(
+    "input_class",
+    [
+        DismissVulnerabilityInput,
+        ConfirmVulnerabilityInput,
+        RevertToDetectedVulnerabilityInput,
+    ],
+)
+def test_comment_limit_exposed_in_tool_schema(input_class):
+    field_schema = input_class.model_json_schema()["properties"]["comment"]
+    if "anyOf" in field_schema:
+        string_schema = next(
+            s for s in field_schema["anyOf"] if s.get("type") == "string"
+        )
+    else:
+        string_schema = field_schema
 
-    assert "Comment must be 50,000 characters or less" in str(exc_info.value)
+    assert string_schema["maxLength"] == MAX_VULNERABILITY_COMMENT_LENGTH
+    assert (
+        f"Maximum {MAX_VULNERABILITY_COMMENT_LENGTH:,} characters"
+        in field_schema["description"]
+    )
 
-    gitlab_client_mock.apost.assert_not_called()
+
+def test_dismissal_reason_enum_exposed_in_tool_schema():
+    schema = DismissVulnerabilityInput.model_json_schema()
+    reason_schema = schema["$defs"]["VulnerabilityDismissalReason"]
+
+    assert reason_schema["enum"] == [
+        reason.value for reason in VulnerabilityDismissalReason
+    ]
 
 
 @pytest.mark.asyncio
@@ -849,7 +1285,7 @@ async def test_dismiss_vulnerability_valid_dismissal_reasons(
             DismissVulnerabilityInput(
                 vulnerability_id="gid://gitlab/Vulnerability/123",
                 comment="Test comment",
-                dismissal_reason="FALSE_POSITIVE",
+                dismissal_reason=VulnerabilityDismissalReason.FALSE_POSITIVE,
             ),
             "Dismiss vulnerability gid://gitlab/Vulnerability/123",
         ),
@@ -857,7 +1293,7 @@ async def test_dismiss_vulnerability_valid_dismissal_reasons(
             DismissVulnerabilityInput(
                 vulnerability_id="456",
                 comment="Another test comment",
-                dismissal_reason="ACCEPTABLE_RISK",
+                dismissal_reason=VulnerabilityDismissalReason.ACCEPTABLE_RISK,
             ),
             "Dismiss vulnerability 456",
         ),
@@ -1328,30 +1764,6 @@ async def test_confirm_vulnerability_exception(gitlab_client_mock, metadata):
 
     with pytest.raises(Exception, match="API Error"):
         await tool.arun({"vulnerability_id": "gid://gitlab/Vulnerability/123"})
-
-
-@pytest.mark.asyncio
-async def test_confirm_vulnerability_with_long_comment_error(
-    gitlab_client_mock, metadata
-):
-    """Test case 4: with comment with more than 50000 characters, the agent should throw error about too long comment"""
-    tool = ConfirmVulnerability(metadata=metadata)
-
-    # Create a comment with more than 50,000 characters
-    long_comment = "a" * 50001
-
-    input_data = {
-        "vulnerability_id": "123",
-        "comment": long_comment,
-    }
-
-    with pytest.raises(ToolException) as exc_info:
-        await tool.arun(input_data)
-
-    assert "Comment must be 50,000 characters or less" in str(exc_info.value)
-
-    # Verify that no API call was made due to validation error
-    gitlab_client_mock.apost.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2178,3 +2590,201 @@ async def test_link_vulnerability_to_merge_request_invalid_version_fails(
 
         # Verify that no API call was made
         gitlab_client_mock.apost.assert_not_called()
+
+
+_OVERSIZED_PROJECT_PATH = "g/" + "p" * MAX_PROJECT_FULL_PATH_LENGTH
+_OVERSIZED_ID = "9" * (MAX_GITLAB_GLOBAL_ID_LENGTH + 1)
+_TOO_MANY_VULNERABILITY_IDS = [str(i) for i in range(MAX_VULNERABILITY_IDS + 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_class,input_data,expected_error",
+    [
+        (
+            ListVulnerabilities,
+            {"project_full_path": _OVERSIZED_PROJECT_PATH},
+            "project_full_path",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {
+                "project_full_path": _OVERSIZED_PROJECT_PATH,
+                "vulnerability_ids": ["1"],
+            },
+            "project_full_path",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {"project_full_path": "group/../project", "vulnerability_ids": ["1"]},
+            "Invalid project path format",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {
+                "project_full_path": "namespace/project",
+                "vulnerability_ids": _TOO_MANY_VULNERABILITY_IDS,
+            },
+            "vulnerability_ids",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {
+                "project_full_path": "namespace/project",
+                "vulnerability_ids": json.dumps(_TOO_MANY_VULNERABILITY_IDS),
+            },
+            "vulnerability_ids",
+        ),
+        (
+            CreateVulnerabilityIssue,
+            {
+                "project_full_path": "namespace/project",
+                "vulnerability_ids": ["1", _OVERSIZED_ID],
+            },
+            "vulnerability_ids.1",
+        ),
+        (
+            LinkVulnerabilityToIssue,
+            {"issue_id": _OVERSIZED_ID, "vulnerability_ids": ["1"]},
+            "issue_id",
+        ),
+        (
+            LinkVulnerabilityToIssue,
+            {"issue_id": "1", "vulnerability_ids": _TOO_MANY_VULNERABILITY_IDS},
+            "vulnerability_ids",
+        ),
+        (
+            LinkVulnerabilityToIssue,
+            {"issue_id": "1", "vulnerability_ids": [_OVERSIZED_ID]},
+            "vulnerability_ids.0",
+        ),
+        (
+            LinkVulnerabilityToMergeRequest,
+            {"vulnerability_id": _OVERSIZED_ID, "merge_request_id": "1"},
+            "vulnerability_id",
+        ),
+        (
+            LinkVulnerabilityToMergeRequest,
+            {"vulnerability_id": "1", "merge_request_id": _OVERSIZED_ID},
+            "merge_request_id",
+        ),
+        (
+            LinkVulnerabilityToMergeRequest,
+            {"vulnerability_id": "1", "merge_request_id": int(_OVERSIZED_ID)},
+            "merge_request_id",
+        ),
+        (
+            DismissVulnerability,
+            {
+                "vulnerability_id": _OVERSIZED_ID,
+                "comment": "Not exploitable",
+                "dismissal_reason": "FALSE_POSITIVE",
+            },
+            "vulnerability_id",
+        ),
+        (
+            ConfirmVulnerability,
+            {"vulnerability_id": _OVERSIZED_ID},
+            "vulnerability_id",
+        ),
+        (
+            RevertToDetectedVulnerability,
+            {"vulnerability_id": _OVERSIZED_ID},
+            "vulnerability_id",
+        ),
+    ],
+)
+async def test_oversized_inputs_rejected_before_api_call(
+    gitlab_client_mock, metadata, tool_class, input_data, expected_error
+):
+    gitlab_client_mock.apost = AsyncMock()
+    gitlab_client_mock.aget = AsyncMock()
+
+    with patch("duo_workflow_service.tools.security.gitlab_version") as version:
+        version.get.return_value = "18.5.0"
+        tool = tool_class(metadata=metadata)
+
+        with pytest.raises(ValidationError, match=expected_error):
+            await tool.arun(input_data)
+
+    gitlab_client_mock.apost.assert_not_called()
+    gitlab_client_mock.aget.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "input_class,input_data",
+    [
+        (
+            ListVulnerabilitiesInput,
+            {"project_full_path": "g/" + "p" * (MAX_PROJECT_FULL_PATH_LENGTH - 2)},
+        ),
+        (
+            CreateVulnerabilityIssueInput,
+            {
+                "project_full_path": "namespace/project",
+                "vulnerability_ids": [str(i) for i in range(MAX_VULNERABILITY_IDS)],
+            },
+        ),
+        (
+            LinkVulnerabilityToIssueInput,
+            {
+                "issue_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH,
+                "vulnerability_ids": [str(i) for i in range(MAX_VULNERABILITY_IDS)],
+            },
+        ),
+        (
+            LinkVulnerabilityToMergeRequestInput,
+            {
+                "vulnerability_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH,
+                "merge_request_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH,
+            },
+        ),
+        (
+            ConfirmVulnerabilityInput,
+            {"vulnerability_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH},
+        ),
+        (
+            RevertToDetectedVulnerabilityInput,
+            {"vulnerability_id": "9" * MAX_GITLAB_GLOBAL_ID_LENGTH},
+        ),
+    ],
+)
+def test_inputs_at_limit_accepted(input_class, input_data):
+    input_class(**input_data)
+
+
+@pytest.mark.parametrize(
+    "input_class,field_name,expected_max_length",
+    [
+        (ListVulnerabilitiesInput, "project_full_path", MAX_PROJECT_FULL_PATH_LENGTH),
+        (
+            CreateVulnerabilityIssueInput,
+            "project_full_path",
+            MAX_PROJECT_FULL_PATH_LENGTH,
+        ),
+        (LinkVulnerabilityToIssueInput, "issue_id", MAX_GITLAB_GLOBAL_ID_LENGTH),
+        (
+            LinkVulnerabilityToMergeRequestInput,
+            "merge_request_id",
+            MAX_GITLAB_GLOBAL_ID_LENGTH,
+        ),
+        (DismissVulnerabilityInput, "vulnerability_id", MAX_GITLAB_GLOBAL_ID_LENGTH),
+    ],
+)
+def test_limits_exposed_in_tool_schema(input_class, field_name, expected_max_length):
+    field_schema = input_class.model_json_schema()["properties"][field_name]
+
+    assert field_schema["maxLength"] == expected_max_length
+    assert f"Maximum {expected_max_length} characters" in field_schema["description"]
+
+
+@pytest.mark.parametrize(
+    "input_class", [CreateVulnerabilityIssueInput, LinkVulnerabilityToIssueInput]
+)
+def test_vulnerability_ids_limit_exposed_in_tool_schema(input_class):
+    field_schema = input_class.model_json_schema()["properties"]["vulnerability_ids"]
+
+    assert field_schema["maxItems"] == MAX_VULNERABILITY_IDS
+    assert field_schema["items"]["maxLength"] == MAX_GITLAB_GLOBAL_ID_LENGTH
+    description = field_schema["description"]
+    assert f"Up to {MAX_VULNERABILITY_IDS} can be provided" in description

@@ -5,6 +5,7 @@ from typing import Any
 from langgraph.errors import GraphRecursionError
 
 from duo_workflow_service.agent_platform.utils.exceptions import (
+    ModelRefusalError,
     NotifiableAgentException,
 )
 from duo_workflow_service.errors.error_handler import ModelError
@@ -18,6 +19,7 @@ from lib.usage_quota.errors import UsageQuotaError
 from lib.usage_quota.service import InsufficientCredits
 
 __all__ = [
+    "CONTAINED_EXCEPTIONS",
     "ITEM_ERROR_SUBKEY",
     "TERMINAL_EXCEPTIONS",
     "AllItemsFailedError",
@@ -52,6 +54,12 @@ TERMINAL_EXCEPTIONS: tuple[type[Exception], ...] = (
     # GitLab refused a checkpoint with 401/403: the session lost access, for
     # example GitLab Duo was turned off, and every sibling's save fails too.
     CheckpointAccessDeniedError,
+)
+
+# Members of a terminal base class that are still the item's own failure.
+CONTAINED_EXCEPTIONS: tuple[type[Exception], ...] = (
+    # The model refused this item's content, which its siblings do not send.
+    ModelRefusalError,
 )
 
 

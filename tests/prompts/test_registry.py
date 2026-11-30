@@ -1961,14 +1961,13 @@ _GRAPH_NODE_PROMPT_IDS: frozenset[str] = frozenset(
         "resolve_sast_vulnerability_execution",
         "resolve_sast_vulnerability_push",
         "resolve_sast_vulnerability_push_and_create_mr",
-        "risk_classification",
+        "risk_assessment",
         "sast_fp_detection_agent_prompt",
         "sast_post_results_to_gitlab_agent_prompt",
         "sast_vulnerability_lines_agent_prompt",
         "sast_vulnerability_report_agent_prompt",
         "sast_vulnerability_source_file_agent_prompt",
         "secret_fp_detection_agent_prompt",
-        "submit_risk_classification",
         "secret_post_results_to_gitlab_agent_prompt",
         "secret_vulnerability_lines_agent_prompt",
         "secret_vulnerability_report_agent_prompt",
@@ -1992,6 +1991,8 @@ _IN_PROCESS_PROMPT_IDS: frozenset[str] = frozenset(
     {
         # The model routing step runs it with the model of the `classifier` or `small` tag.
         "classify_goal_tier",
+        # The auto mode classifier runs it with the decision model it names.
+        "tool_approval_decision",
     }
 )
 

@@ -24,6 +24,7 @@ from duo_workflow_service.agent_platform.experimental.components.for_each.config
     ForEachConfig,
 )
 from duo_workflow_service.agent_platform.experimental.components.for_each.errors import (
+    CONTAINED_EXCEPTIONS,
     TERMINAL_EXCEPTIONS,
     AllItemsFailedError,
     failed_item_errors,
@@ -509,19 +510,13 @@ class ForEachComponent(BaseComponent):
                 # or a parent-targeted `Command`. It subclasses plain `Exception`, so
                 # catching it below would report a paused flow as a finished one.
                 raise
-            except TERMINAL_EXCEPTIONS:
+            except TERMINAL_EXCEPTIONS as error:
                 # Not this item's failure to answer for -- see `TERMINAL_EXCEPTIONS`.
-                raise
+                if not isinstance(error, CONTAINED_EXCEPTIONS):
+                    raise
+                return self._failed_item_update(index, error)
             except Exception as error:  # pylint: disable=broad-except
-                log.error(
-                    "for_each is recording a failed item and continuing",
-                    component=self.name,
-                    item_index=index,
-                    error=repr(error),
-                )
-                # No `ui_chat_log`: `ainvoke` raised, so the branch's state -- and
-                # every UI entry it produced -- never came back.
-                return self._branch_update(index, item_error_record(error))
+                return self._failed_item_update(index, error)
 
         produced = dict(self._body_output_key.value_from_state(result) or {})
         # The body writes into `context:<name>` and so does the index, so the
@@ -534,6 +529,18 @@ class ForEachComponent(BaseComponent):
                 _UI_CHAT_LOG_KEY.value_from_state(result) or []
             ),
         )
+
+    def _failed_item_update(self, index: int, error: Exception) -> dict[str, Any]:
+        """Log a contained failure and return the update that records it as the item's outcome."""
+        log.error(
+            "for_each is recording a failed item and continuing",
+            component=self.name,
+            item_index=index,
+            error=repr(error),
+        )
+        # No `ui_chat_log`: `ainvoke` raised, so the branch's state -- and
+        # every UI entry it produced -- never came back.
+        return self._branch_update(index, item_error_record(error))
 
     def _branch_update(self, index: int, entry: dict[str, Any]) -> dict[str, Any]:
         """The update that puts one item's outcome in the scratch slot reserved for it.

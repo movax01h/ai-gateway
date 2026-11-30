@@ -38,11 +38,9 @@ from duo_workflow_service.conversation.history_optimizer.pipeline import (
 from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolResults,
-    split_content_around_server_tools,
     warn_unmatched_server_tool_results,
 )
 from duo_workflow_service.entities.state import (
-    MAX_TOOL_CALLS_PER_MODEL_CALL,
     TIER_ACCESS_DENIED_SUB_TYPE,
     ApprovalSource,
     ApprovalStateRejection,
@@ -52,6 +50,7 @@ from duo_workflow_service.entities.state import (
     ToolStatus,
     UiChatLog,
     WorkflowStatusEnum,
+    tool_calls_to_run,
 )
 from duo_workflow_service.errors.typing import (
     NotifiableAgentException,
@@ -437,7 +436,7 @@ class ChatAgent:
         results = ServerToolResults(content)
 
         entries: list[UiChatLog] = []
-        for segment in split_content_around_server_tools(content, agent_response.id):
+        for segment in results.segments(agent_response.id):
             if isinstance(segment, AgentTextSegment):
                 # Tier-access-denied styling belongs on the leading text only.
                 seg_tier = tier_payload if segment.index == 0 else None
@@ -510,7 +509,7 @@ class ChatAgent:
     ):
         result["status"] = WorkflowStatusEnum.EXECUTION
         max_tool_calls = (
-            MAX_TOOL_CALLS_PER_MODEL_CALL
+            tool_calls_to_run(state.get("tool_call_budget"))
             if is_feature_enabled(FeatureFlag.DUO_CHAT_TOOL_CALL_LIMITS)
             and supports_chat_tool_call_limits()
             else None
@@ -694,6 +693,16 @@ class ChatAgent:
             "ui_chat_log": compaction_ui_chat_log_update(list(result.ui_chat_logs)),
         }
 
+    def awaits_user_input(self, state: ChatWorkflowState) -> bool:
+        """Whether the turn already ended in a reply, so ``run`` returns without calling the model."""
+        history = state.get("conversation_history", {}).get(self.name, [])
+        return (
+            not state.get("approval")
+            and bool(history)
+            and isinstance(history[-1], AIMessage)
+            and not history[-1].tool_calls
+        )
+
     async def run(self, state: ChatWorkflowState) -> Dict[str, Any]:
         approval_state = state.get("approval", None)
         operation_type = self._operation_type(state)
@@ -714,6 +723,16 @@ class ChatAgent:
         #    respond gracefully about the interruption.
         # 2. AIMessage has no tool_calls: The AI already responded, and there's no new user
         #    input to process. Return INPUT_REQUIRED to wait for actual user input.
+        if self.awaits_user_input(state):
+            log.info(
+                "No new user input detected, skipping LLM call",
+                last_message_type=type(history[-1]).__name__,
+            )
+            return {
+                "status": WorkflowStatusEnum.INPUT_REQUIRED,
+                "ui_chat_log": [],
+            }
+
         if not approval_state:
             if history and isinstance(history[-1], AIMessage):
                 last_ai = history[-1]
@@ -736,15 +755,6 @@ class ChatAgent:
                     ]
                     history.extend(synthetic_tool_messages)
                     history_modified = True
-                else:
-                    log.info(
-                        "No new user input detected, skipping LLM call",
-                        last_message_type=type(last_ai).__name__,
-                    )
-                    return {
-                        "status": WorkflowStatusEnum.INPUT_REQUIRED,
-                        "ui_chat_log": [],
-                    }
 
         is_compact, compact_user_instruction = self._detect_compact_command(state)
         if is_compact:

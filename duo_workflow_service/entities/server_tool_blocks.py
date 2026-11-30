@@ -1,10 +1,13 @@
 """Project server-side tool content blocks (e.g. web search) to UiChatLog."""
 
 import json
+from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
 from typing import Any, Iterator, Optional, TypeGuard, Union
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -22,6 +25,12 @@ log = structlog.stdlib.get_logger("server_tool_blocks")
 WEB_SEARCH_TOOL_NAME = "web_search"
 WEB_FETCH_TOOL_NAME = "web_fetch"
 FIND_IN_PAGE_TOOL_NAME = "find_in_page"
+BLOCKED_WEBSITE_MESSAGE = "Blocked for web search"
+
+# Set by the workflow from its config.
+web_search_denied_domains: ContextVar[Sequence[str]] = ContextVar(
+    "web_search_denied_domains", default=()
+)
 
 
 def native_web_call(call_block: Any) -> Optional[str]:
@@ -67,14 +76,13 @@ def native_web_call_succeeded(call_block: dict, content: list) -> bool:
     )
 
 
-def fetched_url(call_block: dict) -> Optional[str]:
-    """The URL a fetch call read, when the block carries one as a string."""
+def fetched_urls(call_block: dict) -> list[str]:
+    """Every page a fetch call read; one OpenAI ``open_page`` can read several."""
     if openai_web_search.is_call_block(call_block):
-        url = openai_web_search.fetched_url(call_block)
-    else:
-        tool_input = call_block.get("input") or _streamed_input(call_block)
-        url = tool_input.get("url") if isinstance(tool_input, dict) else None
-    return url if isinstance(url, str) else None
+        return openai_web_search.read_urls(call_block)
+    tool_input = call_block.get("input") or _streamed_input(call_block)
+    url = tool_input.get("url") if isinstance(tool_input, dict) else None
+    return [url] if isinstance(url, str) and url else []
 
 
 def _is_anthropic_server_tool_use_block(block: Any) -> TypeGuard[dict]:
@@ -104,7 +112,7 @@ def _is_server_tool_call_block(block: Any) -> TypeGuard[dict]:
     ) or openai_web_search.is_call_block(block)
 
 
-def _source_links(tool_response: Any) -> list[SourceLink]:
+def source_links(tool_response: Any) -> list[SourceLink]:
     """``{title, url}`` per http(s) source; no snippets or encrypted payloads."""
     items = tool_response if isinstance(tool_response, list) else []
     links: list[SourceLink] = []
@@ -212,6 +220,7 @@ class ServerToolResults:
 
     def __init__(self, content: Any):
         self._blocks: list = content if isinstance(content, list) else []
+        self._denied_domains = web_search_denied_domains.get()
 
     @cached_property
     def _anthropic(self) -> dict[str, dict]:
@@ -230,6 +239,7 @@ class ServerToolResults:
     def build_ui_chat_log(
         self, call_block: dict, *, component_name: Optional[str] = None
     ) -> UiChatLog:
+        tool_response: Any
         if openai_web_search.is_call_block(call_block):
             name, args, status = openai_web_search.card_fields(call_block)
             tool_response = self._openai.get(call_block.get("id", ""))
@@ -239,10 +249,16 @@ class ServerToolResults:
             args = call_block.get("input") or _streamed_input(call_block)
             status = ToolStatus.SUCCESS if result else ToolStatus.PENDING
             tool_response = (result or {}).get("content")
+            if _is_result_error(tool_response):
+                status = ToolStatus.FAILURE
+                tool_response = tool_response.get("error_code")
+
+        if self.blocked_url(call_block) is not None:
+            status, tool_response = ToolStatus.FAILURE, BLOCKED_WEBSITE_MESSAGE
 
         # Empty means no key on both paths; `status` already says the search ran.
         tool_info = build_tool_info(name, args, tool_response or None)
-        if links := _source_links(tool_response):
+        if links := source_links(tool_response):
             tool_info["sources"] = links
 
         return UiChatLog(
@@ -257,3 +273,94 @@ class ServerToolResults:
             message_id=call_block.get("id"),
             component_name=component_name,
         )
+
+    def blocked_url(self, call_block: dict) -> Optional[str]:
+        """The page URL a call could not open because the denylist blocks it.
+
+        OpenAI reports no error, only an ``open_page`` with no results. Anthropic's ``url_not_allowed``
+        also covers its own rules (robots.txt, private addresses). So both count only when the denylist matches.
+        """
+        # A blocked call reads no page besides the one it asked for.
+        url = next(iter(fetched_urls(call_block)), None)
+        if not _on_denylist(url, self._denied_domains):
+            return None
+
+        if openai_web_search.is_call_block(call_block):
+            is_fetch = openai_web_search.tool_name(call_block) == WEB_FETCH_TOOL_NAME
+            finished = call_block.get("status") == "completed"
+            if is_fetch and finished and not call_block.get("results"):
+                return url
+            return None
+
+        content = (self._anthropic.get(call_block.get("id", "")) or {}).get("content")
+        if _is_result_error(content) and content.get("error_code") == "url_not_allowed":
+            return url
+
+        return None
+
+    def segments(
+        self, message_id: Optional[str], *, streaming: bool = False
+    ) -> list[ServerToolSegment]:
+        """The message's segments, plus a note before the text after the first blocked page.
+
+        While streaming, the note waits for that text, so tool calls that arrive first stay above it.
+        """
+        segments = list(split_content_around_server_tools(self._blocks, message_id))
+        blocked = [
+            (position, url)
+            for position, segment in enumerate(segments)
+            if isinstance(segment, ServerToolBoundary)
+            and (url := self.blocked_url(segment.block)) is not None
+        ]
+        if not blocked or message_id is None:
+            return segments
+
+        first_block = blocked[0][0]
+        note_position = next(
+            (
+                position
+                for position in range(first_block, len(segments))
+                if isinstance(segments[position], AgentTextSegment)
+            ),
+            len(segments),
+        )
+        if streaming and note_position == len(segments):
+            return segments
+
+        # Index -1: the note is not part of the model's text.
+        note = AgentTextSegment(
+            f"{message_id}:blocked",
+            _blocked_pages_note([url for _, url in blocked]),
+            -1,
+        )
+        return [*segments[:note_position], note, *segments[note_position:]]
+
+
+def _on_denylist(url: Optional[str], denied_domains: Sequence[str]) -> bool:
+    """Whether ``url``'s host is a denied domain or one of its subdomains."""
+    if not url or not denied_domains:
+        return False
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+
+    return any(
+        host == domain or host.endswith(f".{domain}") for domain in denied_domains
+    )
+
+
+def _blocked_pages_note(urls: list[str]) -> str:
+    # By host, so retries of one page are named once.
+    hosts = list(dict.fromkeys(urlsplit(url).hostname or url for url in urls))
+    pronoun = "it" if len(hosts) == 1 else "them"
+    return (
+        f"GitLab Duo couldn't open pages on {', '.join(hosts)}. "
+        f"Your organization's settings block {pronoun} for web search."
+    )
+
+
+def _is_result_error(content: Any) -> TypeGuard[dict]:
+    return isinstance(content, dict) and str(content.get("type", "")).endswith(
+        "_tool_result_error"
+    )

@@ -36,6 +36,20 @@ from duo_workflow_service.agent_platform.core.inbox import (
 )
 from duo_workflow_service.agent_platform.core.inbox.view import inbound_messages_view
 from duo_workflow_service.agent_platform.node_naming import component_name_from_node
+from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
+    WorkflowEventTracker,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import (
+    BaseAgentComponentNode,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    RECOVERED_STATUS,
+    InterruptedCallSettler,
+    is_recovering,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
+    DEFAULT_SESSION_ID_KEY,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
     UILogWriterAgentTools,
@@ -49,6 +63,7 @@ from duo_workflow_service.agent_platform.v1.state import (
     get_vars_from_state,
     merge_nested_dict,
 )
+from duo_workflow_service.agent_platform.v1.state.base import BaseIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.audit_events.web_tools import capture_native_web_calls
 from duo_workflow_service.checkpointer.write_mode import (
@@ -85,9 +100,7 @@ from duo_workflow_service.gitlab.help_links import help_page_url
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.tracking.langsmith_tags import tag_current_run
 from lib.context import LLMFinishReason, extract_finish_reason
-from lib.events import GLReportingEventContext
 from lib.events.contextvar import mark_llm_call_retry
-from lib.internal_events import InternalEventAdditionalProperties, InternalEventsClient
 from lib.internal_events.event_enum import EventEnum
 
 __all__ = [
@@ -201,7 +214,7 @@ class AgentFinalOutput(BaseAgentOutput):
         return self.final_response
 
 
-class AgentNode:  # pylint: disable=too-many-instance-attributes
+class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-attributes
     """LangGraph node that invokes an LLM and appends the completion to conversation history.
 
     All state interactions are performed exclusively through ``IOKey`` instances,
@@ -219,15 +232,14 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
     This surfaces the LLM's reasoning commentary in the session view.
 
     Args:
-        flow_id: Identifier of the current flow execution.
-        flow_type: Reporting context used for internal events and metrics.
+        tracker: Reports this agent's internal events, such as reaching its ``max_cycles`` limit, for the flow it belongs
+            to, and says which flow that is for the metrics the agent records.
         name: LangGraph node name (used when registering with ``StateGraph``).
         prompt: Bound ``Prompt`` instance used to invoke the LLM.
         inputs: ``IOKey`` list describing which state values to pass as prompt
             variables.
         conversation_history_key: ``RuntimeIOKey`` that resolves the
             conversation-history ``IOKey`` at runtime.
-        internal_event_client: Client for tracking internal telemetry events.
         ui_history: Optional UI log history writer.  When provided, reasoning
             text from mid-loop ``AIMessage``s is emitted as
             ``ON_AGENT_REASONING`` entries (if that event is enabled).
@@ -260,6 +272,10 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
             response schema tool only so the agent cannot keep exploring, with its own
             template variables. When ``None``, wrap-up turns use ``prompt`` and
             ``prompt_template_inputs``.
+        session_id_key: ``IOKey`` resolving the active subsession ID, so what the agent writes is attributed to the
+            subagent it runs for.
+        interrupted_call_settler: Settles the cards of the calls a stopped turn left open when this agent recovers it.
+            Without one it settles none.
     """
 
     name: str
@@ -269,10 +285,7 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
 
     _conversation_history_key: RuntimeIOKey
 
-    _internal_event_client: InternalEventsClient
-
-    _flow_id: str
-    _flow_type: GLReportingEventContext
+    _tracker: WorkflowEventTracker
     _error_handler: ModelErrorHandler
     _optimizer_pipeline: HistoryOptimizerPipeline
     _ui_history: Optional[UIHistory[UILogWriterAgentTools, UILogEventsAgent]]
@@ -286,12 +299,10 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
 
     def __init__(
         self,
-        flow_id: str,
-        flow_type: GLReportingEventContext,
+        tracker: WorkflowEventTracker,
         name: str,
         prompt: Prompt,
         inputs: Sequence[IOKey | RuntimeIOKey],
-        internal_event_client: InternalEventsClient,
         conversation_history_key: RuntimeIOKey,
         invoke_config: RunnableConfig,
         optimizer_pipeline: HistoryOptimizerPipeline,
@@ -303,21 +314,25 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
         response_schema_tool_choice: Literal["any", "auto"] = "any",
         trim_ui_chat_log: bool = True,
         wrap_up_prompt: Optional[WrapUpPrompt] = None,
+        session_id_key: BaseIOKey = DEFAULT_SESSION_ID_KEY,
+        interrupted_call_settler: Optional[InterruptedCallSettler] = None,
     ):
         # Which inbox messages this agent takes, set by the component that owns the node. Without one the agent
         # claims nothing.
         self.claimant: Optional[Callable[[FlowState], Claimant]] = None
-        self._flow_id = flow_id
-        self._flow_type = flow_type
-        self.name = name
+        super().__init__(
+            name=name,
+            conversation_history_key=conversation_history_key,
+            session_id_key=session_id_key,
+        )
+        self._tracker = tracker
         self._prompt = prompt
         self._inputs = inputs
-        self._internal_event_client = internal_event_client
         self._error_handler = ModelErrorHandler()
         self._optimizer_pipeline = optimizer_pipeline
-        self._conversation_history_key = conversation_history_key
         self._response_schema = response_schema
         self._ui_history = ui_history
+        self._interrupted_call_settler = interrupted_call_settler
         self._max_context_tokens = max_context_tokens
         self._invoke_config = invoke_config
         self._cycle_budget = cycle_budget
@@ -509,17 +524,12 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
         node name (``{component}#agent``); the label is the design-time component name, matching how
         ``duo_workflow_compaction_executed`` labels the same agent.
         """
-        additional_properties = InternalEventAdditionalProperties(
-            label=component_name_from_node(self.name),
-            property="workflow_id",
-            value=self._flow_id,
+        self._tracker.track(
+            EventEnum.WORKFLOW_MAX_CYCLES_REACHED,
+            component_name_from_node(self.name),
+            "workflow_id",
             max_cycles=self._cycle_budget.max_cycles,
             cycle_count=cycle_count,
-        )
-        self._internal_event_client.track_event(
-            event_name=EventEnum.WORKFLOW_MAX_CYCLES_REACHED.value,
-            additional_properties=additional_properties,
-            category=self._flow_type.value,
         )
 
     def _iteration_warning_message(self, cycles_remaining: int) -> str:
@@ -725,11 +735,61 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
 
         return [rendered]
 
-    async def run(
+    @staticmethod
+    def _recovered_update(state: FlowState) -> dict[str, Any]:
+        """The state update that ends a recovery, and nothing when none was under way.
+
+        The status is the one a running turn has. A turn that wasn't recovering keeps whatever status it had, so an
+        agent that never saw a recovery writes nothing new.
+        """
+        if not is_recovering(state):
+            return {}
+        return IOKey(target="status").to_nested_dict(RECOVERED_STATUS)
+
+    @property
+    def _ends_recovery(self) -> bool:
+        """The agent that claims the message that recovers the turn ends the recovery, so it doesn't step aside.
+
+        A subagent takes only what is addressed to its own run, so that message is its supervisor's, and calling the
+        model would answer nothing: it steps aside like every other node, and the supervisor's agent ends the recovery.
+        """
+        return not self.is_subagent
+
+    def _skip_for_recovery(self, state: FlowState) -> dict:
+        """Leave the history as it is, because the message that recovers the turn is the supervisor's.
+
+        The component's router sends the subagent to its recovery exit, which the supervisor reads as a delegation that
+        ended without an answer. The calls the stopped turn left open are settled here, because the model won't render
+        them and no other node of the subagent is left to.
+        """
+        log.info(
+            "Not calling the model: the message that recovers the turn is the supervisor's",
+            agent=self.name,
+        )
+        self._settle_interrupted_calls(state)
+        return self._ui_history.pop_state_updates() if self._ui_history else {}
+
+    def _settle_interrupted_calls(self, state: FlowState) -> None:
+        """Close the cards of the calls the turn that stopped left open, when this agent is recovering it.
+
+        It is the first thing a recovering agent does, because it closes the last cycle of the turn that stopped before
+        this one logs anything of its own: its entries are queued ahead of this node's, and nothing here reads or merges
+        the transcript. A stop can land at the agent's own node, before the tool node or an approval node ran, and those
+        nodes settle the cards when they step aside (see ``InterruptedCallSettler``).
+        """
+        if (
+            self._interrupted_call_settler is not None
+            and self._ui_history is not None
+            and is_recovering(state)
+        ):
+            self._interrupted_call_settler.settle(state, self._ui_history)
+
+    async def _run(
         self,
         state: FlowState,
         runtime: Optional[Runtime[Optional[RunInbox]]] = None,
     ) -> dict:
+        self._settle_interrupted_calls(state)
         claimed = self._claim_inbound_messages(state, runtime)
         if claimed:
             # Claimed before the model call, so nothing else in the run takes what is this agent's.
@@ -738,7 +798,7 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
                 agent=self.name,
                 message_ids=[message.id for message in claimed],
             )
-        history_iokey = self._conversation_history_key.to_iokey(state)
+        history_iokey = self._history_iokey(state)
         history = history_iokey.value_from_state(state) or []
         variables = get_vars_from_state(self._inputs, state)
         history = [
@@ -861,7 +921,7 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
                     )
                     continue
 
-                self._check_text_only_turn(completion, text_only_turns)
+                self._check_text_only_turn(completion, text_only_turns, finish_reason)
 
                 # Without a schema a text-only message is itself the final answer, so
                 # emitting it would duplicate. In schema mode it is deliberation.
@@ -900,7 +960,10 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
                     state_update,
                     self._agent_context_limits_update(history_iokey),
                 )
-                return merge_nested_dict(result, cycle_count_state_update)
+                return merge_nested_dict(
+                    merge_nested_dict(result, cycle_count_state_update),
+                    self._recovered_update(state),
+                )
             except ContextOverflowError as e:
                 model_error = ModelError(
                     error_type=ModelErrorType.REQUEST_TOO_LARGE,
@@ -978,7 +1041,18 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
             return [*history, HumanMessage(content=self._wrap_up_message())]
         return [*history, HumanMessage(content=self._continue_message())]
 
-    def _check_text_only_turn(self, completion: AIMessage, previous_turns: int) -> None:
+    def _check_text_only_turn(
+        self,
+        completion: AIMessage,
+        previous_turns: int,
+        finish_reason: Optional[LLMFinishReason],
+    ) -> None:
+        """Log a text-only turn in schema mode, and stop the agent if it replied so to the wrap-up instruction.
+
+        Raises:
+            ModelRefusalError: When the content filter blocked the reply to the wrap-up instruction.
+            AgentStuckError: When the reply to the wrap-up instruction is any other text-only turn.
+        """
         if completion.tool_calls or not self._deliberates_in_text():
             return
         log.warning(
@@ -989,6 +1063,11 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
         )
         # At the cap, the request carried the wrap-up instruction, and this reply ignored it.
         if previous_turns >= self._MAX_TEXT_ONLY_TURNS:
+            # Unlike a refusal, a blocked turn is retried, because the filter sometimes lets a
+            # later attempt through. Blocked again here, the model refused the content: the
+            # agent is not stuck.
+            if finish_reason == LLMFinishReason.CONTENT_FILTER:
+                raise self._refusal_error(completion)
             raise AgentStuckError(
                 f"Agent '{self.name}' is stuck: it replied in text without calling a tool "
                 f"{previous_turns + 1} times in a row, the last after the wrap-up instruction."
@@ -1065,7 +1144,7 @@ class AgentNode:  # pylint: disable=too-many-instance-attributes
             provider_message=message[:500],
         )
         duo_workflow_metrics.count_image_fallback(
-            flow_type=self._flow_type.value,
+            flow_type=self._tracker.flow_type.value,
             kind=kind.value,
             model_name=prompt.reported_model_name,
             model_vendor=prompt.model_vendor or "unknown",

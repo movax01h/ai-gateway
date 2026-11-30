@@ -291,6 +291,31 @@ handled externally through environment credentials, while FireworksAI requires d
 regional deployment. Custom authentication logic can be implemented by extending the `parameters_for_gitlab_provider`
 method in the `ai_gateway/model_metadata.py` module.
 
+#### Proxy protocol allowlist
+
+`proxy_provider` controls which proxy protocol endpoints may serve a model. It accepts either one protocol string, for
+backward-compatible existing entries, or a list when the same model is intentionally exposed through multiple proxy
+protocols. Protocol values match exactly; an omitted, null, or empty value adds the model to no protocol allowlist
+through this definition.
+The upstream inference service must support every configured protocol; the gateway forwards requests without translating
+between protocols.
+
+Set `proxy_provider` in the shipped `models.yml`, or in a deployment-specific patched copy of that file. Runtime
+`AIGW_MODEL_SELECTION__MODEL_RELEASES` definitions do not enter proxy allowlists, because they are request-scoped;
+`AIGW_MODEL_SELECTION__MODEL_PARAMS` only overrides a definition's `params` and cannot change this setting.
+
+```yaml
+# Existing single-protocol entry remains valid.
+proxy_provider: anthropic
+```
+
+```yaml
+# Expose the same model through both protocol endpoints.
+proxy_provider:
+  - anthropic
+  - openai
+```
+
 #### Per-model Anthropic credentials
 
 Models served directly by Anthropic use the shared `ANTHROPIC_API_KEY` unless their `params` carry a credential of
@@ -348,6 +373,41 @@ gcloud auth print-identity-token --impersonate-service-account=<email> \
   --audiences=https://api.anthropic.com --include-email \
   | jq -rR 'split(".")[1] | gsub("-";"+") | gsub("_";"/") | @base64d | fromjson'
 ```
+
+## Catalog storage
+
+The model catalog is the data in `models.yml`, `unit_primitives.yml` and `model_restrictions.yml`.
+`ModelSelectionConfig` reads it through a `CatalogProvider` (`ai_gateway/catalog/`), validates it and keeps it in
+memory as one snapshot. `AIGW_MODEL_SELECTION__CATALOG__STORAGE` selects the provider:
+
+- `file` (default): the three files shipped in the image, which is today's behavior. Self-hosted gateways get
+  their selectable model list from their GitLab instance, but still resolve the self-hosted model families (for
+  example `Self-Hosted Claude`) from the shipped `models.yml`, so they keep using `file`. This option is not meant to
+  stay: once those families live in code, it goes away.
+- `repo`: one `catalog.yml` read from a GitLab repository through the GitLab API. For GitLab.com only. The
+  latest release of the repository is the active catalog: the provider looks up the tag of the latest release
+  (by `released_at`), reads `catalog.yml` at that tag, and reports the tag as the catalog version. To read a
+  fixed tag, branch or commit instead, set `AIGW_MODEL_SELECTION__CATALOG__REPO_REF`.
+
+A `catalog.yml` holds the top-level keys of the three files in one document: `models`,
+`configurable_unit_primitives`, `flows` and `restricted_models`.
+
+`ModelSelectionConfig.refresh()` loads the catalog again and swaps the new snapshot in as one step. If the load
+fails, the current snapshot stays in use. Each public method reads one snapshot from start to end, so a swap never
+gives a caller, for example, the feature lists of one version and the model definitions of the next.
+
+### Validate a catalog
+
+```shell
+# The catalog files shipped in this checkout or image
+poetry run python -m ai_gateway.catalog validate
+
+# A single-file catalog, for example in the catalog repository's CI
+poetry run python -m ai_gateway.catalog validate path/to/catalog.yml
+```
+
+The command runs the same checks as `ModelSelectionConfig.validate()`. It exits with `0` when the catalog is valid
+and `1` when it is not. Environment overrides such as `AIGW_MODEL_SELECTION__DEFAULT_MODELS` are not applied.
 
 ## Configuring model selection
 
@@ -483,15 +543,25 @@ Keyword rules are routing hints and never a security boundary: they are sensitiv
 
 ### Routing the default model by goal
 
-When the `duo_developer_model_routing` feature flag is enabled for a request, Duo Workflow Service routes the request once, when the workflow starts and before the flow is built, so every turn of the flow runs on the same model.
+Duo Workflow Service routes a request when GitLab Rails pushes the `duo_developer_model_routing` feature flag.
+Rails pushes the flag only when all of these are on:
+
+- The `duo_developer_model_routing` feature flag, for the user.
+- Feature preview.
+- The Auto model routing setting.
+
+Rails reads both settings for the top-level group on GitLab.com, and for the instance on GitLab Self-Managed.
+
+Duo Workflow Service routes the request once, when the workflow starts and before the flow is built, so every turn of the flow runs on the same model.
 It reads the task: the title and description of the triggering issue or merge request (from the `agent_platform_resource_context` additional context), otherwise the goal of the `StartWorkflowRequest`.
 A session started by a mention is read differently, because the comment is the task:
 
 - The task is the discussion that ends with the mention (`triggering_conversation` in the `agent_platform_trigger_context` additional context).
 - The issue or merge request is added after it as context.
 
-The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `large`, or `unsure` under a three-second timeout.
-A `small` or `large` answer makes that tag's model the request's `default`.
+The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, `large`, or `unsure` under a five-second timeout.
+An answer that names a tag in `models_for_tags` makes that tag's model the request's `default`.
+A `small` answer is raised to `medium` when the task is longer than 3,000 characters or a `large` keyword matched, because a request like that is rarely fully specified. This needs a `medium` tag in `models_for_tags`. The log line keeps the classifier's answer as `raw_answer`.
 `unsure`, a timeout, or an error keeps the configured `default_models`, and requests that name an explicit model `identifier` are never routed.
 
 Before the classifier runs, the task is scored against each tag's `keywords` with BM25, and the first matching tag (in the order tags are declared in `models_for_tags`) is passed to the classifier as a hint.
@@ -502,6 +572,16 @@ The keyword lists come from the goal templates GitLab Rails renders for assignme
 
 Components that declare their own `model_tags` are unaffected: they keep resolving through `ModelMetadataByTag.get`.
 
+#### Choosing the models in each tier
+
+The models in each tier live in `unit_primitives.yml`, not on this page, because they change with model releases. When you add or swap a model in a tier:
+
+- Back the change with a SWE Bench Pro run on the [DAP model eval dashboard](https://dap-model-eval-ac274e.gitlab.io/), compared against the feature's default model.
+- Keep at least one model in every tier that doesn't require paid credits, so trials still route. `ModelSelectionConfig.validate()` rejects a tag where every model requires paid credits.
+- Mix vendors within a tier where the evals allow it, so a team that turns off one provider or model family still has a model in each tier.
+
+If a tier has no usable model for a request, routing keeps the default model. Apart from the `small` to `medium` step above, it never moves the request to a different tier.
+
 #### Routing telemetry
 
 With the flag on, every workflow start where the classifier answers with a tag emits one structured log line and one `duo_workflow_model_routing_decision` internal event ([definition](../config/events/duo_workflow_model_routing_decision.yml)). The log line carries every field below by name. The event carries each value once, using Snowplow's built-in columns where they fit:
@@ -509,7 +589,7 @@ With the flag on, every workflow start where the classifier answers with a tag e
 | Log field               | Event field                                    | Meaning                                                                                                                                                                                  |
 | ----------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `workflow_id`           | `value` (numeric) and `ai_context.workflow_id` | The workflow ID from the start request.                                                                                                                                                  |
-| `tag`                   | `label`                                        | The tag the classifier picked.                                                                                                                                                           |
+| `tag`                   | `label`                                        | The tag the request was routed to.                                                                                                                                                       |
 | `outcome`               | `property`                                     | `routed` when the tag resolved to its own model; `fallback_default` when the tag has no resolvable model and the request kept the default. A fallback is also logged at `warning` level. |
 | `feature_setting`       | `extra.feature_setting`                        | The feature setting whose `models_for_tags` was matched.                                                                                                                                 |
 | `matched_keywords`      | `extra.matched_keywords`                       | The keyword hint: every keyword of the first matching tag found in the task, in policy order. Empty when no keyword matched. Can belong to another tag when the classifier overrode it.  |
