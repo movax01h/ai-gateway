@@ -38,7 +38,6 @@ from duo_workflow_service.conversation.history_optimizer.pipeline import (
 from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolResults,
-    split_content_around_server_tools,
     warn_unmatched_server_tool_results,
 )
 from duo_workflow_service.entities.state import (
@@ -437,7 +436,7 @@ class ChatAgent:
         results = ServerToolResults(content)
 
         entries: list[UiChatLog] = []
-        for segment in split_content_around_server_tools(content, agent_response.id):
+        for segment in results.segments(agent_response.id):
             if isinstance(segment, AgentTextSegment):
                 # Tier-access-denied styling belongs on the leading text only.
                 seg_tier = tier_payload if segment.index == 0 else None

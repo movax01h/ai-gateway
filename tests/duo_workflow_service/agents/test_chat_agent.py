@@ -36,6 +36,7 @@ from duo_workflow_service.conversation.history_optimizer.schema import (
     OptimizationResult,
 )
 from duo_workflow_service.entities import WorkflowStatusEnum
+from duo_workflow_service.entities.server_tool_blocks import BLOCKED_WEBSITE_MESSAGE
 from duo_workflow_service.entities.state import (
     ApprovalSource,
     ApprovalStateRejection,
@@ -2900,6 +2901,34 @@ class TestServerToolResponse:
         assert_client_valid_tool_info(tool["tool_info"])
         assert summary["message_id"] == "resp_1:seg1"
         assert summary["content"] == " Here is what I found."
+
+    def test_blocked_page_gets_failure_card_and_note(self, chat_agent, deny_web_search):
+        deny_web_search(["python.org"])
+        msg = AIMessage(
+            content=[
+                {
+                    "type": "web_search_call",
+                    "id": "ws_1",
+                    "status": "completed",
+                    "action": {
+                        "type": "open_page",
+                        "url": "https://docs.python.org/3/",
+                    },
+                },
+                {"type": "text", "text": "Found it elsewhere."},
+            ],
+            id="resp_1",
+        )
+        result = {}
+
+        chat_agent._build_ui_chat_log(msg, {"conversation_history": {}}, result)
+
+        card, note, answer = result["ui_chat_log"]
+        assert card["status"] == ToolStatus.FAILURE
+        assert card["tool_info"]["tool_response"] == BLOCKED_WEBSITE_MESSAGE
+        assert note["message_type"] == MessageTypeEnum.AGENT
+        assert note["message_id"] == "resp_1:blocked"
+        assert answer["content"] == "Found it elsewhere."
 
     def test_plain_string_produces_single_agent_entry(self, chat_agent):
         result = {}
