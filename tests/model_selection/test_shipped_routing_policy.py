@@ -20,7 +20,9 @@ _UNIT_PRIMITIVES = (
 # gitlab-org/gitlab#627660.
 _ROUTED_FEATURE_SETTINGS = {"duo_developer"}
 
-_DUO_DEVELOPER_TIERS = ("large", "small")
+_DUO_DEVELOPER_TIERS = ("large", "medium", "small")
+# Medium has no keywords on purpose: only the classifier picks it.
+_KEYWORD_TIERS = ("large", "small")
 
 
 @pytest.fixture(name="shipped_tags", scope="module")
@@ -55,7 +57,7 @@ def test_large_precedes_small_so_a_goal_matching_both_escalates(duo_developer_ta
     assert tiers == list(_DUO_DEVELOPER_TIERS)
 
 
-@pytest.mark.parametrize("tier", _DUO_DEVELOPER_TIERS)
+@pytest.mark.parametrize("tier", _KEYWORD_TIERS)
 def test_each_tier_can_be_selected_and_resolved(duo_developer_tags, tier):
     entry = duo_developer_tags[tier]
 
@@ -63,7 +65,7 @@ def test_each_tier_can_be_selected_and_resolved(duo_developer_tags, tier):
     assert entry["keywords"], "a tier with no keywords can never be selected"
 
 
-@pytest.mark.parametrize("tier", _DUO_DEVELOPER_TIERS)
+@pytest.mark.parametrize("tier", _KEYWORD_TIERS)
 def test_keywords_need_no_cleanup_at_match_time(duo_developer_tags, tier):
     """Lowercase, deduplicated and unpadded, so the router can match them as written."""
     keywords = duo_developer_tags[tier]["keywords"]
@@ -77,9 +79,21 @@ def test_keywords_need_no_cleanup_at_match_time(duo_developer_tags, tier):
     ("tier", "model_ids", "keyword"),
     [
         pytest.param(
-            "large", ["claude_opus_5_5", "kimi_k3_fireworks"], "refactor", id="large"
+            "large",
+            [
+                "claude_opus_5_5",
+                "kimi_k3_1_pro_fireworks",
+                "gemini_4_neon_vertex",
+            ],
+            "refactor",
+            id="large",
         ),
-        pytest.param("small", ["gpt_6_luna"], "typo", id="small"),
+        pytest.param(
+            "small",
+            ["claude_haiku_5_5_vertex"],
+            "typo",
+            id="small",
+        ),
     ],
 )
 def test_shipped_policy_loads_into_tag_entries(tier, model_ids, keyword):
@@ -92,3 +106,14 @@ def test_shipped_policy_loads_into_tag_entries(tier, model_ids, keyword):
 
     assert tags[tier].models == model_ids
     assert keyword in tags[tier].keywords
+
+
+def test_medium_tier_is_reached_only_through_the_classifier():
+    tags = (
+        ModelSelectionConfig.instance()
+        .get_unit_primitive_config_map()["duo_developer"]
+        .models_for_tags
+    )
+
+    assert tags["medium"].models == ["claude_sonnet_5_5_vertex"]
+    assert not tags["medium"].keywords
