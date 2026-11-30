@@ -191,7 +191,10 @@ check-pricing-multipliers:
 	@poetry run verify-pricing-multipliers
 
 .PHONY: format
-format: codespell ruff-format ruff-fix docformatter
+# Run every formatter with --keep-going, so that an error that ruff can't fix
+# does not stop docformatter. The target still fails at the end.
+format:
+	@$(MAKE) --no-print-directory --keep-going codespell ruff-format ruff-fix docformatter
 
 # The lint targets run every check with --keep-going and fail at the end, so one
 # run reports all failures, not only the first one.
