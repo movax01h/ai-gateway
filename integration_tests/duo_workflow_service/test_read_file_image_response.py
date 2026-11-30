@@ -222,6 +222,16 @@ async def _final_answer_event_stream():
     yield RawMessageStopEvent(type="message_stop")
 
 
+class _RawResponse:
+    """What ``with_raw_response.create`` hands back: langchain-anthropic calls ``parse()`` to get the event stream."""
+
+    def __init__(self, stream: Any):
+        self._stream = stream
+
+    def parse(self) -> Any:
+        return self._stream
+
+
 def _message_shapes(messages: list[dict[str, Any]]) -> list[tuple[Any, Any]]:
     """Role + content-block types per message, so a red run prints shapes rather than base64 and prompt text."""
     shapes: list[tuple[Any, Any]] = []
@@ -294,9 +304,9 @@ async def _run_read_file_exchange(
     async def scripted_model(*_args, **kwargs):
         calls.append(kwargs)
         if len(calls) == 1:
-            return _tool_use_event_stream()
+            return _RawResponse(_tool_use_event_stream())
         if len(calls) == 2:
-            return _final_answer_event_stream()
+            return _RawResponse(_final_answer_event_stream())
         # Guard, not a flow step: nothing after the end-of-turn answer should
         # reach the SDK, and a raise here can never escape to the network.
         raise RuntimeError("unexpected third model call")
