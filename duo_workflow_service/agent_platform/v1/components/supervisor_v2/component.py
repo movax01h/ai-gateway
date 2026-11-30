@@ -520,6 +520,10 @@ class SupervisorAgentComponentV2(AgentComponentBase):
             internal_event_client=self.internal_event_client,
         )
 
+        settler = self._build_interrupted_call_settler(
+            conversation_history_key=supervisor_history_key,
+            session_id_key=DEFAULT_SESSION_ID_KEY,
+        )
         node_agent = AgentNode(
             name=self.__entry_hook__(),
             conversation_history_key=supervisor_history_key,
@@ -537,6 +541,7 @@ class SupervisorAgentComponentV2(AgentComponentBase):
                 ),
             ),
             cycle_budget=self._cycle_budget,
+            interrupted_call_settler=settler,
         )
         node_tools = ToolNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}tools",
@@ -554,6 +559,7 @@ class SupervisorAgentComponentV2(AgentComponentBase):
             identical_call_limit=self.identical_tool_call_limit,
             identical_call_max_wrap_up_retries=self.max_wrap_up_retries,
             halt_on_denied_tool=self.environment not in INTERACTIVE_ENVIRONMENTS,
+            interrupted_call_settler=settler,
         )
         node_final_response = FinalResponseNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}final_response",

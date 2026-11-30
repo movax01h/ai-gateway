@@ -44,6 +44,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import 
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
     RECOVERED_STATUS,
+    InterruptedCallSettler,
     is_recovering,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
@@ -273,6 +274,8 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             ``prompt_template_inputs``.
         session_id_key: ``IOKey`` resolving the active subsession ID, so what the agent writes is attributed to the
             subagent it runs for.
+        interrupted_call_settler: Settles the cards of the calls a stopped turn left open when this agent recovers it.
+            Without one it settles none.
     """
 
     name: str
@@ -312,6 +315,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         trim_ui_chat_log: bool = True,
         wrap_up_prompt: Optional[WrapUpPrompt] = None,
         session_id_key: BaseIOKey = DEFAULT_SESSION_ID_KEY,
+        interrupted_call_settler: Optional[InterruptedCallSettler] = None,
     ):
         # Which inbox messages this agent takes, set by the component that owns the node. Without one the agent
         # claims nothing.
@@ -328,6 +332,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         self._optimizer_pipeline = optimizer_pipeline
         self._response_schema = response_schema
         self._ui_history = ui_history
+        self._interrupted_call_settler = interrupted_call_settler
         self._max_context_tokens = max_context_tokens
         self._invoke_config = invoke_config
         self._cycle_budget = cycle_budget
@@ -754,19 +759,37 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         """Leave the history as it is, because the message that recovers the turn is the supervisor's.
 
         The component's router sends the subagent to its recovery exit, which the supervisor reads as a delegation that
-        ended without an answer.
+        ended without an answer. The calls the stopped turn left open are settled here, because the model won't render
+        them and no other node of the subagent is left to.
         """
         log.info(
             "Not calling the model: the message that recovers the turn is the supervisor's",
             agent=self.name,
         )
-        return {}
+        self._settle_interrupted_calls(state)
+        return self._ui_history.pop_state_updates() if self._ui_history else {}
+
+    def _settle_interrupted_calls(self, state: FlowState) -> None:
+        """Close the cards of the calls the turn that stopped left open, when this agent is recovering it.
+
+        It is the first thing a recovering agent does, because it closes the last cycle of the turn that stopped before
+        this one logs anything of its own: its entries are queued ahead of this node's, and nothing here reads or merges
+        the transcript. A stop can land at the agent's own node, before the tool node or an approval node ran, and those
+        nodes settle the cards when they step aside (see ``InterruptedCallSettler``).
+        """
+        if (
+            self._interrupted_call_settler is not None
+            and self._ui_history is not None
+            and is_recovering(state)
+        ):
+            self._interrupted_call_settler.settle(state, self._ui_history)
 
     async def _run(
         self,
         state: FlowState,
         runtime: Optional[Runtime[Optional[RunInbox]]] = None,
     ) -> dict:
+        self._settle_interrupted_calls(state)
         claimed = self._claim_inbound_messages(state, runtime)
         if claimed:
             # Claimed before the model call, so nothing else in the run takes what is this agent's.

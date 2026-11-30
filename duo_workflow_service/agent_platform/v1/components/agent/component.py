@@ -1,3 +1,4 @@
+from functools import partial
 from typing import (
     Annotated,
     Any,
@@ -55,6 +56,10 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes import (
     WrapUpPrompt,
     approval_requests_key_for,
     approval_skip_sources_key_for,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    InterruptedCallSettler,
+    is_recovering,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
     READ_ONLY_REVIEWER_TOOLS,
@@ -248,6 +253,9 @@ class AgentComponentBase(PromptReference, BaseComponent):
         subkeys=[IOKeyTemplate.COMPONENT_NAME_TEMPLATE, "tool_approval_decision"],
         optional=True,
     )
+
+    # The transcript the nodes append to. The settler reads it, and it is the only place a component says which key.
+    _ui_chat_log_key: ClassVar[IOKey] = IOKey(target="ui_chat_log", optional=True)
 
     _outputs: ClassVar[tuple[IOKeyTemplate, ...]] = (
         IOKeyTemplate(
@@ -503,6 +511,27 @@ class AgentComponentBase(PromptReference, BaseComponent):
                 )
         return self
 
+    def _build_interrupted_call_settler(
+        self,
+        *,
+        conversation_history_key: RuntimeIOKey,
+        session_id_key: BaseIOKey,
+    ) -> InterruptedCallSettler:
+        """Build the settler this component's agent and tool nodes share, with the keys this component owns.
+
+        It logs into the history of whichever node asks, so the cards follow the events that node's flow enables.
+
+        Args:
+            conversation_history_key: The history whose last message holds the open calls.
+            session_id_key: The active subsession, which each card is stamped with.
+        """
+        return InterruptedCallSettler(
+            toolset=self.toolset,
+            conversation_history_key=conversation_history_key,
+            session_id_key=session_id_key,
+            ui_chat_log_key=self._ui_chat_log_key,
+        )
+
     @property
     def _default_conversation_history_key(self) -> RuntimeIOKey:
         """Return a ``RuntimeIOKey`` for this component's conversation history.
@@ -614,16 +643,45 @@ class AgentComponentBase(PromptReference, BaseComponent):
     def __entry_hook__(self) -> Annotated[str, "Entry node name"]:
         return f"{self.name}{NODE_ROLE_SEPARATOR}agent"
 
+    def _recovery_route(
+        self, state: FlowState, role: str, *, subagent: Optional[bool] = None
+    ) -> Optional[str]:
+        """Return the node a recovering turn goes to instead, or ``None`` when the router should route as usual.
+
+        A router calls this first, so what it does after is only what a normal turn needs, and this is the one place
+        that says where a recovery goes instead.
+
+        Args:
+            state: The flow state the router runs on.
+            role: The role of the node to go to, as in ``<component name>#<role>``.
+            subagent: Whether the redirect applies only to a component that runs as a subagent (True), only to one that
+                doesn't (False), or to both (the default).
+
+        Returns:
+            The name of the node to go to, or ``None`` while the turn is not being recovered or the redirect doesn't
+            apply to this component.
+        """
+        if is_recovering(state) and subagent in (None, self._is_subagent()):
+            return f"{self.name}{NODE_ROLE_SEPARATOR}{role}"
+        return None
+
     def _tool_approval_request_router(self, state: FlowState) -> str:
         """Route from tool approval request node.
 
         Routes to:
             - fetch: If approval is required (status=TOOL_CALL_APPROVAL_REQUIRED)
             - tools: If all tools pre-approved (status=EXECUTION)
+            - agent: If the turn is being recovered (status=RECOVERY): the node asked for nothing, and the agent
+                closes the interrupted calls. It doesn't go through the tool node, which would only add a checkpoint:
+                the agent settles the cards of the calls the turn left open itself (see ``InterruptedCallSettler``),
+                the way the tool node does when the turn is stopped there.
 
         Raises:
-            RoutingError: If status is neither TOOL_CALL_APPROVAL_REQUIRED nor EXECUTION.
+            RoutingError: If status is none of those.
         """
+        if (redirect := self._recovery_route(state, "agent")) is not None:
+            return redirect
+
         status = IOKey(target="status").value_from_state(state)
 
         if status == WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED:
@@ -652,6 +710,21 @@ class AgentComponentBase(PromptReference, BaseComponent):
             return f"{self.name}{NODE_ROLE_SEPARATOR}agent"
 
         raise RoutingError(f"Unexpected approval decision: {decision}")
+
+    def _final_response_router(
+        self, outgoing_router: RouterProtocol, state: FlowState
+    ) -> str:
+        """Route out of the final response node.
+
+        While the turn is being recovered, a top-level agent goes back to its agent node instead. A turn that stopped
+        right before its final response has nothing left to do but finish, and finishing would end the turn with the
+        message that recovers it unread. A subagent goes on to its supervisor, which reads it.
+        """
+        if (
+            redirect := self._recovery_route(state, "agent", subagent=False)
+        ) is not None:
+            return redirect
+        return outgoing_router.route(state)
 
     def _inbox_address(self, state: FlowState) -> Address:
         """Where this component claims from the run's inbox: its own name, or the run its dispatcher started."""
@@ -1161,6 +1234,13 @@ class AgentComponent(AgentComponentBase):
         return graph.compile(checkpointer=checkpointer)
 
     def _agent_node_router(self, state: FlowState) -> str:
+        # The agent of a subagent left the message that recovers the turn for its supervisor, so the history ends in a
+        # turn nobody answered. The end of its run is where a subagent hands control back (see `FinalResponseNode`).
+        if (
+            redirect := self._recovery_route(state, "final_response", subagent=True)
+        ) is not None:
+            return redirect
+
         history_iokey = self._conversation_history_key.to_iokey(state)
         history: list[BaseMessage] = history_iokey.value_from_state(state) or []
         if not history:
@@ -1283,6 +1363,10 @@ class AgentComponent(AgentComponentBase):
             internal_event_client=self.internal_event_client,
         )
 
+        settler = self._build_interrupted_call_settler(
+            conversation_history_key=self._conversation_history_key,
+            session_id_key=self._session_id_key,
+        )
         node_agent = AgentNode(
             name=self.__entry_hook__(),
             conversation_history_key=self._conversation_history_key,
@@ -1305,6 +1389,7 @@ class AgentComponent(AgentComponentBase):
             prompt_template_inputs={"tools_enabled": self._tools_enabled(prompt)},
             wrap_up_prompt=wrap_up_prompt,
             session_id_key=self._session_id_key,
+            interrupted_call_settler=settler,
         )
         node_tools = ToolNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}tools",
@@ -1321,6 +1406,7 @@ class AgentComponent(AgentComponentBase):
             identical_call_limit=self.identical_tool_call_limit,
             identical_call_max_wrap_up_retries=self.max_wrap_up_retries,
             halt_on_denied_tool=self.environment not in INTERACTIVE_ENVIRONMENTS,
+            interrupted_call_settler=settler,
         )
         node_final_response = FinalResponseNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}final_response",
@@ -1364,5 +1450,5 @@ class AgentComponent(AgentComponentBase):
 
         graph.add_conditional_edges(
             node_final_response.name,
-            router.route,
+            partial(self._final_response_router, router),
         )
