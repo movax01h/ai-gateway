@@ -24,6 +24,8 @@ __all__ = [
     "attribute_message",
     "build_review_payload",
     "build_summary",
+    "describe_finalized_review",
+    "finalize_findings",
     "render_posted_finding",
     "render_previous_findings",
     "render_structured_finding",
@@ -99,16 +101,23 @@ def _clean_narrative(narrative: Optional[str]) -> str:
     return _ESCAPED_BULLET_BREAK.sub(lambda m: m.group().replace("\\n", "\n"), text)
 
 
-def build_summary(findings: List[Dict[str, Any]], narrative: Optional[str]) -> str:
+def build_summary(
+    findings: List[Dict[str, Any]],
+    narrative: Optional[str],
+    notice: Optional[str] = None,
+) -> str:
     """Compose the reader-facing overview: the reviewer's narrative.
 
     The narrative is the reviewer's own judgment, carried verbatim apart from stripping trailing tool-call markup and
     repairing escaped bullet breaks. The merge request page lists the findings from the posted comments, so the
-    overview leaves them out; computed counts stand in only when the reviewer wrote no narrative.
+    overview leaves them out; computed counts stand in only when the reviewer wrote no narrative. A `notice` opens the
+    overview, ahead of whatever the reviewer wrote.
     """
-    text = _clean_narrative(narrative)
-    if text:
-        return text
+    overview = _clean_narrative(narrative) or _count_overview(findings)
+    return f"{notice}\n\n{overview}" if notice else overview
+
+
+def _count_overview(findings: List[Dict[str, Any]]) -> str:
     if not findings:
         return "No issues were raised in this review."
 
@@ -280,6 +289,52 @@ def render_structured_finding(finding: Dict[str, Any]) -> Dict[str, Any]:
     rendered["message"] = attribute_message(finding)
     rendered.update(anchor_fields(finding))
     return rendered
+
+
+def finalize_findings(
+    findings: List[Dict[str, Any]],
+    narrative: Optional[str],
+    min_confidence: int = 0,
+    notice: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Gate, order, count and summarise the findings for a client that renders them itself.
+
+    The mapping is a contract with that client, so every terminal step that returns a review instead of posting it
+    builds it here.
+    """
+    published, suppressed = select_findings(findings, min_confidence)
+    return {
+        "findings": [render_structured_finding(f) for f in published],
+        "summary": build_summary(published, narrative, notice),
+        "counts": severity_counts(published),
+        "published": len(published),
+        "suppressed_below_threshold": suppressed,
+        "min_confidence": min_confidence,
+    }
+
+
+def describe_finalized_review(review: Any, min_confidence: int) -> str:
+    """One line for the session log saying what a finalized review holds, or that it is still to come."""
+    if not isinstance(review, dict):
+        return "Finalize the review findings"
+
+    published = review.get("published", 0)
+    counts = review.get("counts") or {}
+    breakdown = ", ".join(
+        f"{counts[severity]} {severity}"
+        for severity in SEVERITY_ORDER
+        if counts.get(severity)
+    )
+    message = f"Review finished: {published} finding{'s' if published != 1 else ''}"
+    if breakdown:
+        message += f" ({breakdown})"
+    suppressed = review.get("suppressed_below_threshold", 0)
+    if suppressed:
+        message += (
+            f", {suppressed} suppressed below confidence "
+            f"{review.get('min_confidence', min_confidence)}"
+        )
+    return message
 
 
 def build_review_payload(
