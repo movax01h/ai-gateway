@@ -377,7 +377,8 @@ configurable_unit_primitives:
       large:
         models:
           - claude_opus_5_5
-          - kimi_k3_fireworks
+          - kimi_k3_1_pro_fireworks
+          - gemini_4_neon_vertex
         keywords:
           - refactor
           - migration
@@ -385,9 +386,12 @@ configurable_unit_primitives:
           - concurrency
           - architecture
           - security
+      medium:
+        models:
+          - claude_sonnet_5_5_vertex
       small:
         models:
-          - gpt_6_luna
+          - claude_haiku_5_5_vertex
         keywords:
           - typo
           - readme
@@ -395,7 +399,7 @@ configurable_unit_primitives:
           - bump
           - rename
           - unused
-      classifier: claude_haiku_4_5_20251001_vertex
+      classifier: claude_haiku_5_5_vertex
     selectable_models:
       - "claude_sonnet_4_6"
       - "claude_sonnet_4_6_vertex"
