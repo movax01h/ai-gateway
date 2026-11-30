@@ -300,6 +300,9 @@ class Workflow(AbstractWorkflow):
         self._agent_name_override = kwargs.pop("agent_name_override", None)
         component_inputs_config = kwargs.pop("component_inputs_config", None)
         kwargs.pop("catalog_items", None)
+        self._chat_registry_flow_id: Optional[str] = kwargs.pop(
+            "registry_flow_id", None
+        )
         self._workflow_id = workflow_id
         self._workflow_type = workflow_type
 
@@ -342,6 +345,14 @@ class Workflow(AbstractWorkflow):
         # cannot serialise the category and a persisted one breaks reading the session
         # back.
         self._additional_context = strip_command_context(self._additional_context)
+
+    @override
+    def _registry_flow_id(self) -> Optional[str]:
+        """The Flow Registry id of the chat-partial config this workflow runs.
+
+        ``None`` for the default chat and for inline configs, which have no registry identity.
+        """
+        return self._chat_registry_flow_id
 
     def _forced_tool_call_message(self, forced: ForcedToolCall) -> AIMessage:
         """An assistant turn carrying the tool call the client chose.

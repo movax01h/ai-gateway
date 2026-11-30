@@ -41,6 +41,7 @@ from .search_system import *
 from .security import *
 from .session_context import *
 from .start_flow import *
+from .support_kb_search import *
 from .testing import *
 from .todo_write import *
 from .toolset import *

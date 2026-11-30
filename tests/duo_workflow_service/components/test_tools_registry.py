@@ -1534,6 +1534,7 @@ class TestUnavailableTools:
                 "missing_privilege_tools",
                 "unsupported_client_tools",
                 "session_disabled_tools",
+                "not_deployed_tools",
                 "unknown_tools",
             )
             for name in expected_fields.get(key, [])
@@ -3829,6 +3830,116 @@ def test_bl_security_tools_follow_the_registry_flow_id(
     assert "edit_file" in registry._enabled_tools
 
 
+@pytest.fixture(name="kb_search_enabled")
+def kb_search_enabled_fixture(monkeypatch):
+    """Opt this deployment in to the Support KB search tool."""
+    monkeypatch.setenv("AIGW_SUPPORT_KB_SEARCH__ENABLED", "true")
+
+
+@pytest.fixture(name="kb_search_disabled")
+def kb_search_disabled_fixture(monkeypatch):
+    """A deployment that did not opt in, whatever the developer's environment says."""
+    monkeypatch.delenv("AIGW_SUPPORT_KB_SEARCH__ENABLED", raising=False)
+
+
+@pytest.mark.parametrize(
+    ("registry_flow_id", "has_kb_tool"),
+    [
+        ("support_assistant", True),
+        ("developer", False),
+        ("bl_security", False),
+        (None, False),
+    ],
+    ids=["support_assistant", "other_flow", "bl_security", "inline_or_default"],
+)
+@pytest.mark.usefixtures("kb_search_enabled")
+def test_support_kb_search_follows_the_registry_flow_id(
+    tool_metadata, registry_flow_id, has_kb_tool
+):
+    registry = ToolsRegistry(
+        enabled_tools=["read_only_gitlab"],
+        preapproved_tools=["read_only_gitlab"],
+        tool_metadata=tool_metadata,
+        registry_flow_id=registry_flow_id,
+    )
+
+    assert ("gitlab_support_kb_search" in registry._enabled_tools) is has_kb_tool
+    # Dropping the tool leaves the rest of the privilege in place.
+    assert "gitlab_documentation_search" in registry._enabled_tools
+    toolset = registry.toolset(["gitlab_support_kb_search"])
+    assert ("gitlab_support_kb_search" in toolset) is has_kb_tool
+
+
+@pytest.mark.parametrize(
+    ("env_value", "has_kb_tool"),
+    [(None, False), ("false", False), ("true", True)],
+    ids=["unset", "disabled", "enabled"],
+)
+def test_support_kb_search_follows_the_deployment_setting(
+    monkeypatch, tool_metadata, env_value, has_kb_tool
+):
+    if env_value is None:
+        monkeypatch.delenv("AIGW_SUPPORT_KB_SEARCH__ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("AIGW_SUPPORT_KB_SEARCH__ENABLED", env_value)
+
+    registry = ToolsRegistry(
+        enabled_tools=["read_only_gitlab"],
+        preapproved_tools=["read_only_gitlab"],
+        tool_metadata=tool_metadata,
+        registry_flow_id="support_assistant",
+    )
+
+    assert ("gitlab_support_kb_search" in registry._enabled_tools) is has_kb_tool
+    assert "gitlab_documentation_search" in registry._enabled_tools
+
+
+@pytest.mark.usefixtures("kb_search_disabled")
+def test_support_kb_search_not_deployed_is_reported_as_such(tool_metadata):
+    registry = ToolsRegistry(
+        enabled_tools=["read_only_gitlab"],
+        preapproved_tools=["read_only_gitlab"],
+        tool_metadata=tool_metadata,
+        registry_flow_id="support_assistant",
+    )
+
+    assert registry._unavailable_reason("gitlab_support_kb_search") == "not_deployed"
+
+    with capture_logs() as cap_logs:
+        toolset = registry.toolset(["gitlab_support_kb_search"])
+
+    assert "gitlab_support_kb_search" not in toolset
+    assert [
+        e for e in cap_logs if e["event"] == "Requested tools unavailable in toolset"
+    ] == [
+        {
+            "event": "Requested tools unavailable in toolset",
+            "log_level": "info",
+            "not_deployed_tools": ["gitlab_support_kb_search"],
+        }
+    ]
+
+
+@pytest.mark.usefixtures("kb_search_disabled")
+def test_support_kb_search_flow_restriction_wins_over_deployment(tool_metadata):
+    """Another flow was never going to get the tool, so the log should not blame the deployment."""
+    registry = ToolsRegistry(
+        enabled_tools=["read_only_gitlab"],
+        preapproved_tools=["read_only_gitlab"],
+        tool_metadata=tool_metadata,
+        registry_flow_id="developer",
+    )
+
+    assert registry._unavailable_reason("gitlab_support_kb_search") == "flow_restricted"
+
+
+def test_support_kb_search_is_limited_to_support_assistant():
+    assert tools.SupportKbSearch.allowed_flows == frozenset({"support_assistant"})
+    assert tools_registry.allowed_flows_for_tool("gitlab_support_kb_search") == (
+        frozenset({"support_assistant"})
+    )
+
+
 def _is_bl_tool(tool_cls):
     if "name" in tool_cls.model_fields:
         return tool_cls.model_fields["name"].default.startswith("bl_")
@@ -3960,6 +4071,7 @@ _EXPECTED_CEILING_EXEMPT = [
     "gitlab_merge_request_search",
     "gitlab_milestone_search",
     "gitlab_note_search",
+    "gitlab_support_kb_search",
     "gitlab_wiki_blob_search",
     "grep",
     "list_all_merge_request_notes",

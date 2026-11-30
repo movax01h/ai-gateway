@@ -201,6 +201,7 @@ _READ_ONLY_GITLAB_TOOLS: list[Type[BaseTool]] = [
     tools.ListAscpComponents,
     tools.GetWikiPage,
     tools.DocumentationSearch,
+    tools.SupportKbSearch,
     GitLabApiGet,
     GitLabGraphQL,
 ]
@@ -213,6 +214,7 @@ UnavailableReason = Literal[
     "missing_privilege",
     "unsupported_client",
     "session_disabled",
+    "not_deployed",
     "unknown",
 ]
 
@@ -731,6 +733,8 @@ class ToolsRegistry:
         """Build the tools a workflow can use.
 
         ``registry_flow_id`` is the Flow Registry id of the config the workflow runs, ``None`` for any other config.
+        A tool whose ``is_deployed`` returns False is left out, as this deployment did not opt in to it. Only the
+        flow validator overrides ``_is_deployed``, so a config that names such a tool still validates.
         ``workflow_config`` is the session's settings, for tools whose ``is_available`` depends on them.
         """
         tools_for_agent_privileges: dict[str, ToolsOrConfigs] = dict(_AGENT_PRIVILEGES)
@@ -788,12 +792,20 @@ class ToolsRegistry:
         self._approved_cache: set[tuple[str, str]] = set()
         # Tools whose own `is_available` ruled them out for this session, for the dropped-tool log.
         self._session_disabled_tool_names: set[str] = set()
+        # Tools this deployment did not opt in to (`is_deployed`), for the dropped-tool log.
+        self._not_deployed_tool_names: set[str] = set()
 
         self._registry_flow_id = registry_flow_id
         for privilege in enabled_tools:
             for tool_cls_or_config in tools_for_agent_privileges.get(privilege, []):
                 allowed_flows = getattr(tool_cls_or_config, "allowed_flows", None)
                 if allowed_flows is not None and registry_flow_id not in allowed_flows:
+                    continue
+                if not self._is_deployed(tool_cls_or_config):
+                    # Only classes carry the hook, never an MCP config dict.
+                    self._not_deployed_tool_names.add(
+                        _tool_name(cast(Type[BaseTool], tool_cls_or_config))
+                    )
                     continue
                 # Handle both regular tool classes and MCP tool configs
                 if (
@@ -890,6 +902,14 @@ class ToolsRegistry:
         self._preapproved_tool_names -= self._ask_tool_names
         self._promoted_tool_names -= self._ask_tool_names
         self._promotable_tool_names -= self._ask_tool_names
+
+    def _is_deployed(self, tool_cls_or_config: Any) -> bool:
+        """Whether this deployment opted in to the tool; a tool without an ``is_deployed`` hook always is.
+
+        MCP configs are dicts, so they never carry the hook.
+        """
+        is_deployed = getattr(tool_cls_or_config, "is_deployed", None)
+        return is_deployed is None or bool(is_deployed())
 
     def _promotion_candidates(self, names: Iterable[str]) -> set[str]:
         return {
@@ -1266,10 +1286,17 @@ class ToolsRegistry:
         the privilege was enabled (or none is needed), but the client cannot run the tool.
         ``session_disabled``: the client can run the tool, but the tool's own ``is_available`` ruled
         it out for this session, such as web search without the user's opt-in.
+        ``not_deployed``: the tool's ``is_deployed`` is False, so this deployment did not opt in to it
+        (for example a self-hosted service without the Support KB setting).
         ``unknown``: the registry does not know the name, typically a typo in a custom flow.
         """
+        dropped_by_hook: Optional[UnavailableReason] = None
         if tool_name in self._session_disabled_tool_names:
-            return "session_disabled"
+            dropped_by_hook = "session_disabled"
+        elif tool_name in self._not_deployed_tool_names:
+            dropped_by_hook = "not_deployed"
+        if dropped_by_hook:
+            return dropped_by_hook
         grant = self._tool_grants.get(tool_name)
         if grant is None:
             if tool_name in self._capability_dependent_tool_names:
@@ -1322,6 +1349,7 @@ def _report_unavailable_tools(
         "missing_privilege_tools": missing_privilege_tools,
         "unsupported_client_tools": tools_with("unsupported_client"),
         "session_disabled_tools": tools_with("session_disabled"),
+        "not_deployed_tools": tools_with("not_deployed"),
         "unknown_tools": tools_with("unknown"),
         "granting_privileges": sorted(
             {
