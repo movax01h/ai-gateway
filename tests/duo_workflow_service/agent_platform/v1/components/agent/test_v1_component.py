@@ -820,6 +820,55 @@ class TestResponseSchemaDefinition:
         ).get_on_behalf.return_value
         assert prompt.ainvoke.await_count == 1
 
+    @pytest.mark.asyncio
+    async def test_content_filter_on_every_turn_stops_with_refusal(
+        self, request, base_flow_state
+    ):
+        """Blocked turns are retried up to the wrap-up turn, then stop the agent as a refusal, not as stuck."""
+        filtered = [
+            AIMessage(content="", response_metadata={"finish_reason": "content_filter"})
+            for _ in range(10)
+        ]
+        with pytest.raises(ModelRefusalError):
+            await self._run_graph_with_replies(
+                filtered,
+                **self._graph_fixtures(request),
+                base_flow_state=base_flow_state,
+            )
+        prompt = request.getfixturevalue(
+            "mock_prompt_registry"
+        ).get_on_behalf.return_value
+        assert prompt.ainvoke.await_count == 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "filtered_turns", [1, 3], ids=["first_retry", "wrap_up_turn"]
+    )
+    async def test_content_filter_then_final_answer_succeed(
+        self, filtered_turns, request, base_flow_state
+    ):
+        """The content filter sometimes lets a retry through, so a later final answer still completes."""
+        final = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "final",
+                    "name": self.INLINE_SCHEMA_ID,
+                    "args": {"summary": "done", "score": 5},
+                }
+            ],
+        )
+        filtered = [
+            AIMessage(content="", response_metadata={"finish_reason": "content_filter"})
+            for _ in range(filtered_turns)
+        ]
+        prompt = await self._run_graph_with_replies(
+            [*filtered, final],
+            **self._graph_fixtures(request),
+            base_flow_state=base_flow_state,
+        )
+        assert prompt.ainvoke.await_count == filtered_turns + 1
+
     @staticmethod
     def _graph_fixtures(request):
         return {

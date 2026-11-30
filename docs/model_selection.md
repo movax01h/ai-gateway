@@ -559,8 +559,9 @@ A session started by a mention is read differently, because the comment is the t
 - The task is the discussion that ends with the mention (`triggering_conversation` in the `agent_platform_trigger_context` additional context).
 - The issue or merge request is added after it as context.
 
-The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `large`, or `unsure` under a three-second timeout.
-A `small` or `large` answer makes that tag's model the request's `default`.
+The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, `large`, or `unsure` under a five-second timeout.
+An answer that names a tag in `models_for_tags` makes that tag's model the request's `default`.
+A `small` answer is raised to `medium` when the task is longer than 3,000 characters or a `large` keyword matched, because a request like that is rarely fully specified. This needs a `medium` tag in `models_for_tags`. The log line keeps the classifier's answer as `raw_answer`.
 `unsure`, a timeout, or an error keeps the configured `default_models`, and requests that name an explicit model `identifier` are never routed.
 
 Before the classifier runs, the task is scored against each tag's `keywords` with BM25, and the first matching tag (in the order tags are declared in `models_for_tags`) is passed to the classifier as a hint.
@@ -571,6 +572,16 @@ The keyword lists come from the goal templates GitLab Rails renders for assignme
 
 Components that declare their own `model_tags` are unaffected: they keep resolving through `ModelMetadataByTag.get`.
 
+#### Choosing the models in each tier
+
+The models in each tier live in `unit_primitives.yml`, not on this page, because they change with model releases. When you add or swap a model in a tier:
+
+- Back the change with a SWE Bench Pro run on the [DAP model eval dashboard](https://dap-model-eval-ac274e.gitlab.io/), compared against the feature's default model.
+- Keep at least one model in every tier that doesn't require paid credits, so trials still route. `ModelSelectionConfig.validate()` rejects a tag where every model requires paid credits.
+- Mix vendors within a tier where the evals allow it, so a team that turns off one provider or model family still has a model in each tier.
+
+If a tier has no usable model for a request, routing keeps the default model. Apart from the `small` to `medium` step above, it never moves the request to a different tier.
+
 #### Routing telemetry
 
 With the flag on, every workflow start where the classifier answers with a tag emits one structured log line and one `duo_workflow_model_routing_decision` internal event ([definition](../config/events/duo_workflow_model_routing_decision.yml)). The log line carries every field below by name. The event carries each value once, using Snowplow's built-in columns where they fit:
@@ -578,7 +589,7 @@ With the flag on, every workflow start where the classifier answers with a tag e
 | Log field               | Event field                                    | Meaning                                                                                                                                                                                  |
 | ----------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `workflow_id`           | `value` (numeric) and `ai_context.workflow_id` | The workflow ID from the start request.                                                                                                                                                  |
-| `tag`                   | `label`                                        | The tag the classifier picked.                                                                                                                                                           |
+| `tag`                   | `label`                                        | The tag the request was routed to.                                                                                                                                                       |
 | `outcome`               | `property`                                     | `routed` when the tag resolved to its own model; `fallback_default` when the tag has no resolvable model and the request kept the default. A fallback is also logged at `warning` level. |
 | `feature_setting`       | `extra.feature_setting`                        | The feature setting whose `models_for_tags` was matched.                                                                                                                                 |
 | `matched_keywords`      | `extra.matched_keywords`                       | The keyword hint: every keyword of the first matching tag found in the task, in policy order. Empty when no keyword matched. Can belong to another tag when the classifier overrode it.  |

@@ -921,7 +921,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     )
                     continue
 
-                self._check_text_only_turn(completion, text_only_turns)
+                self._check_text_only_turn(completion, text_only_turns, finish_reason)
 
                 # Without a schema a text-only message is itself the final answer, so
                 # emitting it would duplicate. In schema mode it is deliberation.
@@ -1041,7 +1041,18 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             return [*history, HumanMessage(content=self._wrap_up_message())]
         return [*history, HumanMessage(content=self._continue_message())]
 
-    def _check_text_only_turn(self, completion: AIMessage, previous_turns: int) -> None:
+    def _check_text_only_turn(
+        self,
+        completion: AIMessage,
+        previous_turns: int,
+        finish_reason: Optional[LLMFinishReason],
+    ) -> None:
+        """Log a text-only turn in schema mode, and stop the agent if it replied so to the wrap-up instruction.
+
+        Raises:
+            ModelRefusalError: When the content filter blocked the reply to the wrap-up instruction.
+            AgentStuckError: When the reply to the wrap-up instruction is any other text-only turn.
+        """
         if completion.tool_calls or not self._deliberates_in_text():
             return
         log.warning(
@@ -1052,6 +1063,11 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         )
         # At the cap, the request carried the wrap-up instruction, and this reply ignored it.
         if previous_turns >= self._MAX_TEXT_ONLY_TURNS:
+            # Unlike a refusal, a blocked turn is retried, because the filter sometimes lets a
+            # later attempt through. Blocked again here, the model refused the content: the
+            # agent is not stuck.
+            if finish_reason == LLMFinishReason.CONTENT_FILTER:
+                raise self._refusal_error(completion)
             raise AgentStuckError(
                 f"Agent '{self.name}' is stuck: it replied in text without calling a tool "
                 f"{previous_turns + 1} times in a row, the last after the wrap-up instruction."

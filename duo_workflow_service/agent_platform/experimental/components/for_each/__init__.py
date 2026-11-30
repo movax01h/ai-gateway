@@ -23,6 +23,7 @@ from duo_workflow_service.agent_platform.experimental.components.for_each.config
     ForEachConfig,
 )
 from duo_workflow_service.agent_platform.experimental.components.for_each.errors import (
+    CONTAINED_EXCEPTIONS,
     ITEM_ERROR_SUBKEY,
     TERMINAL_EXCEPTIONS,
     AllItemsFailedError,
@@ -36,6 +37,7 @@ from duo_workflow_service.agent_platform.experimental.components.for_each.unit i
 
 __all__ = [
     "BRANCHES_SUBKEY",
+    "CONTAINED_EXCEPTIONS",
     "ERRORS_SUBKEY",
     "FAILED_SUBKEY",
     "ITEM_ERROR_SUBKEY",

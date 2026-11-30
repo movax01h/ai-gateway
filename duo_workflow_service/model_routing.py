@@ -35,8 +35,11 @@ from lib.internal_events.event_enum import EventEnum
 log = structlog.stdlib.get_logger("model_routing")
 
 CLASSIFIER_PROMPT_ID = "classify_goal_tier"
-CLASSIFIER_TIMEOUT_S = 3.0
+# Long requests take Claude Haiku 5.5 up to 4 s with thinking.
+CLASSIFIER_TIMEOUT_S = 5.0
 CLASSIFIER_MAX_CHARS = 6000
+# Long requests are rarely fully specified, so a small answer for one goes to medium.
+_SMALL_MAX_CHARS = 3000
 RESOURCE_PATHS = {"work_item": "issues", "merge_request": "merge_requests"}
 
 
@@ -60,7 +63,8 @@ class RoutingDecision(BaseModel):
 
     Attributes:
         feature_setting: The feature setting whose `models_for_tags` policy was used.
-        tag: The tag the classifier picked.
+        tag: The tag the request routed to: the classifier's pick, except that a `small` pick for a long or
+            `large`-hinted task is raised to `medium`. The log line keeps the pick as `raw_answer`.
         matched_keywords: The keywords passed to the classifier as a hint: every keyword of the first declared tag
             found in the task, copied from `unit_primitives.yml`. Empty when no keyword matched. They can belong to
             a different tag than `tag` when the classifier overrode the hint.
@@ -203,11 +207,23 @@ async def route_default_model_by_classifier(
     except asyncio.TimeoutError:
         answer = "timeout"
 
+    # A small answer is trusted only for a short request with no large keyword. A long request is rarely
+    # fully specified, and a large keyword hint means the task may be harder than it reads. Both go to
+    # medium, when the policy has one.
+    raw_answer = answer
+    if (
+        answer == "small"
+        and "medium" in metadata_by_tag.by_tag
+        and (len(task) > _SMALL_MAX_CHARS or hint_tag == "large")
+    ):
+        answer = "medium"
+
     routed = metadata_by_tag.by_tag.get(answer)
     log.info(
         "Classified goal tier",
         feature_setting=feature_setting,
         answer=answer,
+        raw_answer=raw_answer,
         hint_tag=hint_tag,
         hint_keyword=hint_keyword,
         latency_ms=round((time.monotonic() - started) * 1000),

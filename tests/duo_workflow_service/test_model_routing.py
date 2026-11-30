@@ -40,7 +40,11 @@ def routable_context_fixture():
     large = _metadata("claude_sonnet_4_6_vertex")
     by_tag = ModelMetadataByTag(
         default=large,
-        by_tag={"small": _metadata("claude_haiku_4_5_20251001_vertex"), "large": large},
+        by_tag={
+            "small": _metadata("claude_haiku_4_5_20251001_vertex"),
+            "medium": _metadata("claude_sonnet_5_5_vertex"),
+            "large": large,
+        },
         feature_setting="duo_developer",
     )
     current_model_metadata_with_size_context.set(by_tag)
@@ -92,6 +96,106 @@ async def test_route_default_model(
     assert tag == expected_tag
     expected = routable_context.by_tag[tag] if tag else routable_context.default
     assert current_model_metadata_context.get() is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on")
+async def test_medium_answer_routes_to_the_medium_tier(routable_context):
+    registry = _registry(AsyncMock(return_value=AIMessage(content="medium")))
+
+    decision = await route_default_model(
+        "Add pagination", Mock(), None, None, Mock(), registry
+    )
+
+    assert decision == RoutingDecision(
+        feature_setting="duo_developer",
+        tag="medium",
+        matched_keywords=[],
+        outcome=RoutingOutcome.ROUTED,
+        gitlab_identifier="claude_sonnet_5_5_vertex",
+        classifier_identifier="claude_haiku_4_5_20251001_vertex",
+    )
+    assert current_model_metadata_context.get() is routable_context.by_tag["medium"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on")
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "Add pagination " * 250,
+        "Fix the race condition in the cache warmer",
+    ],
+)
+async def test_small_answer_for_a_long_or_large_hinted_goal_goes_to_medium(
+    routable_context, goal
+):
+    registry = _registry(AsyncMock(return_value=AIMessage(content="small")))
+
+    decision = await route_default_model(goal, Mock(), None, None, Mock(), registry)
+
+    assert decision.tag == "medium"
+    assert current_model_metadata_context.get() is routable_context.by_tag["medium"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on")
+async def test_small_guard_logs_the_raw_answer(routable_context):
+    registry = _registry(AsyncMock(return_value=AIMessage(content="small")))
+
+    with capture_logs() as cap_logs:
+        await route_default_model(
+            "Add pagination " * 250, Mock(), None, None, Mock(), registry
+        )
+
+    classified = next(e for e in cap_logs if e["event"] == "Classified goal tier")
+    assert (classified["raw_answer"], classified["answer"]) == ("small", "medium")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on")
+@pytest.mark.parametrize(
+    ("answer", "goal", "expected_tag"),
+    [
+        ("large", "Add pagination " * 250, "large"),
+        ("medium", "Fix the race condition in the cache warmer", "medium"),
+        # Exactly at the limit is still short enough to stay small.
+        ("small", "x" * 3000, "small"),
+    ],
+)
+async def test_small_guard_leaves_other_answers_and_short_goals_alone(
+    routable_context, answer, goal, expected_tag
+):
+    registry = _registry(AsyncMock(return_value=AIMessage(content=answer)))
+
+    decision = await route_default_model(goal, Mock(), None, None, Mock(), registry)
+
+    assert decision.tag == expected_tag
+    assert current_model_metadata_context.get() is routable_context.by_tag[expected_tag]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on")
+async def test_small_answer_stays_small_when_the_policy_has_no_medium_tag(
+    routable_context,
+):
+    without_medium = routable_context.model_copy(
+        update={
+            "by_tag": {
+                tag: model
+                for tag, model in routable_context.by_tag.items()
+                if tag != "medium"
+            }
+        }
+    )
+    current_model_metadata_with_size_context.set(without_medium)
+    registry = _registry(AsyncMock(return_value=AIMessage(content="small")))
+
+    decision = await route_default_model(
+        "Add pagination " * 250, Mock(), None, None, Mock(), registry
+    )
+
+    assert decision.tag == "small"
 
 
 @pytest.mark.asyncio
