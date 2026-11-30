@@ -83,6 +83,181 @@ setup_script:
   - npm install -g @anthropic-ai/sandbox-runtime@0.0.77
   - test -s "$(npm root -g)/@anthropic-ai/sandbox-runtime/package.json"
 
+  # gVisor runner fleet: TEMPORARY, ported from
+  # https://gitlab.com/gitlab-org/duo-workflow/default-docker-image/-/merge_requests/73
+  # (adapted to apt). Remove the next two steps once the gVisor runners carry
+  # the upstream fix (gVisor release-20261109.0 or later). Removal tracked in
+  # https://gitlab.com/gitlab-org/ai-powered/agent-foundations/agent-execution/runner-execution/runner-execution/-/work_items/5
+  #
+  # Replace bwrap with a patched build, only where the image's bwrap fails
+  # the way it does on gVisor.
+  #
+  # SRT runs bwrap with --unshare-net whenever a network policy is set. bwrap
+  # then adds 127.0.0.1/8 to `lo` and exits if that fails. In a gVisor network
+  # namespace the address is already present, so stock bwrap dies with
+  # "loopback: Failed RTM_NEWADDR" and SRT fails open. With the patch, bwrap
+  # continues after a failed RTM_NEWADDR only when `lo` already has 127.0.0.1/8,
+  # and after a failed RTM_NEWLINK only when `lo` is already up (GKE gVisor
+  # rejects both calls). Any other failure is still fatal.
+  #
+  # Where bwrap already works (normal runners, a fixed gVisor, a resumed
+  # session that was patched before) this step does nothing. Otherwise it
+  # builds bubblewrap 0.8.0 from the checksum-pinned source with the patch
+  # below and installs it over the bwrap on PATH, which is the one SRT uses.
+  # The build tools stay installed for the rest of the session.
+  # Everything runs in a subshell so nothing leaks into the rest of the job.
+  - |
+    (
+      fail() { echo "ERROR (bwrap gVisor patch): $*" >&2; exit 1; }
+      # Probe with the same unshare prefix as the sandbox check and GitLab's
+      # pre-check. Where root cannot create namespaces, bare bwrap fails before
+      # it reaches the loopback setup, which would hide the gVisor failure.
+      if unshare -m true 2>/dev/null; then u="unshare -m"; elif unshare -rm true 2>/dev/null; then u="unshare -rm"; else u=""; fi
+      err="$($u bwrap --unshare-net --ro-bind / / true 2>&1)" &&
+        { echo "bwrap gVisor patch: not needed, $(bwrap --version) starts with --unshare-net"; exit 0; }
+      echo "$err" | grep -q 'Failed RTM_NEWADDR' ||
+        { echo "bwrap gVisor patch: not applied, bwrap fails for a different reason: $err"; exit 0; }
+      echo "bwrap gVisor patch: $(bwrap --version) fails with '$err', building a patched bwrap"
+      started="$(date +%s)"
+      dest="$(command -v bwrap)"
+      work="$(mktemp -d)" || fail "cannot create a work directory"
+
+      # The patch from https://gitlab.com/gitlab-org/gitlab/-/work_items/597038#note_4265612065,
+      # with the timestamps dropped from its header, extended so a failed RTM_NEWLINK
+      # is tolerated when lo is already up (GKE gVisor rejects both calls).
+      # The result is verified below.
+      cat > "$work/loopback.patch" <<'BWRAP_PATCH'
+    --- network.c.original
+    +++ network.c
+    @@ -20,6 +20,7 @@
+     #include "config.h"
+
+     #include <arpa/inet.h>
+    +#include <ifaddrs.h>
+     #include <net/if.h>
+     #include <netinet/in.h>
+     #include <linux/loop.h>
+    @@ -179,8 +180,30 @@
+       assert (header->nlmsg_len < sizeof (buffer));
+
+       if (rtnl_do_request (rtnl_fd, header) != 0)
+    -    die_with_error ("loopback: Failed RTM_NEWADDR");
+    +    {
+    +      struct ifaddrs *addresses = NULL, *entry;
+    +      int found = 0;
+
+    +      if (getifaddrs (&addresses) == 0)
+    +        {
+    +          for (entry = addresses; entry != NULL; entry = entry->ifa_next)
+    +            {
+    +              if (entry->ifa_addr != NULL && entry->ifa_netmask != NULL &&
+    +                  entry->ifa_addr->sa_family == AF_INET &&
+    +                  entry->ifa_netmask->sa_family == AF_INET &&
+    +                  strcmp (entry->ifa_name, "lo") == 0 &&
+    +                  (entry->ifa_flags & IFF_LOOPBACK) != 0 &&
+    +                  ((struct sockaddr_in *) entry->ifa_addr)->sin_addr.s_addr == htonl (INADDR_LOOPBACK) &&
+    +                  ((struct sockaddr_in *) entry->ifa_netmask)->sin_addr.s_addr == htonl (0xff000000))
+    +                found = 1;
+    +            }
+    +          freeifaddrs (addresses);
+    +        }
+    +
+    +      if (!found)
+    +        die_with_error ("loopback: Failed RTM_NEWADDR and expected address is absent");
+    +    }
+    +
+       header = rtnl_setup_request (buffer, RTM_NEWLINK,
+                                    NLM_F_ACK,
+                                    sizeof (struct ifinfomsg));
+    @@ -195,5 +218,23 @@
+       assert (header->nlmsg_len < sizeof (buffer));
+
+       if (rtnl_do_request (rtnl_fd, header) != 0)
+    -    die_with_error ("loopback: Failed RTM_NEWLINK");
+    +    {
+    +      struct ifaddrs *addresses = NULL, *entry;
+    +      int up = 0;
+    +
+    +      if (getifaddrs (&addresses) == 0)
+    +        {
+    +          for (entry = addresses; entry != NULL; entry = entry->ifa_next)
+    +            {
+    +              if (strcmp (entry->ifa_name, "lo") == 0 &&
+    +                  (entry->ifa_flags & IFF_LOOPBACK) != 0 &&
+    +                  (entry->ifa_flags & IFF_UP) != 0)
+    +                up = 1;
+    +            }
+    +          freeifaddrs (addresses);
+    +        }
+    +
+    +      if (!up)
+    +        die_with_error ("loopback: Failed RTM_NEWLINK and lo is not up");
+    +    }
+     }
+    BWRAP_PATCH
+
+      { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          gcc make autoconf automake libtool pkg-config libcap-dev patch; } > "$work/tools.log" 2>&1 ||
+        { tail -n 20 "$work/tools.log"; fail "cannot install the build tools"; }
+      curl -fsSL --retry 3 "https://codeload.github.com/containers/bubblewrap/tar.gz/refs/tags/v0.8.0" \
+        -o "$work/bubblewrap.tar.gz" || fail "cannot download the bubblewrap source"
+      echo "8ede2b605d5aaf68aaa6ef1a5264ba7a31108c98417a8f88d289d0b5fa820c1b  $work/bubblewrap.tar.gz" |
+        sha256sum -c - > /dev/null || fail "bubblewrap source checksum mismatch"
+      mkdir "$work/src" && tar -xzf "$work/bubblewrap.tar.gz" -C "$work/src" --strip-components=1 ||
+        fail "cannot unpack the bubblewrap source"
+      cd "$work/src" || fail "cannot enter the source directory"
+      patch -p0 < "$work/loopback.patch" > /dev/null || fail "the patch does not apply"
+      # The patched file must be exactly the reviewed one, however this YAML was edited.
+      echo "42aeee0b895babb4a4b831f38d399a0275e5085243347180265d063d4f29a0e4  network.c" |
+        sha256sum -c - > /dev/null || fail "patched network.c differs from the reviewed result"
+      # Hardening flags as in the distro package, which a bare make would drop.
+      { CFLAGS="-O2 -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2" LDFLAGS="-pie -Wl,-z,relro,-z,now" \
+          ./autogen.sh --disable-man --disable-selinux --disable-bash-completion &&
+          make -j"$(nproc)"; } > "$work/build.log" 2>&1 ||
+        { tail -n 20 "$work/build.log"; fail "the bubblewrap build failed"; }
+      install -m 0755 bwrap "$dest" || fail "cannot install the patched bwrap to $dest"
+      cd / && rm -rf "$work"
+      $u bwrap --unshare-net --ro-bind / / true || fail "the patched bwrap still does not start with --unshare-net"
+      echo "bwrap gVisor patch: installed $(bwrap --version) with the loopback patch at $dest in $(( $(date +%s) - started ))s"
+    ) || exit 1
+
+  # Fail closed. GitLab's own sandbox pre-check hides stderr and, unless the
+  # top-level group requires the sandbox, falls back to running the flow
+  # unsandboxed. This check uses the same SRT settings shape and the same
+  # unshare probe, shows the error, and stops the session unless the sandbox
+  # both starts and enforces its network and filesystem policy.
+  - |
+    (
+      fail() { echo "ERROR (sandbox check): $*" >&2; exit 1; }
+      cfg=/tmp/duo-sandbox-check.json
+      printf '%s' '{"network":{"allowedDomains":["gitlab.com","*.gitlab.com"],"deniedDomains":[],"allowAllUnixSockets":false},"filesystem":{"denyRead":["~/.ssh"],"allowWrite":["./","/tmp"],"denyWrite":["/var/tmp/.gitlab-sandbox"],"allowGitConfig":true}}' > "$cfg"
+      if unshare -m true 2>/dev/null; then u="unshare -m"; elif unshare -rm true 2>/dev/null; then u="unshare -rm"; else u=""; fi
+      if grep -q 'Failed RTM_NEWADDR and expected address is absent' "$(command -v bwrap)"; then patched=yes; else patched=no; fi
+      srt_version="$(node -p "require('$(npm root -g)/@anthropic-ai/sandbox-runtime/package.json').version" 2>/dev/null || echo unknown)"
+      echo "sandbox check: kernel=$(uname -r) bwrap=$(command -v bwrap) ($(bwrap --version), patched=${patched}) srt=${srt_version} unshare='${u}'"
+
+      # The sandbox starts. This is the call that fails on gVisor without the patch.
+      $u srt --settings "$cfg" true || fail "sandbox does not start"
+
+      # Network policy: an allowed domain works, a prohibited one is refused by
+      # the sandbox proxy (HTTP 403), and bypassing the proxy does not work.
+      $u srt --settings "$cfg" -c 'curl -sS --max-time 30 -o /dev/null https://gitlab.com/robots.txt' ||
+        fail "allowed domain gitlab.com is not reachable from the sandbox"
+      out="$($u srt --settings "$cfg" -c 'curl -sS --max-time 30 -o /dev/null https://example.com' 2>&1)" &&
+        fail "prohibited domain example.com is reachable from the sandbox"
+      echo "$out" | grep -q 403 || fail "example.com failed, but not with a 403 from the sandbox proxy: $out"
+      $u srt --settings "$cfg" -c 'curl -sS --noproxy "*" --max-time 8 -o /dev/null http://1.1.1.1' 2>/dev/null &&
+        fail "the sandbox proxy can be bypassed"
+
+      # Filesystem policy: /tmp is writable, /etc is not.
+      $u srt --settings "$cfg" -c 'echo x > /tmp/duo-sandbox-check' || fail "cannot write to /tmp in the sandbox"
+      $u srt --settings "$cfg" -c 'echo x > /etc/duo-sandbox-check' 2>/dev/null &&
+        fail "can write to /etc in the sandbox"
+
+      rm -f "$cfg" /tmp/duo-sandbox-check
+      echo "sandbox check: sandbox starts and enforces network and filesystem policy"
+    ) || exit 1
+
   # Verify installations
   - poetry --version && python --version && git --version && npm --version && srt --version
   - go version && buf --version && bin/protoc --version && command -v protoc-gen-go protoc-gen-go-grpc
