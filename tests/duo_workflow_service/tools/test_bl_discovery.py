@@ -289,6 +289,9 @@ class TestFindFilesPatterns:
     def test_glob_model_agrees_with_real_ripgrep_for_every_authz_glob(self, tmp_path):
         # `_glob_match` is hand-written; the executor runs `rg --files -g <pattern>`.
         # Per glob: a top-level, a nested and a wrong-extension sample.
+        # Keep one sample per case-insensitive path. On a case-insensitive file
+        # system (the macOS default), `xmiddlewarex.zzz` and `xMiddlewarex.zzz`
+        # are one file, and rg returns only the name that was created first.
         tree = {"notes.txt"}
         for glob in bl.AUTHZ_GLOBS:
             segs = glob.split("/")
@@ -296,7 +299,9 @@ class TestFindFilesPatterns:
             name = segs[-1].replace("*", "x")
             wrong = name.rsplit(".", 1)[0] + ".zzz"
             for d in (dirs, ["server"] + dirs, dirs + ["sub", "deeper"]):
-                tree |= {"/".join(d + [name]), "/".join(d + [wrong])}
+                for path in ("/".join(d + [name]), "/".join(d + [wrong])):
+                    if path.lower() not in {p.lower() for p in tree}:
+                        tree.add(path)
         for path in tree:
             (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / path).touch()
