@@ -51,8 +51,11 @@ class Address:
         Args:
             component_name: The dispatched component's name.
             instance: What tells this run from the others of the same component, such as the ID of the
-                `delegate_task` call that dispatched it.
+                `delegate_task` call that dispatched it. Never empty: without it, every run of the component
+                would claim at the same address.
         """
+        if not instance:
+            raise ValueError("A dispatched run's address needs the ID of its run.")
         return type(self)((*self._segments, _segment(component_name, instance)))
 
     def __str__(self) -> str:
@@ -60,8 +63,6 @@ class Address:
 
 
 def _segment(component_name: str, instance: Optional[str]) -> _Segment:
-    if not component_name or instance == "":
-        raise ValueError(
-            "An address needs a component name, and an instance needs an ID."
-        )
+    if not component_name:
+        raise ValueError("An address needs a component name.")
     return _Segment(component_name, instance)
