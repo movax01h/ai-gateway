@@ -794,6 +794,9 @@ sibling is about to hit the same thing, so they propagate and fail the flow with
 | `InsufficientCredits`, `UsageQuotaError` | Out of credits or entitlements, or the quota check is unavailable. Every sibling fails the same way. The fan-out's own credit re-check raises these too; see [Credits are re-checked per item](#limitations). |
 | `CheckpointAccessDeniedError` | GitLab refused a checkpoint with 401 or 403: the session lost access, for example because GitLab Duo was turned off. No sibling can save its work either. |
 
+One `NotifiableAgentException` is recorded as the item's failure instead: `ModelRefusalError`, raised when the model
+refuses an item's content. Siblings send other content, so one refused item does not cancel the fan-out.
+
 ##### Every item failing is a bug, not a result
 
 When *every* item fails, the fan-out raises `AllItemsFailedError` instead of publishing results. A fault that
