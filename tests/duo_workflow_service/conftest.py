@@ -13,6 +13,7 @@ from duo_workflow_service.checkpointer.write_mode import (
 )
 from duo_workflow_service.components.tools_registry import ToolMetadata, ToolsRegistry
 from duo_workflow_service.entities.event import WorkflowEvent
+from duo_workflow_service.entities.server_tool_blocks import web_search_denied_domains
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     Plan,
@@ -129,6 +130,19 @@ def incremental_checkpoints_only_fixture():
     incremental_checkpoints_enabled.reset(enabled_token)
     client_capabilities.reset(capabilities_token)
     gitlab_version.reset(version_token)
+
+
+@pytest.fixture(name="deny_web_search")
+def deny_web_search_fixture():
+    """Set the session's web search denylist for the test, then restore it."""
+    tokens = []
+
+    def deny(domains):
+        tokens.append(web_search_denied_domains.set(domains))
+
+    yield deny
+    for token in reversed(tokens):
+        web_search_denied_domains.reset(token)
 
 
 @pytest.fixture(name="workflow_id")

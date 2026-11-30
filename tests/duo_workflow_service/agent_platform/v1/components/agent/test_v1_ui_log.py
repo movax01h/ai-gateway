@@ -2,14 +2,17 @@
 from unittest.mock import Mock
 
 import pytest
+from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
 
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
     UILogWriterAgentTools,
     agent_tools_ui_log_writer_class,
+    log_server_tool_turn,
 )
 from duo_workflow_service.entities import MessageTypeEnum, ToolInfo, ToolStatus
+from duo_workflow_service.entities.server_tool_blocks import BLOCKED_WEBSITE_MESSAGE
 
 
 class TestUILogWriterAgentTools:
@@ -288,3 +291,62 @@ class TestUILogWriterAgentTools:
 
         args = mock_callback.call_args[0][0]
         assert args.record["component_name"] == "my_agent"
+
+
+class TestLogServerToolTurn:
+    @pytest.mark.parametrize(
+        ("denied_domains", "expected_response", "expected_texts"),
+        [
+            pytest.param(
+                ["example.com"],
+                BLOCKED_WEBSITE_MESSAGE,
+                [
+                    (
+                        "GitLab Duo couldn't open pages on docs.example.com. "
+                        "Your organization's settings block it for web search.",
+                        "msg_1:blocked",
+                    )
+                ],
+                id="on_denylist",
+            ),
+            pytest.param([], "url_not_allowed", [], id="not_on_denylist"),
+        ],
+    )
+    def test_blocked_fetch_card_names_the_block(
+        self, deny_web_search, denied_domains, expected_response, expected_texts
+    ):
+        deny_web_search(denied_domains)
+        ui_history = Mock()
+        message = AIMessage(
+            id="msg_1",
+            content=[
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtu_1",
+                    "name": "web_fetch",
+                    "input": {"url": "https://docs.example.com/page"},
+                },
+                {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": "srvtu_1",
+                    "content": {
+                        "type": "web_fetch_tool_result_error",
+                        "error_code": "url_not_allowed",
+                    },
+                },
+            ],
+        )
+
+        log_text = Mock()
+
+        assert log_server_tool_turn(
+            ui_history,
+            message,
+            log_text=log_text,
+            component_name=None,
+        )
+
+        card = ui_history.add.call_args.args[0]
+        assert card["status"] == ToolStatus.FAILURE
+        assert card["tool_info"]["tool_response"] == expected_response
+        assert [call.args for call in log_text.call_args_list] == expected_texts

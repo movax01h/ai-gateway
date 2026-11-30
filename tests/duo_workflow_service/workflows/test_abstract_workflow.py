@@ -38,10 +38,12 @@ from duo_workflow_service.checkpointer.content_retention import (
 from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     WorkflowStatusEventEnum,
 )
+from duo_workflow_service.checkpointer.write_mode import incremental_checkpoints_enabled
 from duo_workflow_service.components.tools_registry import (
     ToolsRegistry,
     ceiling_exempt_tool_names,
 )
+from duo_workflow_service.entities.server_tool_blocks import web_search_denied_domains
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     ToolStatus,
@@ -5541,3 +5543,16 @@ def test_container_urls_feed_the_session_link_and_user_facing_links(
         if with_session
         else None
     )
+
+
+def test_publish_config_to_context(workflow):
+    workflow._workflow_config = {
+        "incremental_checkpoints_enabled": True,
+        "web_search_denied_domains": ["example.com"],
+    }
+
+    def publish():
+        workflow._publish_config_to_context()
+        return incremental_checkpoints_enabled.get(), web_search_denied_domains.get()
+
+    assert contextvars.copy_context().run(publish) == (True, ["example.com"])

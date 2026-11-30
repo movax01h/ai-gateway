@@ -25,7 +25,6 @@ from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolBoundary,
     ServerToolResults,
-    split_content_around_server_tools,
     warn_unmatched_server_tool_results,
 )
 
@@ -226,12 +225,12 @@ def log_server_tool_turn(
     if not isinstance(content, list):
         return False
 
-    segments = list(split_content_around_server_tools(content, message.id))
+    results = ServerToolResults(content)
+    segments = results.segments(message.id)
     if not any(isinstance(segment, ServerToolBoundary) for segment in segments):
         return False
 
     warn_unmatched_server_tool_results(content)
-    results = ServerToolResults(content)
     for segment in segments:
         if isinstance(segment, AgentTextSegment):
             log_text(segment.text, segment.key)
