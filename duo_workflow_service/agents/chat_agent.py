@@ -653,11 +653,13 @@ class ChatAgent:
         history_modified: bool,
         optimizer_ui_logs: List[UiChatLog],
         history_optimized: bool,
+        message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build the INPUT_REQUIRED turn result for a safe, user-facing failure in this turn.
 
         Replaces the turn's answer with *error_message* in both history and the UI log, instead of raising out of the
-        turn, so the session stays usable for the user's next message.
+        turn, so the session stays usable for the user's next message. Given the id the turn's answer streamed under,
+        the error takes its place in Web Chat, which updates messages by id and never removes them.
         """
         error_response = AIMessage(content=error_message)
         ui_chat_log = UiChatLog(
@@ -669,7 +671,7 @@ class ChatAgent:
             correlation_id=None,
             tool_info=None,
             additional_context=None,
-            message_id=f"error-{uuid4()!s}",
+            message_id=message_id or f"error-{uuid4()!s}",
         )
         ui_chat_logs = self._append_optimizer_ui_logs([ui_chat_log], optimizer_ui_logs)
         history_update: Dict[str, Any] | Overwrite = {self.name: [error_response]}
@@ -1009,6 +1011,7 @@ class ChatAgent:
                 history_modified,
                 optimizer_ui_logs,
                 history_optimized,
+                message_id=error.message_id,
             )
         except NotifiableAgentException:
             # The unanswerable-approval halt carries its own safe UI message; let it

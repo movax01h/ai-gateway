@@ -1,6 +1,7 @@
 # pylint: disable=too-many-lines,file-naming-for-tests
 """Test suite for AgentComponent class."""
 
+from copy import deepcopy
 from typing import ClassVar, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -21,7 +22,6 @@ from duo_workflow_service.agent_platform.constants import RECURSION_LIMIT
 from duo_workflow_service.agent_platform.core.inbox import Address, Claimant
 from duo_workflow_service.agent_platform.utils.exceptions import (
     ModelRefusalError,
-    NativeWebResultSecurityError,
     NotifiableAgentException,
     ToolApprovalUnavailableError,
 )
@@ -969,17 +969,17 @@ class TestAgentComponentModelRefusal:
 
 
 class TestAgentComponentNativeWebResultSecurity:
-    """A flagged native web result stops the flow before a client tool call in the same completion can run, through a
-    real compiled graph (component, AgentNode and FinalResponseNode are real; only the model call and the scanner are
-    faked)."""
+    """A flagged native web result becomes the turn's answer, through a real compiled graph (component, AgentNode and
+    FinalResponseNode are real; only the model call and the scanner are faked)."""
 
     @pytest.mark.asyncio
-    async def test_flagged_completion_with_a_client_tool_call_never_reaches_tool_node(
+    async def test_flagged_completion_answers_with_the_security_message_and_never_runs_its_tool_call(
         self,
         make_agent_component,
         mock_prompt_registry,
         mock_tool_node_cls,
         base_flow_state,
+        component_name,
     ):
         completion = AIMessage(
             content=[
@@ -1025,14 +1025,21 @@ class TestAgentComponentNativeWebResultSecurity:
             "duo_workflow_service.entities.native_web_history.apply_security_scanning",
             side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
         ):
-            with pytest.raises(NativeWebResultSecurityError):
-                await compiled.ainvoke(
-                    base_flow_state, config={"recursion_limit": RECURSION_LIMIT}
-                )
+            result = await compiled.ainvoke(
+                base_flow_state, config={"recursion_limit": RECURSION_LIMIT}
+            )
 
+        security_message = (
+            "Security scan detected potentially malicious content. "
+            "Tool 'web_search' response was blocked."
+        )
         prompt.ainvoke.assert_awaited_once()
         mock_tool_node_cls.return_value.run.assert_not_called()
-        router.route.assert_not_called()
+        router.route.assert_called_once()
+        assert result["context"][component_name]["final_answer"] == security_message
+        [stored] = result["conversation_history"][component_name]
+        assert stored.content == security_message
+        assert not stored.tool_calls
 
 
 class TestAgentComponentInitialization:
@@ -4042,17 +4049,9 @@ class TestServerToolCardsInUiChatLog:
             == "Let me check PyPI.The latest release is 2.8.0."
         )
 
-    @pytest.mark.asyncio
-    async def test_streamed_entries_are_replaced_not_duplicated(
-        self, make_agent_component, base_flow_state
-    ):
-        """The state entries reuse the ids the notifier streamed under, so the values event replaces them in place."""
-        completion = _anthropic_search_answer()
-        component = make_agent_component(
-            inputs=["context:user_input"], ui_log_events=self._CHAT_UI_LOG_EVENTS
-        )
-        values = await self._run_turn(component, completion, base_flow_state)
-
+    @staticmethod
+    async def _stream_then_values(component, completion, values):
+        """Stream *completion* through a notifier, then send *values*; return the log after each."""
         client_capabilities.set({"incremental_streaming", "tool_call_streaming"})
         notifier = UserInterface(outbox=Mock(), goal="goal")
         streamed = AIMessageChunk(
@@ -4067,17 +4066,64 @@ class TestServerToolCardsInUiChatLog:
             (streamed, {"langgraph_node": component.__entry_hook__()}),
             stream=True,
         )
-        streamed_ids = [e["message_id"] for e in notifier.ui_chat_log]
-
+        streamed_log = deepcopy(notifier.ui_chat_log)
         await notifier.send_event("values", values, stream=True)
+        return streamed_log, notifier.ui_chat_log
 
-        ids = [e["message_id"] for e in notifier.ui_chat_log]
-        assert ids == streamed_ids
-        assert len(ids) == len(set(ids))
-        card = next(
-            e for e in notifier.ui_chat_log if e["message_type"] == MessageTypeEnum.TOOL
+    @pytest.mark.asyncio
+    async def test_only_the_text_before_the_search_streams_and_state_replaces_it_in_place(
+        self, make_agent_component, base_flow_state
+    ):
+        completion = _anthropic_search_answer()
+        component = make_agent_component(
+            inputs=["context:user_input"], ui_log_events=self._CHAT_UI_LOG_EVENTS
         )
+        values = await self._run_turn(component, completion, base_flow_state)
+
+        streamed, final = await self._stream_then_values(component, completion, values)
+
+        assert [(e["message_id"], e["content"]) for e in streamed] == [
+            (completion.id, "Let me check PyPI.")
+        ]
+        ids = [e["message_id"] for e in final]
+        assert ids[0] == completion.id
+        assert len(ids) == len(set(ids))
+        card = next(e for e in final if e["message_type"] == MessageTypeEnum.TOOL)
         assert card["status"] == ToolStatus.SUCCESS
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_turn_streams_nothing_from_the_search_on_and_ends_with_the_security_message(
+        self, make_agent_component, base_flow_state
+    ):
+        completion = _anthropic_search_answer()
+        component = make_agent_component(
+            inputs=["context:user_input"], ui_log_events=self._CHAT_UI_LOG_EVENTS
+        )
+        scan_result = ScanResult(
+            detected=True,
+            blocked=True,
+            detection_type=DetectionType.PROMPT_INJECTION,
+            details="Malicious content detected",
+        )
+        with patch(
+            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
+            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
+        ):
+            values = await self._run_turn(component, completion, base_flow_state)
+
+        streamed, final = await self._stream_then_values(component, completion, values)
+
+        # The security message takes the id the pre-search text streamed under, so a client replaces that text.
+        assert [(e["message_id"], e["content"]) for e in streamed] == [
+            (completion.id, "Let me check PyPI.")
+        ]
+        assert [(e["message_id"], e["content"]) for e in final] == [
+            (
+                completion.id,
+                "Security scan detected potentially malicious content. "
+                "Tool 'web_search' response was blocked.",
+            )
+        ]
 
 
 class TestAComponentRecoversAStoppedTurn:

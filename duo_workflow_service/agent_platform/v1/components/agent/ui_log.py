@@ -7,6 +7,7 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
 
+from duo_workflow_service.agent_platform.v1.state import IOKey
 from duo_workflow_service.agent_platform.v1.ui_log import (
     BaseUILogEvents,
     BaseUILogWriter,
@@ -30,12 +31,12 @@ from duo_workflow_service.entities.server_tool_blocks import (
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 
 __all__ = [
-    "FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY",
     "ServerToolUIEntry",
     "UILogEventsAgent",
     "UILogWriterAgentTools",
     "agent_tools_ui_log_writer_class",
     "build_server_tool_ui_entries",
+    "final_answer_ui_entries_key",
     "log_server_tool_turn",
     "serialize_server_tool_ui_entries",
 ]
@@ -241,10 +242,18 @@ def build_server_tool_ui_entries(
     return entries
 
 
-# Component-scoped `context` subkey `AgentNode` hands a schema-less final answer's UI entries to
-# `FinalResponseNode` through, so the latter can log them without rederiving them from the
-# now-reduced stored message. Not part of conversation history.
-FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY = "final_answer_ui_entries"
+def final_answer_ui_entries_key(component_name: str) -> IOKey:
+    """The component-scoped ``context`` key through which ``AgentNode`` hands a schema-less final answer's UI entries to
+    ``FinalResponseNode``.
+
+    The stored message is already reduced, so ``FinalResponseNode`` can't rebuild these entries from history.
+    Optional because a turn that never wrote it reads as ``None``.
+    """
+    return IOKey(
+        target="context",
+        subkeys=[component_name, "final_answer_ui_entries"],
+        optional=True,
+    )
 
 
 def serialize_server_tool_ui_entries(

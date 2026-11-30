@@ -255,7 +255,7 @@ def _collect(block: Any, pending: list[_Pending]) -> None:
         _collect_openai_call(block, pending)
 
 
-def _secure(content: list) -> None:
+def _secure(content: list, message_id: Optional[str]) -> None:
     """Scan and sanitize every readable string in *content*, one call per native tool kind present.
 
     Mutates the already-copied blocks in place, writing back only keys that existed.
@@ -283,7 +283,7 @@ def _secure(content: list) -> None:
             )
         except PromptInjectionDetectedError as e:
             # Only a scan detection gets the user-facing security message; other failures keep their own.
-            raise NativeWebResultBlocked(tool_name, e) from e
+            raise NativeWebResultBlocked(tool_name, e, message_id) from e
         for item, value in zip(group, sanitized):
             item.write(value)
 
@@ -306,17 +306,12 @@ def _is_kept_fetch_result(block: dict) -> bool:
 def _dropped_result_note(tool: str, block: dict) -> Optional[dict]:
     if tool == WEB_SEARCH_TOOL_NAME:
         links = source_links(block.get("content"))
-    else:
-        fetch_result = block.get("content")
-        fetch_result = fetch_result if isinstance(fetch_result, dict) else {}
-        document = fetch_result.get("content")
-        document = document if isinstance(document, dict) else {}
-        url = fetch_result.get("url")
-        links = (
-            source_links([{"url": url, "title": document.get("title")}])
-            if isinstance(url, str)
-            else []
+    elif (document := _fetch_document(block)) is not None:
+        links = source_links(
+            [{"url": block["content"].get("url"), "title": document.get("title")}]
         )
+    else:
+        links = []
     if not links:
         return None
     return _make_note(
@@ -400,8 +395,8 @@ def _log_drops(dropped_types: list[str], unrecognized_types: list[str]) -> None:
         )
 
 
-def _reduce(content: list, *, secured: bool) -> tuple[list, bool]:
-    """Return the allowlisted copy of *content* to store, and whether anything changed.
+def _reduce(content: list, *, secured: bool) -> list:
+    """Return the allowlisted copy of *content* to store, or *content* itself when nothing is dropped.
 
     Keeps the Anthropic ``web_fetch`` pair when its document is plain text and *secured*
     (``to_history`` already scanned it; the read-side backstop never did, so it drops fetch pairs
@@ -498,15 +493,14 @@ def _reduce(content: list, *, secured: bool) -> tuple[list, bool]:
 
     _log_drops(dropped_types, _unrecognized_server_tool_types(content, native_calls))
 
-    changed = bool(dropped_types) or bool(dropped_citations)
-    if not changed:
-        return content, False
+    if not dropped_types and not dropped_citations:
+        return content
 
     at = len(reduced) if first_dropped_at is None else first_dropped_at
     result = [*reduced[:at], *notes, *reduced[at:]]
     if quotes_note is not None:
         result = _insert_after_last_text(result, quotes_note)
-    return (result if result else [_NO_RESULTS_NOTE]), True
+    return result if result else [_NO_RESULTS_NOTE]
 
 
 # ---------------------------------------------------------------------------
@@ -535,8 +529,8 @@ def to_history(message: BaseMessage) -> BaseMessage:
         return message
 
     copied = copy.deepcopy(content)
-    _secure(copied)
-    reduced, _ = _reduce(copied, secured=True)
+    _secure(copied, message.id)
+    reduced = _reduce(copied, secured=True)
     return message.model_copy(
         update={
             "content": reduced,
@@ -565,6 +559,9 @@ def _clean_if_unmarked(message: BaseMessage) -> BaseMessage:
     if not isinstance(content, list) or not _has_native_content(content):
         return message
 
-    # Unsecured, nothing native is kept, so content with native blocks always changes.
-    reduced, _ = _reduce(copy.deepcopy(content), secured=False)
+    copied = copy.deepcopy(content)
+    reduced = _reduce(copied, secured=False)
+    # The optimizer reports a change by identity, so a message with nothing dropped stays the same object.
+    if reduced is copied:
+        return message
     return message.model_copy(update={"content": reduced})

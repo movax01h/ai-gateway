@@ -21,7 +21,7 @@ class NativeWebHistoryOptimizer(HistoryOptimizer):
 
     async def optimize(self, history: list[BaseMessage]) -> OptimizationResult:
         cleaned = drop_unsecured_native_blocks(history)
-        was_modified = len(cleaned) != len(history) or any(
+        was_modified = any(
             before is not after for before, after in zip(history, cleaned)
         )
         return OptimizationResult(messages=cleaned, was_modified=was_modified)

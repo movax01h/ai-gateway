@@ -44,9 +44,6 @@ from duo_workflow_service.agent_platform.core.inbox.view import (
     inbound_messages_view,
 )
 from duo_workflow_service.agent_platform.node_naming import component_name_from_node
-from duo_workflow_service.agent_platform.utils.exceptions import (
-    NativeWebResultSecurityError,
-)
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     WorkflowEventTracker,
 )
@@ -65,10 +62,10 @@ from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
     SubagentOutcome,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
-    FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY,
     UILogEventsAgent,
     UILogWriterAgentTools,
     build_server_tool_ui_entries,
+    final_answer_ui_entries_key,
     log_server_tool_turn,
     serialize_server_tool_ui_entries,
 )
@@ -107,6 +104,7 @@ from duo_workflow_service.entities.image_blocks import (
     without_image_payloads,
 )
 from duo_workflow_service.entities.native_web_history import to_history, was_secured
+from duo_workflow_service.entities.server_tool_blocks import AgentTextSegment
 from duo_workflow_service.entities.state import MessageTypeEnum, ToolStatus, UiChatLog
 from duo_workflow_service.errors.error_handler import (
     ModelError,
@@ -459,21 +457,20 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             return
         self._log_reasoning_text(self._extract_text(completion), completion.id)
 
-    def _to_history(self, completion: AIMessage) -> AIMessage:
-        """The copy of *completion* this node stores, through the single entry point.
+    @staticmethod
+    def _blocked_completion(error: NativeWebResultBlocked) -> AIMessage:
+        """The text-only reply stored in place of a completion whose native web results failed the scan.
 
-        Raises ``NativeWebResultSecurityError`` (not the lower-level ``NativeWebResultBlocked``) so a
-        scan failure surfaces as the same notifiable, fatal exception at every one of this node's
-        history writes. Kept as one call so swapping the hard stop for a soft continue later is a
-        one-line change here, not four.
+        Like a blocked client tool result, the security message becomes this turn's output and the flow goes on; the
+        completion itself, its tool calls included, is never stored or run. It keeps the blocked completion's id, under
+        which the text before the search was streamed, so the message replaces that text in the UI.
         """
-        try:
-            return cast(AIMessage, to_history(completion))
-        except NativeWebResultBlocked as e:
-            raise NativeWebResultSecurityError(e) from e
+        return AIMessage(
+            content=error.format_user_message(error.tool_name), id=error.message_id
+        )
 
     def _store_completion(
-        self, completion: AIMessage
+        self, completion: AIMessage, *, blocked: bool = False
     ) -> tuple[AIMessage, Optional[list[dict]]]:
         """Return the copy of *completion* to store and any final-answer UI entries to hand off.
 
@@ -484,8 +481,11 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         text the *unreduced* completion would have produced, through a component-scoped ``context``
         key, so ``FinalResponseNode`` can log them without rederiving them from history (where the
         notes ``to_history`` inserted aren't meant for display) or scanning twice.
+
+        A *blocked* reply is queued the same way, because ``FinalResponseNode`` logs a plain answer under a new id
+        and this one must replace the text streamed under the completion's id.
         """
-        history_completion = self._to_history(completion)
+        history_completion = cast(AIMessage, to_history(completion))
         final_answer_ui_entries: Optional[list[dict]] = None
 
         emits_reasoning = bool(completion.tool_calls) or (
@@ -494,6 +494,10 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         )
         if emits_reasoning:
             self._emit_reasoning(completion)
+        elif blocked:
+            final_answer_ui_entries = serialize_server_tool_ui_entries(
+                [AgentTextSegment(completion.id, completion.text, 0)]
+            )
         elif was_secured(history_completion) and isinstance(completion.content, list):
             entries = build_server_tool_ui_entries(
                 completion.content,
@@ -1077,7 +1081,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     history = restore_message_consistency(
                         [
                             *history,
-                            self._to_history(completion),
+                            to_history(completion),
                             HumanMessage(content=self._TRUNCATION_RECOVERY_MESSAGE),
                         ]
                     )
@@ -1127,7 +1131,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     history = restore_message_consistency(
                         [
                             *history,
-                            self._to_history(completion),
+                            to_history(completion),
                             HumanMessage(content=self._wrap_up_message()),
                         ]
                     )
@@ -1139,44 +1143,27 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     completion.content,
                     completion.response_metadata.get("model_name"),
                 )
-                history_completion, final_answer_ui_entries = self._store_completion(
-                    completion
-                )
-
-                # Append new completion to existing history for replace-based reducer.
-                # The reducer will replace this component's conversation history with
-                # the complete list returned here.
-                ui_updates = self._with_extra_ui_logs(
-                    self._ui_history.pop_state_updates() if self._ui_history else {},
+                return self._completion_update(
+                    state,
+                    completion,
+                    history,
+                    history_iokey,
                     optimization_results,
+                    cycle_count_state_update,
+                    starts_delegation,
                 )
-                if self._trim_ui_chat_log and any(
-                    result.was_modified for result in optimization_results
-                ):
-                    ui_updates = {
-                        **ui_updates,
-                        FlowStateKeys.UI_CHAT_LOG: compaction_ui_chat_log_update(
-                            ui_updates.get(FlowStateKeys.UI_CHAT_LOG, [])
-                        ),
-                    }
-                state_update = merge_nested_dict(
-                    ui_updates,
-                    history_iokey.to_nested_dict(history + [history_completion]),
-                )
-                state_update = merge_nested_dict(
-                    state_update,
-                    self._final_answer_ui_entries_update(final_answer_ui_entries),
-                )
-                result = merge_nested_dict(
-                    state_update,
-                    self._agent_context_limits_update(history_iokey),
-                )
-                return merge_nested_dict(
-                    merge_nested_dict(result, cycle_count_state_update),
-                    merge_nested_dict(
-                        self._recovered_update(state),
-                        self._delegation_rendered_update(state, starts_delegation),
-                    ),
+            except NativeWebResultBlocked as e:
+                # Raised at whichever history write first met the completion, retries included, so this run ends with
+                # the security message instead of retrying or storing it.
+                return self._completion_update(
+                    state,
+                    self._blocked_completion(e),
+                    history,
+                    history_iokey,
+                    optimization_results,
+                    cycle_count_state_update,
+                    starts_delegation,
+                    blocked=True,
                 )
             except ContextOverflowError as e:
                 model_error = ModelError(
@@ -1454,19 +1441,61 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         )
         return limits_iokey.to_nested_dict(self._max_context_tokens)
 
-    def _final_answer_ui_entries_update(self, entries: Optional[list[dict]]) -> dict:
-        """Hand off this schema-less final answer's queued UI entries under a ``context`` key, not history.
-
-        Always written, ``None`` when nothing was queued, so an earlier turn's entries are never replayed.
-        """
-        entries_iokey = IOKey(
-            target="context",
-            subkeys=[
-                component_name_from_node(self.name) or self.name,
-                FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY,
-            ],
+    def _completion_update(
+        self,
+        state: FlowState,
+        completion: AIMessage,
+        history: list[BaseMessage],
+        history_iokey: IOKey,
+        optimization_results: list[OptimizationResult],
+        cycle_count_state_update: dict,
+        starts_delegation: bool,
+        *,
+        blocked: bool = False,
+    ) -> dict:
+        """The state update that ends this run with *completion* appended to the history."""
+        history_completion, final_answer_ui_entries = self._store_completion(
+            completion, blocked=blocked
         )
-        return entries_iokey.to_nested_dict(entries)
+
+        # Append new completion to existing history for replace-based reducer.
+        # The reducer will replace this component's conversation history with
+        # the complete list returned here.
+        ui_updates = self._with_extra_ui_logs(
+            self._ui_history.pop_state_updates() if self._ui_history else {},
+            optimization_results,
+        )
+        if self._trim_ui_chat_log and any(
+            result.was_modified for result in optimization_results
+        ):
+            ui_updates = {
+                **ui_updates,
+                FlowStateKeys.UI_CHAT_LOG: compaction_ui_chat_log_update(
+                    ui_updates.get(FlowStateKeys.UI_CHAT_LOG, [])
+                ),
+            }
+        state_update = merge_nested_dict(
+            ui_updates,
+            history_iokey.to_nested_dict(history + [history_completion]),
+        )
+        # Always written, `None` when nothing was queued, so an earlier turn's entries are never replayed.
+        state_update = merge_nested_dict(
+            state_update,
+            final_answer_ui_entries_key(
+                component_name_from_node(self.name) or self.name
+            ).to_nested_dict(final_answer_ui_entries),
+        )
+        result = merge_nested_dict(
+            state_update,
+            self._agent_context_limits_update(history_iokey),
+        )
+        return merge_nested_dict(
+            merge_nested_dict(result, cycle_count_state_update),
+            merge_nested_dict(
+                self._recovered_update(state),
+                self._delegation_rendered_update(state, starts_delegation),
+            ),
+        )
 
     def _final_answer_validate(self, completion: AIMessage) -> _AnswerCheck:
         if self._response_schema is None:
@@ -1489,7 +1518,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         if len(completion.tool_calls) > 1:
             combined = f"{tool_title} mustn't be combined with other tool calls"
             return _AnswerCheck(
-                [self._to_history(completion)]
+                [to_history(completion)]
                 + [
                     ToolMessage(
                         content=combined,
@@ -1512,7 +1541,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             )
             return _AnswerCheck(
                 [
-                    self._to_history(completion),
+                    to_history(completion),
                     ToolMessage(
                         content=f"{tool_title} raised validation error: {ve}",
                         tool_call_id=final_answer["id"],

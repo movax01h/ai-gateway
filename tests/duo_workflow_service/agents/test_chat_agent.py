@@ -3312,13 +3312,14 @@ class TestNativeWebResultSecurity:
         assert not getattr(stored, "tool_calls", None)
         assert "Security scan detected potentially malicious content" in stored.content
 
-        failure_entries = [
+        # Under the completion's own id, so Web Chat replaces the text it streamed instead of keeping it above.
+        [failure_entry] = [
             e for e in result["ui_chat_log"] if e["status"] == ToolStatus.FAILURE
         ]
-        assert failure_entries
+        assert failure_entry["message_id"] == "msg-1"
         assert (
             "Security scan detected potentially malicious content"
-            in failure_entries[0]["content"]
+            in failure_entry["content"]
         )
 
     @pytest.mark.asyncio

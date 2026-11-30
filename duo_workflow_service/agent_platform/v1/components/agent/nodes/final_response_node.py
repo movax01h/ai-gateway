@@ -22,8 +22,8 @@ from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
     SubagentOutcome,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
-    FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY,
     UILogEventsAgent,
+    final_answer_ui_entries_key,
     log_server_tool_turn,
 )
 from duo_workflow_service.agent_platform.v1.state import (
@@ -196,15 +196,9 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
         message never reach the UI, and nothing is scanned twice. Otherwise, build the entries here
         from history as before.
         """
-        entries_iokey = IOKey(
-            target="context",
-            subkeys=[
-                self._component_name or self.name,
-                FINAL_ANSWER_UI_ENTRIES_CONTEXT_KEY,
-            ],
-            optional=True,
-        )
-        queued = entries_iokey.value_from_state(state)
+        queued = final_answer_ui_entries_key(
+            self._component_name or self.name
+        ).value_from_state(state)
         if queued is not None:
             for entry in queued:
                 if entry.get("kind") == "text":

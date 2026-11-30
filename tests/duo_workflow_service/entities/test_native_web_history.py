@@ -842,6 +842,14 @@ class TestDropUnsecuredNativeBlocksBackstop:
 
         assert cleaned == messages
 
+    def test_a_message_with_nothing_to_drop_stays_the_same_object(self):
+        """The optimizer reports a change by identity, so an unchanged message must not be copied."""
+        message = AIMessage(
+            content=[{"type": "text", "text": "x", "citations": ["not a citation"]}]
+        )
+
+        assert drop_unsecured_native_blocks([message])[0] is message
+
 
 class TestAnswerTextAndIsHistoryNote:
     def test_answer_text_excludes_notes(self):
@@ -951,6 +959,33 @@ class TestToHistoryEdgeShapes:
             reduced = to_history(message)
 
         assert scanner.calls == []
+        assert reduced.content == [{"type": "text", "text": "Done."}]
+
+    def test_an_off_shape_fetch_result_leaves_no_note_even_with_a_url(self):
+        with _no_checks():
+            reduced = to_history(
+                AIMessage(
+                    content=[
+                        {
+                            "type": "server_tool_use",
+                            "id": "f1",
+                            "name": "web_fetch",
+                            "input": {"url": "https://x.test/a"},
+                        },
+                        {
+                            "type": "web_fetch_tool_result",
+                            "tool_use_id": "f1",
+                            "content": {
+                                "type": "not_a_web_fetch_result",
+                                "url": "https://x.test/a",
+                                "content": {"type": "document", "title": "Title"},
+                            },
+                        },
+                        {"type": "text", "text": "Done."},
+                    ]
+                )
+            )
+
         assert reduced.content == [{"type": "text", "text": "Done."}]
 
 
