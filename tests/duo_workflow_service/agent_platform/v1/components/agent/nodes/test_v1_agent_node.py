@@ -3472,6 +3472,53 @@ class TestAgentNodeTextOnlyTurns:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stop_details", "expected_category"),
+        [({"type": "refusal", "category": "cyber"}, "cyber"), (None, "unknown")],
+        ids=["anthropic_refusal", "no_category"],
+    )
+    async def test_content_filter_reply_to_the_wrap_up_instruction_raises_refusal(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        mock_prompt,
+        auto_node,
+        base_flow_state,
+        component_name,
+        stop_details,
+        expected_category,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        """A content filter that also blocks the wrap-up turn is a refusal, not a stuck agent."""
+        filtered = AIMessage(content="")
+        filtered.response_metadata = {
+            "finish_reason": "content_filter",
+            **({"stop_details": stop_details} if stop_details else {}),
+        }
+        mock_prompt.ainvoke = AsyncMock(return_value=filtered)
+        state = self._state(
+            base_flow_state,
+            component_name,
+            [
+                HumanMessage(content="go"),
+                _text_only_completion(),
+                _nudge(),
+                _text_only_completion(),
+                _nudge(),
+                _text_only_completion(),
+            ],
+        )
+
+        with pytest.raises(ModelRefusalError) as exc_info:
+            await auto_node.run(state)
+
+        assert mock_prompt.ainvoke.call_count == 1
+        assert exc_info.value.ui_message == ModelRefusalError.UI_MESSAGE
+        assert exc_info.value.internal_detail == (
+            f"The model refused (refusal category: {expected_category}) "
+            "for agent test_agent_node"
+        )
+
+    @pytest.mark.asyncio
     async def test_text_only_turn_is_followed_by_a_persisted_nudge(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         mock_prompt,
