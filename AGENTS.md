@@ -134,6 +134,31 @@ make test-integration
 make test-watch
 ```
 
+On merge requests, `tests:unit` also checks that every changed line has test
+coverage (`diff-cover --fail-under=100`), so 100% of the lines you add or change
+must be covered. Run the same check locally before you push:
+
+```shell
+git fetch origin main
+make test-coverage-ci      # full suite; writes .test-reports/coverage.xml
+make test-undercoverage    # lists the uncovered changed lines
+```
+
+`make test-coverage-ci` exits with a non-zero status when a test fails, but it
+still writes the report. Run `make test-undercoverage` anyway.
+
+For a faster check, write the report from only the tests for your change. Lines
+that only other tests cover then show as uncovered, so confirm those with the
+full run.
+
+```shell
+poetry run pytest tests/path/to/test_file.py --cov --cov-report xml:.test-reports/coverage.xml
+make test-undercoverage
+```
+
+To skip the check on an MR, add the
+`pipeline:skip-undercoverage` label.
+
 ### Linting and Formatting
 
 ```shell
