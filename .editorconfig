@@ -35,6 +35,11 @@ indent_size = unset
 [{agent_tests/flow_creator/test_debugging.py,tests/agent_tests/flow_creator/test_helpers.py,tests/duo_workflow_service/agent_platform/test_configs.py,ai/features/review/code_review/tests/test_custom_instructions.py,ai/features/review/code_review/tests/test_diff_format.py}]
 indent_size = unset
 
+# Embeds a unified diff whose context lines start with one space. The patch must
+# stay byte-exact: its result is checksum-verified.
+[.gitlab/duo/agent-config.yml]
+indent_size = unset
+
 [{**/*.excalidraw,**/Gemfile.lock,**/go.mod,**/*.pyc,**/*.tmpl,contract/**,.venv/**,.mypy_cache/**,.pytest_cache/**,.cache/**,vendor/**}]
 charset = unset
 end_of_line = unset
