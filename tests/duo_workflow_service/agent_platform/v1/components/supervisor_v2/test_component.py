@@ -677,6 +677,50 @@ class TestSupervisorExecutionFlow:
         nodes["final_response"].run.assert_not_called()
 
 
+class TestSupervisorFinalResponseWhileTheTurnIsBeingRecovered:
+    """The edge out of the final response goes back to the agent only while a turn is being recovered."""
+
+    @pytest.mark.parametrize(
+        ("status", "expected_agent_runs"),
+        [
+            # Finishing would end the turn with the message that recovers it unread, so the agent reads it first.
+            (WorkflowStatusEnum.RECOVERY, 2),
+            (WorkflowStatusEnum.EXECUTION, 1),
+        ],
+        ids=["recovering", "not_recovering"],
+    )
+    def test_final_response_goes_back_to_the_agent_only_while_the_turn_is_being_recovered(
+        self,
+        all_node_mocks,
+        mock_router,
+        base_flow_state,
+        supervisor_name,
+        make_supervisor,
+        status,
+        expected_agent_runs,
+    ):
+        nodes = all_node_mocks
+        supervisor = make_supervisor()
+        answered = {
+            **base_flow_state,
+            FlowStateKeys.CONVERSATION_HISTORY: {
+                supervisor_name: [AIMessage(content="All done.", tool_calls=[])]
+            },
+        }
+        nodes["agent"].run.return_value = answered
+        # The first pass is the one the stop interrupted. The agent that reads the message ends the recovery.
+        nodes["final_response"].run.side_effect = [
+            {**answered, FlowStateKeys.STATUS: status},
+            {**answered, FlowStateKeys.STATUS: WorkflowStatusEnum.EXECUTION},
+        ]
+        mock_router.route.return_value = END
+
+        _compile(supervisor, mock_router).invoke(base_flow_state)
+
+        assert nodes["agent"].run.call_count == expected_agent_runs
+        mock_router.route.assert_called_once()
+
+
 class TestSupervisorMaxCycles:
     """Tests for max_cycles/iteration_warning_offset on SupervisorAgentComponentV2.
 
