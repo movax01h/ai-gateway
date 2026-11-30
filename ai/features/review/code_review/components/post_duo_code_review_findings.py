@@ -4,19 +4,24 @@ Takes the reviewer's structured findings straight from its schema-validated fina
 orders and counts, composes the summary, and posts the findings as JSON. No finding passes through a model after the
 reviewer writes it, so a line number cannot be recomputed and a finding cannot be reworded on the way to the reader.
 The confidence gate is the one deliberate drop: logged and counted, never silent.
+
+A review of a local checkout has no merge request to post to. On that surface the step applies the same gate and
+order and returns the finalized review to the client instead.
 """
 
 import json
-from typing import Any, Dict, List, Optional, Type
+from typing import Annotated, Any, Dict, List, Literal, Optional, Type
 
 import structlog
-from langchain_core.tools import ToolException
+from langchain_core.tools import InjectedToolArg, ToolException
 from pydantic import BaseModel, Field
 
 from ai.features.review.code_review.components.findings import (
     SEVERITY_ORDER,
     build_review_payload,
     build_summary,
+    describe_finalized_review,
+    finalize_findings,
     render_previous_findings,
     resolved_discussion_ids,
     select_findings,
@@ -24,6 +29,8 @@ from ai.features.review.code_review.components.findings import (
 )
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
+from duo_workflow_service.tools.tool_output_manager import TruncationConfig
+from duo_workflow_service.workflows.type_definitions import MAX_MESSAGE_SIZE
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -41,8 +48,26 @@ __all__ = [
 class PostDuoCodeReviewFindingsInput(BaseModel):
     """Input schema for posting Duo Code Review from the reviewer's structured findings."""
 
-    project_id: int = Field(description="The project ID")
-    merge_request_iid: int = Field(description="The merge request IID")
+    # A session with no linked project sets this to None, and a checkout review does not need one.
+    project_id: Optional[int] = Field(
+        default=None,
+        description="The project ID. Required unless the surface is 'checkout'.",
+    )
+    # Nullable rather than defaulted: a flow input that is absent resolves to None.
+    surface: Annotated[
+        Optional[Literal["merge_request", "checkout"]], InjectedToolArg
+    ] = Field(
+        default=None,
+        description=(
+            "Where the change under review lives. 'checkout' returns the finalized review "
+            "instead of posting it; 'merge_request', or no value at all, posts it to the "
+            "merge request."
+        ),
+    )
+    merge_request_iid: Optional[int] = Field(
+        default=None,
+        description="The merge request IID. Required unless the surface is 'checkout'.",
+    )
     findings: List[Dict[str, Any]] = Field(
         default_factory=list,
         description=(
@@ -94,8 +119,10 @@ class PostDuoCodeReviewFindingsInput(BaseModel):
     )
 
 
-def truncation_notice(review_truncation: Optional[Any]) -> Optional[str]:
-    """The line that opens the summary when the reviewer saw only part of the merge request.
+def truncation_notice(
+    review_truncation: Optional[Any], subject: str = "merge request"
+) -> Optional[str]:
+    """The line that opens the summary when the reviewer saw only part of the change under review.
 
     Written here rather than by the reviewer, so it appears on every truncated review whatever the reviewer concluded.
     """
@@ -104,7 +131,7 @@ def truncation_notice(review_truncation: Optional[Any]) -> Optional[str]:
     ):
         return None
 
-    lead = "This merge request was too large for a full review."
+    lead = f"This {subject} was too large for a full review."
     percent_shown = review_truncation.get("percent_shown")
     if percent_shown is None:
         return f"**{lead} This review does not cover all of the diff.**"
@@ -118,10 +145,17 @@ class PostDuoCodeReviewFindings(DuoBaseTool):
     """Post a Duo Code Review from the reviewer's structured findings.
 
     Selects, orders, summarises and renders in code (no LLM) so that no finding can be dropped or reworded at publish
-    time except by the counted confidence gate, then posts the review to the merge request.
+    time except by the counted confidence gate, then posts the review to the merge request. On the checkout surface it
+    returns the finalized review instead.
     """
 
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
+    # The default budget would collapse a large returned review into a string the client cannot parse.
+    truncation_config: TruncationConfig = Field(
+        default_factory=lambda: TruncationConfig(
+            max_bytes=MAX_MESSAGE_SIZE, truncated_size=MAX_MESSAGE_SIZE // 2
+        )
+    )
 
     name: str = "post_duo_code_review_findings"
     description: str = (
@@ -133,21 +167,34 @@ class PostDuoCodeReviewFindings(DuoBaseTool):
 
     async def _execute(
         self,
-        project_id: int,
-        merge_request_iid: int,
+        project_id: Optional[int] = None,
+        merge_request_iid: Optional[int] = None,
         findings: Optional[List[Dict[str, Any]]] = None,
         summary: Optional[str] = None,
         previous_findings: Optional[List[Dict[str, Any]]] = None,
         existing_discussions: Optional[Any] = None,
         min_confidence: int = 0,
         review_truncation: Optional[Any] = None,
+        surface: Optional[str] = None,
         **kwargs: Any,
-    ) -> str:
+    ) -> str | Dict[str, Any]:
+        if surface == "checkout":
+            return self._finalize_checkout_review(
+                findings or [], summary, min_confidence, review_truncation
+            )
+        if merge_request_iid is None:
+            raise ToolException(
+                "merge_request_iid is required to post a review to a merge request"
+            )
+        if project_id is None:
+            raise ToolException(
+                "project_id is required to post a review to a merge request"
+            )
+
         published, suppressed = select_findings(findings or [], min_confidence)
-        summary_text = build_summary(published, summary)
-        notice = truncation_notice(review_truncation)
-        if notice:
-            summary_text = f"{notice}\n\n{summary_text}"
+        summary_text = build_summary(
+            published, summary, truncation_notice(review_truncation)
+        )
         previous = render_previous_findings(
             previous_findings or [], resolved_discussion_ids(existing_discussions)
         )
@@ -164,6 +211,28 @@ class PostDuoCodeReviewFindings(DuoBaseTool):
         return self._format_response(
             response, merge_request_iid, len(published), suppressed
         )
+
+    def _finalize_checkout_review(
+        self,
+        findings: List[Dict[str, Any]],
+        summary: Optional[str],
+        min_confidence: int,
+        review_truncation: Optional[Any],
+    ) -> Dict[str, Any]:
+        review = finalize_findings(
+            findings,
+            summary,
+            min_confidence,
+            truncation_notice(review_truncation, subject="change"),
+        )
+        logger.info(
+            "Returning code review findings",
+            published=review["published"],
+            suppressed_below_threshold=review["suppressed_below_threshold"],
+            min_confidence=min_confidence,
+            **review["counts"],
+        )
+        return review
 
     async def _post_review(
         self, project_id: int, merge_request_iid: int, payload: Dict[str, Any]
@@ -209,9 +278,11 @@ class PostDuoCodeReviewFindings(DuoBaseTool):
         raise ToolException(f"Failed to post review: {response}")
 
     def format_display_message(
-        self, args: PostDuoCodeReviewFindingsInput, _tool_response: Any = None
+        self, args: PostDuoCodeReviewFindingsInput, tool_response: Any = None
     ) -> str:
         """Format a user-friendly display message."""
+        if args.surface == "checkout":
+            return describe_finalized_review(tool_response, args.min_confidence)
         return (
             f"Post Duo Code Review to merge request !{args.merge_request_iid} "
             f"in project {args.project_id}"
