@@ -6,10 +6,7 @@ from langgraph.runtime import Runtime
 from langgraph.typing import ContextT
 
 from duo_workflow_service.agent_platform.core.inbox.address import Address
-from duo_workflow_service.agent_platform.core.inbox.message import (
-    Answer,
-    InboundMessage,
-)
+from duo_workflow_service.agent_platform.core.inbox.message import Answer, InboxItem
 
 __all__ = [
     "Claimant",
@@ -39,7 +36,7 @@ class Claimant:
     accepts_unaddressed: bool = False
     in_reply_to: Optional[str] = None
 
-    def takes(self, message: InboundMessage) -> bool:
+    def takes(self, message: InboxItem) -> bool:
         """Whether this claimant takes `message`."""
         if isinstance(message, Answer):
             # An answer always has an `in_reply_to`, so a claimant without one takes none.
@@ -56,14 +53,14 @@ class Claimant:
 @dataclass(frozen=True, slots=True)
 class _Claim:
     claimant: Claimant
-    messages: tuple[InboundMessage, ...]
+    messages: tuple[InboxItem, ...]
 
 
 @dataclass(slots=True)
 class _Store:
     loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.get_running_loop)
     # In arrival order.
-    pending: list[InboundMessage] = field(default_factory=list)
+    pending: list[InboxItem] = field(default_factory=list)
     # Every ID put, pending or claimed, so a message is delivered once per run.
     seen: set[str] = field(default_factory=set)
     rows: set[str] = field(default_factory=set)
@@ -87,7 +84,7 @@ class RunInbox:
 
     _store: _Store = field(default_factory=_Store)
 
-    def put(self, message: InboundMessage, *, row: bool = False) -> None:
+    def put(self, message: InboxItem, *, row: bool = False) -> None:
         """Deliver a message once per run.
 
         A message whose ID the run already has isn't delivered again, and the first one put stays. The same ID is the
@@ -107,7 +104,7 @@ class RunInbox:
         store.seen.add(message.id)
         store.pending.append(message)
 
-    def claim(self, task_id: TaskId, claimant: Claimant) -> tuple[InboundMessage, ...]:
+    def claim(self, task_id: TaskId, claimant: Claimant) -> tuple[InboxItem, ...]:
         """Take every pending message the claimant takes, answers first and then the rest in arrival order.
 
         A task claims once. Running again in the same run, it gets the same messages back, an empty claim included,
@@ -141,6 +138,18 @@ class RunInbox:
         ]
         store.claims[task_id] = _Claim(claimant, messages)
         return messages
+
+    def peek(self) -> tuple[InboxItem, ...]:
+        """Read every pending message without claiming it.
+
+        A peek takes nothing and records nothing, so it never changes what a later `claim` returns, and two tasks
+        can peek at the same message. A message a task already claimed isn't pending, so it isn't returned.
+
+        Returns:
+            The pending messages in arrival order. Unlike `claim`, answers don't come first: nothing is being
+            delivered, so there is no order to deliver them in.
+        """
+        return tuple(self._thread_safe_store().pending)
 
     def rows_claimed_by(self, task_id: TaskId) -> tuple[str, ...]:
         """The IDs of the mailbox rows a task claimed, whether or not the task finished.

@@ -26,6 +26,7 @@ from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
     Component,
     Message,
+    Recovery,
     RunInbox,
     TaskId,
     TextPart,
@@ -2586,9 +2587,19 @@ class TestAgentNodeMaxCycles:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "sender,expected_count",
-        [(User(), 1), (Component(name="supervisor"), 4)],
-        ids=["a_message_from_the_user_starts_it_again", "a_component_cannot"],
+        "senders,expected_count",
+        [
+            ([User()], 1),
+            ([Component(name="supervisor")], 4),
+            ([None], 4),
+            ([None, User()], 1),
+        ],
+        ids=[
+            "a_message_from_the_user_starts_it_again",
+            "a_component_cannot",
+            "the_engines_recovery_cannot",
+            "the_users_message_after_the_recovery_still_does",
+        ],
     )
     async def test_the_cycle_budget_starts_again_only_for_a_message_from_the_user(
         self,
@@ -2596,7 +2607,7 @@ class TestAgentNodeMaxCycles:
         mock_prompt,
         state_at_limit,
         component_name,
-        sender,
+        senders,
         expected_count,
         _mock_get_vars_from_state,
         _mock_predefined_runtime_variables,
@@ -2609,13 +2620,17 @@ class TestAgentNodeMaxCycles:
         agent_node = make_agent_node()
         agent_node.claimant = lambda _state: Claimant(accepts_unaddressed=True)
         inbox = RunInbox()
-        inbox.put(
-            Message(
-                id="next",
-                content=(TextPart(type="text", text="next"),),
-                sender=sender,
+        for index, sender in enumerate(senders):
+            # No sender stands for the engine's recovery, which has none.
+            inbox.put(
+                Recovery(id=f"recover-{index}")
+                if sender is None
+                else Message(
+                    id=f"next-{index}",
+                    content=(TextPart(type="text", text="next"),),
+                    sender=sender,
+                )
             )
-        )
         graph = StateGraph(FlowState, context_schema=RunInbox)
         graph.add_node("agent", agent_node.run)
         graph.add_edge(START, "agent")

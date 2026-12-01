@@ -7,6 +7,13 @@ from langchain_core.messages import AIMessage
 from langgraph.errors import GraphInterrupt, GraphRecursionError, ParentCommand
 from langgraph.types import Command
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Message,
+    Recovery,
+    RunInbox,
+    TextPart,
+    User,
+)
 from duo_workflow_service.agent_platform.utils.exceptions import (
     ModelRefusalError,
     NotifiableAgentException,
@@ -327,6 +334,65 @@ class TestSubagentDispatchNodeSuccess:
         await dispatch_node.run(state, config=config)
 
         compiled_graph.ainvoke.assert_awaited_once_with(state, config=config)
+
+
+def _inbox_with(recovering: bool) -> RunInbox:
+    """Build an inbox holding one user message, with the engine's recovery beside it or not."""
+    inbox = RunInbox()
+    inbox.put(
+        Message(
+            id="m",
+            content=(TextPart(type="text", text="use bar"),),
+            sender=User(),
+        )
+    )
+    if recovering:
+        inbox.put(Recovery(id="recover-1"))
+    return inbox
+
+
+class TestSubagentDispatchNodeRecovery:
+    """A dispatch that finds the engine's recovery in the inbox records an interrupted run and starts nothing."""
+
+    @pytest.mark.asyncio
+    async def test_the_subagent_is_not_started_and_the_call_is_recorded_as_an_error(
+        self, dispatch_node, compiled_graph, supervisor_name
+    ):
+        update = await dispatch_node.run(
+            _dispatched_state(1),
+            config={},
+            runtime=Mock(context=_inbox_with(recovering=True)),
+        )
+
+        compiled_graph.ainvoke.assert_not_awaited()
+        record = _run_record(update, supervisor_name)
+        assert record["status"] == DelegationStatus.ERROR
+        assert record["subsession_id"] == 1
+        assert record["final_answer"] is None
+        assert "interrupted before the subagent finished" in record["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "make_runtime",
+        [
+            pytest.param(lambda: None, id="no-runtime"),
+            pytest.param(lambda: Mock(context=None), id="no-inbox"),
+            pytest.param(lambda: Mock(context=RunInbox()), id="empty-inbox"),
+            pytest.param(
+                lambda: Mock(context=_inbox_with(recovering=False)),
+                id="a-message-without-a-recovery",
+            ),
+        ],
+    )
+    async def test_the_subagent_runs_when_nothing_recovers_the_turn(
+        self, dispatch_node, compiled_graph, developer_name, make_runtime
+    ):
+        compiled_graph.ainvoke.return_value = _subagent_result(developer_name)
+        state = _dispatched_state(1)
+
+        await dispatch_node.run(state, config={}, runtime=make_runtime())
+
+        compiled_graph.ainvoke.assert_awaited_once_with(state, config={})
 
 
 class TestSubagentDispatchNodeErrorHandling:

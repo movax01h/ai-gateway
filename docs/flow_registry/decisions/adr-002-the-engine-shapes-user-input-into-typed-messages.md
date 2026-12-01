@@ -61,8 +61,8 @@ Every input is one of three kinds, and each kind carries only the fields it uses
   doesn't read is refused (§8).
 - A message's fields can't be reassigned once it's built, and its parts are copies of what the writer sent. Nested
   values aren't frozen, so a component treats what it claims as read-only, and a retry reads what the writer sent.
-- The type can't contradict the fields: only the user's text can be a `directive`, and an `answer` always has an
-  `in_reply_to`.
+- The type can't contradict the fields: only the user's text can be a `directive`, an `answer` always has an
+  `in_reply_to`, and nothing an input holds can be one of the engine's directives below.
 - `sender` is the user for an input that came through the user's own channel, even when the engine or a gate builds
   the message, and whether or not a human typed it. Every other writer names itself as a component, as a supervisor
   does. Only a `message` can come from a component: a `directive` and an `answer` are always the user's, and a saved
@@ -77,6 +77,33 @@ Every input is one of three kinds, and each kind carries only the fields it uses
   below.
 - The Python representation lives in `duo_workflow_service/agent_platform/core/inbox/message.py`, and the code is
   authoritative for how it enforces these rules.
+
+A `directive` is the user's kind of a wider family: a signal for the system, which the component that claims it acts
+on instead of rendering. The engine issues the other kind, an internal directive, for a component to act on. What each
+kind validates follows from who can make it:
+
+| | User directive | Internal directive |
+|---|---|---|
+| `type` | `directive` | its own, such as `recovery` |
+| Made by | The engine, from the user's text (§2) | The engine, on its own |
+| `text`, `command`, `argument` | The user's text, and the command parsed from it | none: nothing typed can be one |
+| `sender` | the user | none: it is no one's input, so it carries no one's authority |
+| `recipient` | optional | optional |
+| Loads from a row or a checkpoint | yes | never |
+| Reaches a template | yes | never |
+
+An internal directive isn't an input. No client sends one, and it lives only in the run's inbox (ADR-003), which is
+never stored, so it is never a mailbox row. What a client sends or a checkpoint holds loads only as one of the three
+kinds of input above, so no data can become one. The view a template reads leaves it out (ADR-004 §6).
+
+The first is `recovery`. The engine puts it beside the user's message when that message recovers a turn that stopped
+or failed. The flow's `recovery` status says the same to every node that reads state, but a parallel supervisor's
+dispatched run reads the state its `Send` carried, saved before the stop. Its dispatch node reads the inbox instead,
+and starts no subagent while a `recovery` waits there. The agent that claims the message claims the `recovery` with it,
+so it is pending exactly as long as the recovery.
+
+In code, `Directive` is the family and is never built itself. `UserDirective` is the user's kind, and
+`InternalDirective` the engine's, with `Recovery` the first of its kinds.
 
 ### 2. The type follows from the fields
 
@@ -213,6 +240,12 @@ New here:
    together, and a dropped message leaves no trace.
 1. **The message under `context`.** `context` is deep-merged, so a new message mixes with an unconsumed one, and it's
    copied into every dispatched subagent.
+1. **A `recovers_turn` flag on the message that recovers a turn,** instead of an internal directive. It puts a signal
+   for the system inside content for a model, and needs rules of its own: only the user's message may carry it, and a
+   text that reads as a directive has to stay a message when it's set.
+1. **An internal directive spelled as text, such as `/recover`,** parsed like the user's. The engine then has to keep
+   the user from typing it, with a list of commands only the engine may build. A directive without text can't collide
+   with anything typed.
 1. **A string message with side fields for attachments.** Every new part type needs another field.
 1. **A `feedback` type for a rejection with text, and a `task` type for a delegation.** No reader of feedback needs
    its own type: the gate branches on the `decision`, and the agent finds it by `in_reply_to`. A delegation differs

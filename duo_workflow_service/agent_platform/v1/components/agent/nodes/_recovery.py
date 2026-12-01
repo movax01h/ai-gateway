@@ -10,13 +10,19 @@ when a node steps aside, and the routers of the component call it too, and they 
 
 ``InterruptedCallSettler`` is what the nodes that step aside share to leave the transcript as the model reads it. The
 component builds it with the keys it owns, so no node names a key of its own.
+
+The one place a status can't reach is a parallel supervisor's dispatched run. It runs on the state seeded into its
+pending ``Send``, which was saved before the stop, so its dispatch node asks the run's inbox instead, where the engine
+puts a ``Recovery`` beside the message that recovers the turn.
 """
 
-from typing import Mapping
+from typing import Mapping, Optional
 
 from langchain_core.messages import ToolCall
 from langchain_core.tools import BaseTool
+from langgraph.runtime import Runtime
 
+from duo_workflow_service.agent_platform.core.inbox import Recovery, RunInbox
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
     resolve_session_id,
 )
@@ -34,6 +40,7 @@ __all__ = [
     "RECOVERED_STATUS",
     "InterruptedCallSettler",
     "is_recovering",
+    "recovery_pending",
 ]
 
 # Shown to the user in place of the result of a call the turn's interruption skipped.
@@ -135,3 +142,22 @@ class InterruptedCallSettler:
                 message_id=tool_call.get("id"),
                 subsession_id=session_id,
             )
+
+
+def recovery_pending(
+    runtime: Optional[Runtime[Optional[RunInbox]]],
+) -> bool:
+    """Whether the engine's ``Recovery`` waits in the run's inbox, which no agent has claimed with its message yet.
+
+    For the node that can't read the status: a dispatched run's own state is the one its ``Send`` seeded, and it never
+    holds ``RECOVERY``. Everything else reads the status.
+
+    Args:
+        runtime: The runtime LangGraph hands the node, or ``None`` when the node is called outside a graph.
+
+    Returns:
+        True when an unclaimed ``Recovery`` waits in the run's inbox.
+    """
+    if runtime is None or runtime.context is None:
+        return False
+    return any(isinstance(item, Recovery) for item in runtime.context.peek())

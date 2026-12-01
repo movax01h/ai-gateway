@@ -157,6 +157,14 @@ renders it loses it, and a retry replays the turn without it.
 Two things don't cross yet. Attachments and the rest of the message's `additional_context` aren't rendered into the
 message. A platform directive such as `/compact` is typed as a directive, and no component runs it yet.
 
+The engine also issues directives of its own, which no client can send
+([ADR-002](decisions/adr-002-the-engine-shapes-user-input-into-typed-messages.md) §1). An internal directive goes into
+the run's inbox beside a message, a component acts on it, and no model reads it. The first is a recovery. It tells a
+parallel supervisor's dispatch node that the message beside it recovers a turn that stopped or failed, because that
+node runs on the state its `Send` carried and can't read the flow's `recovery` status. The node starts no subagent
+while one waits. Nothing issues it yet, because a message after a stop rolls the session back (see
+[Recovery](#recovery)).
+
 Rendering commands are templated by the client. The IDE webviews template the four flagship commands before the
 cutover. The directive invocation surface belongs to the commands track.
 
