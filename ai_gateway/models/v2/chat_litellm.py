@@ -26,6 +26,7 @@ from ai_gateway.models.v2._model_compat import (
     hoist_tool_result_images,
     normalize_image_blocks,
     remove_trailing_assistant_message,
+    strip_extra_thinking_block_keys,
     strip_image_blocks_for_non_vision_model,
     supports_assistant_prefill,
 )
@@ -418,6 +419,8 @@ class ChatLiteLLM(_LChatLiteLLM):
         message_dicts = drop_unsupported_reasoning_content(
             message_dicts, self.custom_llm_provider
         )
+        # After the flatten, which already removes these blocks for its providers.
+        message_dicts = strip_extra_thinking_block_keys(message_dicts)
         if not supports_assistant_prefill(model_name):
             payload = remove_trailing_assistant_message({"messages": message_dicts})
             message_dicts = payload["messages"]
