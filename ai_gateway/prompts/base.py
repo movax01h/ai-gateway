@@ -864,6 +864,11 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
     internal_event_extra: dict[str, Any] = {}
     internal_callbacks: list[BasePromptCallbackHandler] = []
     requested_model: Optional[str] = None
+    metrics_prompt_name: Optional[str] = None
+    """Overrides ``name`` as the ``prompt_name`` metric label.
+
+    Set it for prompts whose name is client-supplied (inline flow prompts), to keep the label's cardinality bounded.
+    """
     binds_web_search: bool = False
     """Whether binding gave the model a web search route (native or the fallback tool)."""
 
@@ -1301,6 +1306,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             stream=False,
             unit_primitive=self.unit_primitive,
             internal_event_client=self.internal_event_client,
+            prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
             await asyncio.gather(
                 *[
@@ -1341,6 +1347,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             stream=True,
             unit_primitive=self.unit_primitive,
             internal_event_client=self.internal_event_client,
+            prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
             # The usage metadata callback only totals the usage at the `on_llm_end` event, so we need to be able to
             # yield the last stream item _after_ that event. Otherwise we'd need to yield an extra event just for the
@@ -1388,6 +1395,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             stream=True,
             unit_primitive=self.unit_primitive,
             internal_event_client=self.internal_event_client,
+            prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
             # See `astream` comments for why we yield off by one
             previous_item: BaseMessage | None = None

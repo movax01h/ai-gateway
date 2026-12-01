@@ -71,7 +71,7 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
                 ]
             }
         }
-        expected = "aws-sdk [MIT]: https://github.com/aws/aws-sdk (lines 10-20)"
+        expected = "aws-sdk [MIT] : https://github.com/aws/aws-sdk (lines 10-20)"
         chunks = chat_amazon_q._process_code_reference_event(event)
         self.assert_chunk_content(chunks, expected)
 
@@ -96,8 +96,8 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
             }
         }
         expected = (
-            "aws-sdk [MIT]: https://github.com/aws/aws-sdk (lines 10-20)\n"
-            "boto3 [Apache-2.0]: https://github.com/boto/boto3 (lines 5-15)"
+            "aws-sdk [MIT] : https://github.com/aws/aws-sdk (lines 10-20)\n"
+            "boto3 [Apache-2.0] : https://github.com/boto/boto3 (lines 5-15)"
         )
         chunks = chat_amazon_q._process_code_reference_event(event)
         self.assert_chunk_content(chunks, expected)
@@ -132,7 +132,7 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
                 ]
             }
         }
-        expected = "aws-sdk [MIT]: https://github.com/aws/aws-sdk (lines 10-20)"
+        expected = "aws-sdk [MIT] : https://github.com/aws/aws-sdk (lines 10-20)"
         chunks = chat_amazon_q._process_code_reference_event(event)
         self.assert_chunk_content(chunks, expected)
 
@@ -156,7 +156,7 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
                 ]
             }
         }
-        expected = "aws-sdk [MIT]: https://github.com/aws/aws-sdk (lines 10-20)"
+        expected = "aws-sdk [MIT] : https://github.com/aws/aws-sdk (lines 10-20)"
         chunks = chat_amazon_q._process_code_reference_event(event)
         self.assert_chunk_content(chunks, expected)
 
@@ -235,7 +235,7 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
                 ]
             }
         }
-        expected = "aws-sdk [MIT]\nboto3: https://github.com/boto/boto3"
+        expected = "aws-sdk [MIT]\nboto3 : https://github.com/boto/boto3"
         chunks = chat_amazon_q._process_code_reference_event(event)
         self.assert_chunk_content(chunks, expected)
 
@@ -244,10 +244,6 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
         # Test valid shape
         span = ReferenceSpan(shape="test-shape")
         assert span.shape == "test-shape"
-
-        # Test empty shape
-        with pytest.raises(ValueError):
-            ReferenceSpan(shape="")
 
         # Test missing shape
         with pytest.raises(ValueError):
@@ -315,7 +311,7 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
             recommendationContentSpan="lines 1-10",
         )
 
-        expected = "repo-name [MIT]: https://example.com (lines 1-10)"
+        expected = "repo-name [MIT] : https://example.com (lines 1-10)"
         assert reference.format_reference() == expected
 
     def test_reference_format_partial_fields(self):
@@ -328,7 +324,7 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
             },
             {
                 "input": {"repository": "repo-name", "url": "https://example.com"},
-                "expected": "repo-name: https://example.com",
+                "expected": "repo-name : https://example.com",
             },
             {
                 "input": {
@@ -339,7 +335,7 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
             },
             {
                 "input": {"licenseName": "MIT", "url": "https://example.com"},
-                "expected": "[MIT]: https://example.com",
+                "expected": "[MIT] : https://example.com",
             },
         ]
 
@@ -349,10 +345,6 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
 
     def test_reference_model_validation(self):
         """Test Reference model validation."""
-        # Test with invalid ReferenceSpan
-        with pytest.raises(ValueError):
-            Reference(repository=ReferenceSpan(shape=""))
-
         # Test with invalid types
         with pytest.raises(ValueError):
             Reference.model_validate({"repository": 123})
@@ -364,6 +356,11 @@ class TestChatAmazonQ:  # pylint: disable=too-many-public-methods
         """Test format_reference with empty Reference."""
         reference = Reference()
         assert reference.format_reference() == ""
+
+    def test_reference_format_empty_shape(self):
+        """Test format_reference leaves out a field with an empty shape."""
+        reference = Reference(repository=ReferenceSpan(shape=""), licenseName="MIT")
+        assert reference.format_reference() == "[MIT]"
 
     @pytest.mark.parametrize(
         "input_data, expected_repo, expect_error",

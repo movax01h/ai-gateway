@@ -6,6 +6,7 @@ from duo_workflow_service.gitlab.gitlab_api import Namespace, Project
 from duo_workflow_service.gitlab.gitlab_instance_info_service import (
     GitLabInstanceInfoService,
 )
+from duo_workflow_service.gitlab.help_links import gitlab_relative_url_root
 
 
 class TestGitLabInstanceInfoService:
@@ -354,6 +355,23 @@ class TestGitLabInstanceInfoService:
         service = GitLabInstanceInfoService()
         result = service._extract_base_url_from_web_url(web_url)
         assert result == expected_url
+
+    @pytest.mark.parametrize(
+        "web_url,root,expected_url",
+        [
+            ("https://host.example/git/acme/x", "/git", "https://host.example/git"),
+            ("https://host.example/acme/x", "", "https://host.example"),
+            ("", "/git", "Unknown"),
+        ],
+    )
+    def test_instance_url_keeps_relative_url_root(self, web_url, root, expected_url):
+        token = gitlab_relative_url_root.set(root)
+        try:
+            result = GitLabInstanceInfoService()._create_info_from_web_url(web_url)
+        finally:
+            gitlab_relative_url_root.reset(token)
+
+        assert result.instance_url == expected_url
 
     def test_get_gitlab_version_success(self):
         """Test successful GitLab version retrieval."""

@@ -80,6 +80,13 @@ class BaseModelMetadata(BaseModel):
             "(GitLab Duo Self-Hosted), instead of GitLab-managed ones."
         ),
     )
+    effort: Optional[str] = Field(
+        default=None,
+        description=(
+            "Reasoning effort level the user picked. Passed through as sent: `effort_levels` "
+            "only drives the picker, and the provider rejects a level it does not support."
+        ),
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -489,6 +496,7 @@ def _create_fireworks_metadata(
         model_identifier=model_identifier or "",
         using_cache=data.get("using_cache"),
         session_id=data.get("session_id"),
+        effort=data.get("effort"),
         llm_definition=llm_definition,
         friendly_name=llm_definition.name,
     )
@@ -518,6 +526,7 @@ def _create_mistral_metadata(data: dict[str, Any]) -> ModelMetadata:
         # identifier uses LiteLLM's "provider/model" convention expected by
         # ModelMetadata.to_params
         identifier=f"mistral/{model.removeprefix('mistral/')}",
+        effort=data.get("effort"),
     )
 
 
@@ -638,6 +647,7 @@ def resolve_provider_aware_metadata(
     mock_model_responses: bool = False,
     session_id: Optional[str] = None,
     using_cache: Optional[bool] = None,
+    effort: Optional[str] = None,
 ) -> TypeModelMetadata:
     """Build metadata for an already-resolved LLM definition, dispatching by its actual provider.
 
@@ -655,6 +665,7 @@ def resolve_provider_aware_metadata(
                 "provider_keys": provider_keys,
                 "session_id": session_id,
                 "using_cache": using_cache,
+                "effort": effort,
             },
             mock_model_responses,
         )
@@ -664,6 +675,7 @@ def resolve_provider_aware_metadata(
             {
                 "name": llm_def.gitlab_identifier,
                 "provider_keys": provider_keys,
+                "effort": effort,
             }
         )
 
@@ -672,6 +684,7 @@ def resolve_provider_aware_metadata(
         friendly_name=llm_def.name,
         provider="gitlab",
         name=llm_def.gitlab_identifier,
+        effort=effort,
     )
 
 
@@ -788,6 +801,7 @@ def build_default_feature_setting_metadata(
     identifier: Optional[str] = None,
     user: Optional[StarletteUser] = None,
     mock_model_responses: bool = False,
+    effort: Optional[str] = None,
 ) -> TypeModelMetadata:
     """Build default metadata for a gitlab-provider request, injecting server-side provider configuration when the
     resolved model is Fireworks- or Mistral-backed.
@@ -795,6 +809,8 @@ def build_default_feature_setting_metadata(
     Resolution precedence:
     1. ``identifier``: the user's explicit model selection (dropdown).
     2. ``feature_setting``: YAML default for the feature.
+
+    ``effort`` is the user's reasoning effort level, passed through as sent.
 
     Dispatches directly to the typed metadata creators based on
     ``llm_def.params.custom_llm_provider`` so the provider decision is made exactly once.
@@ -814,6 +830,7 @@ def build_default_feature_setting_metadata(
         fireworks_api_base_url=fireworks_api_base_url,
         mock_model_responses=mock_model_responses,
         session_id=user.global_user_id if user else None,
+        effort=effort,
     )
 
 

@@ -764,6 +764,34 @@ async def test_configure_passes_boto_session_to_tool_metadata(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_config_root", "expected_root"),
+    [({"gitlab_relative_url_root": "/git"}, "/git"), ({}, "")],
+    ids=["root_set", "root_missing"],
+)
+async def test_configure_passes_relative_url_root_to_tool_metadata(
+    gl_http_client, mcp_tools, project_mock, workflow_config_root, expected_root
+):
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["use_git"],
+            "gitlab_host": "gitlab.example.com",
+            **workflow_config_root,
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+        mcp_tools=mcp_tools,
+    )
+
+    assert (
+        registry._enabled_tools["run_git_command"].gitlab_relative_url_root
+        == expected_root
+    )
+
+
+@pytest.mark.asyncio
 async def test_registry_configuration(gl_http_client, mcp_tools, project_mock):
     workflow_config = {
         "workflow_id": "test_workflow",

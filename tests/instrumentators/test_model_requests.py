@@ -12,7 +12,16 @@ from langchain_core.messages import AIMessage
 from langchain_core.messages.ai import InputTokenDetails, UsageMetadata
 from structlog.testing import capture_logs
 
-from ai_gateway.instrumentators.model_requests import ModelRequestInstrumentator
+from ai_gateway.instrumentators.model_requests import (
+    INFERENCE_CACHE_CREATION_TOKENS,
+    INFERENCE_CACHE_READ_TOKENS,
+    INFERENCE_INPUT_TOKENS,
+    INFERENCE_OUTPUT_TOKENS,
+    INFERENCE_PROMPT_INPUT_TOKENS,
+    INFERENCE_TOTAL_TOKENS,
+    ModelRequestInstrumentator,
+)
+from ai_gateway.vendor.langchain_litellm.litellm import _create_usage_metadata
 from lib.context import (
     get_llm_operations,
     init_llm_operations,
@@ -37,6 +46,14 @@ DEFAULT_ARGS = {
     "gitlab_realm": "unknown",
     "is_gitlab_team_member": "unknown",
     "finish_reason": "unknown",
+}
+PROMPT_ARGS = {
+    "model_engine": "test_engine",
+    "model_name": "test_model",
+    "unit_primitive": "unknown",
+    "feature_category": "unknown",
+    "gitlab_realm": "unknown",
+    "prompt_name": "unknown",
 }
 
 
@@ -128,6 +145,12 @@ class TestWatchContainer:
             mock.call().inc(15),
             mock.call(**DEFAULT_ARGS),
             mock.call().inc(25),
+            mock.call(**PROMPT_ARGS),
+            mock.call().inc(10),
+            mock.call(**PROMPT_ARGS),
+            mock.call().inc(0),
+            mock.call(**PROMPT_ARGS),
+            mock.call().inc(0),
         ]
         assert token_usage.get() == {
             "test_model": {"input_tokens": 10, "output_tokens": 15}
@@ -196,6 +219,135 @@ class TestWatchContainer:
         ]
 
     @pytest.mark.parametrize(
+        ("counter", "has_prompt_name"),
+        [
+            (INFERENCE_INPUT_TOKENS, False),
+            (INFERENCE_OUTPUT_TOKENS, False),
+            (INFERENCE_TOTAL_TOKENS, False),
+            (INFERENCE_PROMPT_INPUT_TOKENS, True),
+            (INFERENCE_CACHE_READ_TOKENS, True),
+            (INFERENCE_CACHE_CREATION_TOKENS, True),
+        ],
+    )
+    def test_prompt_name_label_only_on_prompt_counters(self, counter, has_prompt_name):
+        assert ("prompt_name" in counter._labelnames) is has_prompt_name
+
+    @pytest.mark.parametrize(
+        "counter",
+        [
+            INFERENCE_PROMPT_INPUT_TOKENS,
+            INFERENCE_CACHE_READ_TOKENS,
+            INFERENCE_CACHE_CREATION_TOKENS,
+        ],
+    )
+    def test_prompt_counters_use_the_small_label_set(self, counter):
+        assert set(counter._labelnames) == set(PROMPT_ARGS)
+
+    def test_register_token_usage_cache_tokens_by_prompt(self, internal_event_client):
+        container = ModelRequestInstrumentator.WatchContainer(
+            model_provider="test_provider",
+            labels={"model_engine": "test_engine", "model_name": "test_model"},
+            streaming=False,
+            limits=None,
+            internal_event_client=internal_event_client,
+            prompt_name="my_prompt",
+        )
+        init_token_usage()
+        init_llm_operations()
+        labels = {**PROMPT_ARGS, "prompt_name": "my_prompt"}
+
+        def value(counter):
+            return counter.labels(**labels)._value.get()
+
+        read_before = value(INFERENCE_CACHE_READ_TOKENS)
+        creation_before = value(INFERENCE_CACHE_CREATION_TOKENS)
+        prompt_input_before = value(INFERENCE_PROMPT_INPUT_TOKENS)
+
+        container.register_token_usage(
+            "test_model",
+            UsageMetadata(
+                input_tokens=10,
+                output_tokens=2,
+                total_tokens=12,
+                input_token_details=InputTokenDetails(cache_read=7, cache_creation=3),
+            ),
+        )
+
+        assert value(INFERENCE_CACHE_READ_TOKENS) - read_before == 7
+        assert value(INFERENCE_CACHE_CREATION_TOKENS) - creation_before == 3
+        assert value(INFERENCE_PROMPT_INPUT_TOKENS) - prompt_input_before == 10
+
+    @pytest.mark.parametrize(
+        ("litellm_usage", "expected_read", "expected_creation"),
+        [
+            pytest.param(
+                {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 2,
+                    "cache_read_input_tokens": 7,
+                    "cache_creation_input_tokens": 3,
+                },
+                7,
+                3,
+                id="anthropic_top_level",
+            ),
+            pytest.param(
+                {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 2,
+                    "prompt_tokens_details": {"cached_tokens": 7},
+                },
+                7,
+                0,
+                id="openai_prompt_tokens_details",
+            ),
+            pytest.param(
+                {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 2,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 7,
+                        "cache_write_tokens": 3,
+                    },
+                },
+                7,
+                3,
+                id="streamed_dict_after_model_dump",
+            ),
+        ],
+    )
+    def test_register_token_usage_cache_tokens_from_litellm_usage(
+        self, internal_event_client, litellm_usage, expected_read, expected_creation
+    ):
+        container = ModelRequestInstrumentator.WatchContainer(
+            model_provider="test_provider",
+            labels={"model_engine": "test_engine", "model_name": "test_model"},
+            streaming=False,
+            limits=None,
+            internal_event_client=internal_event_client,
+            prompt_name="litellm_usage_prompt",
+        )
+        init_token_usage()
+        init_llm_operations()
+        labels = {**PROMPT_ARGS, "prompt_name": "litellm_usage_prompt"}
+
+        def value(counter):
+            return counter.labels(**labels)._value.get()
+
+        read_before = value(INFERENCE_CACHE_READ_TOKENS)
+        creation_before = value(INFERENCE_CACHE_CREATION_TOKENS)
+
+        container.register_token_usage(
+            "test_model", _create_usage_metadata(litellm_usage)
+        )
+
+        assert value(INFERENCE_CACHE_READ_TOKENS) - read_before == expected_read
+        assert (
+            value(INFERENCE_CACHE_CREATION_TOKENS) - creation_before
+            == expected_creation
+        )
+
+    @pytest.mark.parametrize(
         "unit_primitive",
         [GitLabUnitPrimitive.DUO_CHAT],
     )
@@ -242,6 +394,7 @@ class TestWatchContainer:
 
         assert cap_logs[0] == {
             **container.labels,
+            "prompt_name": "unknown",
             "event": "LLM call finished with token usage",
             "log_level": "info",
             "model_provider": container.model_provider,
@@ -350,6 +503,7 @@ class TestWatchContainer:
             "event": "LLM call finished with token usage",
             "log_level": "info",
             "model_provider": container.model_provider,
+            "prompt_name": "unknown",
             "input_tokens": 1,
             "output_tokens": 2,
             "total_tokens": 3,
