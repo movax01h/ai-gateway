@@ -62,8 +62,12 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery imp
     is_recovering,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
+    MAX_TOOL_APPROVAL_REVIEWER_CYCLES,
     READ_ONLY_REVIEWER_TOOLS,
     TOOL_APPROVAL_REVIEW_SCHEMA_ID,
+    LLMReviewerBackend,
+    OpenAIDecisionsBackend,
+    ToolApprovalClassifier,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
@@ -136,11 +140,6 @@ RUNTIME_INJECTED_VARS = (
 # `default_iteration_warning_offset`, which uses this for budgets of 20 or more and
 # half the budget below that, never dropping below one cycle.
 _DEFAULT_ITERATION_WARNING_OFFSET: int = 10
-
-
-# Most cycles a tool approval reviewer may run. A review must reach a verdict well inside the classifier's timeout, so
-# its own loop bound, not the timeout, should end it: past it, the agent is told to wrap up and answer.
-MAX_TOOL_APPROVAL_REVIEWER_CYCLES: int = 10
 
 
 def default_iteration_warning_offset(threshold: int) -> Optional[int]:
@@ -320,6 +319,9 @@ class AgentComponentBase(PromptReference, BaseComponent):
     # Set when compiled as the auto mode classifier's reviewer (see `compile_as_tool_approval_reviewer`), which runs
     # inside another agent's turn.
     _reviews_tool_approvals: bool = PrivateAttr(default=False)
+    # The reviewer the auto mode classifier's `llm` backend runs, set only by `FlowGraphBuilder` (see
+    # `use_tool_approval_reviewer`). Private, so no flow config can set it.
+    _tool_approval_reviewer: Optional[Any] = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def initialize_tool_approval_decision_key(self) -> Self:
@@ -810,6 +812,8 @@ class AgentComponentBase(PromptReference, BaseComponent):
         # and park on an approval nobody can give.
         non_interactive = self.environment not in INTERACTIVE_ENVIRONMENTS
 
+        classifier = self._build_tool_approval_classifier()
+
         node_tool_approval_request = ToolApprovalRequestNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}tool_approval_request",
             conversation_history_key=conversation_history_key,
@@ -836,6 +840,23 @@ class AgentComponentBase(PromptReference, BaseComponent):
             approval_skip_sources_key=approval_skip_sources_key,
             halt_on_denied_tool=non_interactive,
             halt_on_unanswerable_approval=not self.allow_agent_to_request_user,
+            classifier=classifier,
+            component_name=self.name,
+            goal_key=self._goal_input_key(),
+            # Fixed, not from `ui_log_events`, like the approval events: a denial resolves
+            # a call the user was shown as pending, so it must always be reported.
+            denial_ui_history=(
+                UIHistory(
+                    events=[UILogEventsAgent.ON_TOOL_EXECUTION_FAILED],
+                    writer_class=default_ui_log_writer_class(
+                        events_class=UILogEventsAgent,
+                        ui_role_as="tool",
+                        component_name=self.name,
+                    ),
+                )
+                if classifier is not None
+                else None
+            ),
             promoted_calls_need_review=not self._reviews_tool_approvals,
         )
 
@@ -897,6 +918,58 @@ class AgentComponentBase(PromptReference, BaseComponent):
         supervisors also override ``graph_steps`` to count the subagents that they run.
         """
         return self._max_cycles_threshold
+
+    def use_tool_approval_reviewer(self, reviewer: Any) -> None:
+        """Review this component's promoted tool calls with the auto mode classifier.
+
+        ``FlowGraphBuilder`` calls this for every component with ``require_tool_approval`` in the flows in
+        ``AUTO_MODE_CLASSIFIER_FLOWS``, while ``duo_auto_mode_classifier`` is on. The classifier asks the
+        ``openai_decisions`` backend first, then ``reviewer``, through the ``llm`` backend, when that reaches no verdict.
+
+        Args:
+            reviewer: This component's own copy of the reviewer, built from ``tool_approval_reviewer_config``.
+
+        Raises:
+            ValueError: If this component doesn't require tool approval, since the classifier runs inside its tool
+                approval nodes.
+        """
+        if not self.require_tool_approval:
+            raise ValueError(
+                f"Component '{self.name}' doesn't require tool approval, so it has no promoted calls to review."
+            )
+        self._tool_approval_reviewer = reviewer
+
+    def _build_tool_approval_classifier(self) -> Optional[ToolApprovalClassifier]:
+        """Build the auto mode classifier, when ``FlowGraphBuilder`` gave this component a reviewer.
+
+        The reviewer itself never gets one: its own promoted reads run unreviewed. The backends use their module
+        defaults: auto mode owns those settings, not the flow config.
+        """
+        reviewer = self._tool_approval_reviewer
+        if reviewer is None or self._reviews_tool_approvals:
+            return None
+
+        decisions = OpenAIDecisionsBackend(
+            prompt_registry=self.prompt_registry,
+            user=self.user,
+            internal_event_extra={
+                "agent_name": self.name,
+                "workflow_id": self.flow_id,
+                "workflow_type": self.flow_type.value,
+            },
+        )
+        llm = LLMReviewerBackend(
+            reviewer_name=reviewer.name,
+            compiled_graph=reviewer.compile_as_tool_approval_reviewer(),
+        )
+        return ToolApprovalClassifier(decisions, fallback=llm)
+
+    def _goal_input_key(self) -> BaseIOKey:
+        """The key this component reads its goal from: a subagent bound to a supervisor reads its delegation prompt."""
+        for input_key in self.inputs:
+            if getattr(input_key, "template_variable_name", None) == "goal":
+                return input_key
+        return IOKey(target="context", subkeys=["goal"], optional=True)
 
     def _agent_node_router(self, state: FlowState) -> str:
         raise NotImplementedError
@@ -1182,8 +1255,8 @@ class AgentComponent(AgentComponentBase):
             node can run several reviews, since LangGraph allows only one checkpointed subgraph call per node, and an
             ``interrupt()`` inside the reviewer, such as an approval for one of its own tools, is an error the
             classifier treats as no verdict, instead of a pause of the whole flow.
-        - Its toolset must be read-only (``READ_ONLY_REVIEWER_TOOLS``): the reviewer only inspects the workspace. So
-            its own promoted reads run unreviewed, even with ``duo_auto_mode_classifier`` on.
+        - Its toolset must be read-only: the reviewer only inspects the workspace. So its own promoted reads run
+            unreviewed, even with ``duo_auto_mode_classifier`` on.
         - No ``description`` is needed: nothing delegates to it.
         - It never takes an inbox message that names no recipient (see ``_accepts_unaddressed``).
         - ``max_cycles`` must be at most ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, so a review ends on its own loop bound
@@ -1191,9 +1264,26 @@ class AgentComponent(AgentComponentBase):
         - It must answer through the ``TOOL_APPROVAL_REVIEW_SCHEMA_ID`` response schema, which the LLM backend reads
             its verdict from. Past ``max_cycles``, only that schema's tool stays bound, so the reviewer must answer.
 
+        The last three are checked by ``check_tool_approval_reviewer``.
+
         Raises:
             ValueError: If the toolset holds a tool outside ``READ_ONLY_REVIEWER_TOOLS``, ``max_cycles`` is above
                 ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, or the response schema isn't ``TOOL_APPROVAL_REVIEW_SCHEMA_ID``.
+        """
+        self.check_tool_approval_reviewer()
+
+        self._reviews_tool_approvals = True
+        return self._compile_standalone(checkpointer=False)
+
+    def check_tool_approval_reviewer(self) -> None:
+        """Check that this component can run as the auto mode classifier's reviewer.
+
+        It may only hold read-only tools, must answer through the ``TOOL_APPROVAL_REVIEW_SCHEMA_ID`` response schema,
+        and its ``max_cycles`` must be at most ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``. ``FlowGraphBuilder`` runs this when
+        it builds the reviewer, so a bad reviewer fails the flow build, and compiling the reviewer runs it again.
+
+        Raises:
+            ValueError: If any of the above doesn't hold.
         """
         writable = sorted(set(self.toolset) - READ_ONLY_REVIEWER_TOOLS)
         if writable:
@@ -1213,9 +1303,6 @@ class AgentComponent(AgentComponentBase):
                 f"AgentComponent '{self.name}' reviews tool calls for auto mode, so its max_cycles must be at most "
                 f"{MAX_TOOL_APPROVAL_REVIEWER_CYCLES}, but it is {self._max_cycles_threshold}."
             )
-
-        self._reviews_tool_approvals = True
-        return self._compile_standalone(checkpointer=False)
 
     def _compile_standalone(
         self, checkpointer: Optional[Literal[False]] = None

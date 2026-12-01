@@ -45,3 +45,15 @@ METADATA_ONLY_FLOWS: frozenset[str] = frozenset({"bl_security"})
 # LangGraph's default asynchronous saves, where a refused save surfaces only when
 # the graph exits.
 SYNC_CHECKPOINT_FLOWS: frozenset[str] = frozenset({"bl_security"})
+
+# Registry flows, by id and concrete version, that review the tool calls auto mode
+# promotes with the tool-approval classifier while `duo_auto_mode_classifier` is on.
+# Every `AgentComponent` in them with `require_tool_approval` gets it, subagents
+# included. In any other flow, a promoted call goes to the approval card while the
+# flag is on. Only configs loaded from the registry carry an id and version, so an
+# inline or AI Catalog flow can't opt in. `developer/4.0.0` takes over from
+# `2.1.0-interactive` while `duo_cli_developer_4` is on. The list scopes the rollout;
+# the goal is to drop it (ai-assist#4125).
+AUTO_MODE_CLASSIFIER_FLOWS: frozenset[tuple[str, str]] = frozenset(
+    {("developer", "2.1.0-interactive"), ("developer", "4.0.0")}
+)

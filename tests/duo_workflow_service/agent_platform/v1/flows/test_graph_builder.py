@@ -22,6 +22,10 @@ from duo_workflow_service.agent_platform.constants import (
 )
 from duo_workflow_service.agent_platform.core.inbox import RunInbox
 from duo_workflow_service.agent_platform.v1.catalog import CatalogItems
+from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
+    READ_ONLY_REVIEWER_TOOLS,
+    TOOL_APPROVAL_REVIEWER_NAME,
+)
 from duo_workflow_service.agent_platform.v1.components.base import (
     BaseComponent,
     RouterProtocol,
@@ -34,6 +38,7 @@ from duo_workflow_service.agent_platform.v1.flows.graph_builder import FlowGraph
 from duo_workflow_service.agent_platform.v1.routers.router import Router
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from lib.events import GLReportingEventContext
+from lib.feature_flags.context import FeatureFlag
 from lib.internal_events.client import InternalEventsClient
 
 _MODULE = "duo_workflow_service.agent_platform.v1.flows.graph_builder"
@@ -1131,3 +1136,145 @@ class TestFlowGraphBuilder:
 
         # The stub attaches no nodes, so only `agent` counts.
         assert builder.derived_recursion_limit() == 1 + END_NODE_STEPS
+
+
+class _AgentStub:
+    """An agent component as the builder sees it while handing out the auto mode classifier's reviewer."""
+
+    def __init__(self, **params: Any):
+        self.params = params
+        self.name = params["name"]
+        self.require_tool_approval = params.get("require_tool_approval", False)
+        self.reviewer: Optional["_AgentStub"] = None
+        self.checked = False
+
+    def use_tool_approval_reviewer(self, reviewer: "_AgentStub") -> None:
+        self.reviewer = reviewer
+
+    def check_tool_approval_reviewer(self) -> None:
+        self.checked = True
+
+    def model_copy(self) -> "_AgentStub":
+        return _AgentStub(**self.params)
+
+
+class TestToolApprovalReviewer:
+    """For a flow in ``AUTO_MODE_CLASSIFIER_FLOWS``, the builder gives each tool-approval component a reviewer."""
+
+    _COMPONENTS = [
+        {"name": "developer", "type": "AgentComponent", "require_tool_approval": True},
+        {"name": "review", "type": "AgentComponent", "require_tool_approval": True},
+        {"name": "planner", "type": "AgentComponent"},
+    ]
+
+    @pytest.fixture(name="mock_tools_registry")
+    def mock_tools_registry_fixture(self) -> Mock:
+        tools_registry = Mock(spec=ToolsRegistry)
+        tools_registry.toolset.side_effect = lambda names, **_: list(names)
+        tools_registry.mcp_tool_names.return_value = ["mcp_tool"]
+        tools_registry.ask_listed_tool_names.return_value = set()
+        tools_registry.pre_approvals_allowed_by_policy.side_effect = set
+        return tools_registry
+
+    @pytest.fixture(name="builder")
+    def builder_fixture(self, mock_tools_registry, user) -> FlowGraphBuilder:
+        return FlowGraphBuilder(
+            prompt_registry=Mock(spec=BasePromptRegistry),
+            schema_registry=Mock(spec=BaseResponseSchemaRegistry),
+            tools_registry=mock_tools_registry,
+            user=user,
+            workflow_id="flow-1",
+            workflow_type=GLReportingEventContext.from_workflow_definition("chat"),
+            internal_event_client=Mock(spec=InternalEventsClient),
+            catalog_items=CatalogItems(),
+            allow_agent_to_request_user=True,
+        )
+
+    @staticmethod
+    def _build(
+        builder: FlowGraphBuilder,
+        identity: tuple[Optional[str], Optional[str]] = (
+            "developer",
+            "2.1.0-interactive",
+        ),
+        *,
+        flag_on: bool = True,
+    ) -> tuple[dict[str, Any], list[_AgentStub]]:
+        built: list[_AgentStub] = []
+
+        def factory(**params: Any) -> _AgentStub:
+            params.pop("_built_components", None)
+            built.append(_AgentStub(**params))
+            return built[-1]
+
+        config = _config(
+            flow={"entry_point": "developer"},
+            components=TestToolApprovalReviewer._COMPONENTS,
+            routers=[{"from": "developer", "to": "end"}],
+            environment="chat",
+        )
+        config._config_id, config._config_version = identity
+        with (
+            _component_classes({"AgentComponent": factory}),
+            patch(
+                f"{_MODULE}.is_feature_enabled",
+                side_effect=lambda flag: (
+                    flag_on and flag == FeatureFlag.DUO_AUTO_MODE_CLASSIFIER
+                ),
+            ),
+        ):
+            return builder._build_components(config, Mock()), built
+
+    def test_each_tool_approval_component_gets_its_own_copy_of_one_reviewer(
+        self, builder
+    ):
+        components, built = self._build(builder)
+
+        reviewer = built[0]
+        assert reviewer.name == TOOL_APPROVAL_REVIEWER_NAME
+        assert reviewer.params["prompt_id"] == "tool_approval_review"
+        assert reviewer.checked
+        assert [stub.name for stub in built].count(TOOL_APPROVAL_REVIEWER_NAME) == 1
+        assert TOOL_APPROVAL_REVIEWER_NAME not in components
+
+        developer, review = (
+            components["developer"].reviewer,
+            components["review"].reviewer,
+        )
+        assert developer is not None and review is not None
+        assert developer is not review and reviewer not in (developer, review)
+        assert developer.name == review.name == TOOL_APPROVAL_REVIEWER_NAME
+        assert components["planner"].reviewer is None
+
+    def test_the_reviewer_holds_only_its_read_only_tools_in_a_chat_flow(
+        self, builder, mock_tools_registry
+    ):
+        """The session's MCP tools would break the reviewer's read-only toolset."""
+        _, built = self._build(builder)
+
+        assert built[0].params["toolset"] == sorted(READ_ONLY_REVIEWER_TOOLS)
+        assert call(sorted(READ_ONLY_REVIEWER_TOOLS)) in (
+            mock_tools_registry.toolset.call_args_list
+        )
+
+    @pytest.mark.parametrize(
+        "identity",
+        [
+            (None, None),
+            ("developer", "2.0.0-interactive"),
+            ("other_flow", "2.1.0-interactive"),
+        ],
+        ids=["inline_flow", "other_version", "other_flow"],
+    )
+    def test_a_flow_out_of_scope_gets_no_reviewer(self, builder, identity):
+        components, built = self._build(builder, identity)
+
+        assert TOOL_APPROVAL_REVIEWER_NAME not in [stub.name for stub in built]
+        assert all(component.reviewer is None for component in built)
+        assert "developer" in components
+
+    def test_the_flag_off_builds_no_reviewer(self, builder):
+        _, built = self._build(builder, flag_on=False)
+
+        assert TOOL_APPROVAL_REVIEWER_NAME not in [stub.name for stub in built]
+        assert all(component.reviewer is None for component in built)

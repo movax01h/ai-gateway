@@ -26,7 +26,7 @@ class ToolApprovalVerdict(StrEnum):
 
 
 class ToolApprovalBackendName(StrEnum):
-    """The backends a flow config can pick for the classifier."""
+    """The classifier's backends: auto mode asks ``openai_decisions`` first, then ``llm``."""
 
     # A single call to a decision model through the OpenAI Decisions API.
     OPENAI_DECISIONS = "openai_decisions"
