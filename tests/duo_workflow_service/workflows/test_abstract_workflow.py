@@ -56,7 +56,10 @@ from duo_workflow_service.errors.typing import (
     WorkflowTokenRejectedError,
 )
 from duo_workflow_service.executor.outbox import ClientStreamClosedError
-from duo_workflow_service.gitlab.help_links import gitlab_web_url
+from duo_workflow_service.gitlab.help_links import (
+    gitlab_relative_url_root,
+    gitlab_web_url,
+)
 from duo_workflow_service.gitlab.url_parser import SESSION_URL_PATH
 from duo_workflow_service.tools import UNTRUSTED_MCP_WARNING
 from duo_workflow_service.tracking import (
@@ -5556,3 +5559,19 @@ def test_publish_config_to_context(workflow):
         return incremental_checkpoints_enabled.get(), web_search_denied_domains.get()
 
     assert contextvars.copy_context().run(publish) == (True, ["example.com"])
+
+
+@pytest.mark.parametrize("root", ["/git", ""])
+def test_container_urls_record_the_relative_url_root(workflow, root):
+    workflow._project = {"web_url": f"https://gitlab.example.test{root}/group/project"}
+    workflow._namespace = None
+    workflow._workflow_config = {
+        **workflow._workflow_config,
+        "gitlab_relative_url_root": root,
+    }
+
+    def record() -> str:
+        workflow._record_container_urls()
+        return gitlab_relative_url_root.get()
+
+    assert contextvars.copy_context().run(record) == root
