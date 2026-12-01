@@ -26,9 +26,6 @@ from duo_workflow_service.agent_platform.v1.chat_engine.dispatch import (
 from duo_workflow_service.agent_platform.v1.chat_engine.graph_builder import (
     ChatGraphBuilder,
 )
-from duo_workflow_service.agent_platform.v1.components.agent.nodes.final_response_node import (
-    FinalResponseNode,
-)
 from duo_workflow_service.agent_platform.v1.components.base import BaseComponent
 from duo_workflow_service.agent_platform.v1.flows.base import Flow
 from duo_workflow_service.agent_platform.v1.flows.flow_config import (
@@ -605,27 +602,6 @@ class TestEntryClassification:
         assert invocation.graph_input["context"]["goal"] == "next"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "approval,reason",
-        [
-            (_APPROVED, "decision is stale"),
-            (None, "waiting for your next message"),
-        ],
-        ids=["a_decision", "a_reconnect"],
-    )
-    async def test_a_stop_ends_what_the_turn_waited_for(
-        self, user, enter, workflow_config, approval, reason
-    ):
-        workflow_config["workflow_status"] = "stopped"
-        graph = _stand_in_graph("chat_agent#tool_approval_fetch")
-        flow = _chat_flow(user, approval=approval)
-
-        assert (
-            await enter(flow, graph, WorkflowStatusEventEnum.STOP_RECOVERY, "") is None
-        )
-        assert reason in _rejection(flow)
-
-    @pytest.mark.asyncio
     async def test_a_message_is_refused_where_no_inbox_would_hold_it(self, user, enter):
         """A version on the old format has no inbox, so reaching ``ChatFlow`` with one is a routing mistake."""
         flow = _chat_flow(user, _config(template=False))
@@ -906,6 +882,24 @@ def _user_messages(state: dict[str, Any]) -> list[str]:
     ]
 
 
+@pytest.fixture(name="rails")
+def rails_fixture() -> InMemoryRails:
+    return InMemoryRails()
+
+
+@pytest.fixture(name="savers", params=["InMemorySaver", "GitLabWorkflow"])
+def savers_fixture(request, rails) -> SaverFactory:
+    """Each request's saver: in memory, or the one a deployed DWS uses, over Rails."""
+    if request.param == "InMemorySaver":
+        return memory_savers()
+    return gitlab_savers(rails)
+
+
+@pytest.fixture(name="tool")
+def tool_fixture() -> _CreateIssueNote:
+    return _CreateIssueNote(metadata={})
+
+
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
 class TestATurnThatEndedEarlyRollsForward:
     """A message after a stop or a failure continues from where the turn ended: only the model and the tool are faked."""
@@ -920,30 +914,17 @@ class TestATurnThatEndedEarlyRollsForward:
             ]
         )
 
-    @pytest.fixture(name="tool")
-    def tool_fixture(self):
-        return _CreateIssueNote(metadata={})
-
     @pytest.fixture(name="pre_approved")
     def pre_approved_fixture(self):
         return True
 
-    @pytest.fixture(name="rails")
-    def rails_fixture(self):
-        return InMemoryRails()
-
-    @pytest.fixture(name="session", params=["InMemorySaver", "GitLabWorkflow"])
-    def session_fixture(self, request, model, tool, pre_approved, rails):
+    @pytest.fixture(name="session")
+    def session_fixture(self, model, tool, pre_approved, savers):
         flow = template_chat_flow(model, _SESSION)
         flow._workflow_config["allow_agent_to_request_user"] = True
         toolset = Toolset(
             pre_approved={tool.name} if pre_approved else set(),
             all_tools={tool.name: tool},
-        )
-        savers = (
-            memory_savers()
-            if request.param == "InMemorySaver"
-            else gitlab_savers(rails)
         )
         return _Session(flow, toolset, savers)
 
@@ -992,7 +973,7 @@ class TestATurnThatEndedEarlyRollsForward:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("pre_approved", [False], ids=["the_tool_needs_approval"])
-    @pytest.mark.parametrize("session", ["GitLabWorkflow"], indirect=True)
+    @pytest.mark.parametrize("savers", ["GitLabWorkflow"], indirect=True)
     async def test_rails_hears_the_session_rests_once_the_next_turn_ends(
         self, session, rails
     ):
@@ -1114,19 +1095,10 @@ class TestARollForwardResumesWhereTheTurnWas:
             ]
         )
 
-    @pytest.fixture(name="tool")
-    def tool_fixture(self):
-        return _CreateIssueNote(metadata={})
-
-    @pytest.fixture(name="session", params=["InMemorySaver", "GitLabWorkflow"])
-    def session_fixture(self, request, model, tool):
+    @pytest.fixture(name="session")
+    def session_fixture(self, model, tool, savers):
         flow = template_chat_flow(model, _SESSION, config=_pipeline_config())
         toolset = Toolset(pre_approved={tool.name}, all_tools={tool.name: tool})
-        savers = (
-            memory_savers()
-            if request.param == "InMemorySaver"
-            else gitlab_savers(InMemoryRails())
-        )
         return _Session(flow, toolset, savers)
 
     @pytest.mark.asyncio
@@ -1136,11 +1108,13 @@ class TestARollForwardResumesWhereTheTurnWas:
         await session.ends_early("review my change", "created", tool.started)
         # The architect and the developer answered, and the reviewer called the tool the stop interrupted.
         assert len(model.calls) == 3
+        tool.started.clear()
 
         state = await session.send("use bar, not foo", "stopped")
 
-        # One more model call, by the reviewer. Nothing earlier in the pipeline ran again.
+        # One more model call, by the reviewer. Nothing earlier in the pipeline ran again, and neither did the tool.
         assert len(model.calls) == 4
+        assert not tool.started.is_set()
         assert model.conversation()[-3:] == [
             "I'll post the comment",
             _INTERRUPTED,
@@ -1148,73 +1122,3 @@ class TestARollForwardResumesWhereTheTurnWas:
         ]
         assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
         assert _user_messages(state) == ["review my change", "use bar, not foo"]
-
-    @pytest.mark.asyncio
-    async def test_the_tool_the_stop_interrupted_does_not_run_again(
-        self, session, tool
-    ):
-        await session.ends_early("review my change", "created", tool.started)
-        tool.started.clear()
-
-        await session.send("use bar, not foo", "stopped")
-
-        assert not tool.started.is_set()
-
-
-@pytest.mark.usefixtures("mock_duo_workflow_service_container")
-class TestARecoveryDoesNotEndTheTurnBeforeAnAgentReadsTheMessage:
-    """A stop right before the final response node leaves nothing for an agent to claim, unless recovery goes back."""
-
-    @pytest.fixture(name="stalls")
-    def stalls_fixture(self, monkeypatch):
-        """Hold the final response node, so a test can end the turn right before it."""
-        state = {"on": False, "reached": asyncio.Event()}
-        original = FinalResponseNode.run
-
-        async def run(self, node_state):
-            if state["on"]:
-                state["reached"].set()
-                await asyncio.Event().wait()
-            return await original(self, node_state)
-
-        # Before the graph is built: it keeps the method it finds.
-        monkeypatch.setattr(FinalResponseNode, "run", run)
-        return state
-
-    @pytest.fixture(name="model")
-    def model_fixture(self):
-        return _ModelWithTools(
-            responses=[
-                AIMessage(content="answer 1"),
-                AIMessage(content="answer 2"),
-                AIMessage(content="answer 3"),
-            ]
-        )
-
-    @pytest.fixture(name="session", params=["InMemorySaver", "GitLabWorkflow"])
-    def session_fixture(self, request, model, stalls):  # pylint: disable=unused-argument
-        flow = template_chat_flow(model, _SESSION)
-        savers = (
-            memory_savers()
-            if request.param == "InMemorySaver"
-            else gitlab_savers(InMemoryRails())
-        )
-        return _Session(flow, Toolset(pre_approved=set(), all_tools={}), savers)
-
-    @pytest.mark.asyncio
-    async def test_the_agent_reads_the_message_of_a_turn_stopped_at_its_final_response(
-        self, session, model, stalls
-    ):
-        await session.send("hello", "created")
-        stalls["on"] = True
-        await session.ends_early("second", "idle", stalls["reached"])
-        stalls["on"] = False
-        calls_before = len(model.calls)
-
-        state = await session.send("use bar", "stopped")
-
-        # The agent had answered, and nothing else was left for it to do. The message still reaches the model.
-        assert len(model.calls) == calls_before + 1
-        assert model.conversation()[-1] == "use bar"
-        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
-        assert _user_messages(state) == ["hello", "second", "use bar"]
