@@ -8,15 +8,25 @@ from ai.apps.aigw.app import get_app, get_config
 from ai_gateway.config import Config, ConfigFastApi
 
 
+@pytest.fixture(name="mock_start_metrics_server", autouse=True)
+def mock_start_metrics_server_fixture():
+    # The real metrics server binds the metrics port. The bind fails when an
+    # AI Gateway already runs on the machine, for example in GDK.
+    with patch("ai.apps.aigw.app.start_metrics_server") as mock_start_metrics_server:
+        yield mock_start_metrics_server
+
+
 def test_get_config():
     config = get_config()
     assert isinstance(config, Config)
     assert isinstance(config.fastapi, ConfigFastApi)
 
 
-def test_get_app():
+def test_get_app(mock_start_metrics_server):
     app = get_app()
+
     assert isinstance(app, FastAPI)
+    mock_start_metrics_server.assert_called_once_with(get_config())
 
 
 class TestGetAppMockUsageQuotaServer:
@@ -27,7 +37,6 @@ class TestGetAppMockUsageQuotaServer:
             patch("lib.usage_quota.mock_server.start_mock_server") as mock_start,
             patch("ai.apps.aigw.app.create_fast_api_server") as mock_create,
             patch("ai.apps.aigw.app.setup_logging"),
-            patch("ai.apps.aigw.app.start_metrics_server"),
         ):
             mock_create.return_value = FastAPI()
 
