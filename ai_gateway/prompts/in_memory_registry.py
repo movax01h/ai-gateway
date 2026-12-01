@@ -13,6 +13,10 @@ from ai_gateway.prompts.registry import LocalPromptRegistry
 
 log = structlog.stdlib.get_logger("prompts")
 
+# The `prompt_name` metric label of every inline prompt. The inline prompt's own name is the client-supplied
+# `prompt_id`, so using it would let a caller create unbounded Prometheus series.
+_INLINE_PROMPT_METRICS_NAME = "inline"
+
 
 class InMemoryPromptRegistry(BasePromptRegistry):
     """Registry for flow-local prompts defined inline within flow YAML configurations.
@@ -151,6 +155,7 @@ class InMemoryPromptRegistry(BasePromptRegistry):
             model_metadata=model_metadata,
             tool_choice=tool_choice,
             tools=tools,
+            metrics_prompt_name=_INLINE_PROMPT_METRICS_NAME,
             **kwargs,
         )
 

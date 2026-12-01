@@ -7,6 +7,7 @@ import httpx
 import litellm
 import pytest
 from fastapi.responses import JSONResponse
+from langchain_core.messages.ai import InputTokenDetails, UsageMetadata
 from starlette.datastructures import Headers
 
 from ai_gateway.config import get_config
@@ -21,6 +22,7 @@ from ai_gateway.model_selection import (
 from ai_gateway.proxy.clients.base import (
     ProxyClient,
     ProxyModel,
+    _usage_from_raw_response,
     current_proxy_client,
     enforce_model_allowlist,
     litellm_async_success_callback,
@@ -479,3 +481,97 @@ async def test_proxy_token_usage_event_records_caller(
     kwargs = internal_event_client.track_event.call_args.kwargs
     for field in ("client_name", "client_version", "client_type"):
         assert kwargs.get(field) == expected_context.get(field)
+
+
+@pytest.mark.parametrize(
+    ("raw_usage", "expected"),
+    [
+        pytest.param(
+            {
+                "input_tokens": 8,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 5,
+                "cache_creation_input_tokens": 3,
+            },
+            UsageMetadata(
+                input_tokens=16,
+                output_tokens=2,
+                total_tokens=18,
+                input_token_details=InputTokenDetails(cache_read=5, cache_creation=3),
+            ),
+            id="anthropic_cache_fields_without_total_tokens",
+        ),
+        pytest.param(
+            {"input_tokens": 8, "output_tokens": 2},
+            UsageMetadata(
+                input_tokens=8,
+                output_tokens=2,
+                total_tokens=10,
+                input_token_details=InputTokenDetails(cache_read=0, cache_creation=0),
+            ),
+            id="anthropic_without_cache_fields",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 7},
+            },
+            UsageMetadata(
+                input_tokens=10,
+                output_tokens=2,
+                total_tokens=12,
+                input_token_details=InputTokenDetails(cache_read=7),
+            ),
+            id="openai",
+        ),
+        pytest.param(None, None, id="no_usage"),
+    ],
+)
+def test_usage_from_raw_response(raw_usage, expected):
+    assert _usage_from_raw_response(raw_usage) == expected
+
+
+@pytest.mark.asyncio
+async def test_raw_response_fallback_registers_cache_tokens(
+    proxy_client, request_factory
+):
+    init_llm_operations()
+    current_proxy_client.set(proxy_client)
+    proxy_client.user = request_factory().user
+    proxy_client.watcher = ModelRequestInstrumentator.WatchContainer(
+        model_provider="my-model-provider",
+        labels={"model_engine": "my-model-engine", "model_name": "my-model-name"},
+        limits=None,
+        streaming=True,
+    )
+    register_token_usage = Mock(wraps=proxy_client.watcher.register_token_usage)
+    proxy_client.watcher.register_token_usage = register_token_usage
+    raw_response = json.dumps(
+        {
+            "usage": {
+                "input_tokens": 8,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 5,
+                "cache_creation_input_tokens": 3,
+            }
+        }
+    )
+
+    await litellm_async_success_callback(
+        _kwargs={},
+        completion_obj={"response": raw_response},
+        _start_time=0,
+        _end_time=1,
+    )
+
+    register_token_usage.assert_called_once_with(
+        "my-model-name",
+        UsageMetadata(
+            input_tokens=16,
+            output_tokens=2,
+            total_tokens=18,
+            input_token_details=InputTokenDetails(cache_read=5, cache_creation=3),
+        ),
+    )

@@ -1193,6 +1193,24 @@ def _create_usage_metadata(token_usage: Mapping[str, Any]) -> UsageMetadata:
                 input_token_details["cache_creation"] = cache_write
             extra_kwargs["input_token_details"] = input_token_details
 
+    # LiteLLM sends the 5m/1h split of the cache writes for Anthropic and Bedrock. `cache_creation` stays the total.
+    cache_creation_details = (
+        _get_attr_or_key(prompt_tokens_details, "cache_creation_token_details")
+        if prompt_tokens_details
+        else None
+    )
+    if cache_creation_details:
+        ttl_split = {
+            ttl: value
+            for ttl in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+            if (value := _get_attr_or_key(cache_creation_details, ttl))
+        }
+        # The installed langchain-core types do not list the TTL keys
+        input_token_details = extra_kwargs.setdefault(
+            "input_token_details", InputTokenDetails()
+        )
+        cast(dict[str, Any], input_token_details).update(ttl_split)
+
     return UsageMetadata(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
