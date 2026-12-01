@@ -10,6 +10,7 @@ from q_developer_boto3 import boto3 as q_boto3
 
 from ai_gateway.api.v1 import api_router
 from ai_gateway.integrations.amazon_q.errors import AccessDeniedExceptionReason
+from tests.running_loop import record_running_loop
 
 q_client = q_boto3.client("q", region_name="us-west-1")
 
@@ -344,3 +345,25 @@ class TestEvents:
             eventVersion="1.0",
             event=json.dumps(payload, separators=(",", ":")),
         )
+
+    def test_events_call_keeps_event_loop_free(
+        self,
+        mock_client,
+        mock_glgo,
+        mock_sts_client,
+        mock_q_boto3,
+    ):
+        loops: list = []
+        mock_glgo.side_effect = record_running_loop(loops)
+        mock_sts_client.assume_role_with_web_identity.side_effect = record_running_loop(
+            loops
+        )
+        mock_q_boto3.client.return_value.send_event.side_effect = record_running_loop(
+            loops
+        )
+
+        response = perform_request(mock_client, issue_event_payload())
+
+        assert response.status_code == status.HTTP_204_NO_CONTENT
+        # One entry for each of the glgo, STS and Amazon Q calls.
+        assert loops == [None, None, None]
