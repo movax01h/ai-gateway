@@ -34,7 +34,6 @@ class FeatureFlag(StrEnum):
     DUO_CHAT_TOOL_CALL_LIMITS = "duo_chat_tool_call_limits"
     DUO_DEVELOPER_MODEL_ROUTING = "duo_developer_model_routing"
     AI_MODEL_RELEASE = "ai_model_release"
-    CAP_CODE_COMPLETION_CONTEXT = "cap_code_completion_context"
     # Gates tool-read image support, conversion and advertisement together, see
     # duo_workflow_service/tools/filesystem.py. Definition:
     # https://gitlab.com/gitlab-org/gitlab/-/blob/master/ee/config/feature_flags/beta/dap_tool_image_input.yml
