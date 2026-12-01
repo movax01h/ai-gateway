@@ -16,6 +16,7 @@ from duo_workflow_service.checkpointer.notifier import (
     UserInterface,
     _agent_token_totals,
 )
+from duo_workflow_service.entities.server_tool_blocks import BLOCKED_WEBSITE_MESSAGE
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     ToolStatus,
@@ -27,6 +28,9 @@ from duo_workflow_service.workflows.type_definitions import (
     AdditionalContext,
 )
 from lib.context import client_capabilities, gitlab_version
+from tests.duo_workflow_service.ui_chat_log_contract import (
+    assert_client_valid_tool_info,
+)
 
 
 @pytest.fixture(name="outbox")
@@ -1886,16 +1890,180 @@ def _server_tool_result_chunk(msg_id="resp_1", tool_id="srvtu_1", index=2):
     )
 
 
+def _tool_entries(notifier):
+    return [
+        e for e in notifier.ui_chat_log if e["message_type"] == MessageTypeEnum.TOOL
+    ]
+
+
+def test_server_tool_use_creates_pending_card(checkpoint_notifier):
+    checkpoint_notifier._append_chunk_to_ui_chat_log(_server_tool_use_chunk())
+
+    tool_entries = _tool_entries(checkpoint_notifier)
+    assert len(tool_entries) == 1
+    entry = tool_entries[0]
+    assert entry["status"] == ToolStatus.PENDING
+    assert "sources" not in entry["tool_info"]
+    assert entry["message_sub_type"] == "web_search"
+    assert entry["message_id"] == "srvtu_1"
+    assert entry["tool_info"]["name"] == "web_search"
+    assert entry["tool_info"]["args"] == {"query": "latest AI research"}
+
+
+def test_server_tool_result_flips_pending_card_to_success(checkpoint_notifier):
+    checkpoint_notifier._append_chunk_to_ui_chat_log(_server_tool_use_chunk())
+    checkpoint_notifier._append_chunk_to_ui_chat_log(_server_tool_result_chunk())
+
+    tool_entries = _tool_entries(checkpoint_notifier)
+    assert len(tool_entries) == 1  # updated in place, not duplicated
+    entry = tool_entries[0]
+    assert entry["status"] == ToolStatus.SUCCESS
+    assert entry["message_id"] == "srvtu_1"
+    # Rendered as a string: the CLI and IDE validate tool_response as one and
+    # drop the whole chat log otherwise.
+    assert entry["tool_info"]["tool_response"] == "https://x"
+    assert entry["tool_info"]["sources"] == [{"title": "https://x", "url": "https://x"}]
+    assert_client_valid_tool_info(entry["tool_info"])
+
+
+def _blocked_fetch_chunks():
+    use = AIMessageChunk(
+        id="resp_1",
+        content=[
+            {
+                "type": "server_tool_use",
+                "id": "srvtu_1",
+                "name": "web_fetch",
+                "input": {"url": "https://docs.example.com/page"},
+                "index": 1,
+            }
+        ],
+    )
+    result = AIMessageChunk(
+        id="resp_1",
+        content=[
+            {
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srvtu_1",
+                "content": {
+                    "type": "web_fetch_tool_result_error",
+                    "error_code": "url_not_allowed",
+                },
+                "index": 2,
+            }
+        ],
+    )
+    return use, result
+
+
+@pytest.mark.parametrize(
+    ("denied_domains", "expected_response", "expected_ids"),
+    [
+        # The client appends unseen ids, so the note must come before later text.
+        pytest.param(
+            ["example.com"],
+            BLOCKED_WEBSITE_MESSAGE,
+            ["srvtu_1", "resp_1:blocked", "resp_1:seg1"],
+            id="on_denylist",
+        ),
+        pytest.param(
+            [], "url_not_allowed", ["srvtu_1", "resp_1:seg1"], id="not_on_denylist"
+        ),
+    ],
+)
+def test_streamed_blocked_fetch_gets_its_note_before_the_next_text(
+    checkpoint_notifier,
+    deny_web_search,
+    denied_domains,
+    expected_response,
+    expected_ids,
+):
+    deny_web_search(denied_domains)
+    chunks = [
+        *_blocked_fetch_chunks(),
+        AIMessageChunk(
+            id="resp_1",
+            content=[{"type": "text", "text": "Found it elsewhere.", "index": 3}],
+        ),
+    ]
+    for chunk in chunks:
+        checkpoint_notifier._append_chunk_to_ui_chat_log(chunk)
+
+    log = checkpoint_notifier.ui_chat_log
+    assert [entry["message_id"] for entry in log] == expected_ids
+    assert log[0]["tool_info"]["tool_response"] == expected_response
+
+
+def test_streamed_note_waits_for_text_after_later_tool_calls(
+    checkpoint_notifier, deny_web_search
+):
+    deny_web_search(["example.com"])
+    chunks = [
+        *_blocked_fetch_chunks(),
+        AIMessageChunk(
+            id="resp_1",
+            content=[
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtu_2",
+                    "name": "web_search",
+                    "input": {"query": "python 3.13"},
+                    "index": 3,
+                }
+            ],
+        ),
+        AIMessageChunk(
+            id="resp_1",
+            content=[{"type": "text", "text": "Found it elsewhere.", "index": 4}],
+        ),
+    ]
+    for chunk in chunks:
+        checkpoint_notifier._append_chunk_to_ui_chat_log(chunk)
+
+    assert [entry["message_id"] for entry in checkpoint_notifier.ui_chat_log] == [
+        "srvtu_1",
+        "srvtu_2",
+        "resp_1:blocked",
+        "resp_1:seg2",
+    ]
+
+
+def test_duplicate_server_tool_use_block_is_idempotent(checkpoint_notifier):
+    checkpoint_notifier._append_chunk_to_ui_chat_log(_server_tool_use_chunk())
+    checkpoint_notifier._append_chunk_to_ui_chat_log(_server_tool_use_chunk())
+
+    assert len(_tool_entries(checkpoint_notifier)) == 1
+
+
+def test_server_tool_use_without_id_is_ignored(checkpoint_notifier):
+    chunk = AIMessageChunk(
+        id="resp_1",
+        content=[
+            {
+                "type": "server_tool_use",
+                "name": "web_search",
+                "input": {},
+                "index": 1,
+            }
+        ],
+    )
+    checkpoint_notifier._append_chunk_to_ui_chat_log(chunk)
+    checkpoint_notifier._append_chunk_to_ui_chat_log(chunk)
+
+    assert _tool_entries(checkpoint_notifier) == []
+
+
 @pytest.mark.parametrize(
     "leading_chunks",
     [
         pytest.param([], id="text_first"),
         # Anthropic often streams an empty opening chunk before any text arrives;
-        # the leading AGENT entry must still be created once the text streams in.
+        # the leading AGENT entry must still be created once the text streams in,
+        # otherwise the opening line is lost and the log starts at the tool card.
         pytest.param([AIMessageChunk(id="resp_1", content=[])], id="empty_first_chunk"),
     ],
 )
-def test_streaming_stops_at_the_first_server_tool_call(
+def test_text_around_server_tool_splits_into_separate_agent_entries(
     checkpoint_notifier, leading_chunks
 ):
     chunks = leading_chunks + [
@@ -1913,33 +2081,98 @@ def test_streaming_stops_at_the_first_server_tool_call(
     for chunk in chunks:
         checkpoint_notifier._append_chunk_to_ui_chat_log(chunk)
 
-    assert [
-        (e["message_type"], e["message_id"], e["content"])
-        for e in checkpoint_notifier.ui_chat_log
-    ] == [(MessageTypeEnum.AGENT, "resp_1", "Let me search.")]
+    log = checkpoint_notifier.ui_chat_log
+    assert [e["message_type"] for e in log] == [
+        MessageTypeEnum.AGENT,
+        MessageTypeEnum.TOOL,
+        MessageTypeEnum.AGENT,
+    ]
+    assert log[0]["message_id"] == "resp_1"
+    assert log[0]["content"] == "Let me search."
+    assert log[1]["status"] == ToolStatus.SUCCESS
+    assert log[1]["message_id"] == "srvtu_1"
+    assert log[2]["message_id"] == "resp_1:seg1"
+    assert log[2]["content"] == "Based on results."
 
 
-def test_client_tool_calls_after_a_server_tool_call_are_not_streamed(
-    checkpoint_notifier,
-):
-    checkpoint_notifier._append_chunk_to_ui_chat_log(_server_tool_use_chunk(index=0))
-    checkpoint_notifier._append_chunk_to_ui_chat_log(_server_tool_result_chunk(index=1))
+def test_multiple_server_tools_match_their_results(checkpoint_notifier):
+    checkpoint_notifier._append_chunk_to_ui_chat_log(
+        _server_tool_use_chunk(tool_id="srvtu_1", name="web_search", index=0)
+    )
+    checkpoint_notifier._append_chunk_to_ui_chat_log(
+        _server_tool_result_chunk(tool_id="srvtu_1", index=1)
+    )
+    checkpoint_notifier._append_chunk_to_ui_chat_log(
+        _server_tool_use_chunk(tool_id="srvtu_2", name="web_fetch", index=2)
+    )
+    checkpoint_notifier._append_chunk_to_ui_chat_log(
+        _server_tool_result_chunk(tool_id="srvtu_2", index=3)
+    )
+
+    tool_entries = _tool_entries(checkpoint_notifier)
+    assert len(tool_entries) == 2
+    assert {e["message_id"] for e in tool_entries} == {"srvtu_1", "srvtu_2"}
+    assert all(e["status"] == ToolStatus.SUCCESS for e in tool_entries)
+
+
+def test_server_tool_card_gains_args_as_input_streams(checkpoint_notifier):
     checkpoint_notifier._append_chunk_to_ui_chat_log(
         AIMessageChunk(
             id="resp_1",
-            content=[],
-            tool_call_chunks=[
+            content=[
                 {
-                    "name": "run_command",
-                    "args": '{"command": "ls"}',
-                    "id": "call_1",
-                    "index": 2,
+                    "type": "server_tool_use",
+                    "id": "srvtu_1",
+                    "name": "web_fetch",
+                    "input": {},
+                    "index": 0,
+                }
+            ],
+        )
+    )
+    for partial_json in ('{"url": "https:', '//x"}'):
+        checkpoint_notifier._append_chunk_to_ui_chat_log(
+            AIMessageChunk(
+                id="resp_1",
+                content=[
+                    {
+                        "type": "input_json_delta",
+                        "partial_json": partial_json,
+                        "index": 0,
+                    }
+                ],
+            )
+        )
+
+    [card] = _tool_entries(checkpoint_notifier)
+    assert card["tool_info"]["args"] == {"url": "https://x"}
+
+
+def test_client_tool_use_block_creates_no_server_card(checkpoint_notifier):
+    checkpoint_notifier._append_chunk_to_ui_chat_log(
+        AIMessageChunk(
+            id="resp_1",
+            content=[
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "read_file",
+                    "input": {"path": "x"},
+                    "index": 0,
                 }
             ],
         )
     )
 
-    assert checkpoint_notifier.ui_chat_log == []
+    assert _tool_entries(checkpoint_notifier) == []
+
+
+def test_server_tool_result_without_matching_use_creates_no_card(checkpoint_notifier):
+    checkpoint_notifier._append_chunk_to_ui_chat_log(
+        _server_tool_result_chunk(tool_id="orphan")
+    )
+
+    assert _tool_entries(checkpoint_notifier) == []
 
 
 def _openai_web_search_chunk(msg_id="resp_1", call_id="ws_1", query="q", index=0):
@@ -1957,16 +2190,41 @@ def _openai_web_search_chunk(msg_id="resp_1", call_id="ws_1", query="q", index=0
     )
 
 
-def test_openai_web_search_call_holds_the_answer_text(checkpoint_notifier):
+def test_openai_web_search_card_gains_citations_as_text_streams(checkpoint_notifier):
     checkpoint_notifier._append_chunk_to_ui_chat_log(_openai_web_search_chunk())
+
+    entry = _tool_entries(checkpoint_notifier)[0]
+    assert "tool_response" not in entry["tool_info"]
+
     checkpoint_notifier._append_chunk_to_ui_chat_log(
         AIMessageChunk(
             id="resp_1",
-            content=[{"type": "text", "text": "Answer.", "index": 1}],
+            content=[
+                {
+                    "type": "text",
+                    "text": "Answer.",
+                    "annotations": [
+                        {
+                            "type": "url_citation",
+                            "url": "https://a",
+                            "title": "A",
+                            "start_index": 0,
+                            "end_index": 1,
+                        }
+                    ],
+                    "index": 1,
+                }
+            ],
         )
     )
 
-    assert checkpoint_notifier.ui_chat_log == []
+    tool_entries = _tool_entries(checkpoint_notifier)
+    assert len(tool_entries) == 1
+    # Rendered as a string: the CLI and IDE validate tool_response as one and
+    # drop the whole chat log otherwise (same as the Anthropic path).
+    assert tool_entries[0]["tool_info"]["tool_response"] == "A: https://a"
+    assert_client_valid_tool_info(tool_entries[0]["tool_info"])
+    assert checkpoint_notifier.ui_chat_log[-1]["content"] == "Answer."
 
 
 def _values_state(status=WorkflowStatusEnum.INPUT_REQUIRED.value, interrupted=False):

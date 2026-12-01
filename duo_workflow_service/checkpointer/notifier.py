@@ -17,7 +17,7 @@ from duo_workflow_service.client_capabilities import is_client_capable
 from duo_workflow_service.conversation.token_estimator import TokenEstimator
 from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
-    split_content_around_server_tools,
+    ServerToolResults,
 )
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
@@ -456,18 +456,14 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
             return
 
         self._replace_langchain_id_with_open_ai_id(message)
-        if self._accumulate_chunk(message, component_name):
-            self._sync_streaming_tool_call_ui_chat_log(component_name)
+        self._accumulate_chunk(message, component_name)
+        self._sync_streaming_tool_call_ui_chat_log(component_name)
 
     def _accumulate_chunk(
         self, message: AIMessageChunk, component_name: Optional[str] = None
-    ) -> bool:
-        """Rebuild this message's AGENT text segments from the accumulated content.
-
-        Streams only the text before the message's first server tool call. Everything from that call on is derived from
-        provider-run web results, which are scanned only once the whole completion is in; the node's own state update
-        then shows it, or shows the security message in its place. Returns whether streaming may continue.
-        """
+    ) -> None:
+        """Rebuild this message's AGENT text segments and server-tool cards from the accumulated content, where OpenAI's
+        citations land after their search card."""
         if (
             self.latest_ai_message is not None
             and self.latest_ai_message.id == message.id
@@ -482,13 +478,14 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
         if isinstance(content, str):
             if content:
                 self._upsert_agent_segment(message.id, content, component_name)
-            return True
+            return
 
-        for segment in split_content_around_server_tools(content, message.id):
-            if not isinstance(segment, AgentTextSegment):
-                return False
-            self._upsert_agent_segment(segment.key, segment.text, component_name)
-        return True
+        results = ServerToolResults(content)
+        for segment in results.segments(message.id, streaming=True):
+            if isinstance(segment, AgentTextSegment):
+                self._upsert_agent_segment(segment.key, segment.text, component_name)
+            else:
+                self._upsert_server_tool_card(results, segment.block, component_name)
 
     def _upsert_agent_segment(
         self,
@@ -522,6 +519,30 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
             component_name=component_name,
         )
         self.ui_chat_log.append(entry)
+
+    def _upsert_server_tool_card(
+        self,
+        results: ServerToolResults,
+        block: dict,
+        component_name: Optional[str] = None,
+    ) -> None:
+        """Create the TOOL card for a server-tool call, or refresh its status and results."""
+        if not block.get("id"):
+            return
+
+        entry = results.build_ui_chat_log(block, component_name=component_name)
+        matching_chat_log_entry = self._find_ui_chat_log_entry(
+            block["id"], message_type=MessageTypeEnum.TOOL
+        )
+        if matching_chat_log_entry is None:
+            self.ui_chat_log.append(entry)
+        else:
+            # Every field derived from the block, which streams in piecemeal. The
+            # timestamp is the card's creation time and stays put.
+            matching_chat_log_entry["status"] = entry["status"]
+            matching_chat_log_entry["tool_info"] = entry["tool_info"]
+            matching_chat_log_entry["message_sub_type"] = entry["message_sub_type"]
+            matching_chat_log_entry["content"] = entry["content"]
 
     def _find_ui_chat_log_entry(
         self,

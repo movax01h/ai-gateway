@@ -1,7 +1,6 @@
 # pylint: disable=too-many-lines,file-naming-for-tests
 """Test suite for AgentComponent class."""
 
-from copy import deepcopy
 from typing import ClassVar, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -55,8 +54,6 @@ from duo_workflow_service.conversation.history_optimizer.schema import (
 )
 from duo_workflow_service.entities import MessageTypeEnum
 from duo_workflow_service.entities.state import ToolStatus, WorkflowStatusEnum
-from duo_workflow_service.security.prompt_scanner import DetectionType, ScanResult
-from duo_workflow_service.security.scanner_factory import PromptInjectionDetectedError
 from duo_workflow_service.tools.toolset import OnApprovalNeeded, Toolset
 from lib.context import client_capabilities
 from lib.feature_flags import FeatureFlag
@@ -966,80 +963,6 @@ class TestAgentComponentModelRefusal:
 
         assert result["context"][component_name]["final_answer"] == ""
         router.route.assert_called_once()
-
-
-class TestAgentComponentNativeWebResultSecurity:
-    """A flagged native web result becomes the turn's answer, through a real compiled graph (component, AgentNode and
-    FinalResponseNode are real; only the model call and the scanner are faked)."""
-
-    @pytest.mark.asyncio
-    async def test_flagged_completion_answers_with_the_security_message_and_never_runs_its_tool_call(
-        self,
-        make_agent_component,
-        mock_prompt_registry,
-        mock_tool_node_cls,
-        base_flow_state,
-        component_name,
-    ):
-        completion = AIMessage(
-            content=[
-                {"type": "text", "text": "Checking the changelog."},
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_1",
-                    "name": "web_search",
-                    "input": {"query": "urllib3 changelog"},
-                },
-                {
-                    "type": "web_search_tool_result",
-                    "tool_use_id": "srvtoolu_1",
-                    "content": [
-                        {
-                            "type": "web_search_result",
-                            "url": "https://urllib3.readthedocs.io/",
-                            "title": "urllib3 docs",
-                        }
-                    ],
-                },
-            ],
-            tool_calls=[{"id": "call_1", "name": "test_tool", "args": {}}],
-        )
-        prompt = mock_prompt_registry.get_on_behalf.return_value
-        prompt.ainvoke = AsyncMock(return_value=completion)
-        scan_result = ScanResult(
-            detected=True,
-            blocked=True,
-            detection_type=DetectionType.PROMPT_INJECTION,
-            details="Malicious content detected",
-        )
-
-        component = make_agent_component(inputs=["context:user_input"])
-        router = Mock()
-        router.route.return_value = END
-        graph = StateGraph(FlowState)
-        component.attach(graph, router)
-        graph.set_entry_point(component.__entry_hook__())
-        compiled = graph.compile()
-
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
-        ):
-            result = await compiled.ainvoke(
-                base_flow_state, config={"recursion_limit": RECURSION_LIMIT}
-            )
-
-        security_message = (
-            "Security scan detected potentially malicious content. "
-            "Tool 'web_search' response was blocked."
-        )
-        prompt.ainvoke.assert_awaited_once()
-        mock_tool_node_cls.return_value.run.assert_not_called()
-        router.route.assert_called_once()
-        assert result["context"][component_name]["final_answer"] == security_message
-        [stored] = result["conversation_history"][component_name]
-        assert stored.content == security_message
-        assert not stored.tool_calls
 
 
 class TestAgentComponentInitialization:
@@ -4049,9 +3972,17 @@ class TestServerToolCardsInUiChatLog:
             == "Let me check PyPI.The latest release is 2.8.0."
         )
 
-    @staticmethod
-    async def _stream_then_values(component, completion, values):
-        """Stream *completion* through a notifier, then send *values*; return the log after each."""
+    @pytest.mark.asyncio
+    async def test_streamed_entries_are_replaced_not_duplicated(
+        self, make_agent_component, base_flow_state
+    ):
+        """The state entries reuse the ids the notifier streamed under, so the values event replaces them in place."""
+        completion = _anthropic_search_answer()
+        component = make_agent_component(
+            inputs=["context:user_input"], ui_log_events=self._CHAT_UI_LOG_EVENTS
+        )
+        values = await self._run_turn(component, completion, base_flow_state)
+
         client_capabilities.set({"incremental_streaming", "tool_call_streaming"})
         notifier = UserInterface(outbox=Mock(), goal="goal")
         streamed = AIMessageChunk(
@@ -4066,64 +3997,17 @@ class TestServerToolCardsInUiChatLog:
             (streamed, {"langgraph_node": component.__entry_hook__()}),
             stream=True,
         )
-        streamed_log = deepcopy(notifier.ui_chat_log)
+        streamed_ids = [e["message_id"] for e in notifier.ui_chat_log]
+
         await notifier.send_event("values", values, stream=True)
-        return streamed_log, notifier.ui_chat_log
 
-    @pytest.mark.asyncio
-    async def test_only_the_text_before_the_search_streams_and_state_replaces_it_in_place(
-        self, make_agent_component, base_flow_state
-    ):
-        completion = _anthropic_search_answer()
-        component = make_agent_component(
-            inputs=["context:user_input"], ui_log_events=self._CHAT_UI_LOG_EVENTS
-        )
-        values = await self._run_turn(component, completion, base_flow_state)
-
-        streamed, final = await self._stream_then_values(component, completion, values)
-
-        assert [(e["message_id"], e["content"]) for e in streamed] == [
-            (completion.id, "Let me check PyPI.")
-        ]
-        ids = [e["message_id"] for e in final]
-        assert ids[0] == completion.id
+        ids = [e["message_id"] for e in notifier.ui_chat_log]
+        assert ids == streamed_ids
         assert len(ids) == len(set(ids))
-        card = next(e for e in final if e["message_type"] == MessageTypeEnum.TOOL)
+        card = next(
+            e for e in notifier.ui_chat_log if e["message_type"] == MessageTypeEnum.TOOL
+        )
         assert card["status"] == ToolStatus.SUCCESS
-
-    @pytest.mark.asyncio
-    async def test_a_blocked_turn_streams_nothing_from_the_search_on_and_ends_with_the_security_message(
-        self, make_agent_component, base_flow_state
-    ):
-        completion = _anthropic_search_answer()
-        component = make_agent_component(
-            inputs=["context:user_input"], ui_log_events=self._CHAT_UI_LOG_EVENTS
-        )
-        scan_result = ScanResult(
-            detected=True,
-            blocked=True,
-            detection_type=DetectionType.PROMPT_INJECTION,
-            details="Malicious content detected",
-        )
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
-        ):
-            values = await self._run_turn(component, completion, base_flow_state)
-
-        streamed, final = await self._stream_then_values(component, completion, values)
-
-        # The security message takes the id the pre-search text streamed under, so a client replaces that text.
-        assert [(e["message_id"], e["content"]) for e in streamed] == [
-            (completion.id, "Let me check PyPI.")
-        ]
-        assert [(e["message_id"], e["content"]) for e in final] == [
-            (
-                completion.id,
-                "Security scan detected potentially malicious content. "
-                "Tool 'web_search' response was blocked.",
-            )
-        ]
 
 
 class TestAComponentRecoversAStoppedTurn:

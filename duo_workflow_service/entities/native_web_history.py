@@ -29,11 +29,7 @@ from duo_workflow_service.entities.server_tool_blocks import (
     _is_anthropic_server_tool_use_block,
     source_links,
 )
-from duo_workflow_service.security.exceptions import NativeWebResultBlocked
-from duo_workflow_service.security.scanner_factory import (
-    PromptInjectionDetectedError,
-    apply_security_scanning,
-)
+from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.security.secret_redaction import redact_secrets
 from duo_workflow_service.security.tool_output_security import (
     WEB_RESULTS_NOTE_TAG,
@@ -255,13 +251,10 @@ def _collect(block: Any, pending: list[_Pending]) -> None:
         _collect_openai_call(block, pending)
 
 
-def _secure(content: list, message_id: Optional[str]) -> None:
+def _secure(content: list) -> None:
     """Scan and sanitize every readable string in *content*, one call per native tool kind present.
 
     Mutates the already-copied blocks in place, writing back only keys that existed.
-
-    Raises:
-        NativeWebResultBlocked: in ``INTERRUPT`` mode, when a scan flags content.
     """
     pending: list[_Pending] = []
     for block in content:
@@ -275,15 +268,11 @@ def _secure(content: list, message_id: Optional[str]) -> None:
 
     for tool_name, group in by_tool.items():
         values = [item.value for item in group]
-        try:
-            sanitized = apply_security_scanning(
-                response=redact_secrets(response=values, tool_name=tool_name),
-                tool_name=tool_name,
-                trust_level=ToolTrustLevel.UNTRUSTED_EXTERNAL,
-            )
-        except PromptInjectionDetectedError as e:
-            # Only a scan detection gets the user-facing security message; other failures keep their own.
-            raise NativeWebResultBlocked(tool_name, e, message_id) from e
+        sanitized = apply_security_scanning(
+            response=redact_secrets(response=values, tool_name=tool_name),
+            tool_name=tool_name,
+            trust_level=ToolTrustLevel.UNTRUSTED_EXTERNAL,
+        )
         for item, value in zip(group, sanitized):
             item.write(value)
 
@@ -517,10 +506,6 @@ def to_history(message: BaseMessage) -> BaseMessage:
     before the message reaches conversation history or any tool call in it runs.
 
     Returns the original message, untouched, when there is nothing native to secure.
-
-    Raises:
-        duo_workflow_service.security.exceptions.NativeWebResultBlocked: in ``INTERRUPT`` mode, when
-            a scan flags native web content.
     """
     if not isinstance(message, AIMessage) or _is_secured(message):
         return message
@@ -529,7 +514,7 @@ def to_history(message: BaseMessage) -> BaseMessage:
         return message
 
     copied = copy.deepcopy(content)
-    _secure(copied, message.id)
+    _secure(copied)
     reduced = _reduce(copied, secured=True)
     return message.model_copy(
         update={

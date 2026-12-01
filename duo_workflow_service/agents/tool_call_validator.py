@@ -62,8 +62,8 @@ async def retry_malformed_tool_calls(
         )
 
         # Append the malformed response and error messages to history for the LLM to see.
-        # Secures and reduces the malformed completion itself (`to_history`), which in
-        # INTERRUPT mode raises before the retry call below reads its native web content.
+        # Secures and reduces the malformed completion itself (`to_history`) before the
+        # retry call below reads its native web content.
         correction_messages: list[BaseMessage] = [
             to_history(current_response),
             *current_errors,

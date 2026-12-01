@@ -114,8 +114,6 @@ from duo_workflow_service.gitlab.help_links import gitlab_web_url
 from duo_workflow_service.interceptors.route.usage_billing import (
     SelfHostedBillingPromptCallbackHandler,
 )
-from duo_workflow_service.security.prompt_scanner import DetectionType, ScanResult
-from duo_workflow_service.security.scanner_factory import PromptInjectionDetectedError
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventAdditionalProperties
 
@@ -1506,118 +1504,6 @@ class TestAgentNodeNativeWebResultSecurity:
             }
         ]
 
-    @pytest.mark.asyncio
-    async def test_flagged_native_result_is_stored_as_the_security_message_without_its_tool_calls(
-        self,
-        mock_prompt,
-        inputs,
-        agent_node,
-        base_flow_state,
-        component_name,
-        mock_get_vars_from_state,
-        _mock_predefined_runtime_variables,
-    ):
-        mock_prompt.ainvoke = AsyncMock(
-            return_value=self._searching_turn_with_tool_call()
-        )
-        scan_result = ScanResult(
-            detected=True,
-            blocked=True,
-            detection_type=DetectionType.PROMPT_INJECTION,
-            details="Malicious content detected",
-        )
-
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
-        ):
-            result = await agent_node.run(base_flow_state)
-
-        [stored] = result[FlowStateKeys.CONVERSATION_HISTORY][component_name]
-        _assert_blocked_reply(stored)
-        assert stored.id == "msg_turn"
-        # FinalResponseNode logs the queued text under its key, the id the pre-search text streamed under.
-        node_component_name = (
-            component_name_from_node(agent_node.name) or agent_node.name
-        )
-        assert result["context"][node_component_name]["final_answer_ui_entries"] == [
-            {"kind": "text", "text": stored.content, "key": "msg_turn"}
-        ]
-
-    @pytest.mark.asyncio
-    async def test_flagged_native_result_in_schema_mode_is_logged_as_reasoning_under_the_streamed_id(
-        self,
-        flow_id,
-        mock_prompt,
-        inputs,
-        conversation_history_key,
-        mock_internal_event_client,
-        optimizer_pipeline,
-        base_flow_state,
-        _mock_get_vars_from_state,
-        _mock_predefined_runtime_variables,
-    ):
-        mock_prompt.ainvoke = AsyncMock(
-            return_value=self._searching_turn_with_tool_call()
-        )
-        node = AgentNode(
-            tracker=WorkflowEventTracker(
-                flow_id=flow_id,
-                flow_type=GLReportingEventContext.from_workflow_definition(
-                    "software_development"
-                ),
-                internal_event_client=mock_internal_event_client,
-            ),
-            name="developer_agent#agent",
-            prompt=mock_prompt,
-            inputs=inputs,
-            conversation_history_key=RuntimeIOKey(
-                alias="conversation_history", factory=lambda _: conversation_history_key
-            ),
-            invoke_config={},
-            optimizer_pipeline=optimizer_pipeline,
-            response_schema=AgentFinalOutput,
-            response_schema_tool_choice="auto",
-            ui_history=UIHistory(
-                events=[UILogEventsAgent.ON_AGENT_REASONING],
-                writer_class=agent_tools_ui_log_writer_class(
-                    component_name="developer_agent"
-                ),
-            ),
-        )
-        scan_result = ScanResult(
-            detected=True,
-            blocked=True,
-            detection_type=DetectionType.PROMPT_INJECTION,
-            details="Malicious content detected",
-        )
-
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
-        ):
-            result = await node.run(base_flow_state)
-
-        assert [
-            (e["message_id"], e["content"]) for e in result[FlowStateKeys.UI_CHAT_LOG]
-        ] == [
-            (
-                "msg_turn",
-                "Security scan detected potentially malicious content. "
-                "Tool 'web_search' response was blocked.",
-            )
-        ]
-        assert result["context"]["developer_agent"]["final_answer_ui_entries"] is None
-
-
-def _assert_blocked_reply(message: AIMessage) -> None:
-    """The blocked completion is replaced by the security message alone."""
-    assert message.content == (
-        "Security scan detected potentially malicious content. "
-        "Tool 'web_search' response was blocked."
-    )
-    assert not message.tool_calls
-
 
 def _native_search_turn(
     *, tool_calls=None, response_metadata=None, message_id="msg_native"
@@ -1662,15 +1548,6 @@ class TestAgentNodeNativeWebResultRetries:
             block.get("type") for block in completion.content if isinstance(block, dict)
         ]
 
-    @staticmethod
-    def _scan_detected() -> ScanResult:
-        return ScanResult(
-            detected=True,
-            blocked=True,
-            detection_type=DetectionType.PROMPT_INJECTION,
-            details="Malicious content detected",
-        )
-
     @pytest.mark.asyncio
     async def test_truncation_retry_reduces_and_marks_the_first_completion(
         self,
@@ -1694,25 +1571,6 @@ class TestAgentNodeNativeWebResultRetries:
         assert stored_history[0] is retry_history[0]
 
     @pytest.mark.asyncio
-    async def test_truncation_retry_in_interrupt_stores_the_security_message_without_retrying(
-        self, mock_prompt, agent_node, base_flow_state, component_name
-    ):
-        truncated = _native_search_turn(response_metadata={"finish_reason": "length"})
-        mock_prompt.ainvoke = AsyncMock(return_value=truncated)
-
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(
-                self._scan_detected(), "web_search"
-            ),
-        ):
-            result = await agent_node.run(base_flow_state)
-
-        mock_prompt.ainvoke.assert_called_once()
-        [stored] = result[FlowStateKeys.CONVERSATION_HISTORY][component_name]
-        _assert_blocked_reply(stored)
-
-    @pytest.mark.asyncio
     async def test_answer_rejection_retry_reduces_and_marks_the_first_completion(
         self, mock_prompt, agent_node_with_schema, base_flow_state, component_name
     ):
@@ -1731,29 +1589,6 @@ class TestAgentNodeNativeWebResultRetries:
 
         stored_history = result[FlowStateKeys.CONVERSATION_HISTORY][component_name]
         assert stored_history[0] is retry_history[0]
-
-    @pytest.mark.asyncio
-    async def test_answer_rejection_retry_in_interrupt_stores_the_security_message_without_retrying(
-        self, mock_prompt, agent_node_with_schema, base_flow_state, component_name
-    ):
-        rejected = _native_search_turn(
-            tool_calls=[
-                {"name": "final_response_tool", "id": "bad", "args": {"wrong": "x"}}
-            ]
-        )
-        mock_prompt.ainvoke = AsyncMock(return_value=rejected)
-
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(
-                self._scan_detected(), "web_search"
-            ),
-        ):
-            result = await agent_node_with_schema.run(base_flow_state)
-
-        mock_prompt.ainvoke.assert_called_once()
-        [stored] = result[FlowStateKeys.CONVERSATION_HISTORY][component_name]
-        _assert_blocked_reply(stored)
 
     @pytest.mark.asyncio
     async def test_wrap_up_retry_reduces_and_marks_the_first_completion(
@@ -1783,26 +1618,6 @@ class TestAgentNodeNativeWebResultRetries:
 
         stored_history = result["conversation_history"][component_name]
         assert retried_completion in stored_history
-
-    @pytest.mark.asyncio
-    async def test_wrap_up_retry_in_interrupt_stores_the_security_message_without_retrying(
-        self, mock_prompt, make_agent_node, state_at_limit, component_name
-    ):
-        ignored_wrap_up = _native_search_turn(
-            tool_calls=[{"id": "tc1", "name": "read_file", "args": {}}]
-        )
-        mock_prompt.ainvoke = AsyncMock(return_value=ignored_wrap_up)
-
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(
-                self._scan_detected(), "web_search"
-            ),
-        ):
-            result = await make_agent_node().run(state_at_limit)
-
-        mock_prompt.ainvoke.assert_called_once()
-        _assert_blocked_reply(result["conversation_history"][component_name][-1])
 
 
 class TestAgentNodeFinalAnswerUIEntries:

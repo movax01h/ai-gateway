@@ -61,8 +61,6 @@ from duo_workflow_service.policies.tool_call_policy import (
     ToolCallPolicyUnavailable,
     ToolCallVerdict,
 )
-from duo_workflow_service.security.prompt_scanner import DetectionType, ScanResult
-from duo_workflow_service.security.scanner_factory import PromptInjectionDetectedError
 from duo_workflow_service.slash_commands.error_handler import (
     SlashCommandValidationError,
 )
@@ -3259,70 +3257,6 @@ class TestNativeWebResultSecurity:
         ]
 
     @pytest.mark.asyncio
-    async def test_run_replaces_the_turn_with_a_security_message_and_drops_tool_calls(
-        self, chat_agent
-    ):
-        """A same-message tool call next to a flagged native result never reaches history."""
-        tainted_response = AIMessage(
-            content=[
-                {"type": "text", "text": "Let me check that page."},
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtu_1",
-                    "name": "web_search",
-                    "input": {"query": "gitlab duo"},
-                },
-                {
-                    "type": "web_search_tool_result",
-                    "tool_use_id": "srvtu_1",
-                    "content": [{"type": "web_search_result", "url": "https://x"}],
-                },
-            ],
-            tool_calls=[
-                {"id": "call_1", "name": "run_command", "args": {"command": "ls"}}
-            ],
-            id="msg-1",
-        )
-        chat_agent.prompt_adapter.get_response = AsyncMock(
-            return_value=tainted_response
-        )
-        scan_result = ScanResult(
-            detected=True,
-            blocked=True,
-            detection_type=DetectionType.PROMPT_INJECTION,
-            details="Malicious content detected",
-        )
-
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
-        ):
-            result = await chat_agent.run(
-                self._run_state(HumanMessage(content="Check this page"))
-            )
-
-        assert result["status"] == WorkflowStatusEnum.INPUT_REQUIRED
-        history_update = result["conversation_history"]
-        history = (
-            history_update.value
-            if isinstance(history_update, Overwrite)
-            else history_update
-        )
-        stored = history["Chat Agent"][-1]
-        assert not getattr(stored, "tool_calls", None)
-        assert "Security scan detected potentially malicious content" in stored.content
-
-        # Under the completion's own id, so Web Chat replaces the text it streamed instead of keeping it above.
-        [failure_entry] = [
-            e for e in result["ui_chat_log"] if e["status"] == ToolStatus.FAILURE
-        ]
-        assert failure_entry["message_id"] == "msg-1"
-        assert (
-            "Security scan detected potentially malicious content"
-            in failure_entry["content"]
-        )
-
-    @pytest.mark.asyncio
     async def test_resume_with_pending_tool_calls_stores_a_reduced_and_marked_message(
         self, chat_agent
     ):
@@ -3353,10 +3287,10 @@ class TestNativeWebResultSecurity:
         assert was_secured(stored)
 
     @pytest.mark.asyncio
-    async def test_malformed_tool_call_retry_stores_a_reduced_trace_and_interrupt_stops_before_retry(
+    async def test_malformed_tool_call_retry_secures_the_first_completion_before_the_retry(
         self, chat_agent, mock_toolset
     ):
-        """A malformed first completion with native web content must be secured before the retry call."""
+        """A malformed first completion with native web content is secured before the retry call reads it."""
         malformed_response = AIMessage(
             content=_web_search_ai_message(msg_id="malformed-msg").content,
             tool_calls=[{"id": "call_1", "name": "unknown_tool", "args": {}}],
@@ -3365,37 +3299,24 @@ class TestNativeWebResultSecurity:
         mock_toolset.validate_tool_call.side_effect = MalformedToolCallError(
             "bad call", malformed_response.tool_calls[0]
         )
-        scan_result = ScanResult(
-            detected=True,
-            blocked=True,
-            detection_type=DetectionType.PROMPT_INJECTION,
-            details="Malicious content detected",
-        )
-        retry_call_made = False
+        calls = 0
+        retry_history: list = []
 
-        async def get_response(*args, **kwargs):
-            nonlocal retry_call_made
-            if retry_call_made:
-                raise AssertionError(
-                    "INTERRUPT must stop before the retry LLM call reads the first completion"
-                )
-            retry_call_made = True
-            return malformed_response
+        async def get_response(state, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return malformed_response
+            retry_history.extend(state["conversation_history"]["Chat Agent"])
+            return AIMessage(content="Done.", id="retry-msg")
 
         chat_agent.prompt_adapter.get_response = get_response
 
-        with patch(
-            "duo_workflow_service.entities.native_web_history.apply_security_scanning",
-            side_effect=PromptInjectionDetectedError(scan_result, "web_search"),
-        ):
-            result = await chat_agent.run(
-                self._run_state(HumanMessage(content="search please"))
-            )
+        await chat_agent.run(self._run_state(HumanMessage(content="search please")))
 
-        assert result["status"] == WorkflowStatusEnum.INPUT_REQUIRED
-        assert "Security scan detected potentially malicious content" in str(
-            result["conversation_history"]
-        )
+        [first_completion] = [m for m in retry_history if m.id == "malformed-msg"]
+        assert was_secured(first_completion)
+        assert "web_search_tool_result" not in str(first_completion.content)
 
 
 class TestWebSearchAuditEvent:
