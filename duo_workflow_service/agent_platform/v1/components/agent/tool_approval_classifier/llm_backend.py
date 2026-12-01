@@ -18,10 +18,13 @@ from duo_workflow_service.agent_platform.v1.state import FlowState
 from duo_workflow_service.entities import WorkflowStatusEnum
 
 __all__ = [
+    "MAX_TOOL_APPROVAL_REVIEWER_CYCLES",
     "READ_ONLY_REVIEWER_TOOLS",
+    "TOOL_APPROVAL_REVIEWER_NAME",
     "TOOL_APPROVAL_REVIEW_SCHEMA_ID",
     "LLMReviewerBackend",
     "review_from_answer",
+    "tool_approval_reviewer_config",
 ]
 
 log = structlog.stdlib.get_logger(__name__)
@@ -31,8 +34,54 @@ READ_ONLY_REVIEWER_TOOLS = frozenset(
     {"read_file", "read_files", "grep", "find_files", "list_dir"}
 )
 
+# Most cycles a tool approval reviewer may run. A review must reach a verdict well inside the classifier's timeout, so
+# its own loop bound, not the timeout, should end it: past it, the agent is told to wrap up and answer.
+MAX_TOOL_APPROVAL_REVIEWER_CYCLES: int = 10
+
 # The response schema a reviewer answers through: a ``verdict`` of allow, ask or deny, and a ``reason``.
 TOOL_APPROVAL_REVIEW_SCHEMA_ID = "tool_approval_review"
+
+TOOL_APPROVAL_REVIEWER_NAME = "tool_approval_reviewer"
+
+
+def tool_approval_reviewer_config() -> dict[str, Any]:
+    """The auto mode classifier's reviewer, as the component config ``FlowGraphBuilder`` builds.
+
+    It's built for the flows in ``AUTO_MODE_CLASSIFIER_FLOWS``. Part of auto mode, not of a flow config, so a flow can't
+    change its prompt, model or tools. A new dict on each call, since building a component consumes the one it gets.
+    """
+    return {
+        "name": TOOL_APPROVAL_REVIEWER_NAME,
+        "type": "AgentComponent",
+        "prompt_id": "tool_approval_review",
+        "prompt_version": "^1.1.0",
+        # A fast model: the user waits on every review.
+        "model_tags": "small",
+        # The backend reads the verdict from this schema's answer.
+        "response_schema_id": TOOL_APPROVAL_REVIEW_SCHEMA_ID,
+        "response_schema_version": "^1.0.0",
+        # A review ends on its own loop bound, before the classifier's timeout cancels it.
+        "max_cycles": MAX_TOOL_APPROVAL_REVIEWER_CYCLES,
+        # Its own reads still go through tool approval: one that would need the user's
+        # approval stops the review, and the user decides on the original call instead.
+        "require_tool_approval": True,
+        "inputs": [
+            {"from": "context:goal", "as": "goal"},
+            {"from": "context:project_id", "as": "project_id", "optional": True},
+            {
+                "from": "context:project_http_url_to_repo",
+                "as": "project_url",
+                "optional": True,
+            },
+            {"from": "context:current_date", "as": "today"},
+            {
+                "from": "context:inputs.agent_platform_standard_context.primary_branch",
+                "as": "primary_branch",
+                "optional": True,
+            },
+        ],
+        "toolset": sorted(READ_ONLY_REVIEWER_TOOLS),
+    }
 
 
 class ReviewerGraph(Protocol):
@@ -44,7 +93,7 @@ class ReviewerGraph(Protocol):
 
 
 class LLMReviewerBackend:
-    """Reviews a pending call with a read-only reviewer agent from the flow config.
+    """Reviews a pending call with a read-only reviewer agent (see ``tool_approval_reviewer_config``).
 
     The reviewer is an ``AgentComponent`` running the ``tool_approval_review`` prompt with the
     ``TOOL_APPROVAL_REVIEW_SCHEMA_ID`` response schema, compiled without a checkpointer. Each review runs it in an

@@ -141,8 +141,8 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         halt_on_unanswerable_approval: Halt the flow when a tool needs approval and the
             session cannot prompt a human, rather than parking on the fetch node's
             interrupt() forever (set off when the session may ask the user).
-        classifier: The auto mode classifier, when the flow config names one. It runs only while
-            ``duo_auto_mode_classifier`` is on, and only on calls auto mode promotion pre-approved, so only
+        classifier: The auto mode classifier, set for the flows in ``AUTO_MODE_CLASSIFIER_FLOWS``. It runs only
+            while ``duo_auto_mode_classifier`` is on, and only on calls auto mode promotion pre-approved, so only
             on auto mode turns. With the flag on and no classifier, those calls go to the human instead.
         component_name: The calling component's name, shown to the classifier.
         goal_key: The calling component's goal key, read for the classifier.
