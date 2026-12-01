@@ -1,6 +1,6 @@
 ---
 name: dws-session-logs
-description: Pull Duo Workflow Service (DWS) logs from GCP via gcloud to debug a failed or stuck Duo Agent Platform / Duo Workflow session — by workflow_id, a CI flow-job log, or any Duo Workflow error.
+description: Pull Duo Workflow Service (DWS) logs from GCP via gcloud to debug a failed or stuck Duo Agent Platform / Duo Workflow session — by workflow_id, a CI flow-job log, or any Duo Workflow error. Also covers pulling the session's LangSmith traces with the langsmith CLI for tool-level detail.
 license: MIT
 compatibility: opencode duo
 metadata:
@@ -34,19 +34,26 @@ Afterwards prompt the user for a goal or proceed with their request:
 - Filter on `jsonPayload.workflow_id` (it is a **string**) plus `resource.labels.service_name="duo-workflow-svc"`
 - Retention is ~30 days; older sessions return nothing.
 
+## Handling query output
+
+These rules apply to both gcloud and LangSmith queries.
+
+- **Bound every query by time.** Unbounded gcloud queries time out. LangSmith takes `--since` and `--before`, and defaults to the last 7 days.
+- **A `--limit` truncates silently.** If a query returns exactly `--limit` results, it was cut off. Narrow the time window and re-run.
+- **Write output to a private temporary directory** (`OUT=$(mktemp -d)`), and inspect it with a script rather than reading raw JSON. Logs and traces hold customer data (code, prompts, paths, identifiers), so delete the directory (`rm -rf "$OUT"`) when you're done.
+
 ## Query
 
-Always bound by time (unbounded queries time out). Take the timestamps from the CI job log or the issue and add a few minutes on each side. If neither exists (e.g. an IDE-run session), anchor on the session start — `GET /api/v4/ai/duo_workflows/workflows/<ID>` or the first checkpoint timestamp — and widen the window by ~15 minutes on each side. Timestamps in the filter are RFC 3339 / ISO 8601 UTC (e.g. `2026-09-07T13:30:00Z`), not epoch seconds. Write the output to a file, then inspect it with a script rather than reading raw JSON.
+Take the timestamps from the CI job log or the issue and add a few minutes on each side. If neither exists (e.g. an IDE-run session), anchor on the session start — `GET /api/v4/ai/duo_workflows/workflows/<ID>` or the first checkpoint timestamp — and widen the window by ~15 minutes on each side. Timestamps in the filter are RFC 3339 / ISO 8601 UTC (e.g. `2026-09-07T13:30:00Z`), not epoch seconds.
 
 If your shell does not enforce a command timeout natively, wrap the command in `timeout` and pick a duration that fits the window size.
 
-```sh
+```shell
+OUT=${OUT:-$(mktemp -d)}; echo "OUT=$OUT"
 gcloud logging read \
   'resource.labels.service_name="duo-workflow-svc" AND jsonPayload.workflow_id="<ID>" AND timestamp>="<START>" AND timestamp<="<END>"' \
-  --project <PROJECT> --limit 3000 --format json --order asc > /tmp/dws-<ID>.json
+  --project <PROJECT> --limit 3000 --format json --order asc > "$OUT/dws-<ID>.json"
 ```
-
-If the query returns exactly `--limit` (3000) entries it was truncated — narrow the time window and re-run.
 
 Then:
 
@@ -55,6 +62,54 @@ Then:
 3. Print the flow timeline: events matching `startRequest`, `Flow route decision`, `step:`, `Request to LLM`, `Request to LLM complete`, `Finished ExecuteWorkflow RPC`.
 4. Note `duration_s`, `servicer_context_code`, `servicer_context_details` (the gRPC status detail, often the error/abort message) and `workflow_definition` from the `Finished ExecuteWorkflow RPC` entry.
 5. Note the `jsonPayload.correlation_id` — use it to trace the same request in Rails/Workhorse logs (Kibana) when the failure is not in DWS.
+
+## LangSmith traces (tool-level detail)
+
+DWS logs record that a tool action was sent (`action_class`), but not which tool ran, with which arguments, or what it returned. For that, use the session's LangSmith traces.
+
+### Is the session traced?
+
+A run is traced only when extended logging is on for the request, which is a small subset of sessions. Check `jsonPayload.tracing_enabled` on the `Finished ExecuteWorkflow RPC` entry. If it's `False`, there's no trace, and the DWS logs are all you have.
+
+### CLI and projects
+
+Use the `langsmith` CLI. Check `langsmith auth info`. An `expired` access token is fine as long as a refresh token is present. If auth fails, ask the user to run `langsmith auth login`.
+
+Production traces are in the `duo-workflow-production` project, and staging traces in `duo-workflow-staging`.
+
+### Find the traces for a workflow
+
+Each `ExecuteWorkflow` run is one root trace, so a multi-turn session (interactive developer, chat) has one root per user turn or resume. Roots carry `metadata.thread_id = <workflow_id>`. List them with metadata only, without inputs or outputs:
+
+```shell
+langsmith runs list --project duo-workflow-production --since <START> --before <END> --limit 200 --format json --include-metadata \
+  --filter 'and(eq(is_root, true), eq(metadata_key, "thread_id"), eq(metadata_value, "<WORKFLOW_ID>"))' \
+  --jq '{count: length, roots: [.[] | {trace_id, start_time, workflow_type: .custom_metadata.workflow_type, git_url: .custom_metadata.git_url}]}'
+```
+
+**Stop unless the roots match the DWS logs.** Workflow IDs are only unique per GitLab instance, and hosted DWS also serves self-managed instances, so a short ID often matches another customer's session. Keep a root only if all of these hold:
+
+- Its `start_time` is within a few seconds of a `Starting workflow` entry for the same `workflow_id` in the DWS logs.
+- Its `workflow_type` is the flow in `workflow_definition` on the session's `Finished ExecuteWorkflow RPC` entry (`code_review` for `code_review/v1`).
+- If `git_url` is set, its host is the DWS `gitlab_host_name`. It's empty for many chat sessions and some others.
+
+If no root passes, don't pull its runs. Report the mismatch instead.
+
+### Pull tool and LLM runs
+
+Query child runs by the trace IDs of the roots that passed:
+
+```shell
+langsmith runs list --project duo-workflow-production --since <START> --trace-ids "<ID1>,<ID2>,..." \
+  --run-type tool --limit 10000 --include-io --format json > "$OUT/ls-<WORKFLOW_ID>-tools.json"
+```
+
+- Tool runs: `name` is the tool, `inputs` are the arguments, `outputs.output.content` is the result, and `outputs.output.status` is `success` or `error`. Sort by `start_time`.
+- `--run-type llm` gives one run per model call.
+
+### Privacy
+
+Traces hold customer code, prompts, and file paths. Analyze them locally, and don't paste inputs or outputs into issues or MRs. Share only aggregated, de-identified results: no workflow IDs, user names, namespaces, paths, or trace links for customer sessions.
 
 ## Gotchas
 
