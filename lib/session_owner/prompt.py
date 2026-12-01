@@ -12,14 +12,10 @@ _template = Environment(loader=BaseLoader()).from_string(
 )
 
 
-def render_session_owner_block(suffix: str) -> str:
-    """Render the session owner block, or an empty string when GitLab did not name a human owner.
-
-    Args:
-        suffix: The per-session suffix of the security block, so tool output cannot forge the tags.
-    """
+def render_session_owner_block() -> str:
+    """Render the session owner block, or an empty string when GitLab did not name a human owner."""
     username = get_session_owner_username()
     if not username:
         return ""
 
-    return _template.render(suffix=suffix, username=username)
+    return _template.render(username=username)

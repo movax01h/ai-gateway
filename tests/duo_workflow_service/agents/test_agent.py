@@ -43,12 +43,6 @@ from lib.prompts.utilities import render_security_block
 from tests.conftest import FakeModel
 
 
-@pytest.fixture(autouse=True)
-def mock_security_suffix():
-    with patch("lib.prompts.utilities._security_suffix", return_value="test"):
-        yield
-
-
 @pytest.fixture(name="prompt_template_factory")
 def promtp_template_factory_fixture():
     return AgentPromptTemplate

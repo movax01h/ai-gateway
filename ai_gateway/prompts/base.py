@@ -728,7 +728,7 @@ _JINJA2_VARIABLES_CACHE_MAX_ENTRY_BYTES = 512 * 1024
 
 
 def _has_jinja2_syntax(template: str) -> bool:
-    """Rendered text without ``{``, such as the per-session security block, has no variables and skips the cache."""
+    """Rendered text without ``{``, like the security and session owner blocks, has no variables and skips the cache."""
     return "{" in template
 
 
@@ -883,14 +883,49 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
         max_tokens_override: Optional[int] = None,
         **kwargs: Any,
     ):
+        llm_definition = model_metadata.llm_definition if model_metadata else None
+
+        prompt_tpl: Runnable[Any, PromptValue]
+        # The tail. `None` means the prompt is in the old format; a `template` prompt always has one.
+        message_tpl: Optional[Runnable[Any, PromptValue]] = None
+        # The default cache breakpoint goes on the last message every session shares. That is the static security
+        # policy when it is a separate message. Merged system prompts and factory-built templates, which lay out
+        # their own messages, keep it on the first message.
+        system_prefix_index = 0
+        if prompt_template_factory:
+            prompt_tpl = prompt_template_factory(model_provider, config)
+        else:
+            # One resolution for both blocks, so a model variable renders the same in either.
+            resolved = self._resolve(config, tools)
+            prompt_tpl = bind_model_variables(
+                ChatPromptTemplate.from_messages(
+                    resolved.prefix, template_format="jinja2"
+                ),
+                model_provider,
+                model_metadata,
+            )
+            if resolved.tail is not None:
+                message_tpl = bind_model_variables(
+                    ChatPromptTemplate.from_messages(
+                        [resolved.tail], template_format="jinja2"
+                    ),
+                    model_provider,
+                    model_metadata,
+                )
+            security_block_index = resolved.security_block_index
+            if security_block_index is not None and not merges_system_messages(
+                model_provider, llm_definition
+            ):
+                system_prefix_index = security_block_index
+
         model_kwargs = self._build_model_kwargs(
             config.params,
             model_metadata,
             config.prompt_format.renders_prompt,
             model_provider,
+            system_prefix_index,
         )
 
-        llm_definition = model_metadata.llm_definition if model_metadata else None
         # Default-deny for restricted models, on every name the model can be reached
         # by: the resolved definition, a custom-provider identifier, a raw model string, or a fallback.
         model_names = {
@@ -977,29 +1012,6 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
                     **(bind_tools_params or {}),
                 )
 
-        prompt_tpl: Runnable[Any, PromptValue]
-        # The tail. `None` means the prompt is in the old format; a `template` prompt always has one.
-        message_tpl: Optional[Runnable[Any, PromptValue]] = None
-        if prompt_template_factory:
-            prompt_tpl = prompt_template_factory(model_provider, config)
-        else:
-            # One resolution for both blocks, so a model variable renders the same in either.
-            resolved = self._resolve(config, tools)
-            prompt_tpl = bind_model_variables(
-                ChatPromptTemplate.from_messages(
-                    resolved.prefix, template_format="jinja2"
-                ),
-                model_provider,
-                model_metadata,
-            )
-            if resolved.tail is not None:
-                message_tpl = bind_model_variables(
-                    ChatPromptTemplate.from_messages(
-                        [resolved.tail], template_format="jinja2"
-                    ),
-                    model_provider,
-                    model_metadata,
-                )
         # A decision template returns the `{"input", "questions"}` request, not chat messages, so it has none to merge.
         if (
             config.operation_type != LLMOperationType.DECISION
@@ -1113,6 +1125,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
         model_metadata: Optional[TypeModelMetadata],
         has_prompt: bool = False,
         model_class_provider: str | None = None,
+        system_prefix_index: int = 0,
     ) -> MutableMapping[str, Any]:
         model_kwargs = {
             **(params.model_dump(exclude_none=True) if params else {}),
@@ -1125,7 +1138,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             and should_inject_default_cache_control(model_class_provider, model_kwargs)
         ):
             model_kwargs[CACHE_CONTROL_INJECTION_POINTS_KEY] = (
-                default_cache_control_injection_points()
+                default_cache_control_injection_points(system_prefix_index)
             )
 
         filter_cache_control_injection_points(model_kwargs)

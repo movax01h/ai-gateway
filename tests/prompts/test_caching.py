@@ -147,6 +147,11 @@ class TestDefaultCacheControlInjectionPoints:
             },
         ]
 
+    def test_breakpoint_follows_the_end_of_the_shared_system_prefix(self):
+        result = default_cache_control_injection_points(system_prefix_index=1)
+
+        assert result[0] == {"location": "message", "index": 1}
+
 
 class TestDefaultCacheControlAppliedToPrompts:
     """Verify that prompts without explicit cache_control_injection_points in their YAML config automatically get

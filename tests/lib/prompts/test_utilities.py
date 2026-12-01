@@ -1,8 +1,6 @@
 """Tests for lib/prompts/utilities module."""
 
 import contextvars
-import hashlib
-from unittest.mock import patch
 
 import pytest
 from jinja2 import DictLoader
@@ -12,13 +10,13 @@ from langchain_core.prompt_values import ChatPromptValue
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
 from lib.prompts.utilities import (
-    _security_suffix,
-    _security_suffix_var,
+    ResolvedPromptTemplate,
     merge_leading_system_messages,
     prompt_template_to_messages,
     render_security_block,
 )
 from lib.session_owner import set_session_owner_username
+from lib.session_owner.prompt import render_session_owner_block
 
 
 class TestMergeLeadingSystemMessages:
@@ -52,7 +50,7 @@ class TestMergeLeadingSystemMessages:
             loader=DictLoader({"base.jinja": "BASE {% block body %}{% endblock %}"})
         )
         child = "{% extends 'base.jinja' %}{% block body %}child{% endblock %}"
-        security = render_security_block().rstrip("\n")
+        security = render_security_block()
 
         assert security not in env.from_string(child + security).render()
 
@@ -70,11 +68,6 @@ class TestMergeLeadingSystemMessages:
 class TestPromptTemplateToMessages:
     """Tests for prompt_template_to_messages function."""
 
-    @pytest.fixture(autouse=True)
-    def mock_security_suffix(self):
-        with patch("lib.prompts.utilities._security_suffix", return_value="test"):
-            yield
-
     def test_basic_message_conversion(self):
         """Test conversion of basic role -> content mapping."""
         tpl = {
@@ -86,7 +79,7 @@ class TestPromptTemplateToMessages:
 
         assert len(result) == 4
         assert result[0] == ("system", "You are a helpful assistant")
-        assert result[1] == ("system", render_security_block().rstrip("\n"))
+        assert result[1] == ("system", render_security_block())
         assert result[2] == ("user", "Hello!")
         assert isinstance(result[3], MessagesPlaceholder)
         assert result[3].variable_name == "history"
@@ -104,7 +97,7 @@ class TestPromptTemplateToMessages:
 
         assert len(result) == 4
         assert result[0] == ("system", "You are a helpful assistant")
-        assert result[1] == ("system", render_security_block().rstrip("\n"))
+        assert result[1] == ("system", render_security_block())
         assert isinstance(result[2], MessagesPlaceholder)
         assert result[2].variable_name == "history"
         assert result[3] == ("user", "Hello!")
@@ -130,7 +123,7 @@ class TestPromptTemplateToMessages:
         result = prompt_template_to_messages(tpl)
 
         assert result[0] == ("system", "You are {{ role }}")
-        assert result[1] == ("system", render_security_block().rstrip("\n"))
+        assert result[1] == ("system", render_security_block())
         assert result[2] == (
             "user",
             "{% if condition %}Hello{% else %}Goodbye{% endif %}",
@@ -149,7 +142,7 @@ class TestPromptTemplateToMessages:
 
         assert len(result) == 6
         assert result[0] == ("system", "System message")
-        assert result[1] == ("system", render_security_block().rstrip("\n"))
+        assert result[1] == ("system", render_security_block())
         assert result[2] == ("assistant", "Assistant message")
         assert result[3] == ("human", "Human message")
         assert result[4] == ("user", "User message")
@@ -157,11 +150,11 @@ class TestPromptTemplateToMessages:
         assert result[5].variable_name == "history"
         assert result[5].optional is True
 
-    def test_tool_output_security_added_once_after_system_messages(self):
-        """The security block is added once, as its own message after the leading system messages.
+    def test_tool_output_security_added_once_after_first_system_message(self):
+        """The security block is added once, as its own message right behind the first system message.
 
-        Keeping the per-session block out of the author's system messages keeps them byte-identical across sessions, so
-        their prompt-cache entry can be reused.
+        It is the same in every session, so the prefix up to and including it can be read from the prompt cache. Session
+        specific system content comes after it.
         """
         tpl = {
             "system_static": "Static system content",
@@ -173,24 +166,29 @@ class TestPromptTemplateToMessages:
 
         assert len(result) == 5
         assert result[0] == ("system_static", "Static system content")
-        assert result[1] == ("system_dynamic", "Dynamic system content")
-        assert result[2] == ("system", render_security_block().rstrip("\n"))
+        assert result[1] == ("system", render_security_block())
+        assert result[2] == ("system_dynamic", "Dynamic system content")
         assert result[3] == ("user", "Hello!")
         assert isinstance(result[4], MessagesPlaceholder)
         assert result[4].variable_name == "history"
         assert result[4].optional is True
 
-    def test_system_message_is_identical_across_sessions(self):
-        """Sessions with different security suffixes render byte-identical author system messages."""
-        tpl = {"system": "You are a helpful assistant", "user": "Hello!"}
+    @pytest.mark.parametrize("username", [None, "jane.doe", "john.roe"])
+    def test_prefix_through_security_block_is_identical_across_sessions(self, username):
+        """The messages up to and including the policy do not depend on the session or its owner."""
+        tpl = {"system": ["Static part", "Dynamic part"], "user": "Hello!"}
 
-        with patch("lib.prompts.utilities._security_suffix", return_value="aaaa"):
-            first_session = prompt_template_to_messages(tpl)
-        with patch("lib.prompts.utilities._security_suffix", return_value="bbbb"):
-            second_session = prompt_template_to_messages(tpl)
+        def run():
+            if username:
+                set_session_owner_username(username)
+            return prompt_template_to_messages(tpl)
 
-        assert first_session[0] == second_session[0]
-        assert first_session[1] != second_session[1]
+        result = contextvars.copy_context().run(run)
+
+        assert result[:2] == [
+            ("system", "Static part"),
+            ("system", render_security_block()),
+        ]
 
     def test_no_security_injection_when_disabled(self):
         tpl = {
@@ -225,29 +223,41 @@ class TestSessionOwnerBlock:
     def isolated_context_fixture(self):
         return contextvars.copy_context()
 
-    def test_names_the_session_owner_inside_the_security_block(self, isolated_context):
+    def test_security_block_is_static_and_names_no_session_owner(
+        self, isolated_context
+    ):
         def run():
             set_session_owner_username("jane.doe")
-            with patch("lib.prompts.utilities.get_workflow_id", return_value="abc-123"):
-                return render_security_block(), _security_suffix()
+            return render_security_block()
 
-        block, suffix = isolated_context.run(run)
+        block = isolated_context.run(run)
 
-        assert f"<session_owner_{suffix}>" in block
+        assert block == render_security_block()
+        assert block.startswith("<tool_output_policy>")
+        assert block.endswith("</tool_output_policy>")
+        assert "session_owner" not in block
+        assert "jane.doe" not in block
+
+    def test_session_owner_block_has_fixed_tag_names(self, isolated_context):
+        def run():
+            set_session_owner_username("jane.doe")
+            return render_session_owner_block()
+
+        block = isolated_context.run(run)
+
+        assert block.startswith("<session_owner>\n")
+        assert block.endswith("\n</session_owner>")
         assert "This session belongs to the GitLab user @jane.doe." in block
-        assert block.index("<tool_output_policy_") < block.index("<session_owner_")
 
     def test_is_absent_without_a_session_owner(self, isolated_context):
-        def run():
-            with patch("lib.prompts.utilities.get_workflow_id", return_value="abc-123"):
-                return render_security_block()
+        assert isolated_context.run(render_session_owner_block) == ""
 
-        assert "session_owner" not in isolated_context.run(run)
-
-    def test_reaches_a_prompt_once_through_the_security_message(self, isolated_context):
+    def test_reaches_a_prompt_once_as_its_own_message_after_the_system_messages(
+        self, isolated_context
+    ):
         def run():
             set_session_owner_username("jane.doe")
-            template = {"system": "You are a helpful assistant", "user": "Hi"}
+            template = {"system": ["Static part", "Dynamic part"], "user": "Hi"}
             return prompt_template_to_messages(template)
 
         result = isolated_context.run(run)
@@ -255,77 +265,36 @@ class TestSessionOwnerBlock:
             i for i, message in enumerate(result) if "@jane.doe" in str(message)
         ]
 
-        assert carrying == [1]
-        assert result[1][0] == "system"
+        # After the policy (1) and the rest of the system messages (2), before the user message.
+        assert carrying == [3]
+        assert result[3][0] == "system"
+        assert result[4] == ("user", "Hi")
 
 
-class TestSecuritySuffix:
-    """Tests for the _security_suffix() internal function."""
+class TestSecurityBlockIndex:
+    @pytest.mark.parametrize(
+        ("roles", "expected"),
+        [
+            ({"system": "a", "user": "b"}, 1),
+            ({"system": ["a", "b"], "user": "c"}, 1),
+            ({"user": "b"}, None),
+        ],
+    )
+    def test_points_at_the_static_policy_message(self, roles, expected):
+        resolved = ResolvedPromptTemplate(prefix=prompt_template_to_messages(roles))
 
-    @pytest.fixture(autouse=True)
-    def reset_security_suffix_var(self):
-        """Reset the cached suffix before each test so tests are independent."""
-        _security_suffix_var.set(None)
-        yield
+        assert resolved.security_block_index == expected
 
-    def test_workflow_id_branch_returns_deterministic_suffix(self):
-        """When workflow_id is present, suffix is derived deterministically from it."""
-        with patch("lib.prompts.utilities.get_workflow_id", return_value="abc-123"):
-            result = _security_suffix()
+    def test_is_none_when_security_is_off(self):
+        prefix = prompt_template_to_messages(
+            {"system": "a", "user": "b"}, tool_output_security=False
+        )
 
-        expected = hashlib.sha256(b"abc-123").hexdigest()[:16]
-        assert result == expected
-
-    def test_workflow_id_branch_is_cached_within_context(self):
-        """The derived suffix is cached so the hash is not recomputed on subsequent calls."""
-        with patch("lib.prompts.utilities.get_workflow_id", return_value="abc-123"):
-            first = _security_suffix()
-            second = _security_suffix()
-
-        assert first == second
-
-    def test_random_fallback_branch_returns_hex_string(self):
-        """When workflow_id is absent, a random 16-char hex suffix is returned."""
-        with patch("lib.prompts.utilities.get_workflow_id", return_value=None):
-            result = _security_suffix()
-
-        assert len(result) == 16
-        assert all(c in "0123456789abcdef" for c in result)
-
-    def test_random_fallback_branch_is_cached_within_context(self):
-        """The random suffix is cached so it remains stable across calls in the same context."""
-        with patch("lib.prompts.utilities.get_workflow_id", return_value=None):
-            first = _security_suffix()
-            second = _security_suffix()
-
-        assert first == second
-
-    def test_context_isolation_produces_different_random_suffixes(self):
-        """Each independent context (i.e. each request) gets its own random suffix."""
-        results = []
-
-        def run():
-            # Reset the var so this context starts clean (simulates a fresh request)
-            _security_suffix_var.set(None)
-            with patch("lib.prompts.utilities.get_workflow_id", return_value=None):
-                results.append(_security_suffix())
-
-        ctx1 = contextvars.copy_context()
-        ctx2 = contextvars.copy_context()
-        ctx1.run(run)
-        ctx2.run(run)
-
-        assert len(results) == 2
-        assert results[0] != results[1]
+        assert ResolvedPromptTemplate(prefix=prefix).security_block_index is None
 
 
 class TestPromptTemplateToMessagesListSupport:
     """Tests for list[str] values in prompt_template_to_messages."""
-
-    @pytest.fixture(autouse=True)
-    def mock_security_suffix(self):
-        with patch("lib.prompts.utilities._security_suffix", return_value="test"):
-            yield
 
     def test_list_system_expands_to_multiple_messages(self):
         """A list value for 'system' produces one message per element."""
@@ -334,8 +303,8 @@ class TestPromptTemplateToMessagesListSupport:
         result = prompt_template_to_messages(tpl)
 
         assert result[0] == ("system", "Static part")
-        assert result[1] == ("system", "Dynamic part")
-        assert result[2] == ("system", render_security_block().rstrip("\n"))
+        assert result[1] == ("system", render_security_block())
+        assert result[2] == ("system", "Dynamic part")
         assert result[3] == ("user", "Hello")
 
     def test_single_element_list_behaves_like_string(self):
