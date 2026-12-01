@@ -149,8 +149,8 @@ class ChatAmazonQ(BaseChatModel):
 
         Output:
             ChatGenerationChunk with content:
-            "example-repo [MIT]: https://github.com/example/repo (lines 10-20)
-            another-repo [Apache-2.0]: https://github.com/another/repo (lines 5-15)"
+            "example-repo [MIT] : https://github.com/example/repo (lines 10-20)
+            another-repo [Apache-2.0] : https://github.com/another/repo (lines 5-15)"
         """
         try:
             references = event.get("codeReferenceEvent", {}).get("references", [])
