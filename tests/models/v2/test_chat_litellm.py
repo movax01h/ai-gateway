@@ -1,6 +1,7 @@
 import json
 import time
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -337,6 +338,68 @@ async def test_fireworks_prompt_caching_disabled(mock_acompletion_with_retry):
                 "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             },
             UsageMetadata(input_tokens=1, output_tokens=2, total_tokens=3),
+        ),
+        # Anthropic and Bedrock via LiteLLM: the 5m/1h split sits in
+        # prompt_tokens_details.cache_creation_token_details. cache_creation stays the total.
+        (
+            {
+                "prompt_tokens": 20,
+                "completion_tokens": 2,
+                "cache_creation_input_tokens": 8,
+                "cache_read_input_tokens": 5,
+                "prompt_tokens_details": {
+                    "cached_tokens": 5,
+                    "cache_creation_tokens": 8,
+                    "cache_creation_token_details": {
+                        "ephemeral_5m_input_tokens": 3,
+                        "ephemeral_1h_input_tokens": 5,
+                    },
+                },
+            },
+            UsageMetadata(
+                input_tokens=20,
+                output_tokens=2,
+                total_tokens=22,
+                input_token_details=cast(
+                    InputTokenDetails,
+                    {
+                        "cache_read": 5,
+                        "cache_creation": 8,
+                        "ephemeral_5m_input_tokens": 3,
+                        "ephemeral_1h_input_tokens": 5,
+                    },
+                ),
+            ),
+        ),
+        # Same, with prompt_tokens_details as the pydantic wrapper (non-streaming) and one TTL only.
+        (
+            {
+                "prompt_tokens": 20,
+                "completion_tokens": 2,
+                "cache_creation_input_tokens": 8,
+                "cache_read_input_tokens": 0,
+                "prompt_tokens_details": PromptTokensDetailsWrapper(
+                    cached_tokens=0,
+                    cache_creation_tokens=8,
+                    cache_creation_token_details={
+                        "ephemeral_5m_input_tokens": 8,
+                        "ephemeral_1h_input_tokens": 0,
+                    },
+                ),
+            },
+            UsageMetadata(
+                input_tokens=20,
+                output_tokens=2,
+                total_tokens=22,
+                input_token_details=cast(
+                    InputTokenDetails,
+                    {
+                        "cache_read": 0,
+                        "cache_creation": 8,
+                        "ephemeral_5m_input_tokens": 8,
+                    },
+                ),
+            ),
         ),
     ],
 )

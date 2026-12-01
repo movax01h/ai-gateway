@@ -205,6 +205,7 @@ from lib.jwt import (
     FEATURE_ENABLEMENT_TYPE_CLAIM,
     PAID_CREDIT_MODELS_ALLOWED_CLAIM,
     instance_uid_claim,
+    load_signing_key,
     trusted_instance_id,
 )
 from lib.jwt.user_identity import global_user_id_from_claims_extra
@@ -1823,7 +1824,9 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
             scopes = list(set(user.claims.scopes) & allowed_ijwt_scopes)
 
         token_authority = TokenAuthority(
-            os.environ.get("DUO_WORKFLOW_SELF_SIGNED_JWT__SIGNING_KEY")
+            load_signing_key(
+                os.environ.get("DUO_WORKFLOW_SELF_SIGNED_JWT__SIGNING_KEY")
+            )
         )
         token, expires_at = token_authority.encode(
             global_user_id,
