@@ -16,7 +16,7 @@ params:
   cache_control_injection_points:
     - location: "message"  # Cache the first static system message.
       index: 0
-    - location: "message"  # Cache security block (stable per workflow session).
+    - location: "message"  # Cache the static security block (same in every session).
       index: 1
     - location: "message"  # Cache full conversation.
       index: -1

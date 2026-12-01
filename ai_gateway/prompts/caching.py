@@ -69,9 +69,9 @@ def merges_system_messages(
     """Return True when the leading system messages are merged into one before they reach the model.
 
     Models that declare ``uses_cache_breakpoints`` (Claude), and the native Anthropic client, keep them separate: they
-    cache up to a breakpoint placed on a message, so the per-session security block needs its own message behind the
-    stable system prompt. All other chat models get one merged system message: many chat templates reject or drop a
-    second one, and their providers cache prefixes without breakpoints.
+    cache up to a breakpoint placed on a message, so the static security policy gets its own message behind the first
+    system message, where the breakpoint goes. All other chat models get one merged system message: many chat
+    templates reject or drop a second one, and their providers cache prefixes without breakpoints.
     """
     if model_class_provider in _NON_CHAT_PROVIDERS:
         return False
@@ -80,12 +80,12 @@ def merges_system_messages(
     return not (llm_definition and llm_definition.uses_cache_breakpoints)
 
 
-def default_cache_control_injection_points() -> list[dict]:
+def default_cache_control_injection_points(system_prefix_index: int = 0) -> list[dict]:
     """Generate default cache control injection points.
 
     Matches the production pattern used by chat agent flows:
 
-    - The system message (index 0) is always cached unconditionally.
+    - The end of the system prefix that every session shares (``system_prefix_index``) is always cached.
     - The full conversation history (index -1) is additionally cached, gated on
     the ``X-Gitlab-Model-Prompt-Cache-Enabled`` request header.
 
@@ -94,9 +94,13 @@ def default_cache_control_injection_points() -> list[dict]:
     absent from the raw YAML dict), so the history cache breakpoint is added
     unconditionally rather than gating on the presence of ``placeholder`` in
     the raw template dict.
+
+    Args:
+        system_prefix_index: Index of the last message that is the same in every session: the static tool output
+            policy when it is a separate message, otherwise the first message.
     """
     points: list[dict] = [
-        {"location": "message", "index": 0},
+        {"location": "message", "index": system_prefix_index},
         {
             "location": "message",
             "index": -1,

@@ -182,7 +182,9 @@ class WorkItemBaseTool(DuoBaseTool):
     def _parse_parent_work_item_url(self, url: str) -> ResolvedParent:
         """Parse parent work item (by group or project) from URL."""
         try:
-            parent_type = GitLabUrlParser.detect_parent_type(url)
+            parent_type = GitLabUrlParser.detect_parent_type(
+                url, relative_url_root=self.gitlab_relative_url_root
+            )
 
             parser_map = {
                 "group": GitLabUrlParser.parse_group_url,
@@ -193,7 +195,11 @@ class WorkItemBaseTool(DuoBaseTool):
             if not parsed_url:
                 raise ToolException(f"Unknown parent type: {parent_type}")
 
-            path = parsed_url(url, self.gitlab_host)
+            path = parsed_url(
+                url,
+                self.gitlab_host,
+                relative_url_root=self.gitlab_relative_url_root,
+            )
             return ResolvedParent(type=parent_type, full_path=self._decode_path(path))
         except GitLabUrlParseError as e:
             raise ToolException(f"Failed to parse parent work item URL: {e}")
@@ -201,7 +207,9 @@ class WorkItemBaseTool(DuoBaseTool):
     def _parse_work_item_url(self, url: str) -> ResolvedWorkItem:
         """Parse work item from URL."""
         try:
-            work_item = GitLabUrlParser.parse_work_item_url(url, self.gitlab_host)
+            work_item = GitLabUrlParser.parse_work_item_url(
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
+            )
 
             return ResolvedWorkItem(
                 parent=ResolvedParent(

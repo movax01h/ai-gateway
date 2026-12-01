@@ -702,7 +702,7 @@ class StartFlow(DuoBaseTool):
         """
         try:
             encoded_path, iid = GitLabUrlParser.parse_merge_request_url(
-                url, self.gitlab_host
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
             )
             return unquote(encoded_path), iid
         except GitLabUrlParseError as exc:
@@ -718,7 +718,9 @@ class StartFlow(DuoBaseTool):
         fallback `project_id` when no other project context is available.
         """
         try:
-            encoded_path, iid = GitLabUrlParser.parse_issue_url(url, self.gitlab_host)
+            encoded_path, iid = GitLabUrlParser.parse_issue_url(
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
+            )
             return unquote(encoded_path), iid
         except GitLabUrlParseError as exc:
             raise ToolException(f"Could not parse issue URL '{url}': {exc}") from exc
@@ -731,7 +733,7 @@ class StartFlow(DuoBaseTool):
         """
         try:
             encoded_path, iid = GitLabUrlParser.parse_pipeline_url(
-                url, self.gitlab_host
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
             )
             return unquote(encoded_path), iid
         except GitLabUrlParseError as exc:
@@ -740,7 +742,9 @@ class StartFlow(DuoBaseTool):
     def _parse_project_url(self, url: str) -> str:
         """Parse a project URL into a decoded project path."""
         try:
-            encoded_path = GitLabUrlParser.parse_project_url(url, self.gitlab_host)
+            encoded_path = GitLabUrlParser.parse_project_url(
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
+            )
             return unquote(encoded_path)
         except GitLabUrlParseError as exc:
             raise ToolException(f"Could not parse project URL '{url}': {exc}") from exc

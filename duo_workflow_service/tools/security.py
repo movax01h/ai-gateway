@@ -367,6 +367,7 @@ class ListVulnerabilities(DuoBaseTool):
             tool_name=self.name,
             gitlab_client=self.gitlab_client,
             project=self.project,
+            relative_url_root=self.gitlab_relative_url_root,
         ).check_tier_access(
             self.tier_check_licensed_feature,
             "[]",

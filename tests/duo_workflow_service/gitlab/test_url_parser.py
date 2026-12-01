@@ -1207,6 +1207,121 @@ class TestGitLabUrlParser:
         assert GitLabUrlParser.detect_parent_type(url) == expected_parent_type
 
 
+H = "https://host"
+SHA = "c34bb66f7a5e3a45b5e2d70edd9be12d64855cd6"
+
+
+class TestRelativeUrlRoot:
+    @pytest.mark.parametrize("root", ["/git", "/a/b"])
+    @pytest.mark.parametrize(
+        "method, path, expected",
+        [
+            ("parse_project_url", "acme/app", "acme%2Fapp"),
+            ("parse_project_url", "acme/sub/app/-/issues", "acme%2Fsub%2Fapp"),
+            ("parse_group_url", "groups/acme/sub", "acme%2Fsub"),
+            ("parse_group_url", "acme/sub", "acme%2Fsub"),
+            ("parse_issue_url", "acme/app/-/issues/4", ("acme%2Fapp", 4)),
+            ("parse_issue_url", "acme/app/-/work_items/4", ("acme%2Fapp", 4)),
+            ("parse_epic_url", "groups/acme/-/epics/5", ("acme", 5)),
+            (
+                "parse_merge_request_url",
+                "acme/app/-/merge_requests/1",
+                ("acme%2Fapp", 1),
+            ),
+            ("parse_job_url", "acme/app/-/jobs/2", ("acme%2Fapp", 2)),
+            ("parse_pipeline_url", "acme/app/-/pipelines/3", ("acme%2Fapp", 3)),
+            (
+                "parse_repository_file_url",
+                "acme/app/-/blob/main/src/a.py",
+                ("acme%2Fapp", "main", "src/a.py"),
+            ),
+            ("parse_commit_url", f"acme/app/-/commit/{SHA}", ("acme%2Fapp", SHA)),
+        ],
+    )
+    def test_root_is_stripped(self, root, method, path, expected):
+        url = f"{H}{root}/{path}"
+
+        parse = getattr(GitLabUrlParser, method)
+
+        assert parse(url, "host", relative_url_root=root) == expected
+        # The root is retained when the caller does not pass it, as before.
+        assert parse(url, "host") != expected
+
+    @pytest.mark.parametrize("root", ["/git", "/git/", "git"])
+    def test_root_spelling_is_normalized(self, root):
+        url = f"{H}/git/acme/app/-/jobs/2"
+
+        assert GitLabUrlParser.parse_job_url(url, "host", relative_url_root=root) == (
+            "acme%2Fapp",
+            2,
+        )
+
+    def test_look_alike_is_not_stripped(self):
+        url = f"{H}/git-tools/foo/-/jobs/2"
+
+        assert GitLabUrlParser.parse_job_url(url, "host", relative_url_root="/git") == (
+            "git-tools%2Ffoo",
+            2,
+        )
+
+    def test_root_absent_from_url_is_ignored(self):
+        url = f"{H}/acme/app/-/jobs/2"
+
+        assert GitLabUrlParser.parse_job_url(url, "host", relative_url_root="/git") == (
+            "acme%2Fapp",
+            2,
+        )
+
+    def test_root_only_url_has_no_project(self):
+        with pytest.raises(GitLabUrlParseError):
+            GitLabUrlParser.parse_project_url(
+                f"{H}/git", "host", relative_url_root="/git"
+            )
+
+    @pytest.mark.parametrize(
+        "path, parent_type, full_path",
+        [
+            ("groups/acme/-/work_items/1", "group", "acme"),
+            ("groups/acme/sub/-/epics/1", "group", "acme/sub"),
+            ("acme/app/-/issues/1", "project", "acme/app"),
+            ("acme/app/-/work_items/1", "project", "acme/app"),
+        ],
+    )
+    def test_parse_work_item_url(self, path, parent_type, full_path):
+        result = GitLabUrlParser.parse_work_item_url(
+            f"{H}/git/{path}", "host", relative_url_root="/git"
+        )
+
+        assert result == ParsedWorkItemUrl(parent_type, full_path, 1)
+
+    @pytest.mark.parametrize(
+        "path, root, expected",
+        [
+            ("git/groups/acme", "/git", "group"),
+            ("git/acme", "/git", "group"),
+            ("git/acme/app", "/git", "project"),
+            ("git-tools/acme", "/git", "project"),
+            ("acme", "", "group"),
+            ("git/acme", "", "project"),
+        ],
+    )
+    def test_detect_parent_type(self, path, root, expected):
+        assert (
+            GitLabUrlParser.detect_parent_type(f"{H}/{path}", relative_url_root=root)
+            == expected
+        )
+
+    def test_project_path_from_web_url(self):
+        assert (
+            GitLabUrlParser.project_path_from_web_url(f"{H}/git/acme/app", "/git")
+            == "acme/app"
+        )
+        assert (
+            GitLabUrlParser.project_path_from_web_url(f"{H}/git/acme/app")
+            == "git/acme/app"
+        )
+
+
 class TestSanitizeUrlCredentials:
     @pytest.mark.parametrize(
         "url, expected",

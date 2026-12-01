@@ -1,4 +1,7 @@
 from typing import Any, NotRequired, Optional, Tuple, TypedDict
+from urllib.parse import urlparse
+
+import structlog
 
 from duo_workflow_service.errors.typing import InvalidWorkflowIdException
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient
@@ -6,6 +9,8 @@ from duo_workflow_service.gitlab.queries import fetch_query_for_version
 from duo_workflow_service.gitlab.schema import PromptInjectionProtectionLevel
 from duo_workflow_service.gitlab.url_parser import GitLabUrlParser
 from lib.context import gitlab_version
+
+log = structlog.stdlib.get_logger("gitlab_api")
 
 
 def workflow_global_id(workflow_id: str) -> str:
@@ -75,6 +80,7 @@ class WorkflowConfig(TypedDict):
     web_search_allowed_for_group: bool
     web_search_denied_domains: list[str]
     gitlab_host: str
+    gitlab_relative_url_root: str
     first_checkpoint: Optional[Checkpoint]
     latest_checkpoint: Optional[Checkpoint]
     prompt_injection_protection_level: PromptInjectionProtectionLevel
@@ -149,6 +155,45 @@ def _web_search_allowed(
         return allowed
 
     return _group_allows_web_search(project_data, namespace_data)
+
+
+def _path_suffix_root(web_url: str, suffix: str) -> Optional[str]:
+    """The part of ``web_url``'s path before ``suffix``, or ``None`` if the path does not end in it."""
+    path = urlparse(web_url).path.rstrip("/")
+    if path == suffix:
+        return ""
+    if path.endswith(suffix) and path[: -len(suffix)].startswith("/"):
+        return path[: -len(suffix)].rstrip("/")
+    return None
+
+
+def _relative_url_root(project_data: dict, namespace_data: dict) -> str:
+    """Work out the instance's relative URL root (e.g. ``/gitlab``) from a web URL and its full path.
+
+    DWS is only told the instance host, so the root is whatever precedes the full path in the web URL. The project is
+    preferred. A group's web URL is ``<root>/groups/<fullPath>``, and a user namespace's is ``<root>/<fullPath>``.
+    Returns ``""`` when there is no root, and when the web URL does not end in the full path, since a guess would
+    strip a real group from every URL.
+    """
+    candidates: list[tuple[str, str]] = []
+    if project_data.get("webUrl") and project_data.get("fullPath"):
+        candidates.append((project_data["webUrl"], f"/{project_data['fullPath']}"))
+    elif namespace_data.get("webUrl") and namespace_data.get("fullPath"):
+        full_path = namespace_data["fullPath"]
+        candidates.append((namespace_data["webUrl"], f"/groups/{full_path}"))
+        candidates.append((namespace_data["webUrl"], f"/{full_path}"))
+
+    for web_url, suffix in candidates:
+        root = _path_suffix_root(web_url, suffix)
+        if root is not None:
+            return GitLabUrlParser.normalize_relative_url_root(root)
+
+    if candidates:
+        log.info(
+            "Could not derive the relative URL root from the web URL",
+            web_url=candidates[0][0],
+        )
+    return ""
 
 
 async def fetch_workflow_and_container_data(
@@ -272,6 +317,7 @@ async def fetch_workflow_and_container_data(
         first_checkpoint=workflow.get("firstCheckpoint", None),
         latest_checkpoint=workflow.get("latestCheckpoint", None),
         gitlab_host=gitlab_host,
+        gitlab_relative_url_root=_relative_url_root(project_data, namespace_data),
         prompt_injection_protection_level=prompt_injection_protection_level,
         archived=workflow.get("archived", None),
         stalled=workflow.get("stalled", None),
@@ -326,6 +372,7 @@ def empty_workflow_config() -> WorkflowConfig:
         "latest_checkpoint": None,
         "workflow_status": "",
         "gitlab_host": "",
+        "gitlab_relative_url_root": "",
         "prompt_injection_protection_level": PromptInjectionProtectionLevel.LOG_ONLY,
         "archived": False,
         "stalled": False,
