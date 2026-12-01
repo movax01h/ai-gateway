@@ -93,6 +93,7 @@ __all__ = [
     "payload_matches_mime_type",
     "reinline_session_files",
     "resolve_attachment_envelopes",
+    "session_file_id",
     "session_file_records",
     "session_files_in",
     "split_attachment_envelopes",
@@ -105,7 +106,7 @@ log = structlog.stdlib.get_logger("attachments")
 # rather than trusted: nothing else in the API can be fetched through this seam and
 # rendered to the model as an image.
 _SESSION_FILE_PATH = re.compile(
-    r"/api/v4/ai/duo_workflows/workflows/(?P<workflow_id>[0-9]+)/session_files/[0-9]+"
+    r"/api/v4/ai/duo_workflows/workflows/(?P<workflow_id>[0-9]+)/session_files/(?P<file_id>[0-9]+)"
 )
 
 # Engine-level built-in category for the attachments envelope: claimed by the
@@ -648,9 +649,9 @@ def attachment_content_blocks(
     """Build the content blocks carrying *attachments*.
 
     Each named attachment contributes two blocks: a short text label, ``[attachment N: filename]``, then the image
-    itself. N matches the ``attachment-N`` id of its reference and record, so files with the same name stay apart
-    within a turn. N restarts every turn, so it does not name a file across the thread. The image block uses the shared
-    constructor, so an attached image is indistinguishable from an image any other producer emits.
+    itself. For a session file N is its GitLab id, which names the file across the thread. For an inline file N is its
+    position in the turn and restarts every turn. The image block uses the shared constructor, so an attached image is
+    indistinguishable from an image any other producer emits.
 
     The label exists for what happens *after* this turn.
     :func:`~duo_workflow_service.entities.image_blocks.strip_image_payloads` drops the payload before the message is
@@ -664,7 +665,12 @@ def attachment_content_blocks(
     for index, attachment in enumerate(attachments, start=1):
         if attachment.filename:
             blocks.append(
-                {"type": "text", "text": _attachment_label(index, attachment.filename)}
+                {
+                    "type": "text",
+                    "text": _attachment_label(
+                        _attachment_number(attachment, index), attachment.filename
+                    ),
+                }
             )
         blocks.append(
             image_content_block(
@@ -673,6 +679,11 @@ def attachment_content_blocks(
             )
         )
     return blocks
+
+
+def _attachment_number(attachment: Attachment, index: int) -> int:
+    """The N that names *attachment* to both the model and the client: its session file id, else its *index*."""
+    return session_file_id(attachment.url) or index
 
 
 def _attachment_label(number: int | str, filename: str) -> str:
@@ -717,13 +728,14 @@ def attachment_reference_envelopes(
     template, and the model is not given the url: code finds it in the message's
     record (see :func:`session_file_records`).
 
-    ``id`` is positional rather than the filename because the client interpolates it
-    into a DOM id, and a filename carries spaces and dots.
+    ``id`` is ``attachment-N``, with the N of the file's label, so the reference the user sees and the
+    label the model sees name the file the same way. It is not the filename because the client
+    interpolates it into a DOM id, and a filename carries spaces and dots.
     """
     return [
         AdditionalContext(
             category=ATTACHMENTS_CATEGORY,
-            id=f"attachment-{index}",
+            id=f"attachment-{_attachment_number(attachment, index)}",
             content=(
                 json.dumps({"url": attachment.url, "filename": attachment.filename})
                 if attachment.url
@@ -762,11 +774,11 @@ def session_file_records(attachments: Sequence[Attachment]) -> list[dict[str, An
     """Return a record of each session file in *attachments*, for the user message to keep.
 
     The record, not the label, is where code finds the file again: the label is prose for the model. Each ``id`` is the
-    ``attachment-N`` of the file's label and reference, counted over all of the turn's attachments.
+    ``attachment-N`` of the file's reference, where N is the session file id that its label also uses.
     """
     return [
         {
-            "id": f"attachment-{index}",
+            "id": f"attachment-{_attachment_number(attachment, index)}",
             "url": attachment.url,
             "filename": attachment.filename,
             "mime_type": attachment.mime_type,
@@ -885,3 +897,9 @@ async def _fetch_session_file_image(
         return None
 
     return image_content_block(base64=attachment.data, mime_type=attachment.mime_type)
+
+
+def session_file_id(url: Optional[str]) -> Optional[int]:
+    """Return the GitLab id of the session file *url* names, or ``None`` if it names none."""
+    match = _SESSION_FILE_PATH.fullmatch(url) if url else None
+    return int(match.group("file_id")) if match else None

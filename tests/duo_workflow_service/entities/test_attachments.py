@@ -23,6 +23,7 @@ from duo_workflow_service.entities.attachments import (
     partition_attachment_envelopes,
     reinline_session_files,
     resolve_attachment_envelopes,
+    session_file_id,
     session_file_records,
     session_files_in,
     split_attachment_envelopes,
@@ -474,16 +475,17 @@ class TestContentBlocks:
             "[attachment 2: b.webp]",
         ]
 
-    def test_the_label_numbers_files_with_the_same_name_and_leaves_out_the_url(self):
+    def test_the_label_names_a_session_file_by_its_id_and_leaves_out_the_url(self):
+        inline = Attachment(mime_type="image/png", data=PNG_B64, filename="a.png")
         session_file = Attachment(
             mime_type="image/png", data=PNG_B64, filename="a.png", url=SESSION_FILE_URL
         )
 
-        blocks = attachment_content_blocks([session_file, session_file])
+        blocks = attachment_content_blocks([inline, session_file])
 
         assert [block.get("text") for block in blocks if block["type"] == "text"] == [
             "[attachment 1: a.png]",
-            "[attachment 2: a.png]",
+            "[attachment 5: a.png]",
         ]
 
     def test_an_unnamed_attachment_gets_no_label(self):
@@ -525,7 +527,8 @@ class TestAttachmentReferenceEnvelopes:
             "url": SESSION_FILE_URL,
             "filename": "screenshot.png",
         }
-        assert envelope_.id == "attachment-1"
+        # Named by its session file id, as its label is.
+        assert envelope_.id == "attachment-5"
         assert envelope_.metadata["title"] == "screenshot.png"
         assert PNG_B64 not in envelope_.model_dump_json()
 
@@ -643,7 +646,7 @@ def payload_of(item: AdditionalContext) -> dict:
 
 
 class TestSessionFileRecords:
-    def test_records_only_session_files_numbered_over_the_whole_turn(self):
+    def test_records_only_session_files_by_their_file_id(self):
         inline = Attachment(mime_type="image/png", data=PNG_B64, filename="a.png")
         session_file = Attachment(
             mime_type="image/png", data=PNG_B64, filename="b.png", url=SESSION_FILE_URL
@@ -651,7 +654,7 @@ class TestSessionFileRecords:
 
         assert session_file_records([inline, session_file]) == [
             {
-                "id": "attachment-2",
+                "id": "attachment-5",
                 "url": SESSION_FILE_URL,
                 "filename": "b.png",
                 "mime_type": "image/png",
@@ -700,6 +703,21 @@ class TestSessionFileRecords:
         message.additional_kwargs[ATTACHMENTS_KWARG] = [record]
 
         assert session_files_in(message) == []
+
+
+class TestSessionFileId:
+    @pytest.mark.parametrize(
+        "url,expected",
+        [
+            (SESSION_FILE_URL, 5),
+            ("/api/v4/ai/duo_workflows/workflows/1234/session_files/5/raw", None),
+            ("/api/v4/projects/1", None),
+            ("", None),
+            (None, None),
+        ],
+    )
+    def test_returns_the_id_only_for_a_session_file_path(self, url, expected):
+        assert session_file_id(url) == expected
 
 
 class TestResolveAttachmentEnvelopes:
@@ -987,6 +1005,36 @@ class TestReinlineSessionFiles:
         )
 
     @pytest.mark.asyncio
+    async def test_a_message_numbered_by_position_still_gets_its_image_back(
+        self, gitlab_client
+    ):
+        # Checkpoints written before files were numbered by id keep the positional N in both the label and the record.
+        message = HumanMessage(
+            content=[
+                {"type": "text", "text": "what is this?"},
+                {"type": "text", "text": "[attachment 1: shot.png]"},
+                {
+                    "type": "text",
+                    "text": "[image/png removed from history after its turn]",
+                },
+            ],
+            additional_kwargs={
+                "attachments": [
+                    {
+                        "id": "attachment-1",
+                        "url": SESSION_FILE_URL,
+                        "filename": "shot.png",
+                        "mime_type": "image/png",
+                    }
+                ]
+            },
+        )
+
+        reinlined = await reinline(message, gitlab_client)
+
+        assert reinlined.content[-1]["base64"] == PNG_B64
+
+    @pytest.mark.asyncio
     async def test_the_image_survives_every_interrupt_of_its_turn(self, gitlab_client):
         message = user_message(
             Attachment(
@@ -1023,8 +1071,8 @@ class TestReinlineSessionFiles:
             Attachment(
                 mime_type="image/png", data=PNG_B64, filename="a.png", url=second_url
             ),
-            # Reads like the first file's label, but it is the user's text.
-            text="[attachment 2: a.png]",
+            # Reads like the first session file's label, but it is the user's text.
+            text="[attachment 5: a.png]",
         )
         stripped = message.model_copy(
             update={"content": strip_image_payloads(message.content)}
@@ -1036,12 +1084,12 @@ class TestReinlineSessionFiles:
         assert fetched == [SESSION_FILE_URL, second_url]
         texts = [block.get("text") for block in reinlined.content]
         assert texts == [
-            "[attachment 2: a.png]",
+            "[attachment 5: a.png]",
             "[attachment 1: inline.png]",
             "[image/png removed from history after its turn]",
-            "[attachment 2: a.png]",
+            "[attachment 5: a.png]",
             None,
-            "[attachment 3: a.png]",
+            "[attachment 6: a.png]",
             None,
         ]
 

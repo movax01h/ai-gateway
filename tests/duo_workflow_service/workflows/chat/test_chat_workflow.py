@@ -2793,17 +2793,18 @@ class TestChatAttachments:
         assert message.additional_kwargs["additional_context"] is None
         assert message.additional_kwargs["attachments"] == [
             {
-                "id": "attachment-1",
+                "id": "attachment-5",
                 "url": url,
                 "filename": "screenshot.png",
                 "mime_type": "image/png",
             }
         ]
-        assert {"type": "text", "text": "[attachment 1: screenshot.png]"} in (
+        # The label, the record and the chat log reference all name the file by its session file id.
+        assert {"type": "text", "text": "[attachment 5: screenshot.png]"} in (
             message.content
         )
         (reference,) = user_log["additional_context"]
-        assert reference.id == "attachment-1"
+        assert reference.id == "attachment-5"
         assert reference.metadata["title"] == "screenshot.png"
         assert reference.metadata["secondaryText"] == "image/png"
         assert json.loads(reference.content) == {
@@ -2901,7 +2902,7 @@ class TestChatAttachments:
         return HumanMessage(
             content=[
                 {"type": "text", "text": "comment, then describe this"},
-                {"type": "text", "text": "[attachment 1: shot.png]"},
+                {"type": "text", "text": "[attachment 5: shot.png]"},
                 {
                     "type": "text",
                     "text": "[image/png removed from history after its turn]",
@@ -2911,7 +2912,7 @@ class TestChatAttachments:
                 "additional_context": None,
                 "attachments": [
                     {
-                        "id": "attachment-1",
+                        "id": "attachment-5",
                         "url": url,
                         "filename": "shot.png",
                         "mime_type": "image/png",
