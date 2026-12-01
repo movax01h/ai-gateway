@@ -3718,14 +3718,14 @@ websockets = ">=14,<17"
 
 [[package]]
 name = "langsmith"
-version = "0.15.1"
+version = "0.16.1"
 description = "Client library to connect to the LangSmith Observability and Evaluation Platform."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "langsmith-0.15.1-py3-none-any.whl", hash = "sha256:9d8ddba87cd4812cbbf10f90aea63f82280a1df7cd8f6bfc446f83b23b62c246"},
-    {file = "langsmith-0.15.1.tar.gz", hash = "sha256:8257beb14033ed94550a37e24b836d204b57b79f91bf6620491b66600d26b546"},
+    {file = "langsmith-0.16.1-py3-none-any.whl", hash = "sha256:6d7ca07f254839309b6f797062271f5447c25112eda0cec9a0e7606eef77d5ee"},
+    {file = "langsmith-0.16.1.tar.gz", hash = "sha256:20f09ff3cc2c26dd0af94a1306c988e48e46bdea2268d8e24f63bfd54f10e6a8"},
 ]
 
 [package.dependencies]
@@ -8753,4 +8753,4 @@ cffi = ["cffi (>=1.11)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12.0,<3.13.0"
-content-hash = "46da8102ec59f2f2a6889a82e7b3bf2f6d96b590b02325e7420a2a77a4dabb0f"
+content-hash = "43d7baf524d51ee646e2278edf612baf2ba421afa0eb603f269c95ca65713d8f"
