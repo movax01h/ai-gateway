@@ -64,6 +64,7 @@ def middleware_test_client_fixture(model_metadata_context):
                     "llm_definition",
                     "friendly_name",
                     "iam_role",
+                    "effort",
                 }
             )
             if model_metadata
