@@ -100,7 +100,10 @@ from duo_workflow_service.gitlab.gitlab_api import (
     empty_workflow_config,
     fetch_workflow_and_container_data,
 )
-from duo_workflow_service.gitlab.help_links import gitlab_web_url
+from duo_workflow_service.gitlab.help_links import (
+    gitlab_relative_url_root,
+    gitlab_web_url,
+)
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient
 from duo_workflow_service.gitlab.schema import PromptInjectionProtectionLevel
 from duo_workflow_service.gitlab.url_parser import (
@@ -750,6 +753,9 @@ class AbstractWorkflow(ABC):
             self._session_url = f"{project_url}{SESSION_URL_PATH}{self._workflow_id}"
         namespace_url = self._namespace.get("web_url", "") if self._namespace else ""
         gitlab_web_url.set(project_url or namespace_url)
+        gitlab_relative_url_root.set(
+            self._workflow_config.get("gitlab_relative_url_root", "")
+        )
 
     def _publish_config_to_context(self) -> None:
         """Set the context variables the checkpointer and nodes read."""

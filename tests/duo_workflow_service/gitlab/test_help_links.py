@@ -2,7 +2,11 @@ import contextvars
 
 import pytest
 
-from duo_workflow_service.gitlab.help_links import gitlab_web_url, help_page_url
+from duo_workflow_service.gitlab.help_links import (
+    gitlab_relative_url_root,
+    gitlab_web_url,
+    help_page_url,
+)
 
 
 @pytest.mark.parametrize(
@@ -65,3 +69,32 @@ def test_the_link_follows_the_url_the_browser_opened(monkeypatch, web_url, insta
         return help_page_url("user/project/x")
 
     assert contextvars.copy_context().run(link) == f"{instance}/help/user/project/x"
+
+
+@pytest.mark.parametrize(
+    ("web_url", "root", "expected"),
+    [
+        (
+            "https://gitlab.example.test/git/group/project",
+            "/git",
+            "https://gitlab.example.test/git/help/user/project/x",
+        ),
+        (
+            "https://gitlab.example.test/group/project",
+            "",
+            "https://gitlab.example.test/help/user/project/x",
+        ),
+        ("", "/git", "http://gitlab.internal:8080/help/user/project/x"),
+    ],
+    ids=["root", "no_root", "nothing_fetched"],
+)
+def test_the_link_keeps_the_relative_url_root(monkeypatch, web_url, root, expected):
+    monkeypatch.delenv("DUO_WORKFLOW_AUTH__OIDC_GITLAB_URL", raising=False)
+    monkeypatch.setenv("AIGW_GITLAB_URL", "http://gitlab.internal:8080")
+
+    def link() -> str:
+        gitlab_web_url.set(web_url)
+        gitlab_relative_url_root.set(root)
+        return help_page_url("user/project/x")
+
+    assert contextvars.copy_context().run(link) == expected
