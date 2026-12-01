@@ -102,13 +102,9 @@ from ai_gateway.vendor.langchain_litellm.litellm import ChatLiteLLM
 from lib.billing_events.service import LLMOperationType
 from lib.context import StarletteUser, current_model_metadata_context
 from lib.prompts.utilities import prompt_template_to_messages, render_security_block
+from lib.session_owner.context import set_session_owner_username
+from lib.session_owner.prompt import render_session_owner_block
 from tests.conftest import FakeModel
-
-
-@pytest.fixture(autouse=True)
-def mock_security_suffix():
-    with mock.patch("lib.prompts.utilities._security_suffix", return_value="test"):
-        yield
 
 
 @pytest.fixture(name="mock_watch")
@@ -325,7 +321,7 @@ configurable_unit_primitives:
 
         assert resolved.prefix == [
             ("system", "{% include 'system.jinja' %}"),
-            ("system", render_security_block().rstrip("\n")),
+            ("system", render_security_block()),
             ("user", "{{content}}"),
             MessagesPlaceholder("history", optional=True),
         ]
@@ -350,7 +346,7 @@ configurable_unit_primitives:
 
         assert resolved.prefix == [
             ("system", "{% include 'system.jinja' %}"),
-            ("system", render_security_block().rstrip("\n")),
+            ("system", render_security_block()),
             ("user", "{{content}}"),
             MessagesPlaceholder("history", optional=True),
         ]
@@ -639,7 +635,7 @@ configurable_unit_primitives:
 
         assert resolved.prefix == [
             ("system", "{% include 'system.jinja' %}"),
-            ("system", render_security_block().rstrip("\n")),
+            ("system", render_security_block()),
             ("user", "{{content}}"),
             MessagesPlaceholder("messages"),
             MessagesPlaceholder("history", optional=True),
@@ -673,7 +669,7 @@ configurable_unit_primitives:
 
         expected_call = mock.call(
             "Performing LLM request",
-            prompt=f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\nHuman: What's up?",
+            prompt=f"System: Hi, I'm Duo\n\n{render_security_block()}\nHuman: What's up?",
         )
         assert mock_logger.info.mock_calls[0] == expected_call
 
@@ -714,7 +710,7 @@ configurable_unit_primitives:
         expected_call = mock.call(
             "Performing LLM request",
             prompt=(
-                f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\n"
+                f"System: Hi, I'm Duo\n\n{render_security_block()}\n"
                 "Human: What's up?\nAI: Fine, you?\nHuman: Good."
             ),
         )
@@ -753,7 +749,7 @@ configurable_unit_primitives:
 
         expected_call = mock.call(
             "Performing LLM request",
-            prompt=f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\nHuman: What's up?",
+            prompt=f"System: Hi, I'm Duo\n\n{render_security_block()}\nHuman: What's up?",
         )
         assert mock_logger.info.mock_calls[0] == expected_call
 
@@ -803,7 +799,7 @@ configurable_unit_primitives:
         expected_call = mock.call(
             "Performing LLM request",
             prompt=(
-                f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\n"
+                f"System: Hi, I'm Duo\n\n{render_security_block()}\n"
                 "Human: What's up?\nAI: Fine, you?\nHuman: Good."
             ),
         )
@@ -847,7 +843,7 @@ configurable_unit_primitives:
 
         expected_call = mock.call(
             "Performing LLM request",
-            prompt=f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\nHuman: What's up?",
+            prompt=f"System: Hi, I'm Duo\n\n{render_security_block()}\nHuman: What's up?",
         )
         assert mock_logger.info.mock_calls[0] == expected_call
 
@@ -898,7 +894,7 @@ configurable_unit_primitives:
         expected_call = mock.call(
             "Performing LLM request",
             prompt=(
-                f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\n"
+                f"System: Hi, I'm Duo\n\n{render_security_block()}\n"
                 "Human: What's up?\nAI: Fine, you?\nHuman: Good."
             ),
         )
@@ -1159,9 +1155,7 @@ configurable_unit_primitives:
         mock_ainvoke.assert_called_once()
         assert mock_ainvoke.call_args.args[0] == ChatPromptValue(
             messages=[
-                SystemMessage(
-                    content="Hi, I'm Duo\n\n" + render_security_block().rstrip("\n")
-                ),
+                SystemMessage(content="Hi, I'm Duo\n\n" + render_security_block()),
                 HumanMessage(content="What's up?"),
             ]
         )
@@ -1188,9 +1182,7 @@ configurable_unit_primitives:
         mock_astream.assert_called_once()
         assert mock_astream.call_args.args[0] == ChatPromptValue(
             messages=[
-                SystemMessage(
-                    content="Hi, I'm Duo\n\n" + render_security_block().rstrip("\n")
-                ),
+                SystemMessage(content="Hi, I'm Duo\n\n" + render_security_block()),
                 HumanMessage(content="What's up?"),
             ]
         )
@@ -2297,10 +2289,10 @@ class TestPromptSystemMessageLayout:
     @pytest.mark.parametrize(
         ("uses_cache_breakpoints", "factory_built", "expected_system_messages"),
         [
-            (True, False, ["Hi, I'm Duo", "Dynamic part", "{security}"]),
-            (False, False, ["Hi, I'm Duo\n\nDynamic part\n\n{security}"]),
-            (True, True, ["Hi, I'm Duo", "Dynamic part", "{security}"]),
-            (False, True, ["Hi, I'm Duo\n\nDynamic part\n\n{security}"]),
+            (True, False, ["Hi, I'm Duo", "{security}", "Dynamic part"]),
+            (False, False, ["Hi, I'm Duo\n\n{security}\n\nDynamic part"]),
+            (True, True, ["Hi, I'm Duo", "{security}", "Dynamic part"]),
+            (False, True, ["Hi, I'm Duo\n\n{security}\n\nDynamic part"]),
         ],
     )
     async def test_model_input_system_messages(
@@ -2310,7 +2302,7 @@ class TestPromptSystemMessageLayout:
         with mock.patch.object(FakeModel, "ainvoke") as mock_ainvoke:
             await prompt.ainvoke(inputs)
 
-        security = render_security_block().rstrip("\n")
+        security = render_security_block()
         expected = [
             *(
                 ("system", t.replace("{security}", security))
@@ -4090,25 +4082,39 @@ class TestJinja2VariablesCache:
             pytest.param(BasePromptRegistry._collect_jinja2_variables, id="recursive"),
         ],
     )
-    def test_rendered_security_block_stays_out_of_the_cache(self, get_source, collect):
-        from lib.session_owner.context import set_session_owner_username
-
+    @pytest.mark.parametrize(
+        "render",
+        [
+            pytest.param(render_security_block, id="security-policy"),
+            pytest.param(render_session_owner_block, id="session-owner"),
+        ],
+    )
+    def test_rendered_security_blocks_stay_out_of_the_cache(
+        self, get_source, collect, render
+    ):
         set_session_owner_username("cache-test-user")
         try:
-            block = render_security_block()
+            block = render()
         finally:
             set_session_owner_username(None)
 
+        assert block
         assert collect(block) == set()
         assert len(_jinja2_variables_cache) == 0
         assert len(_jinja2_variables_recursive_cache) == 0
         get_source.assert_not_called()
 
     def test_prompt_messages_cache_only_the_authored_templates(self, get_source):
-        # `from_messages` also parses the inserted security block, which must not be cached.
-        messages = prompt_template_to_messages(
-            {"system": "Hi {{ name }}", "user": "{{ question }}"}
-        )
+        # `from_messages` also parses the inserted policy and session owner messages. The owner text names a user, so
+        # neither may be cached.
+        set_session_owner_username("cache-test-user")
+        try:
+            messages = prompt_template_to_messages(
+                {"system": "Hi {{ name }}", "user": "{{ question }}"}
+            )
+        finally:
+            set_session_owner_username(None)
+        assert any("@cache-test-user" in str(message) for message in messages)
 
         ChatPromptTemplate.from_messages(messages, template_format="jinja2")
 

@@ -4,19 +4,14 @@ This module contains utility functions for working with prompts that are used by
 dependencies.
 """
 
-import hashlib
-import os
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import NamedTuple, Optional, Sequence, cast
 
-from jinja2 import BaseLoader, Environment
 from langchain_core.messages import SystemMessage
 from langchain_core.prompt_values import ChatPromptValue, PromptValue
 from langchain_core.prompts import MessagesPlaceholder
 from langchain_core.prompts.chat import MessageLikeRepresentation
 
-from lib.context.workflow import get_workflow_id
 from lib.feature_roots import default_project_root
 from lib.session_owner.prompt import render_session_owner_block
 
@@ -28,74 +23,35 @@ __all__ = [
     "render_security_block",
 ]
 
-_SECURITY_TEMPLATE_SOURCE = (
+_SECURITY_BLOCK = (
     default_project_root()
     .joinpath(
         "ai", "shared", "common", "prompts", "tool_output_security", "1.0.0.jinja"
     )
     .read_text(encoding="utf-8")
+    .rstrip("\n")
 )
-
-# Template source is package-internal and not user-controlled.
-_jinja_env = Environment(loader=BaseLoader())
-_security_template = _jinja_env.from_string(_SECURITY_TEMPLATE_SOURCE)
-
-_security_suffix_var: ContextVar[str | None] = ContextVar(
-    "security_suffix", default=None
-)
-
-
-def _security_suffix() -> str:
-    """Return a per-session suffix for security block delimiters.
-
-    For workflows with workflow_id (chat sessions), derives suffix from workflow_id so it remains stable across turns in
-    same chat (enables prompt caching).
-
-    Otherwise generates random suffix on first call within context and caches it.
-    """
-    suffix = _security_suffix_var.get()
-    if suffix is None:
-        # Try derive from workflow_id for stable suffix across chat turns
-        workflow_id = get_workflow_id()
-        if workflow_id:
-            # Deterministic suffix from workflow_id
-            suffix = hashlib.sha256(workflow_id.encode()).hexdigest()[:16]
-        else:
-            # Fallback to random for non-workflow contexts
-            suffix = hashlib.sha256(os.urandom(32)).hexdigest()[:16]
-        # Safe to cache without explicit cleanup: each ASGI request and each
-        # gRPC handler runs in its own contextvars.Context copy, so this value
-        # is naturally isolated per-request/per-session without manual clearing.
-        _security_suffix_var.set(suffix)
-    return suffix
 
 
 def render_security_block() -> str:
-    """Render the tool output security block with a randomized per-session suffix.
+    """Return the tool output security policy.
 
-    When GitLab named the session owner, the block also states who they are. Every agent gets its system messages
-    through here, so this is the one place the identity enters a prompt.
-
-    Returns:
-        The rendered security block string.
+    The text is the same in every session, so it can sit in the shared prompt prefix and be read from the prompt cache.
+    The session owner is named in a separate block, see ``render_session_owner_block``.
     """
-    suffix = _security_suffix()
-    block = _security_template.render(suffix=suffix) + "\n\n"
-
-    if session_owner_block := render_session_owner_block(suffix):
-        block += session_owner_block + "\n\n"
-
-    return block
+    return _SECURITY_BLOCK
 
 
 def _is_system_message(message: MessageLikeRepresentation) -> bool:
     return isinstance(message, tuple) and str(message[0]).startswith("system")
 
 
-def _insert_security_block(messages: list[MessageLikeRepresentation]) -> None:
-    """Insert the security block after the run of system messages that starts with the first one.
+def _insert_security_blocks(messages: list[MessageLikeRepresentation]) -> None:
+    """Insert the static policy after the first system message and the session owner after the leading system run.
 
-    Prompts without a system message get no block, as before.
+    The policy goes right behind the first system message, ahead of any session-specific system content, so the prefix
+    up to it is the same in every session. The session owner differs per user and goes after the run of system messages
+    that starts with the first one. Prompts without a system message get no block, as before.
     """
     first = next((i for i, m in enumerate(messages) if _is_system_message(m)), None)
     if first is None:
@@ -105,8 +61,11 @@ def _insert_security_block(messages: list[MessageLikeRepresentation]) -> None:
     while end < len(messages) and _is_system_message(messages[end]):
         end += 1
 
-    # As its own message the block needs no separator after it; Jinja would drop one trailing newline anyway.
-    messages.insert(end, ("system", render_security_block().rstrip("\n")))
+    # Each block is its own message, so neither needs a separator after it.
+    # The owner goes in first: it sits after the policy, so inserting it does not shift the policy's position.
+    if session_owner_block := render_session_owner_block():
+        messages.insert(end, ("system", session_owner_block))
+    messages.insert(first + 1, ("system", render_security_block()))
 
 
 def merge_leading_system_messages(prompt: PromptValue) -> PromptValue:
@@ -133,9 +92,10 @@ def prompt_template_to_messages(
 ) -> Sequence[MessageLikeRepresentation]:
     """Convert a prompt template dictionary to a sequence of message representations.
 
-    Automatically inserts the tool output security instruction as its own system message, directly after the leading
-    run of system messages. The block carries a per-session suffix, so keeping it out of the author's system messages
-    lets the system prefix stay byte-identical across sessions and be read from the prompt cache.
+    Automatically inserts the tool output security instruction as its own system message, directly after the first
+    system message. The text is static, so the prefix up to and including it is byte-identical across sessions and is
+    read from the prompt cache. When GitLab named the session owner, a second system message names them, after the
+    leading run of system messages.
     Automatically appends an optional ``MessagesPlaceholder("history")`` when not already
     present, to prevent silent infinite loops when AgentNode passes history but the template
     does not declare it.
@@ -146,7 +106,7 @@ def prompt_template_to_messages(
             a role maps to a list of strings, each item becomes a separate message with that
             role, enabling multiple system messages for prompt caching purposes.
         tool_output_security: When True, insert the tool-output security block as a system
-            message after the leading system messages. Set False for prompts without tool
+            message after the first system message. Set False for prompts without tool
             output, such as code completion.
 
     Returns:
@@ -160,7 +120,7 @@ def prompt_template_to_messages(
 
         >>> tpl = {"system": ["Static part", "Dynamic part"], "user": "Hello"}
         >>> messages = prompt_template_to_messages(tpl)
-        >>> Returns: [("system", "Static part"), ("system", "Dynamic part"), ("system", "<security>"),
+        >>> Returns: [("system", "Static part"), ("system", "<security>"), ("system", "Dynamic part"),
         ...           ("user", "Hello"), ...]
     """
     messages: list[MessageLikeRepresentation] = []
@@ -172,7 +132,7 @@ def prompt_template_to_messages(
             messages.extend((role, msg) for msg in msgs)
 
     if tool_output_security:
-        _insert_security_block(messages)
+        _insert_security_blocks(messages)
 
     # Automatically add optional history placeholder if not present to prevent
     # silent infinite loops when AgentNode passes history but template doesn't declare it
@@ -218,3 +178,13 @@ class ResolvedPromptTemplate:
 
     prefix: Sequence[MessageLikeRepresentation]
     tail: Optional[MessageLikeRepresentation] = None
+
+    @property
+    def security_block_index(self) -> Optional[int]:
+        """The index of the static tool output policy message in ``prefix``, or None when the prefix has none.
+
+        The prefix up to and including this message is the same in every session, which is where the default cache
+        breakpoint goes.
+        """
+        policy = ("system", render_security_block())
+        return next((i for i, m in enumerate(self.prefix) if m == policy), None)

@@ -95,8 +95,8 @@ rules, and the run enforces the third.
     refused today, so adding one breaks no config.
 - **`system` is one system message, and its parts are content blocks, in order.** Each model gets them as it gets a
   `prompt_template.system` list today:
-  - Claude receives them as separate blocks, with the cache breakpoint on the first, so the stable instructions are
-    cached and the per-session part behind them isn't.
+  - Claude receives them as separate blocks, with the cache breakpoint on the static security block right behind
+    the first, so the stable instructions and the security block are cached and the per-session part behind them isn't.
   - Other models get the parts joined into one system prompt (`merges_system_messages`).
 
   So moving a prompt to the new format doesn't change what any model receives, and the caching from
@@ -121,11 +121,10 @@ rules, and the run enforces the third.
   ([!7709](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/merge_requests/7709)).
 - Author system content renders before anything per-session, and nothing per-turn renders before history.
   Per-session author content goes in a later part of `system`, so the first part stays the same across sessions.
-- A breakpoint on the whole system prompt would cache the per-session parts too, so the breakpoint sits on the first
-  part. As an implementation note: `Prompt` builds one LangChain system message per part, as it does for a
-  `prompt_template.system` list, and the existing breakpoint on the first of them
-  (`default_cache_control_injection_points`) is the one we want, so no new cache code is needed. A test renders two
-  sessions and compares the bytes through that part.
+- A breakpoint on the whole system prompt would cache the per-session parts too, so the breakpoint sits on the static
+  security block behind the first part. As an implementation note: `Prompt` builds one LangChain system message per
+  part, as it does for a `prompt_template.system` list, and `default_cache_control_injection_points` puts the
+  breakpoint on the security block's message. A test renders two sessions and compares the bytes through that message.
 
 The agreed shape, on a generic prompt with the default `message`. The `chat/agent` migration renders its legacy
 parity partials in `message` instead (§5):
@@ -257,8 +256,8 @@ Classifying old-format layouts lives here, as a migration aid, not in the runtim
   same goes for `workflow/*`.
 - **Authors learn a second format.** The validator's messages and the docs have to make that cheap.
 - **Caching.** The prefix stays stable across calls as long as per-turn values stay out of it, and a template change
-  never rewrites stored messages. The breakpoint sits on `system`'s first part (§3), so it covers the author's
-  instructions and nothing per-session, as today, and no new cache code is needed.
+  never rewrites stored messages. The breakpoint sits on the static security block behind `system`'s first part
+  (§3), so it covers the author's first part and the policy, and nothing per-session.
 - **One user message per claim.** Messages claimed together render into one user message, so two quick steers don't
   produce consecutive user messages.
 - **A prefix that renders `goal` repeats the first message once,** in the system prompt and in the first tail. Chat

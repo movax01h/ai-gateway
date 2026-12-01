@@ -160,9 +160,9 @@ Models are defined in `ai_gateway/model_selection/models.yml`, and each model ha
 - `family` (optional): an ordered list of preferred prompt definitions to use with this model (see
 [How models and prompts are selected](#how-models-and-prompts-are-selected) for more details)
 - `uses_cache_breakpoints` (optional, defaults to `false`): set to `true` for every Claude model. Claude caches the
-  prompt up to explicit breakpoints, so these models get the per-session security block as a separate system message
-  behind the stable system prompt. All other models get one merged system message. This flag is independent of
-  `family`, which only selects prompt files.
+  prompt up to explicit breakpoints, so these models get the static security block as a separate system message
+  behind the first system message, where the default breakpoint goes. All other models get one merged system message.
+  This flag is independent of `family`, which only selects prompt files.
 - `effort_levels` (optional, defaults to `[]`): the reasoning effort levels a user can pick for this model, in the
   provider's own names. Accepted values are `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. List only the
   subset the provider accepts for this model, in that ascending order and without duplicates; validation rejects any
