@@ -1,4 +1,4 @@
-# JWT claim parsing shared between ai_gateway and duo_workflow_service
+# JWT claim parsing and signing key loading shared between ai_gateway and duo_workflow_service
 
 from lib.jwt.feature_enablement import (
     FEATURE_ENABLEMENT_TYPE_CLAIM,
@@ -19,6 +19,7 @@ from lib.jwt.root_namespace import (
     root_namespace_id_from_claims_extra,
     root_namespace_id_from_header,
 )
+from lib.jwt.signing_key import load_signing_key
 
 __all__ = [
     "FEATURE_ENABLEMENT_TYPE_CLAIM",
@@ -28,6 +29,7 @@ __all__ = [
     "PAID_CREDIT_MODELS_ALLOWED_CLAIM",
     "instance_uid_claim",
     "lacks_saas_root_namespace_claim",
+    "load_signing_key",
     "paid_credit_models_allowed_from_claims_extra",
     "parse_feature_enablement_type",
     "parse_root_namespace_id",
