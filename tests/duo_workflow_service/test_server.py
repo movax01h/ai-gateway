@@ -29,6 +29,7 @@ from google.protobuf import struct_pb2
 from google.protobuf.json_format import MessageToDict
 from grpc_health.v1 import health, health_pb2
 from jose import jwk, jwt
+from jose.backends.base import Key
 from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
 from litellm.exceptions import APIConnectionError as LiteLLMAPIConnectionError
 from litellm.exceptions import BadRequestError as LiteLLMBadRequestError
@@ -2054,6 +2055,33 @@ async def test_execute_workflow(
     )
 
     assert client_capabilities.get() == {"capability_a", "capability_b"}
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.TokenAuthority")
+@patch.dict(
+    os.environ,
+    {
+        "CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service",
+        "DUO_WORKFLOW_SELF_SIGNED_JWT__SIGNING_KEY": TEST_PRIVATE_KEY,
+    },
+)
+async def test_generate_token_reuses_the_loaded_signing_key(
+    mock_token_authority,
+    mock_context,
+    servicer,
+):
+    mock_token_authority.return_value.encode.return_value = ("token", 0)
+
+    await servicer.GenerateToken(contract_pb2.GenerateTokenRequest(), mock_context)
+    await servicer.GenerateToken(contract_pb2.GenerateTokenRequest(), mock_context)
+
+    first, second = (
+        token_authority_call.args[0]
+        for token_authority_call in mock_token_authority.call_args_list
+    )
+    assert isinstance(first, Key)
+    assert first is second
 
 
 @pytest.mark.asyncio

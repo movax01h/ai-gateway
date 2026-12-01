@@ -7,6 +7,7 @@ from fastapi import status
 from fastapi.testclient import TestClient
 from gitlab_cloud_connector import CloudConnectorUser, CompositeProvider, UserClaims
 from jose import jwt
+from jose.backends.base import Key
 
 from ai_gateway.api.v1 import api_router
 from lib.usage_quota.client import SKIP_USAGE_CUTOFF_CLAIM
@@ -480,6 +481,15 @@ class TestNoPermissions:
         response = mock_client.post("/code/user_access_token", headers=headers)
         assert response.status_code == status.HTTP_403_FORBIDDEN
         assert response.json()["detail"] == "Unauthorized to create user access token"
+
+
+class TestUserAccessTokenSigningKey:
+    def test_token_authority_reuses_the_loaded_signing_key(self, mock_container):
+        first = mock_container.self_signed_jwt.token_authority()
+        second = mock_container.self_signed_jwt.token_authority()
+
+        assert isinstance(first.signing_key, Key)
+        assert first.signing_key is second.signing_key
 
 
 class TestUserAccessTokenJwtGenerationFailed:
