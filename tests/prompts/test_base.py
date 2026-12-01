@@ -677,7 +677,21 @@ configurable_unit_primitives:
             stream=False,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
+
+    @pytest.mark.asyncio
+    async def test_ainvoke_metrics_prompt_name_overrides_name(
+        self,
+        mock_watch: mock.Mock,
+        prompt: Prompt,
+    ):
+        prompt.metrics_prompt_name = "inline"
+
+        await prompt.ainvoke({"name": "Duo", "content": "What's up?"})
+
+        assert mock_watch.call_args.kwargs["prompt_name"] == "inline"
+        assert prompt.name != "inline"
 
     @pytest.mark.asyncio
     @mock.patch("ai_gateway.prompts.base.get_request_logger")
@@ -720,6 +734,7 @@ configurable_unit_primitives:
             stream=False,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
     @pytest.mark.asyncio
@@ -759,6 +774,7 @@ configurable_unit_primitives:
             stream=True,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
         mock_watcher.afinish.assert_awaited_once()
@@ -811,6 +827,7 @@ configurable_unit_primitives:
             stream=True,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
         mock_watcher.afinish.assert_awaited_once()
@@ -853,6 +870,7 @@ configurable_unit_primitives:
             stream=True,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
         mock_watcher.afinish.assert_awaited_once()
@@ -906,6 +924,7 @@ configurable_unit_primitives:
             stream=True,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
         mock_watcher.afinish.assert_awaited_once()

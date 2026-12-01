@@ -8,6 +8,7 @@ import litellm
 from fastapi import status
 from fastapi.responses import JSONResponse
 from gitlab_cloud_connector import GitLabUnitPrimitive
+from langchain_core.messages.ai import UsageMetadata
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     create_pass_through_route,
@@ -248,6 +249,28 @@ current_proxy_client: ContextVar[ProxyClient | None] = ContextVar(
 )
 
 
+def _usage_from_raw_response(usage: dict | None) -> UsageMetadata | None:
+    if not usage:
+        return None
+
+    if "prompt_tokens" in usage:
+        return _create_usage_metadata(usage)
+
+    # Anthropic reports the uncached input apart from the cache tokens
+    cache_read = usage.get("cache_read_input_tokens") or 0
+    cache_creation = usage.get("cache_creation_input_tokens") or 0
+    return _create_usage_metadata(
+        {
+            "prompt_tokens": (usage.get("input_tokens") or 0)
+            + cache_read
+            + cache_creation,
+            "completion_tokens": usage.get("output_tokens") or 0,
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_creation,
+        }
+    )
+
+
 async def litellm_async_success_callback(
     _kwargs, completion_obj, _start_time, _end_time
 ):
@@ -257,11 +280,11 @@ async def litellm_async_success_callback(
 
     if usage := completion_obj.get("usage"):
         # LiteLLM supported model, get parsed data
-        usage_metadata = _create_usage_metadata(usage)
+        usage_metadata: UsageMetadata | None = _create_usage_metadata(usage)
     elif response := completion_obj.get("response"):
         # Raw response, fallback to simple parsing
         response_json = json.loads(response)
-        usage_metadata = response_json.get("usage")
+        usage_metadata = _usage_from_raw_response(response_json.get("usage"))
     else:
         return
 
