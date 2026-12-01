@@ -2850,6 +2850,51 @@ class TestAgentComponentToolApprovalExecutionFlow:
         call_kwargs = mock_agent_node_cls.call_args[1]
         assert call_kwargs["session_id_key"] is session_id_key
 
+    @pytest.mark.parametrize(
+        ("last_message", "expected_role"),
+        [
+            (
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "call_1", "name": "read_file", "args": {}}],
+                ),
+                "tools",
+            ),
+            (
+                ToolMessage(
+                    content="Auto mode denied this tool call.", tool_call_id="call_1"
+                ),
+                "agent",
+            ),
+        ],
+    )
+    def test_tool_approval_request_router_returns_an_answered_batch_to_the_agent(
+        self,
+        agent_component_with_tool_approval,
+        base_flow_state,
+        component_name,
+        last_message,
+        expected_role,
+    ):
+        """A batch the request node answered itself (invalid, or denied by auto mode) goes back to the agent."""
+        history_key = RuntimeIOKey(
+            alias="conversation_history",
+            factory=lambda _: IOKey(
+                target="conversation_history", subkeys=[component_name]
+            ),
+        )
+        state = {
+            **base_flow_state,
+            "status": WorkflowStatusEnum.EXECUTION,
+            "conversation_history": {component_name: [last_message]},
+        }
+
+        result = agent_component_with_tool_approval._tool_approval_request_router(
+            state, history_key
+        )
+
+        assert result == f"{component_name}#{expected_role}"
+
     def test_attach_forwards_bound_session_key_to_approval_node(
         self,
         all_node_mocks,  # pylint: disable=unused-argument

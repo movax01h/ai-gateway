@@ -1,5 +1,5 @@
 import asyncio
-import dataclasses
+from dataclasses import replace
 from typing import Optional, TypedDict
 
 import pytest
@@ -112,7 +112,9 @@ class TestToolApprovalClassifier:
         classifier = ToolApprovalClassifier(FakeBackend(result=review))
 
         with capture_logs() as logs:
-            assert await classifier.classify(REQUEST) == review
+            assert await classifier.classify(REQUEST) == replace(
+                review, backend=ToolApprovalBackendName.OPENAI_DECISIONS
+            )
 
         assert {
             "event": "Tool approval classifier verdict",
@@ -127,7 +129,7 @@ class TestToolApprovalClassifier:
 
     @pytest.mark.asyncio
     async def test_asks_the_human_when_a_truncated_call_is_allowed(self):
-        request = dataclasses.replace(REQUEST, truncated=True)
+        request = replace(REQUEST, truncated=True)
         backend = FakeBackend(
             result=ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW, reason="safe")
         )
@@ -136,7 +138,9 @@ class TestToolApprovalClassifier:
             review = await ToolApprovalClassifier(backend).classify(request)
 
         assert review == ToolApprovalReview(
-            verdict=ToolApprovalVerdict.ASK, reason=TRUNCATED_CALL_REASON
+            verdict=ToolApprovalVerdict.ASK,
+            reason=TRUNCATED_CALL_REASON,
+            backend=ToolApprovalBackendName.OPENAI_DECISIONS,
         )
         assert [
             (log["event"], log.get("verdict"), log["truncated"]) for log in logs
@@ -154,13 +158,12 @@ class TestToolApprovalClassifier:
         "verdict", [ToolApprovalVerdict.ASK, ToolApprovalVerdict.DENY]
     )
     async def test_keeps_any_other_verdict_on_a_truncated_call(self, verdict):
-        request = dataclasses.replace(REQUEST, truncated=True)
+        request = replace(REQUEST, truncated=True)
         review = ToolApprovalReview(verdict=verdict, reason="why")
 
-        assert (
-            await ToolApprovalClassifier(FakeBackend(result=review)).classify(request)
-            == review
-        )
+        assert await ToolApprovalClassifier(FakeBackend(result=review)).classify(
+            request
+        ) == replace(review, backend=ToolApprovalBackendName.OPENAI_DECISIONS)
 
     def test_exposes_the_backend_name(self):
         classifier = ToolApprovalClassifier(FakeBackend())
@@ -362,3 +365,86 @@ class TestToolApprovalClassifier:
     def test_rejects_a_non_positive_timeout(self, timeout):
         with pytest.raises(ValueError, match="timeout_seconds"):
             ToolApprovalClassifier(FakeBackend(), timeout_seconds=timeout)
+
+
+class TestFallback:
+    ALLOW = ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW)
+
+    def _llm(self, **kwargs):
+        return FakeBackend(name=ToolApprovalBackendName.LLM, **kwargs)
+
+    def test_exposes_the_fallback_name(self):
+        classifier = ToolApprovalClassifier(FakeBackend(), fallback=self._llm())
+
+        assert classifier.fallback_name == ToolApprovalBackendName.LLM
+        assert ToolApprovalClassifier(FakeBackend()).fallback_name is None
+
+    def test_rejects_a_fallback_that_repeats_the_backend(self):
+        with pytest.raises(ValueError, match="repeats the backend"):
+            ToolApprovalClassifier(FakeBackend(), fallback=FakeBackend())
+
+    @pytest.mark.asyncio
+    async def test_the_fallback_is_not_called_when_the_backend_answers(self):
+        fallback = self._llm(result=self.ALLOW)
+        classifier = ToolApprovalClassifier(
+            FakeBackend(result=ToolApprovalReview(verdict=ToolApprovalVerdict.DENY)),
+            fallback=fallback,
+        )
+
+        review = await classifier.classify(REQUEST)
+
+        assert review.verdict == ToolApprovalVerdict.DENY
+        assert review.backend == ToolApprovalBackendName.OPENAI_DECISIONS
+        assert fallback.configs == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "primary",
+        [
+            pytest.param({}, id="no-verdict"),
+            pytest.param({"error": RuntimeError("boom")}, id="error"),
+            pytest.param({"error": GraphInterrupt()}, id="interrupt"),
+        ],
+    )
+    async def test_the_fallback_reviews_when_the_backend_reaches_no_verdict(
+        self, primary
+    ):
+        classifier = ToolApprovalClassifier(
+            FakeBackend(**primary), fallback=self._llm(result=self.ALLOW)
+        )
+
+        review = await classifier.classify(REQUEST)
+
+        assert review == replace(self.ALLOW, backend=ToolApprovalBackendName.LLM)
+
+    @pytest.mark.asyncio
+    async def test_the_fallback_gets_only_the_time_left(self):
+        classifier = ToolApprovalClassifier(
+            FakeBackend(delay=0.05, result=None),
+            timeout_seconds=0.08,
+            fallback=self._llm(delay=0.05, result=self.ALLOW),
+        )
+
+        with capture_logs() as logs:
+            assert await classifier.classify(REQUEST) is None
+
+        assert logs[-1]["event"] == (
+            "Tool approval classifier timed out; falling back to human approval"
+        )
+        assert logs[-1]["backend"] == "llm"
+
+    @pytest.mark.asyncio
+    async def test_no_verdict_from_either_is_no_verdict(self):
+        classifier = ToolApprovalClassifier(FakeBackend(), fallback=self._llm())
+
+        assert await classifier.classify(REQUEST) is None
+
+    @pytest.mark.asyncio
+    async def test_a_timed_out_backend_leaves_no_time_for_the_fallback(self):
+        fallback = self._llm(result=self.ALLOW)
+        classifier = ToolApprovalClassifier(
+            FakeBackend(delay=1), timeout_seconds=0.01, fallback=fallback
+        )
+
+        assert await classifier.classify(REQUEST) is None
+        assert fallback.configs == []
