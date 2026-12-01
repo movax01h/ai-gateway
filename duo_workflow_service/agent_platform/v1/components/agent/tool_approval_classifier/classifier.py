@@ -1,6 +1,7 @@
 """Run a classifier backend on one pending tool call, failing closed."""
 
 import asyncio
+from dataclasses import replace
 from typing import Mapping, Optional, Protocol
 
 import structlog.stdlib
@@ -64,30 +65,42 @@ class ToolApprovalBackend(Protocol):
 
 
 class ToolApprovalClassifier:
-    """Reviews pending tool calls with one backend, bounded by a timeout.
+    """Reviews pending tool calls with a backend, and a fallback backend, bounded by a timeout.
 
-    It fails closed: a timeout, an error, an interrupt raised inside the backend's own run, or no verdict all return
-    ``None``, which means the human decides, as without the classifier. It never turns a failure into ``allow``, and
-    an ``allow`` on a truncated call becomes ``ask``: the backend never saw the arguments past the cut.
+    It fails closed: a timeout, an error, an interrupt raised inside a backend's own run, or no verdict all mean no
+    verdict, which means the human decides, as without the classifier. It never turns a failure into ``allow``, and an
+    ``allow`` on a truncated call becomes ``ask``: the backend never saw the arguments past the cut. When the backend
+    reaches no verdict, the fallback backend gets the time that's left.
 
     Args:
         backend: The backend to review with.
-        timeout_seconds: Wall-clock bound on one review.
+        timeout_seconds: Wall-clock bound on one review, fallback included.
+        fallback: The backend to review with when ``backend`` reaches no verdict.
     """
 
     def __init__(
         self,
         backend: ToolApprovalBackend,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        fallback: Optional[ToolApprovalBackend] = None,
     ):
         if timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}")
+        if fallback is not None and fallback.name == backend.name:
+            raise ValueError(
+                f"the fallback backend repeats the backend ({backend.name})"
+            )
         self._backend = backend
+        self._fallback = fallback
         self._timeout_seconds = timeout_seconds
 
     @property
     def backend_name(self) -> ToolApprovalBackendName:
         return self._backend.name
+
+    @property
+    def fallback_name(self) -> Optional[ToolApprovalBackendName]:
+        return self._fallback.name if self._fallback else None
 
     async def classify(
         self,
@@ -103,12 +116,33 @@ class ToolApprovalClassifier:
                 the client.
 
         Returns:
-            The review, or ``None`` when the human should decide.
+            The review, with the backend that reached it, or ``None`` when the human should decide.
         """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout_seconds
+        backends = [self._backend] + ([self._fallback] if self._fallback else [])
+
+        for backend in backends:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            review = await self._review(backend, request, config, remaining)
+            if review is not None:
+                return review
+
+        return None
+
+    async def _review(
+        self,
+        backend: ToolApprovalBackend,
+        request: ToolApprovalRequest,
+        config: Optional[RunnableConfig],
+        timeout: float,
+    ) -> Optional[ToolApprovalReview]:
         log_context = {
             "tool_name": request.tool_name,
             "calling_agent": request.calling_agent,
-            "backend": self.backend_name.value,
+            "backend": backend.name.value,
             # Tells an ``ask`` forced by the cut apart from one the backend chose.
             "truncated": request.truncated,
         }
@@ -119,9 +153,9 @@ class ToolApprovalClassifier:
             with set_config_context(backend_config) as context:
                 review = await asyncio.wait_for(
                     asyncio.create_task(
-                        self._backend.review(request, backend_config), context=context
+                        backend.review(request, backend_config), context=context
                     ),
-                    timeout=self._timeout_seconds,
+                    timeout=timeout,
                 )
         except asyncio.TimeoutError:
             log.warning(
@@ -176,7 +210,7 @@ class ToolApprovalClassifier:
             confidence=review.confidence,
             **log_context,
         )
-        return review
+        return replace(review, backend=backend.name)
 
 
 def _backend_config(

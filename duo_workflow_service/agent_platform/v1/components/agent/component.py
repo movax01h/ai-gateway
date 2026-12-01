@@ -14,7 +14,7 @@ from typing import (
 
 import structlog
 from dependency_injector.wiring import Provide, inject
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph import StateGraph
@@ -317,7 +317,8 @@ class AgentComponentBase(PromptReference, BaseComponent):
     _iteration_warning_offset: Optional[int] = PrivateAttr()
     # Set for a subagent, whose address its dispatcher makes for each run of it.
     _run_address: Optional[Callable[[FlowState], Address]] = PrivateAttr(default=None)
-    # Set for the auto mode classifier's reviewer, which runs inside another agent's turn.
+    # Set when compiled as the auto mode classifier's reviewer (see `compile_as_tool_approval_reviewer`), which runs
+    # inside another agent's turn.
     _reviews_tool_approvals: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
@@ -665,11 +666,17 @@ class AgentComponentBase(PromptReference, BaseComponent):
             return f"{self.name}{NODE_ROLE_SEPARATOR}{role}"
         return None
 
-    def _tool_approval_request_router(self, state: FlowState) -> str:
+    def _tool_approval_request_router(
+        self,
+        state: FlowState,
+        conversation_history_key: Optional[RuntimeIOKey] = None,
+    ) -> str:
         """Route from tool approval request node.
 
         Routes to:
             - fetch: If approval is required (status=TOOL_CALL_APPROVAL_REQUIRED)
+            - agent: If the request node already answered the batch (status=EXECUTION and the history ends with a
+                ``ToolMessage``): an invalid batch, or one the auto mode classifier denied
             - tools: If all tools pre-approved (status=EXECUTION)
             - agent: If the turn is being recovered (status=RECOVERY): the node asked for nothing, and the agent
                 closes the interrupted calls. It doesn't go through the tool node, which would only add a checkpoint:
@@ -687,6 +694,13 @@ class AgentComponentBase(PromptReference, BaseComponent):
         if status == WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED:
             return f"{self.name}{NODE_ROLE_SEPARATOR}tool_approval_fetch"
         if status == WorkflowStatusEnum.EXECUTION:
+            if conversation_history_key is not None:
+                history = (
+                    conversation_history_key.to_iokey(state).value_from_state(state)
+                    or []
+                )
+                if history and isinstance(history[-1], ToolMessage):
+                    return f"{self.name}{NODE_ROLE_SEPARATOR}agent"
             return f"{self.name}{NODE_ROLE_SEPARATOR}tools"
         raise RoutingError(f"Unexpected approval status: {status}")
 
@@ -822,6 +836,7 @@ class AgentComponentBase(PromptReference, BaseComponent):
             approval_skip_sources_key=approval_skip_sources_key,
             halt_on_denied_tool=non_interactive,
             halt_on_unanswerable_approval=not self.allow_agent_to_request_user,
+            promoted_calls_need_review=not self._reviews_tool_approvals,
         )
 
         node_tool_approval_fetch = ToolApprovalFetchNode(
@@ -858,10 +873,14 @@ class AgentComponentBase(PromptReference, BaseComponent):
         graph.add_node(node_tool_approval_request.name, node_tool_approval_request.run)
         graph.add_node(node_tool_approval_fetch.name, node_tool_approval_fetch.run)
 
-        # Conditional edge from request: goes to fetch if approval needed, tools if all pre-approved
+        # Conditional edge from request: goes to fetch if approval needed, agent if the node answered the batch,
+        # tools if all pre-approved
+        def route_tool_approval_request(state: FlowState) -> str:
+            return self._tool_approval_request_router(state, conversation_history_key)
+
         graph.add_conditional_edges(
             node_tool_approval_request.name,
-            self._tool_approval_request_router,
+            route_tool_approval_request,
         )
         # Conditional edge from fetch: goes to tools if approved, agent if rejected
         graph.add_conditional_edges(
@@ -1163,7 +1182,8 @@ class AgentComponent(AgentComponentBase):
             node can run several reviews, since LangGraph allows only one checkpointed subgraph call per node, and an
             ``interrupt()`` inside the reviewer, such as an approval for one of its own tools, is an error the
             classifier treats as no verdict, instead of a pause of the whole flow.
-        - Its toolset must be read-only (``READ_ONLY_REVIEWER_TOOLS``): the reviewer only inspects the workspace.
+        - Its toolset must be read-only (``READ_ONLY_REVIEWER_TOOLS``): the reviewer only inspects the workspace. So
+            its own promoted reads run unreviewed, even with ``duo_auto_mode_classifier`` on.
         - No ``description`` is needed: nothing delegates to it.
         - It never takes an inbox message that names no recipient (see ``_accepts_unaddressed``).
         - ``max_cycles`` must be at most ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, so a review ends on its own loop bound

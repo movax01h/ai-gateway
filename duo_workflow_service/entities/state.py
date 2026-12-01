@@ -236,6 +236,16 @@ class ToolError(TypedDict):
     details: NotRequired[str]
 
 
+class AutoModeReviewInfo(TypedDict):
+    """The auto mode classifier's review of a tool call, on its approval card or its denied card."""
+
+    verdict: str
+    # The classifier backend that reached the verdict, such as `openai_decisions` or `llm`.
+    backend: str
+    # Decision models give no reason.
+    reason: NotRequired[str]
+
+
 class ToolInfo(TypedDict):
     name: str
     args: dict[str, Any]
@@ -262,6 +272,8 @@ class ToolInfo(TypedDict):
     # separate follow-up (needs a `server` field on the McpTool proto).
     tool_version: NotRequired[str]
     error: NotRequired[ToolError]
+    # Set when the auto mode classifier sent the call to the user (`ask`) or denied it.
+    auto_mode_review: NotRequired[AutoModeReviewInfo]
 
 
 class UiChatLog(TypedDict):
