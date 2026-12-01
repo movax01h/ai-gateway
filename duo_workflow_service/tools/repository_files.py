@@ -85,7 +85,11 @@ class RepositoryFileBaseTool(DuoBaseTool):
 
         try:
             url_project_id, url_ref, url_file_path = (
-                GitLabUrlParser.parse_repository_file_url(url, self.gitlab_host)
+                GitLabUrlParser.parse_repository_file_url(
+                    url,
+                    self.gitlab_host,
+                    relative_url_root=self.gitlab_relative_url_root,
+                )
             )
 
             # If both URL and IDs are provided, check if they match

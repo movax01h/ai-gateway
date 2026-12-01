@@ -79,7 +79,7 @@ class IssueBaseTool(DuoBaseTool):
         try:
             # Parse URL and validate netloc against gitlab_host
             url_project_id, url_issue_iid = GitLabUrlParser.parse_issue_url(
-                url, self.gitlab_host
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
             )
 
             # If both URL and IDs are provided, check if they match

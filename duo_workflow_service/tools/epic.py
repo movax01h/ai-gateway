@@ -75,7 +75,9 @@ class EpicBaseTool(DuoBaseTool):
 
         try:
             # Parse URL and validate netloc against gitlab_host
-            url_group_id = GitLabUrlParser.parse_group_url(url, self.gitlab_host)
+            url_group_id = GitLabUrlParser.parse_group_url(
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
+            )
 
             # If both URL and group_id are provided, check if they match
             if group_id is not None and str(group_id) != url_group_id:
@@ -121,7 +123,7 @@ class EpicBaseTool(DuoBaseTool):
         try:
             # Parse URL and validate netloc against gitlab_host
             url_group_id, url_epic_iid = GitLabUrlParser.parse_epic_url(
-                url, self.gitlab_host
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
             )
 
             # If both URL and IDs are provided, check if they match

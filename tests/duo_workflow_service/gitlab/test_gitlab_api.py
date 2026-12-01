@@ -1339,3 +1339,71 @@ async def test_fetch_workflow_web_search_denied_domains(workflow_fields, expecte
     )
 
     assert workflow_config["web_search_denied_domains"] == expected
+
+
+def _workflow_response(project=None, namespace=None):
+    return {
+        "duoWorkflowWorkflows": {
+            "nodes": [
+                {
+                    "statusName": "created",
+                    "projectId": "gid://gitlab/Project/1" if project else None,
+                    "project": project,
+                    "namespaceId": "gid://gitlab/Namespace/2" if namespace else None,
+                    "namespace": namespace,
+                }
+            ]
+        }
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project", "namespace", "expected_root"),
+    [
+        # Project, with and without a root, and a nested root.
+        (
+            {"webUrl": "https://host/git/acme/app", "fullPath": "acme/app"},
+            None,
+            "/git",
+        ),
+        (
+            {"webUrl": "https://host/a/b/acme/app/", "fullPath": "acme/app"},
+            None,
+            "/a/b",
+        ),
+        ({"webUrl": "https://gitlab.com/acme/app", "fullPath": "acme/app"}, None, ""),
+        # A project whose group is named like the root is not mistaken for one.
+        ({"webUrl": "https://host/git/git/app", "fullPath": "git/app"}, None, "/git"),
+        ({"webUrl": "https://host/git/app", "fullPath": "git/app"}, None, ""),
+        # Group namespace: `<root>/groups/<fullPath>`.
+        (
+            None,
+            {"webUrl": "https://host/git/groups/acme/sub", "fullPath": "acme/sub"},
+            "/git",
+        ),
+        (
+            None,
+            {"webUrl": "https://host/groups/acme/sub", "fullPath": "acme/sub"},
+            "",
+        ),
+        # User namespace: `<root>/<fullPath>`.
+        (None, {"webUrl": "https://host/git/jane", "fullPath": "jane"}, "/git"),
+        (None, {"webUrl": "https://host/jane", "fullPath": "jane"}, ""),
+        # Suffix mismatch and missing fullPath: never guess.
+        ({"webUrl": "https://host/git/acme/other", "fullPath": "acme/app"}, None, ""),
+        (None, {"webUrl": "https://host/git/other", "fullPath": "jane"}, ""),
+        ({"webUrl": "https://host/git/acme/app"}, None, ""),
+    ],
+)
+async def test_fetch_workflow_and_container_data_relative_url_root(
+    project, namespace, expected_root
+):
+    gitlab_client = AsyncMock()
+    gitlab_client.graphql.return_value = _workflow_response(project, namespace)
+
+    _, _, workflow_config = await fetch_workflow_and_container_data(
+        gitlab_client, "111"
+    )
+
+    assert workflow_config["gitlab_relative_url_root"] == expected_root

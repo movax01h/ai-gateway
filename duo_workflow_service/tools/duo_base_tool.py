@@ -143,6 +143,11 @@ class DuoBaseTool(BaseTool):
         return host
 
     @property
+    def gitlab_relative_url_root(self) -> str:
+        """Relative URL root of the instance (e.g. ``/gitlab``), or ``""`` when it is served from the host root."""
+        return (self.metadata and self.metadata.get("gitlab_relative_url_root")) or ""
+
+    @property
     def workflow_id(self) -> str:
         return (self.metadata and self.metadata.get("workflow_id")) or ""
 
@@ -211,6 +216,7 @@ class DuoBaseTool(BaseTool):
                 tool_name=self.name,
                 gitlab_client=self.gitlab_client,
                 project=self.project,
+                relative_url_root=self.gitlab_relative_url_root,
             )
             await checker.check_tier_access(feature, tool_result, saved_kwargs)
 
@@ -275,7 +281,11 @@ class DuoBaseTool(BaseTool):
 
         parsed = urlparse(project_id.strip())
         if parsed.scheme and parsed.netloc:
-            return GitLabUrlParser.parse_project_url(parsed.geturl(), self.gitlab_host)
+            return GitLabUrlParser.parse_project_url(
+                parsed.geturl(),
+                self.gitlab_host,
+                relative_url_root=self.gitlab_relative_url_root,
+            )
 
         return quote(unquote(project_id).strip().strip("/"), safe="")
 
@@ -290,7 +300,11 @@ class DuoBaseTool(BaseTool):
         """
         parsed = urlparse(group_id.strip())
         if parsed.scheme and parsed.netloc:
-            return GitLabUrlParser.parse_group_url(parsed.geturl(), self.gitlab_host)
+            return GitLabUrlParser.parse_group_url(
+                parsed.geturl(),
+                self.gitlab_host,
+                relative_url_root=self.gitlab_relative_url_root,
+            )
 
         return quote(unquote(group_id).strip().strip("/"), safe="")
 
@@ -323,7 +337,9 @@ class DuoBaseTool(BaseTool):
 
         try:
             # Parse URL and validate netloc against gitlab_host
-            url_project_id = GitLabUrlParser.parse_project_url(url, self.gitlab_host)
+            url_project_id = GitLabUrlParser.parse_project_url(
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
+            )
 
             # If both URL and project_id are provided, check if they match
             if project_id is not None and str(project_id) != url_project_id:
@@ -378,7 +394,11 @@ class DuoBaseTool(BaseTool):
         try:
             # Parse URL and validate netloc against gitlab_host
             url_project_id, url_merge_request_iid = (
-                GitLabUrlParser.parse_merge_request_url(url, self.gitlab_host)
+                GitLabUrlParser.parse_merge_request_url(
+                    url,
+                    self.gitlab_host,
+                    relative_url_root=self.gitlab_relative_url_root,
+                )
             )
 
             # If both URL and IDs are provided, check if they match
@@ -427,7 +447,7 @@ class DuoBaseTool(BaseTool):
         try:
             # Parse URL and validate netloc against gitlab_host
             url_project_id, url_pipeline_iid = GitLabUrlParser.parse_pipeline_url(
-                url, self.gitlab_host
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
             )
 
             # Use the IDs from the URL
