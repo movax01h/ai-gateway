@@ -320,13 +320,17 @@ async def generations(
     if payload.prompt_version == 3:
         code_generations.with_prompt_prepared(payload.prompt)
 
-    suggestion = await code_generations.execute(
-        prefix=payload.current_file.content_above_cursor,
-        file_name=payload.current_file.file_name,
-        editor_lang=payload.current_file.language_identifier,
-        model_provider=payload.model_provider,
-        stream=payload.stream or False,
-        user=current_user.cloud_connector_user,
+    suggestion = await run_unless_disconnected(
+        request,
+        code_generations.execute(
+            prefix=payload.current_file.content_above_cursor,
+            file_name=payload.current_file.file_name,
+            editor_lang=payload.current_file.language_identifier,
+            model_provider=payload.model_provider,
+            stream=payload.stream or False,
+            user=current_user.cloud_connector_user,
+        ),
+        enabled=config.feature_flags.cancel_on_client_disconnect(),
     )
 
     if isinstance(suggestion, AsyncIterator):
