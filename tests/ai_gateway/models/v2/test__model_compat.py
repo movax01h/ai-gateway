@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from pydantic import HttpUrl
 
 from ai_gateway.model_metadata import ModelMetadata, create_model_metadata
@@ -30,6 +31,7 @@ from ai_gateway.models.v2._model_compat import (
     hoist_tool_result_images,
     model_supports_vision,
     normalize_image_blocks,
+    strip_extra_thinking_block_keys,
     strip_image_blocks_for_non_vision_model,
 )
 from ai_gateway.models.v2.chat_litellm import ChatLiteLLM
@@ -978,6 +980,132 @@ class TestChatLiteLLMReasoningContentIntegration:
         assert params["api_base"] == "https://llm.example.com/v1"
         assert "reasoning_content" not in assistant
         assert assistant["tool_calls"][0]["id"] == "call_1"
+
+
+ACCEPTED_THINKING_BLOCK = {
+    "type": "thinking",
+    "thinking": "Let me check the MR.",
+    "signature": "sig",
+}
+# What langchain-anthropic saves for a redacted block it streamed.
+STREAMED_REDACTED_THINKING_BLOCK = {
+    "type": "redacted_thinking",
+    "data": "gAAAA",
+    "index": 0,
+}
+
+
+class TestStripExtraThinkingBlockKeys:
+    """Anthropic rejects keys it does not know on a reasoning block (#4030)."""
+
+    def test_thinking_block_keeps_only_accepted_keys(self):
+        messages = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    ANTHROPIC_THINKING_BLOCK,
+                    {"type": "text", "text": "Answer"},
+                ],
+            },
+        ]
+
+        result = strip_extra_thinking_block_keys(messages)
+
+        assert result[0] is messages[0]
+        assert result[1]["content"] == [
+            ACCEPTED_THINKING_BLOCK,
+            {"type": "text", "text": "Answer"},
+        ]
+
+    def test_cache_control_is_kept(self):
+        cache_control = {"type": "ephemeral"}
+        block = {**ANTHROPIC_THINKING_BLOCK, "cache_control": cache_control}
+
+        (result,) = strip_extra_thinking_block_keys(
+            [{"role": "assistant", "content": [block]}]
+        )
+
+        assert result["content"] == [
+            {**ACCEPTED_THINKING_BLOCK, "cache_control": cache_control}
+        ]
+
+    def test_redacted_thinking_block_keeps_only_accepted_keys(self):
+        (result,) = strip_extra_thinking_block_keys(
+            [{"role": "assistant", "content": [STREAMED_REDACTED_THINKING_BLOCK]}]
+        )
+
+        assert result["content"] == [{"type": "redacted_thinking", "data": "gAAAA"}]
+
+    def test_input_is_not_mutated(self):
+        block = dict(ANTHROPIC_THINKING_BLOCK)
+        messages = [{"role": "assistant", "content": [block]}]
+
+        strip_extra_thinking_block_keys(messages)
+
+        assert messages == [
+            {"role": "assistant", "content": [ANTHROPIC_THINKING_BLOCK]}
+        ]
+
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            [],
+            [{"role": "assistant", "content": "hello"}],
+            [{"role": "assistant", "content": [ACCEPTED_THINKING_BLOCK]}],
+            # Other block types keep their keys: the converter and LiteLLM rebuild them.
+            [{"role": "assistant", "content": [ANTHROPIC_TOOL_USE_BLOCK, "text"]}],
+            # Only assistant turns carry reasoning blocks.
+            [{"role": "user", "content": [ANTHROPIC_THINKING_BLOCK]}],
+        ],
+    )
+    def test_returns_input_when_there_is_nothing_to_strip(self, messages):
+        assert strip_extra_thinking_block_keys(messages) is messages
+
+
+class TestChatLiteLLMThinkingBlockIntegration:
+    """A turn streamed on the direct Anthropic route must replay through LiteLLM (#4030)."""
+
+    HISTORY = [
+        HumanMessage(content="look at MR 1"),
+        AIMessage(
+            content=[ANTHROPIC_THINKING_BLOCK, {"type": "text", "text": "Done."}]
+        ),
+        HumanMessage(content="and MR 2"),
+    ]
+
+    @pytest.mark.parametrize("provider", ["vertex_ai", "bedrock", "anthropic"])
+    def test_request_carries_only_accepted_thinking_block_keys(self, provider):
+        chat = ChatLiteLLM(model="claude-sonnet-5-5", custom_llm_provider=provider)
+
+        message_dicts, _ = chat._create_message_dicts(self.HISTORY, stop=None)
+        request_messages = anthropic_messages_pt(
+            messages=message_dicts, model="claude-sonnet-5-5", llm_provider=provider
+        )
+
+        assert request_messages[1]["content"][0] == ACCEPTED_THINKING_BLOCK
+
+    def test_block_without_thinking_text_is_cleaned_too(self):
+        # Claude 5.x omits the thinking text by default; LiteLLM 1.106 forwards such a block as well.
+        block = {**ANTHROPIC_THINKING_BLOCK, "thinking": ""}
+        history = [
+            HumanMessage(content="hi"),
+            AIMessage(content=[block, {"type": "text", "text": "Done."}]),
+            HumanMessage(content="again"),
+        ]
+        chat = ChatLiteLLM(model="claude-sonnet-5-5", custom_llm_provider="vertex_ai")
+
+        message_dicts, _ = chat._create_message_dicts(history, stop=None)
+        request_messages = anthropic_messages_pt(
+            messages=message_dicts,
+            model="claude-sonnet-5-5",
+            llm_provider="vertex_ai",
+        )
+
+        assert request_messages[1]["content"][0] == {
+            **ACCEPTED_THINKING_BLOCK,
+            "thinking": "",
+        }
 
 
 class TestStripImageBlocksForNonVisionModel:
