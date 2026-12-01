@@ -63,7 +63,6 @@ class SnowplowEventContext:  # pylint: disable=too-many-instance-attributes
     context_tokens_sent: Optional[int] = None
     context_tokens_used: Optional[int] = None
     region: Optional[str] = None
-    is_context_cap_enabled: Optional[bool] = None
 
 
 @dataclass
