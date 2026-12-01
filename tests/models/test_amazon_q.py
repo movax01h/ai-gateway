@@ -7,6 +7,7 @@ from ai_gateway.models.amazon_q import AmazonQModel, KindAmazonQModel
 from ai_gateway.models.base_text import TextGenModelChunk, TextGenModelOutput
 from ai_gateway.safety_attributes import SafetyAttributes
 from lib.context import StarletteUser
+from tests.running_loop import record_running_loop
 
 
 def test_amazon_q_model_init():
@@ -91,3 +92,25 @@ async def test_amazon_q_model_generate_streaming():
             "maxResults": 1,
         }
     )
+
+
+@pytest.mark.asyncio
+async def test_amazon_q_model_generate_keeps_event_loop_free():
+    mock_user = MagicMock(spec=StarletteUser)
+    mock_factory = MagicMock(spec=AmazonQClientFactory)
+    mock_client = mock_factory.get_client.return_value
+    mock_client.generate_code_recommendations.return_value = {
+        "CodeRecommendations": [{"content": "Generated Code"}]
+    }
+
+    loops: list = []
+    mock_factory.get_client.side_effect = record_running_loop(loops)
+    mock_client.generate_code_recommendations.side_effect = record_running_loop(loops)
+
+    model = AmazonQModel(mock_user, "test-role", mock_factory)
+
+    output = await model.generate("prefix", "suffix", "file.py", "Python", False)
+
+    assert output.text == "Generated Code"
+    # One entry for the client creation and one for the Amazon Q call.
+    assert loops == [None, None]
