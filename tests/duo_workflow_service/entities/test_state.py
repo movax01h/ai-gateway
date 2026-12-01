@@ -1,3 +1,4 @@
+import json
 import random
 import string
 from typing import Dict, List, Optional
@@ -9,12 +10,14 @@ from structlog.testing import capture_logs
 from contract import contract_pb2
 from duo_workflow_service.entities.state import (
     _DISPLAY_REDACTION_WINDOW,
+    _DISPLAY_REORDER_MAX,
     TOOL_RESPONSE_MAX_DISPLAY_MSG,
     ApprovalSource,
     MessageTypeEnum,
     ToolInfo,
     UiChatLog,
     _conversation_history_reducer,
+    _short_values_first,
     _ui_chat_log_reducer,
     build_tool_error,
     build_tool_info,
@@ -620,6 +623,191 @@ class TestRenderForDisplayWindow:
         assert "hunter2" not in head
         assert head.endswith(f"{quote}{REDACTED_PLACEHOLDER}")
         assert whole.startswith(head)
+
+
+LONG_TEXT = "Lorem ipsum. " * 400
+USER = {
+    "id": 1,
+    "username": "user",
+    "name": "User",
+    "web_url": "https://gitlab.com/user",
+}
+MR_URL = "https://gitlab.com/group/project/-/merge_requests/1"
+
+
+class TestShortValuesFirst:
+    """JSON over the display cap has its long values moved last, and parses to the same data."""
+
+    @pytest.mark.parametrize(
+        "payload,expected_order",
+        [
+            (
+                {
+                    "updated_merge_request": {
+                        "id": 10,
+                        "iid": 1,
+                        "title": "Title",
+                        "description": LONG_TEXT,
+                        "state": "opened",
+                        "weight": 1.5,
+                        "author": USER,
+                        "reviewers": [USER] * 10,
+                        "web_url": MR_URL,
+                        "references": {"full": "group/project!1"},
+                    }
+                },
+                {
+                    (): ["updated_merge_request"],
+                    ("updated_merge_request",): [
+                        "id",
+                        "iid",
+                        "title",
+                        "state",
+                        "weight",
+                        "author",
+                        "web_url",
+                        "references",
+                        "reviewers",
+                        "description",
+                    ],
+                },
+            ),
+            (
+                {
+                    "status": "success",
+                    "body": LONG_TEXT,
+                    "response": {"id": 7, "body": LONG_TEXT, "author": USER},
+                },
+                {
+                    (): ["status", "response", "body"],
+                    ("response",): ["id", "author", "body"],
+                },
+            ),
+            (
+                {
+                    "status": "success",
+                    "data": [{"id": 1, "description": LONG_TEXT, "state": "opened"}],
+                    "pagination": {"next_page": "2", "total": "50"},
+                },
+                {
+                    (): ["status", "pagination", "data"],
+                    ("data", 0): ["id", "state", "description"],
+                },
+            ),
+        ],
+        ids=["merge_request", "issue_note", "api_get_list"],
+    )
+    def test_long_values_move_last_and_data_is_unchanged(self, payload, expected_order):
+        text = json.dumps(payload)
+
+        result = _short_values_first(text)
+
+        parsed = json.loads(result)
+        assert parsed == payload
+        for path, keys in expected_order.items():
+            node = parsed
+            for step in path:
+                node = node[step]
+            assert list(node) == keys
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            json.dumps({"description": "short", "id": 1}),
+            "plain text " * 500,
+            json.dumps(LONG_TEXT),
+            '{"id": 1, "id": 2, "body": "' + LONG_TEXT + '"}',
+            '{"body": "' + LONG_TEXT + '", "count": ' + "9" * 5000 + "}",
+            "[" * 100_000 + "]" * 100_000,
+            '{"body": "' + LONG_TEXT + 'é", "note": "\\ud800"}',
+            json.dumps({"body": "x" * _DISPLAY_REORDER_MAX, "id": 1}),
+        ],
+        ids=[
+            "under_cap",
+            "not_json",
+            "json_string",
+            "duplicate_key",
+            "too_many_digits",
+            "too_deep",
+            "lone_surrogate",
+            "over_reorder_max",
+        ],
+    )
+    def test_text_it_cannot_reorder_safely_is_unchanged(self, text):
+        assert _short_values_first(text) is text
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            (
+                json.dumps({"body": "naïve " * 1000, "id": 1}),
+                '{"id": 1, "body": "na\\u00efve',
+            ),
+            (
+                json.dumps({"body": "naïve " * 1000, "id": 1}, ensure_ascii=False),
+                '{"id": 1, "body": "naïve',
+            ),
+        ],
+        ids=["ascii", "unicode"],
+    )
+    def test_keeps_the_text_ascii_only_if_it_was(self, text, expected):
+        assert _short_values_first(text).startswith(expected)
+
+    def test_indented_text_comes_out_compact_with_the_same_data(self):
+        payload = {"note": {"body": LONG_TEXT, "id": 7}}
+        text = json.dumps(payload, indent=2)
+
+        result = _short_values_first(text)
+
+        assert result.startswith('{"note": {"id": 7, "body": ')
+        assert json.loads(result) == payload
+
+    def test_display_keeps_the_short_values_of_a_long_response(self):
+        text = json.dumps(
+            {
+                "updated_merge_request": {
+                    "id": 10,
+                    "description": LONG_TEXT,
+                    "web_url": MR_URL,
+                }
+            }
+        )
+        assert MR_URL not in text[:TOOL_RESPONSE_MAX_DISPLAY_MSG]
+
+        result = render_for_display(text, tool_name="update_merge_request")
+
+        assert MR_URL in head_of(result)
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        [
+            "read_file",
+            "read_files",
+            "get_repository_files",
+            "run_command",
+            "run_git_command",
+            "run_tests",
+        ],
+    )
+    def test_file_and_command_output_is_shown_as_it_is(self, tool_name):
+        text = json.dumps({"description": LONG_TEXT, "name": "my-app"}, indent=2)
+
+        head = head_of(render_for_display(text, tool_name=tool_name))
+
+        assert head == text[:TOOL_RESPONSE_MAX_DISPLAY_MSG]
+
+    @pytest.mark.parametrize(
+        "padding",
+        [LONG_TEXT, "x" * _DISPLAY_REDACTION_WINDOW],
+        ids=["over_cap", "over_window"],
+    )
+    def test_short_value_moved_before_the_cut_is_redacted(self, padding):
+        text = json.dumps({"description": padding, "token": TOKEN})
+
+        result = render_for_display(text, tool_name="t")
+
+        assert head_of(result).startswith(f'{{"token": "{REDACTED_PLACEHOLDER}"')
+        assert "glpat" not in result
 
 
 def test_contract_mirror_rejects_a_non_array_suggested_patterns():
