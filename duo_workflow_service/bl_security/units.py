@@ -866,7 +866,7 @@ def resolve_extra_anchor_patterns(
             continue
         try:
             out.append(TunerPattern(pattern))
-        except re2.error as e:
+        except (re2.error, UnicodeEncodeError) as e:
             logger.info(
                 "bl_discover extra anchor pattern does not compile -- dropped",
                 list="anchor_patterns",

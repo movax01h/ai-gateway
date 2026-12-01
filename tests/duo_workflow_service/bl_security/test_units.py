@@ -1112,7 +1112,7 @@ class TestResolveExtraAnchorPatterns:
         assert time.monotonic() - start < 1
 
     def test_a_pattern_re2_cannot_compile_is_dropped(self):
-        for pattern in (r"(?<=api/)x", r"(a)\1"):
+        for pattern in (r"(?<=api/)x", r"(a)\1", "api\ud800_x"):
             assert bl_units.resolve_extra_anchor_patterns([pattern]) == [], pattern
 
     def test_python_end_of_string_is_kept(self):
