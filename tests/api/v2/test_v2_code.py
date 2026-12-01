@@ -22,16 +22,21 @@ from ai_gateway.api.v2.code.completions import (
     _get_gitlab_identifier,
     _track_code_suggestions_event,
 )
+from ai_gateway.code_suggestions.base import CodeSuggestionsOutput
+from ai_gateway.code_suggestions.processing.typing import LanguageId
 from ai_gateway.model_metadata import create_model_metadata
 from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.model_selection.model_selection_config import ChatLiteLLMDefinition
 from ai_gateway.model_selection.models import ChatLiteLLMParams
 from ai_gateway.models import KindModelProvider
+from ai_gateway.models.base import ModelMetadata
 from ai_gateway.models.base_chat import Message, Role
+from ai_gateway.models.base_text import TextGenModelChunk
 from ai_gateway.tracking.container import ContainerTracking
 from ai_gateway.tracking.instrumentator import SnowplowInstrumentator
 from ai_gateway.tracking.snowplow import SnowplowEvent, SnowplowEventContext
 from lib.billing_events import BillingEvent, ExecutionEnvironment
+from lib.context.llm_operations import llm_operations
 from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from lib.usage_quota import InsufficientCredits
 
@@ -2668,6 +2673,185 @@ class TestCodeGenerations:
                 ],
                 "tool_names": [],
                 "orbit_called": False,
+            },
+        )
+
+    @pytest.mark.parametrize("mock_model_responses", [True])
+    def test_raises_client_disconnected_when_the_client_leaves(self, mock_client: Mock):
+        async def hanging_execute(*_args, **_kwargs):
+            await asyncio.sleep(10)
+
+        with (
+            patch(
+                "ai_gateway.code_suggestions.CodeGenerations.execute",
+                side_effect=hanging_execute,
+            ) as execute_mock,
+            patch.object(Request, "is_disconnected", AsyncMock(return_value=True)),
+            patch(
+                "ai_gateway.api.client_disconnect._DISCONNECT_POLL_INTERVAL_SECONDS",
+                0.01,
+            ),
+        ):
+            with pytest.raises(ClientDisconnectedError):
+                self._send_code_generations_request(mock_client)
+
+        execute_mock.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "config_values",
+        [
+            {
+                "mock_model_responses": True,
+                "feature_flags": {"cancel_on_client_disconnect": False},
+            }
+        ],
+    )
+    def test_waits_for_the_model_when_cancel_on_client_disconnect_is_off(
+        self, mock_client: Mock
+    ):
+        async def slower_than_the_poll(*_args, **_kwargs):
+            await asyncio.sleep(0.05)
+            return self._generations_output()
+
+        disconnected = AsyncMock(return_value=True)
+
+        with (
+            patch(
+                "ai_gateway.code_suggestions.CodeGenerations.execute",
+                side_effect=slower_than_the_poll,
+            ),
+            patch.object(Request, "is_disconnected", disconnected),
+            patch(
+                "ai_gateway.api.client_disconnect._DISCONNECT_POLL_INTERVAL_SECONDS",
+                0.01,
+            ),
+        ):
+            response = self._send_code_generations_request(mock_client)
+
+        assert response.status_code == 200
+        disconnected.assert_not_awaited()
+
+    @pytest.mark.parametrize("mock_model_responses", [True])
+    def test_serves_the_request_when_the_client_stays(self, mock_client: Mock):
+        with (
+            patch(
+                "ai_gateway.code_suggestions.CodeGenerations.execute",
+                new_callable=AsyncMock,
+                return_value=self._generations_output(),
+            ) as execute_mock,
+            patch.object(Request, "is_disconnected", AsyncMock(return_value=False)),
+        ):
+            response = self._send_code_generations_request(mock_client)
+
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["text"] == "def hello():"
+        execute_mock.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "config_values",
+        [
+            {
+                "mock_model_responses": False,
+                "feature_flags": {"cancel_on_client_disconnect": True},
+            }
+        ],
+    )
+    def test_bills_streamed_generations_when_the_client_stays(
+        self,
+        mock_client: Mock,
+        mock_send_billing_event,
+    ):
+        registered_operation = {
+            "model_id": "mistral",
+            "model_engine": "anthropic",
+            "model_provider": "litellm",
+            "model_vendor": "fireworks_ai",
+            "token_count": 10,
+            "prompt_tokens": 6,
+            "completion_tokens": 4,
+        }
+
+        async def stream_registering_usage(*_args, **_kwargs):
+            yield TextGenModelChunk(text="def hello():")
+            if (registered := llm_operations.get()) is not None:
+                registered.append(registered_operation)
+
+        with (
+            patch(
+                "ai_gateway.models.litellm.LiteLlmChatModel.generate",
+                side_effect=stream_registering_usage,
+            ),
+            patch.object(Request, "is_disconnected", AsyncMock(return_value=False)),
+        ):
+            response = mock_client.post(
+                "/code/generations",
+                headers={
+                    "Authorization": "Bearer 12345",
+                    "X-Gitlab-Authentication-Type": "oidc",
+                    "X-GitLab-Instance-Id": "1234",
+                    "X-GitLab-Realm": "self-managed",
+                },
+                json={
+                    "prompt_version": 1,
+                    "project_path": "gitlab-org/gitlab",
+                    "project_id": 278964,
+                    "current_file": {
+                        "file_name": "main.py",
+                        "content_above_cursor": "foo",
+                        "content_below_cursor": "\n",
+                    },
+                    "model_provider": "litellm",
+                    "model_vendor": "fireworks_ai",
+                    "model_name": "mistral",
+                    "stream": True,
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.text == "def hello():"
+        mock_send_billing_event.assert_called_once()
+        assert mock_send_billing_event.call_args.kwargs["metadata"][
+            "llm_operations"
+        ] == [
+            {
+                **registered_operation,
+                "agent_name": None,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "operation_type": "standard",
+            }
+        ]
+
+    @staticmethod
+    def _generations_output():
+        return CodeSuggestionsOutput(
+            text="def hello():",
+            score=0.1,
+            model_metadata=ModelMetadata(name="mock", engine="mock"),
+            lang_id=LanguageId.PYTHON,
+        )
+
+    @staticmethod
+    def _send_code_generations_request(mock_client):
+        return mock_client.post(
+            "/code/generations",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+                "X-GitLab-Instance-Id": "1234",
+                "X-GitLab-Realm": "self-managed",
+            },
+            json={
+                "prompt_version": 1,
+                "project_path": "gitlab-org/gitlab",
+                "project_id": 278964,
+                "current_file": {
+                    "file_name": "main.py",
+                    "content_above_cursor": "foo",
+                    "content_below_cursor": "\n",
+                },
+                "model_provider": "vertex-ai",
+                "model_name": "code-bison@002",
             },
         )
 
