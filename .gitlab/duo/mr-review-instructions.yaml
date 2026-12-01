@@ -459,6 +459,20 @@ instructions:
         why it is safe. Why: the ordering was a safety gate nobody wrote down, and removing it moves the risk
         into the downstream job.
 
+  - name: Lefthook pre-commit hooks
+    fileFilters:
+      - "lefthook.yml"
+    instructions: |
+      For new or changed lefthook hooks, verify:
+      1. A hook that must also run when files are deleted or moved does not rely on the `{staged_files}` or
+        `{files}` template, and does not set `files:`. Suggest that the `run` script calls
+        `git diff --cached --name-only --no-renames` and filters the paths itself, as `check-dws-dependencies`
+        does. Why: lefthook drops deleted paths and the old path of a move from both templates and from a
+        `files:` list, and skips the command when no path is left, so a delete-only or move-out commit passes
+        locally and then fails the matching CI job.
+      1. A new hook is listed in the pre-commit checklist in `AGENTS.md`, for example under "Path-scoped checks".
+        Why: agents read that list to know what the hooks run.
+
   - name: Multi-step provisioning and ingest scripts
     fileFilters:
       - "scripts/**/*.py"
