@@ -1,5 +1,4 @@
 import json
-import urllib.parse
 from typing import Any, Optional
 
 import structlog
@@ -9,6 +8,7 @@ from duo_workflow_service.errors.typing import TierAccessDeniedException
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient, GitLabHttpResponse
 from duo_workflow_service.gitlab.resource_resolver import resolve_identifier_to_path
+from duo_workflow_service.gitlab.url_parser import GitLabUrlParser
 from duo_workflow_service.tools.version_compatibility import (
     supports_licensed_feature_availability,
 )
@@ -41,10 +41,12 @@ class TierAccessChecker:
         tool_name: str,
         gitlab_client: GitlabHttpClient,
         project: Optional[Project] = None,
+        relative_url_root: str = "",
     ) -> None:
         self._tool_name = tool_name
         self._gitlab_client = gitlab_client
         self._project = project
+        self._relative_url_root = relative_url_root
 
     async def check_tier_access(
         self,
@@ -157,7 +159,9 @@ class TierAccessChecker:
         if self._project:
             web_url = self._project.get("web_url", "")
             if web_url:
-                path = urllib.parse.urlparse(web_url).path.lstrip("/")
+                path = GitLabUrlParser.project_path_from_web_url(
+                    web_url, self._relative_url_root
+                )
                 if path:
                     return path, "project"
         return None

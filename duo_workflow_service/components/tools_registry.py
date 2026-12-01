@@ -65,6 +65,7 @@ class ToolMetadata(TypedDict):
     outbox: Outbox
     gitlab_client: GitlabHttpClient
     gitlab_host: str
+    gitlab_relative_url_root: NotRequired[str]
     project: Optional[Project]
     features: NotRequired[WorkflowFeatures]
     # Signs AgentCore gateway requests for web search. None whenever web search is disabled,
@@ -680,6 +681,9 @@ class ToolsRegistry:
             outbox=outbox,
             gitlab_client=gl_http_client,
             gitlab_host=workflow_config.get("gitlab_host", ""),
+            gitlab_relative_url_root=workflow_config.get(
+                "gitlab_relative_url_root", ""
+            ),
             project=project,
             features=workflow_config.get("features", {}),
             boto_session=web_search_boto_session(),

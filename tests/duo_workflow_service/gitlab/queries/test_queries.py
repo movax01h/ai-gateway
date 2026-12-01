@@ -259,3 +259,18 @@ class TestQueryVersionSelection:
             f"{newer} drops lines that {older} asks for: {sorted(missing)}. "
             f"If {newer} drops them on purpose, add them to _REMOVED_ON_PURPOSE."
         )
+
+
+@pytest.mark.parametrize("version", _VERSIONS, ids=str)
+def test_query_requests_full_path_of_project_and_namespace(version: Version):
+    """The relative URL root is derived from ``fullPath``, so no version may drop it, nor gate it on a version."""
+    paths = _query_lines(version)
+    workflow = (
+        "duoWorkflowWorkflows(workflowId: $workflowId) {",
+        "nodes {",
+    )
+
+    for container in ("project {", "namespace {"):
+        full_path = (*workflow, container, "fullPath")
+        if any(path[: len(workflow) + 1] == (*workflow, container) for path in paths):
+            assert full_path in paths, f"{version} lacks fullPath on {container}"

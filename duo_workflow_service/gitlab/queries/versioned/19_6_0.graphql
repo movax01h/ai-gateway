@@ -21,6 +21,7 @@ query(
                     share
                 }
                 webUrl
+                fullPath
                 statisticsDetailsPaths {
                     repository
                 }
@@ -48,6 +49,7 @@ query(
                 name
                 description
                 webUrl
+                fullPath
                 aiSettings {
                     promptInjectionProtectionLevel
                 }

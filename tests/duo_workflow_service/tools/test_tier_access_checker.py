@@ -224,6 +224,20 @@ async def test_get_resource_path(kwargs, project, expected):
 
 
 @pytest.mark.asyncio
+async def test_get_resource_path_strips_relative_url_root():
+    checker = TierAccessChecker(
+        tool_name="test_tool",
+        gitlab_client=Mock(),
+        project={"id": 42, "web_url": "https://gitlab.example.com/git/acme/x"},
+        relative_url_root="/git",
+    )
+
+    result = await checker._get_resource_path({"unrelated": "value"})
+
+    assert result == ("acme/x", "project")
+
+
+@pytest.mark.asyncio
 async def test_get_resource_path_from_group_id(gitlab_client_mock):
     mock_response = Mock()
     mock_response.is_success.return_value = True

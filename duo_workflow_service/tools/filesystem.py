@@ -4,7 +4,7 @@ import uuid
 from enum import IntEnum
 from textwrap import dedent
 from typing import Any, ClassVar, List, NamedTuple, Optional, Type
-from urllib.parse import quote, unquote, urlparse, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import gitmatch
 import structlog
@@ -26,6 +26,7 @@ from duo_workflow_service.executor.action import (
 )
 from duo_workflow_service.executor.image_result import ImageActionResult
 from duo_workflow_service.gitlab.gitlab_api import Project
+from duo_workflow_service.gitlab.url_parser import GitLabUrlParser
 from duo_workflow_service.policies.file_exclusion_policy import (
     CONTEXT_EXCLUSION_MESSAGE,
     FileExclusionPolicy,
@@ -237,7 +238,7 @@ def _is_within_allowed_directories(
 
 
 def _log_write_denied_outside_allowlist(
-    project: Optional[Project], request_path: str
+    project: Optional[Project], request_path: str, relative_url_root: str = ""
 ) -> None:
     """Emit a security event when a file create is denied by the flow allowlist.
 
@@ -254,7 +255,11 @@ def _log_write_denied_outside_allowlist(
         author_id=_author_id(),
         entity_type="Project",
         entity_id=project.get("id") if project else None,
-        entity_path=urlparse(web_url).path.strip("/") if web_url else None,
+        entity_path=(
+            GitLabUrlParser.project_path_from_web_url(web_url, relative_url_root)
+            if web_url
+            else None
+        ),
         target_type="file",
         target_details=request_path,
         details={
@@ -459,7 +464,7 @@ def _upload_api_path(kind: str, owner: str, secret: str, filename: str) -> str:
 
 
 def _resolve_bare_reference(
-    match: re.Match[str], project: Optional[Project]
+    match: re.Match[str], project: Optional[Project], relative_url_root: str = ""
 ) -> UploadTarget | None:
     # The Markdown form carries no owner and the API lookup is parent-scoped,
     # so it means the session project.
@@ -474,7 +479,14 @@ def _resolve_bare_reference(
         ),
         entity_type="Project",
         entity_id=project["id"],
-        entity_path=(urlparse(web_url).path.strip("/") or None) if web_url else None,
+        entity_path=(
+            (
+                GitLabUrlParser.project_path_from_web_url(web_url, relative_url_root)
+                or None
+            )
+            if web_url
+            else None
+        ),
         bare=True,
     )
 
@@ -490,7 +502,7 @@ class _UploadOwner(NamedTuple):
 
 
 def _upload_url_segments(
-    file_path: str, gitlab_host: Optional[str]
+    file_path: str, gitlab_host: Optional[str], relative_url_root: str = ""
 ) -> list[str] | None:
     """The path segments of a URL on this GitLab instance, or ``None`` for anything else."""
     # `urlsplit` would quietly lower-case the scheme, strip leading spaces, drop
@@ -509,7 +521,13 @@ def _upload_url_segments(
     # A URL on another host is not a reference to this instance. It stays an
     # ordinary path, so no credential is spent on it; the client only talks to
     # its own GitLab anyway.
-    segments = url.path[1:].split("/")
+    # Drop only the exact mount segments, keeping the slashes, so the empty-segment
+    # check below still refuses a trailing or doubled slash.
+    path = url.path
+    root = GitLabUrlParser.normalize_relative_url_root(relative_url_root)
+    if root and (path == root or path.startswith(root + "/")):
+        path = path[len(root) :]
+    segments = path[1:].split("/")
     if url.netloc != gitlab_host or "" in segments:
         return None
     return segments
@@ -553,9 +571,9 @@ def _upload_url_owner(segments: list[str]) -> _UploadOwner | None:
 
 
 def _resolve_url_reference(
-    file_path: str, gitlab_host: Optional[str]
+    file_path: str, gitlab_host: Optional[str], relative_url_root: str = ""
 ) -> UploadTarget | None:
-    segments = _upload_url_segments(file_path, gitlab_host)
+    segments = _upload_url_segments(file_path, gitlab_host, relative_url_root)
     if segments is None or len(segments) < 4:
         return None
     *owner_segments, marker, secret, raw_filename = segments
@@ -584,7 +602,10 @@ def _resolve_url_reference(
 
 
 def _resolve_upload_reference(
-    file_path: str, project: Optional[Project], gitlab_host: Optional[str]
+    file_path: str,
+    project: Optional[Project],
+    gitlab_host: Optional[str],
+    relative_url_root: str = "",
 ) -> UploadTarget | None:
     """Map an upload reference onto its REST API download path and its owner.
 
@@ -600,11 +621,11 @@ def _resolve_upload_reference(
     if not _image_support_enabled():
         return None
     if match := _BARE_UPLOAD_REF.match(file_path):
-        return _resolve_bare_reference(match, project)
+        return _resolve_bare_reference(match, project, relative_url_root)
     # Only a client whose allowlist takes other owners can fetch these; for an
     # older one the URL stays an ordinary path.
     if _upload_owner_urls_supported():
-        return _resolve_url_reference(file_path, gitlab_host)
+        return _resolve_url_reference(file_path, gitlab_host, relative_url_root)
     return None
 
 
@@ -684,7 +705,10 @@ async def _read_upload_reference(
         ``file_path`` is an ordinary path the caller should handle itself.
     """
     target = _resolve_upload_reference(
-        file_path, project, (metadata or {}).get("gitlab_host")
+        file_path,
+        project,
+        (metadata or {}).get("gitlab_host"),
+        (metadata or {}).get("gitlab_relative_url_root") or "",
     )
     if target is None:
         return None
@@ -1050,7 +1074,9 @@ class WriteFile(DuoBaseTool):
         if allowed_directories is not None and not _is_within_allowed_directories(
             file_path, allowed_directories
         ):
-            _log_write_denied_outside_allowlist(self.project, file_path)
+            _log_write_denied_outside_allowlist(
+                self.project, file_path, self.gitlab_relative_url_root
+            )
             # Do not enumerate the configured allowlist in the message: it is a
             # flow-level security policy the model otherwise never sees, so echoing
             # it would let the model reason about the restriction and craft a path
