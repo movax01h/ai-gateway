@@ -9,6 +9,10 @@ from pydantic import BaseModel, Field
 from contract import contract_pb2
 from duo_workflow_service.executor.action import _execute_action
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
+from duo_workflow_service.policies.tool_call_policy import (
+    as_directory,
+    file_tool_calls,
+)
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.filesystem import (
     _format_no_matches_message,
@@ -97,6 +101,11 @@ class Grep(DuoBaseTool):
     - Listing directory contents (use list_dir instead)
     """
     args_schema: Type[BaseModel] = GrepInput
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        path = as_directory(kwargs.get("search_directory") or ".")
+
+        return file_tool_calls(self.name, "read", [path])
 
     async def _execute(
         self,
