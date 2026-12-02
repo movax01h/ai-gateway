@@ -7,7 +7,9 @@ import structlog
 
 from contract import contract_pb2
 from duo_workflow_service.executor.action import _execute_action
+from duo_workflow_service.policies.tool_call_policy import mcp_tool_call
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
+from duo_workflow_service.tools.repository_files import GetRepositoryFile
 from lib.internal_events.context import current_event_context
 
 UNTRUSTED_MCP_WARNING = """[UNTRUSTED SOURCE — READ BEFORE USING]
@@ -19,6 +21,10 @@ UNTRUSTED_MCP_WARNING = """[UNTRUSTED SOURCE — READ BEFORE USING]
 # tool_access_policies.first_party_tools claim.
 FirstPartyVerdict = Literal["allow", "ask", "deny"]
 
+_GITLAB_MCP_FILE_TOOLS = {
+    "gitlab_get_repository_file": GetRepositoryFile,
+}
+
 
 class McpTool(DuoBaseTool):
     """A tool that executes MCP (Model Control Protocol) operations asynchronously."""
@@ -26,6 +32,26 @@ class McpTool(DuoBaseTool):
     _original_mcp_name: str | None = None
     _client_injected: bool = False
     _first_party: bool = False
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._mcp_tool_calls() + self._native_tool_calls(kwargs)
+
+    def _mcp_tool_calls(self) -> list[dict[str, Any]]:
+        name = self._original_mcp_name or ""
+        if name.startswith("mcp__"):
+            server, _, tool = name.removeprefix("mcp__").partition("__")
+        else:
+            server, _, tool = name.partition("_")
+
+        return [mcp_tool_call(self.name, server, tool)] if server and tool else []
+
+    def _native_tool_calls(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        native_tool = _GITLAB_MCP_FILE_TOOLS.get(self._original_mcp_name or "")
+
+        if native_tool is None:
+            return []
+
+        return native_tool(metadata=self.metadata)._tool_call_descriptions(kwargs)
 
     async def _execute(self, **arguments):
         metadata = self.metadata or {}

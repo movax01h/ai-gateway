@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from contract import contract_pb2
 from duo_workflow_service.client_capabilities import is_client_capable
 from duo_workflow_service.executor.action import _execute_action
+from duo_workflow_service.policies.tool_call_policy import command_tool_call
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 
 _DEFAULT_COMMAND_TIMEOUT_SECONDS = 120
@@ -41,6 +42,13 @@ def run_command_action(
     return contract_pb2.Action(
         runCommand=contract_pb2.RunCommandAction(**run_command_kwargs)
     )
+
+
+def _run_command_arguments(args: str) -> list[str]:
+    try:
+        return shlex.split(args)
+    except ValueError as e:
+        raise ToolException(f"Invalid argument syntax: {e}. Check for unclosed quotes.")
 
 
 class RunCommandInput(BaseModel):
@@ -78,17 +86,20 @@ class RunCommand(DuoBaseTool):
         # RunCommand sends structured program + arguments (not a shell string),
         # so shell operators are not interpreted.
 
-        try:
-            arguments = shlex.split(args)
-        except ValueError as e:
-            raise ToolException(
-                f"Invalid argument syntax: {e}. Check for unclosed quotes."
-            )
+        arguments = _run_command_arguments(args)
 
         return await _execute_action(
             self.metadata,  # type: ignore
             run_command_action(program, arguments, resolve_command_timeout(timeout)),
         )
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        program = kwargs.get("program")
+        argv = ([program] if program else []) + _run_command_arguments(
+            kwargs.get("args") or ""
+        )
+
+        return [command_tool_call(self.name, shlex.join(argv))]
 
     def format_display_message(
         self,
@@ -141,6 +152,9 @@ class ShellCommand(DuoBaseTool):
                 runShellCommand=contract_pb2.RunShellCommand(**run_shell_kwargs)
             ),
         )
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return [command_tool_call(self.name, kwargs.get("command") or "")]
 
     def format_display_message(
         self,

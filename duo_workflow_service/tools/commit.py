@@ -6,10 +6,11 @@ from urllib.parse import quote
 
 import structlog
 from langchain_core.tools import ToolException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from duo_workflow_service.gitlab.url_parser import GitLabUrlParseError, GitLabUrlParser
 from duo_workflow_service.policies.diff_exclusion_policy import DiffExclusionPolicy
+from duo_workflow_service.policies.tool_call_policy import file_tool_call
 from duo_workflow_service.security.secret_redaction import REDACTED_PLACEHOLDER
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
@@ -532,6 +533,23 @@ class CreateCommitAction(BaseModel):
     )
 
 
+_COMMIT_FILE_OPERATIONS = {"create": "write", "update": "edit", "delete": "delete"}
+
+
+def _commit_file_operations(action: Any) -> list[tuple[str, str]]:
+    try:
+        action = CreateCommitAction.model_validate(action)
+    except ValidationError:
+        return []
+
+    if action.action == "move" and action.previous_path:
+        return [("delete", action.previous_path), ("write", action.file_path)]
+
+    operation = _COMMIT_FILE_OPERATIONS.get(action.action)
+
+    return [(operation, action.file_path)] if operation else []
+
+
 class CreateCommitInput(ProjectResourceInput):
     """Input model for creating a commit in a GitLab repository."""
 
@@ -616,6 +634,13 @@ class CreateCommit(CommitBaseTool):
     # editorconfig-checker-enable
 
     args_schema: Type[BaseModel] = CreateCommitInput
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            file_tool_call(self.name, operation, path)
+            for action in kwargs.get("actions") or []
+            for operation, path in _commit_file_operations(action)
+        ]
 
     async def _execute(
         self,

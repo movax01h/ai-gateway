@@ -685,6 +685,42 @@ async def test_rest_call_times_out_when_executor_never_answers(
 
 
 @pytest.mark.asyncio
+async def test_rest_call_uses_its_own_timeout(mock_tenacity_sleep: AsyncMock):
+    client = ExecutorGitLabHttpClient(Outbox(), rest_timeout=60)
+
+    with patch("duo_workflow_service.gitlab.executor_http_client.logger"):
+        with pytest.raises(
+            ExecutorRequestTimeoutError, match="timed out after 0.01 seconds"
+        ):
+            await client.apost(path="/api/v4/test", body="{}", timeout=0.01)
+
+    assert client.outbox._queue.qsize() == 1
+    assert client.outbox._action_response == {}
+
+
+@pytest.mark.asyncio
+async def test_rest_call_makes_one_attempt_when_retries_are_off(
+    client, monkeypatch_execute_http_response, mock_tenacity_sleep: AsyncMock
+):
+    monkeypatch_execute_http_response.return_value = http_action_response(
+        "Service Unavailable", status_code=503
+    )
+
+    with patch("duo_workflow_service.gitlab.executor_http_client.logger"):
+        result = await client.apost(
+            "/api/v4/test",
+            body="{}",
+            parse_json=False,
+            retry_transient_errors=False,
+        )
+
+    assert result.status_code == 503
+    assert result.body == "Service Unavailable"
+    assert monkeypatch_execute_http_response.call_count == 1
+    mock_tenacity_sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_graphql_timeout_deregisters_request_from_outbox(
     silent_executor_client: ExecutorGitLabHttpClient,
 ):
