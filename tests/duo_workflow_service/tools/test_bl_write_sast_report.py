@@ -326,6 +326,16 @@ class TestBuildReport:
             "Claude Sonnet 5.5 (low effort)"
         ] * 3
 
+    def test_a_row_already_on_the_finding_survives(self):
+        # Another stage may put its own row in `details`; this one must not replace the dict.
+        report = _writer()._build_report(
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low effort)"
+        )
+        vuln = report["vulnerabilities"][0]
+        vuln["details"]["Other"] = {"type": "text", "name": "Other", "value": "kept"}
+
+        assert set(vuln["details"]) == {"Model", "Other"}
+
     def test_the_row_matches_the_schema(self):
         # Abridged from sast-report-format.json 15.2.2: `details` is a map of named,
         # typed fields, and a `text` field carries `name` and `value`. A row the

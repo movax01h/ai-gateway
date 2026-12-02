@@ -1249,13 +1249,15 @@ class BlWriteSastReport(DuoBaseTool):
             if title:
                 vuln["name"] = title
             if model:
-                vuln["details"] = {
-                    _MODEL_DETAIL_NAME: {
-                        "type": "text",
-                        "name": _MODEL_DETAIL_NAME,
-                        "value": model,
-                    }
+                # Merged, not assigned: another row on the same vulnerability must survive.
+                details = vuln.get("details")
+                details = dict(details) if isinstance(details, dict) else {}
+                details[_MODEL_DETAIL_NAME] = {
+                    "type": "text",
+                    "name": _MODEL_DETAIL_NAME,
+                    "value": model,
                 }
+                vuln["details"] = details
             # Only a scope_offset signature: GitLab matches on the highest-priority
             # algorithm present, and that ranks above hash and location.
             if signature:
