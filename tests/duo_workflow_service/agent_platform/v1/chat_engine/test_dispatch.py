@@ -376,30 +376,38 @@ def test_a_turn_that_ended_early_takes_a_message_only(tip, rails_status, event, 
     assert reason in dispatch.reason
 
 
-@pytest.mark.parametrize(
+_ANY_RAILS_STATUS = pytest.mark.parametrize(
     "rails_status",
     ["running", "stopped", "failed", "tool_call_approval_required", None],
 )
-@pytest.mark.parametrize(
-    "event,mode,reason",
-    [
-        (MESSAGE, EntryMode.RECOVER_TURN, None),
-        (DECISION, EntryMode.REJECT, "decision is stale"),
-        (RECONNECT, EntryMode.REJECT, "waiting for your next message"),
-    ],
-    ids=[
-        "a_message_recovers_the_turn",
-        "a_decision_is_stale",
-        "a_reconnect_asks_for_a_message",
-    ],
-)
-def test_a_recovery_that_ended_takes_a_message_whatever_rails_says(
-    rails_status, event, mode, reason
-):
-    """The checkpoint says a recovery is under way, and a status Rails reports can be stale.
 
-    A reconnect would replay the recovery without the message it was for, which only its run's inbox held.
-    """
+
+@_ANY_RAILS_STATUS
+def test_a_message_recovers_a_recovery_that_ended_whatever_rails_says(rails_status):
+    """The checkpoint says a recovery is under way, and a status Rails reports can be stale."""
+    dispatch = classify_entry(
+        RECOVERING,
+        MESSAGE,
+        waiting_on_user=rails_status == "tool_call_approval_required",
+        rails_status=rails_status,
+    )
+
+    assert dispatch == EntryDispatch(EntryMode.RECOVER_TURN, TipState.RECOVERING)
+
+
+@_ANY_RAILS_STATUS
+@pytest.mark.parametrize(
+    "event,reason",
+    [
+        (DECISION, "decision is stale"),
+        (RECONNECT, "waiting for your next message"),
+    ],
+    ids=["a_decision_is_stale", "a_reconnect_asks_for_a_message"],
+)
+def test_a_recovery_that_ended_rejects_anything_but_a_message(
+    rails_status, event, reason
+):
+    """A reconnect would replay the recovery without the message it was for, which only its run's inbox held."""
     dispatch = classify_entry(
         RECOVERING,
         event,
@@ -407,12 +415,9 @@ def test_a_recovery_that_ended_takes_a_message_whatever_rails_says(
         rails_status=rails_status,
     )
 
-    assert dispatch.mode is mode
+    assert dispatch.mode is EntryMode.REJECT
     assert dispatch.tip_state is TipState.RECOVERING
-    if reason is None:
-        assert dispatch.reason is None
-    else:
-        assert reason in dispatch.reason
+    assert reason in dispatch.reason
 
 
 def test_a_reject_is_an_invalid_request_not_a_failure():

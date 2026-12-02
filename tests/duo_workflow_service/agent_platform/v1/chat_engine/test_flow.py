@@ -535,9 +535,8 @@ class TestEntryClassification:
         [
             _stand_in_graph("chat_agent#tools", values=_EARLIER_TURN),
             _stand_in_graph("chat_agent#tool_approval_fetch", values=_EARLIER_TURN),
-            _stand_in_graph("__start__", source="input", values=_EARLIER_TURN),
         ],
-        ids=["while_a_tool_ran", "while_an_approval_waited", "before_its_first_node"],
+        ids=["while_a_tool_ran", "while_an_approval_waited"],
     )
     async def test_a_message_after_a_turn_ended_early_rolls_the_tip_forward(
         self,
@@ -574,6 +573,39 @@ class TestEntryClassification:
         assert invocation.graph_input.goto == ()
         # The engine's recovery goes beside the message, for the node that can't read the status.
         assert _in_the_inbox(invocation) == ["message", "recovery"]
+        assert _delivered(invocation) == ["next"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_event,rails_status",
+        [
+            (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
+            (WorkflowStatusEventEnum.RETRY, "failed"),
+        ],
+        ids=["after_a_stop", "after_a_failure"],
+    )
+    async def test_a_message_after_a_turn_ended_before_its_first_node_starts_a_turn(
+        self, user, enter, workflow_config, status_event, rails_status
+    ):
+        """The tip is the turn's pre-run input checkpoint: the turn ran nothing, and that checkpoint queues its input.
+
+        A ``Command`` would have LangGraph apply the queued input after the update, so plain input, which drops it.
+        """
+        workflow_config["workflow_status"] = rails_status
+        graph = _stand_in_graph("__start__", source="input", values=_EARLIER_TURN)
+
+        invocation = await enter(_chat_flow(user), graph, status_event, goal="next")
+
+        assert "checkpoint_id" not in invocation.graph_config["configurable"]
+        assert not isinstance(invocation.graph_input, Command)
+        assert invocation.graph_input["status"] == WorkflowStatusEnum.EXECUTION.value
+        assert [
+            entry["content"] for entry in invocation.graph_input["ui_chat_log"]
+        ] == ["next"]
+        # The turn has an earlier one, so the session isn't started again.
+        assert "goal" not in invocation.graph_input["context"]
+        # Nothing ran, so nothing has to step aside, and no node needs the engine's recovery.
+        assert _in_the_inbox(invocation) == ["message"]
         assert _delivered(invocation) == ["next"]
 
     @pytest.mark.asyncio

@@ -128,9 +128,10 @@ class ChatFlow(Flow):
         the run's inbox. The entry applies the message's context and transcript entry as one update, and no node is
         named, so a flow of many components resumes at the one the turn was in.
 
-        A TURN, and a recovery from an input checkpoint that holds no turn, starts the session. That is the first
-        turn's, pinned or left at the tip by a first turn that ended before its first step was saved: a new input
-        drops the state queued there, so the message brings the session's initial state with it.
+        A recovery from LangGraph's pre-run input checkpoint is a TURN: the turn stopped before its first node, and
+        plain input drops the input that checkpoint still queues. A TURN from an input checkpoint that holds no turn
+        starts the session. That is the first turn's, pinned or left at the tip by a first turn that ended before its
+        first step was saved, so the message brings the session's initial state with it.
         """
         event = EntryEvent.from_request(
             has_user_content=bool(goal),
@@ -197,11 +198,14 @@ class ChatFlow(Flow):
     ) -> GraphInvocation:
         """Recover a turn that stopped or failed: continue the tip, with the engine's ``Recovery`` beside the message.
 
-        A tip that holds no turn has nothing to recover. Nothing of the turn was saved, so the session starts, as it
-        does for a first message.
+        A turn that stopped before its first node left LangGraph's pre-run input checkpoint at the tip, so it ran
+        nothing and there is nothing to continue: the message starts a turn there. A ``Command`` would be wrong, because
+        that checkpoint still queues the stopped turn's input, and LangGraph applies the input after the ``Command``'s
+        update, so the stopped turn's status, context and transcript entry would win over the recovery's. Plain input
+        drops it. An input checkpoint that holds no turn starts the session, as for a first message.
         """
-        if _starts_session(tip, snapshot):
-            return self._enter_with(goal, self._first_message_state, graph_config)
+        if tip is not None and tip.pre_run_input:
+            return self._start_turn(goal, graph_config, tip, snapshot)
         return self._enter_with(
             goal, self._recovery_input, graph_config, recovering=True
         )

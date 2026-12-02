@@ -9609,3 +9609,144 @@ class TestAStateUpdateNamesNoMailboxMessage:
             violation.startswith("early") for violation in mailbox_rails.violations
         )
         assert mailbox_rails.lost_messages() == [_MESSAGE]
+
+
+class _TurnState(TypedDict, total=False):
+    status: str
+    trail: Annotated[list[str], operator.add]
+
+
+class _Stopped(Exception):
+    """The run ends here, as a stop does."""
+
+
+def _turns(failing: set[str]) -> StateGraph:
+    """A turn of three steps that each record the status they read, unless ``failing`` names the step."""
+
+    def step(name: str):
+        async def run(state: _TurnState) -> _TurnState:
+            if name in failing:
+                raise _Stopped(name)
+            return {"trail": [f"{name} read {state.get('status')}"]}
+
+        return run
+
+    graph = StateGraph(_TurnState)
+    for name in ("first", "second", "third"):
+        graph.add_node(name, step(name))
+    graph.add_edge(START, "first")
+    graph.add_edge("first", "second")
+    graph.add_edge("second", "third")
+    graph.add_edge("third", END)
+    return graph
+
+
+# What the steps of a turn record when they read the status ``execution``.
+_A_TURN = ["first read execution", "second read execution", "third read execution"]
+
+
+class TestACommandOverTheTip:
+    """What a ``Command`` input does to the tip it continues, on each saver.
+
+    The chat engine recovers a stopped turn with ``Command(update=...)`` and reads the recovery back from the tip's
+    stored state (``ChatFlow._recover_turn``, ``classify_tip``), so these are the saver and LangGraph contracts it
+    relies on.
+    """
+
+    _CONFIG: RunnableConfig = {"configurable": {"thread_id": "1"}}
+
+    @pytest.fixture(
+        name="savers",
+        params=["InMemorySaver", "GitLabWorkflow", "GitLabWorkflow, tip from GraphQL"],
+    )
+    def savers_fixture(self, request: pytest.FixtureRequest) -> SaverFactory:
+        if request.param == "InMemorySaver":
+            return memory_savers()
+        if request.param == "GitLabWorkflow":
+            return gitlab_savers(InMemoryRails())
+        return gitlab_savers(GraphQLTipRails())
+
+    async def _tip(self, savers: SaverFactory) -> Any:
+        tip = await savers().aget_tuple(self._CONFIG)
+        assert tip is not None
+        return tip
+
+    async def _stop_after_the_input_checkpoint(
+        self, savers: SaverFactory, graph_input: Any
+    ) -> None:
+        """Run ``graph_input`` on a saver that stores LangGraph's pre-run input checkpoint and then stops."""
+        saver = savers()
+        save = saver.aput
+
+        async def aput(config, checkpoint, metadata, new_versions):
+            if metadata.get("source") != "input":
+                raise _Stopped("after the input checkpoint")
+            return await save(config, checkpoint, metadata, new_versions)
+
+        with patch.object(saver, "aput", aput), pytest.raises(_Stopped):
+            await (
+                _turns(set())
+                .compile(checkpointer=saver)
+                .ainvoke(graph_input, self._CONFIG)
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "graph_input,expected",
+        [
+            (
+                Command(update={"status": "recovery", "trail": ["recovery"]}),
+                ["recovery", "stopped turn", *_A_TURN],
+            ),
+            (
+                {"status": "execution", "trail": ["next turn"]},
+                ["next turn", *_A_TURN],
+            ),
+        ],
+        ids=["a_command_replays_the_queued_input", "plain_input_drops_it"],
+    )
+    async def test_what_continues_a_pre_run_input_checkpoint(
+        self, savers: SaverFactory, graph_input: Any, expected: list[str]
+    ):
+        """The checkpoint queues the stopped turn's input, and LangGraph applies it after a ``Command``'s update."""
+        graph = _turns(set())
+        await graph.compile(checkpointer=savers()).ainvoke(
+            {"status": "execution", "trail": ["turn"]}, self._CONFIG
+        )
+        await self._stop_after_the_input_checkpoint(
+            savers, {"status": "execution", "trail": ["stopped turn"]}
+        )
+        assert (await self._tip(savers)).metadata["source"] == "input"
+
+        result = await graph.compile(checkpointer=savers()).ainvoke(
+            graph_input, self._CONFIG
+        )
+
+        assert result["trail"] == ["turn", *_A_TURN, *expected]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "recovery_stops_at,stored_status",
+        [("second", "execution"), ("third", "recovery")],
+        ids=["before_its_first_step", "after_its_first_step"],
+    )
+    async def test_a_commands_status_is_stored_with_the_first_step_it_finishes(
+        self, savers: SaverFactory, recovery_stops_at: str, stored_status: str
+    ):
+        """Before then the status is a pending write, which ``GitLabWorkflow`` doesn't store."""
+        with pytest.raises(_Stopped):
+            await (
+                _turns({"second"})
+                .compile(checkpointer=savers())
+                .ainvoke({"status": "execution", "trail": []}, self._CONFIG)
+            )
+
+        with pytest.raises(_Stopped):
+            await (
+                _turns({recovery_stops_at})
+                .compile(checkpointer=savers())
+                .ainvoke(Command(update={"status": "recovery"}), self._CONFIG)
+            )
+
+        tip = await self._tip(savers)
+        assert tip.checkpoint["channel_values"]["status"] == stored_status
