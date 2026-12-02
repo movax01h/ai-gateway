@@ -31,6 +31,10 @@ from duo_workflow_service.policies.file_exclusion_policy import (
     CONTEXT_EXCLUSION_MESSAGE,
     FileExclusionPolicy,
 )
+from duo_workflow_service.policies.tool_call_policy import (
+    as_directory,
+    file_tool_calls,
+)
 from duo_workflow_service.security.secret_redaction import REDACTED_PLACEHOLDER
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
@@ -799,6 +803,9 @@ class ReadFile(DuoBaseTool):
         _gate_read_file_notes(self, _READ_FILE_IMAGE_NOTE)
         return self
 
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return file_tool_calls(self.name, "read", [kwargs.get("file_path")])
+
     async def _execute(self, file_path: str) -> str | list[dict[str, Any]]:
         if not FileExclusionPolicy.is_allowed_for_project(self.project, file_path):
             return FileExclusionPolicy.format_llm_exclusion_message([file_path])
@@ -880,6 +887,9 @@ class ReadFileChunked(DuoBaseTool):
         _gate_read_file_notes(self, _READ_FILE_CHUNKED_IMAGE_NOTE)
         return self
 
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return file_tool_calls(self.name, "read", [kwargs.get("file_path")])
+
     async def _execute(
         self,
         file_path: str,
@@ -941,6 +951,9 @@ class ReadFiles(DuoBaseTool):
     def _gate_image_support_description(self) -> "ReadFiles":
         _strip_note_unless(self, _READ_FILES_IMAGE_NOTE, _image_support_enabled())
         return self
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return file_tool_calls(self.name, "read", kwargs.get("file_paths") or [])
 
     async def _execute(self, file_paths: list[str]) -> str:
         policy = FileExclusionPolicy(self.project)
@@ -1042,6 +1055,9 @@ class WriteFile(DuoBaseTool):
     args_schema: Type[BaseModel] = WriteFileInput
     handle_tool_error: bool = True
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return file_tool_calls(self.name, "write", [kwargs.get("file_path")])
 
     async def _execute(
         self,
@@ -1200,6 +1216,11 @@ class Mkdir(DuoBaseTool):
     args_schema: Type[BaseModel] = MkdirInput
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
 
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        path = as_directory(kwargs.get("directory_path"))
+
+        return file_tool_calls(self.name, "write", [path])
+
     async def _execute(self, directory_path: str) -> str:
         if ".." in directory_path:
             return "Creating directories above the current directory is not allowed"
@@ -1265,6 +1286,9 @@ class EditFile(DuoBaseTool):
     args_schema: Type[BaseModel] = EditFileInput
     handle_tool_error: bool = True
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return file_tool_calls(self.name, "edit", [kwargs.get("file_path")])
 
     async def _execute(self, file_path: str, old_str: str, new_str: str) -> str:
         if not FileExclusionPolicy.is_allowed_for_project(self.project, file_path):
@@ -1338,6 +1362,11 @@ class ListDir(DuoBaseTool):
     Use this instead of trying to run 'ls' commands.
     """
     args_schema: Type[BaseModel] = ListDirInput
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        path = as_directory(kwargs.get("directory"))
+
+        return file_tool_calls(self.name, "read", [path])
 
     async def _execute(self, directory: str) -> str:
         if not FileExclusionPolicy.is_allowed_for_project(self.project, directory):

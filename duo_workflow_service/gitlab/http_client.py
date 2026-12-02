@@ -87,12 +87,16 @@ class GitlabHttpClient(ABC):
         path: str,
         body: str,
         parse_json: bool = True,
+        timeout: Optional[float] = None,
+        retry_transient_errors: bool = True,
     ) -> Any:
         return await self._call(
             path,
             "POST",
             parse_json=parse_json,
             data=body,
+            timeout=timeout,
+            retry_transient_errors=retry_transient_errors,
         )
 
     async def aput(
@@ -172,6 +176,8 @@ class GitlabHttpClient(ABC):
         data: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
         object_hook: Union[Callable, None] = None,
+        timeout: Optional[float] = None,
+        retry_transient_errors: bool = True,
     ) -> Any:
         pass
 

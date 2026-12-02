@@ -25,6 +25,11 @@ from duo_workflow_service.gitlab.url_parser import GitLabUrlParseError, GitLabUr
 from duo_workflow_service.policies.target_tool_governance import (
     enforce_target_tool_governance,
 )
+from duo_workflow_service.policies.tool_call_policy import (
+    NoToolCallPolicyCheck,
+    ToolCallPolicyCheck,
+    other_tool_call,
+)
 from duo_workflow_service.security.secret_redaction import redact_secrets
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.tier_access_checker import TierAccessChecker
@@ -34,6 +39,7 @@ from duo_workflow_service.tools.tool_output_manager import (
     truncate_redacted_window,
     truncate_tool_response,
 )
+from lib.feature_flags import FeatureFlag, is_feature_enabled
 
 log = structlog.stdlib.get_logger("workflow")
 
@@ -206,6 +212,7 @@ class DuoBaseTool(BaseTool):
         """
         saved_kwargs = dict(kwargs)
         kwargs = self._apply_tool_options(kwargs)
+        await self._enforce_tool_call_policies(kwargs)
         await enforce_target_tool_governance(self, kwargs)
         tool_result = await self._execute(*args, **kwargs)
 
@@ -241,6 +248,30 @@ class DuoBaseTool(BaseTool):
         )
 
         return tool_response
+
+    def _tool_call_descriptions(self, _kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
+    async def _enforce_tool_call_policies(self, kwargs: dict[str, Any]) -> None:
+        await self._tool_call_policy_check().enforce_all(
+            lambda: self._tool_calls_to_check(kwargs)
+        )
+
+    def _tool_calls_to_check(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._tool_call_descriptions(kwargs) or [other_tool_call(self.name)]
+
+    def _tool_call_policy_check(self) -> ToolCallPolicyCheck | NoToolCallPolicyCheck:
+        if not is_feature_enabled(FeatureFlag.AI_AGENT_TOOL_CALL_POLICIES):
+            return NoToolCallPolicyCheck()
+
+        if not self.project:
+            return NoToolCallPolicyCheck()
+
+        return ToolCallPolicyCheck(
+            gitlab_client=self.gitlab_client,
+            project_id=self.project["id"],
+            session_id=self.workflow_id,
+        )
 
     @abstractmethod
     async def _execute(self, *args: Any, **kwargs: Any) -> Any:
