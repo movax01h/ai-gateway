@@ -4,6 +4,9 @@ import structlog
 from langchain_core.messages import AIMessage, BaseMessage, ToolCall, ToolMessage
 from langchain_core.runnables import RunnableConfig
 
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    is_recovering,
+)
 from duo_workflow_service.agent_platform.v1.components.supervisor_v2.delegate_task import (
     DelegateTask,
 )
@@ -98,7 +101,9 @@ class DelegationCollectNode:
             run_record = self._run_record(state, call_id)
             subagent_name = str(call["args"]["subagent_name"])
             subsession_id = run_record["subsession_id"]
-            status, content = self._resolve_run(run_record, subagent_name)
+            status, content = self._resolve_run(
+                run_record, subagent_name, recovering=is_recovering(state)
+            )
 
             self._ui_history.log.success(
                 content,
@@ -208,14 +213,20 @@ class DelegationCollectNode:
         return record
 
     def _resolve_run(
-        self, run_record: SubsessionRun, subagent_name: str
+        self, run_record: SubsessionRun, subagent_name: str, *, recovering: bool
     ) -> tuple[DelegationStatus, str]:
-        """Turn one dispatched delegation's run record into ``(status, content)``."""
+        """Turn one dispatched delegation's run record into ``(status, content)``.
+
+        An error is logged at ``info`` while the turn is being recovered, because then it is the record
+        ``SubagentDispatchNode`` writes for a delegation it didn't run, which is expected and not a failure. A real
+        failure was already logged at ``error`` when the dispatch ran.
+        """
         subsession_id = run_record["subsession_id"]
 
         if run_record["status"] == DelegationStatus.ERROR:
             error_message = run_record["error"]
-            self._logger.error(
+            log_failure = self._logger.info if recovering else self._logger.error
+            log_failure(
                 f"Subagent invocation failed: {error_message}",
                 subagent_name=subagent_name,
                 subsession_id=subsession_id,
