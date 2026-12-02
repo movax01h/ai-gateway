@@ -807,7 +807,13 @@ def _model_name() -> str:
     it says nothing rather than guess.
     """
     metadata = get_model_metadata()
-    name = getattr(metadata, "friendly_name", None) if metadata else None
+    if metadata is None:
+        return ""
+    # The friendly name is set when the metadata is built; a metadata that lacks it still has the
+    # model's own name in its definition, which is what models.yml calls the same thing.
+    name = getattr(metadata, "friendly_name", None) or getattr(
+        getattr(metadata, "llm_definition", None), "name", None
+    )
     return str(name).strip() if name else ""
 
 
@@ -818,6 +824,8 @@ def _model_detail(model: str, scan_effort: Optional[Any]) -> str:
     uses. It is checked against `SCAN_EFFORT_TIERS`, the table the flow's caps come from, so an
     unrecognised value is left out instead of echoed back to the customer.
     """
+    if not model:
+        return ""
     effort = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
     if effort in SCAN_EFFORT_TIERS:
         return f"{model} ({effort} effort)"

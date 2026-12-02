@@ -1,7 +1,9 @@
 """Tests for the deterministic bl_write_sast_report tool."""
 
+import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Optional
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from langchain_core.tools import ToolException
@@ -9,6 +11,8 @@ from structlog.testing import capture_logs
 
 import duo_workflow_service.tools.bl_report as dedup_mod
 import duo_workflow_service.tools.bl_write_sast_report as bl
+from ai_gateway.model_metadata import ModelMetadata, ModelMetadataByTag
+from ai_gateway.model_selection import ModelSelectionConfig
 from contract import contract_pb2
 from duo_workflow_service.bl_security.findings import TRIAGE_CLAUSE_MAX, Finding
 from duo_workflow_service.tools.bl_report import BlDedupFindings
@@ -73,6 +77,7 @@ class TestModelDetail:
             ("Claude Sonnet 5.5", None, "Claude Sonnet 5.5"),
             ("Claude Sonnet 5.5", "turbo", "Claude Sonnet 5.5"),
             ("Claude Sonnet 5.5", 7, "Claude Sonnet 5.5"),
+            ("", "low", ""),
         ],
     )
     def test_the_effort_is_named_only_when_the_flow_declares_it(
@@ -81,35 +86,72 @@ class TestModelDetail:
         # An unrecognised value is left out, never echoed back to the customer.
         assert bl._model_detail(name, scan_effort) == expected
 
-    def test_the_name_is_the_routed_default_model(self):
-        # `get_model_metadata` reads the default of the by-tag object, which routing
-        # may have swapped: the row names the model that actually ran the prompts.
-        by_tag = MagicMock()
-        by_tag.get.return_value = by_tag.default
-        by_tag.default.friendly_name = "Claude Sonnet 5.5"
-        by_tag.by_tag = {}
-        token = current_model_metadata_with_size_context.set(by_tag)
+    @staticmethod
+    def _by_tag(identifier: str, by_tag: Optional[dict] = None):
+        """A real by-tag metadata whose default is the model `identifier` names."""
+        definition = ModelSelectionConfig.instance().get_model(identifier)
+        return ModelMetadataByTag(
+            default=ModelMetadata(
+                llm_definition=definition, name=identifier, provider="gitlab"
+            ),
+            by_tag=by_tag or {},
+        )
+
+    def _name_with(self, metadata) -> str:
+        token = current_model_metadata_with_size_context.set(metadata)
         try:
-            assert bl._model_name() == "Claude Sonnet 5.5"
+            return bl._model_name()
         finally:
             current_model_metadata_with_size_context.reset(token)
+
+    def test_the_name_is_the_routed_default_model(self):
+        # Routing swaps `default` to the model it picked, so the row names the model
+        # that actually ran the prompts, not the one the by-tag table lists first.
+        routed = self._by_tag("claude_sonnet_5_5_vertex")
+        original = self._by_tag("claude_haiku_4_5_20251001_vertex")
+        routed.default = ModelMetadata(
+            llm_definition=routed.default.llm_definition,
+            name="claude_sonnet_5_5_vertex",
+            provider="gitlab",
+        )
+
+        assert self._name_with(routed) == "Claude Sonnet 5.5"
+        assert self._name_with(original) != "Claude Sonnet 5.5"
 
     def test_no_metadata_names_no_model(self):
+        assert self._name_with(None) == ""
+
+    def test_a_metadata_with_no_friendly_name_falls_back_to_the_definition(self):
+        # The metadata the interceptor builds sets the friendly name; one that lacks it is
+        # still named by its definition rather than producing an empty "unknown" row.
+        metadata = self._by_tag("claude_sonnet_5_5_vertex")
+        metadata.default.friendly_name = None
+
+        assert self._name_with(metadata) == "Claude Sonnet 5.5"
+
+    def test_execute_writes_no_row_when_no_metadata_reached_the_run(self, monkeypatch):
+        # The path the approved rule names: no metadata, no row, even with an effort set.
+        written = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runWriteFile"):
+                written["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
         token = current_model_metadata_with_size_context.set(None)
         try:
-            assert bl._model_name() == ""
+            asyncio.run(
+                _writer()._execute([{"file": "a.rb", "body": "x"}], scan_effort="low")
+            )
         finally:
             current_model_metadata_with_size_context.reset(token)
 
-    def test_a_metadata_with_no_friendly_name_names_no_model(self):
-        by_tag = MagicMock()
-        by_tag.get.return_value = by_tag.default
-        by_tag.default.friendly_name = None
-        token = current_model_metadata_with_size_context.set(by_tag)
-        try:
-            assert bl._model_name() == ""
-        finally:
-            current_model_metadata_with_size_context.reset(token)
+        report = json.loads(written["contents"])
+        assert "details" not in report["vulnerabilities"][0]
+        assert not any(
+            m["value"].startswith("Model:") for m in report["scan"]["messages"]
+        )
 
 
 def test_the_report_writer_takes_no_project_id():
@@ -834,9 +876,9 @@ class TestTriageVerdictAudit:
         report = _build_report(out)
         vuln = report["vulnerabilities"][0]
         # The vulnerability object must not grow audit fields: it carries only
-        # the fixed set below. `details` holds the model row and nothing else; the
-        # anchor state and the triage clause + verdict are pipeline internals, they
-        # go to the log, and the RAW model-authored keys (`verdict` / `clause` /
+        # the fixed set below. `details` holds only the model row, and is absent here
+        # because no model was set; the anchor state and the triage clause + verdict
+        # are pipeline internals, they go to the log, and the RAW model-authored keys (`verdict` / `clause` /
         # `evidence` / `triage_evidence`) are never emitted at all.
         assert set(vuln) == {
             "id",
