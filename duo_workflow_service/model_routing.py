@@ -38,8 +38,6 @@ CLASSIFIER_PROMPT_ID = "classify_goal_tier"
 # Long requests take Claude Haiku 5.5 up to 4 s with thinking.
 CLASSIFIER_TIMEOUT_S = 5.0
 CLASSIFIER_MAX_CHARS = 6000
-# Long requests are rarely fully specified, so a small answer for one goes to medium.
-_SMALL_MAX_CHARS = 3000
 RESOURCE_PATHS = {"work_item": "issues", "merge_request": "merge_requests"}
 
 
@@ -63,7 +61,7 @@ class RoutingDecision(BaseModel):
 
     Attributes:
         feature_setting: The feature setting whose `models_for_tags` policy was used.
-        tag: The tag the request routed to: the classifier's pick, except that a `small` pick for a long or
+        tag: The tag the request routed to: the classifier's pick, except that a `small` pick for a
             `large`-hinted task is raised to `medium`. The log line keeps the pick as `raw_answer`.
         matched_keywords: The keywords passed to the classifier as a hint: every keyword of the first declared tag
             found in the task, copied from `unit_primitives.yml`. Empty when no keyword matched. They can belong to
@@ -101,8 +99,9 @@ async def route_default_model(
         resource = await resource_task_text(http_client, project, additional_context)
         trigger = envelope_fields(additional_context, "agent_platform_trigger_context")
         if trigger.get("event_type") != "mention":
+            # Capped like a mention, so the keyword hint reads what the classifier reads.
             return await route_default_model_by_classifier(
-                resource or goal, user, prompt_registry
+                (resource or goal)[:CLASSIFIER_MAX_CHARS], user, prompt_registry
             )
 
         conversation = trigger.get("triggering_conversation") or goal
@@ -149,7 +148,17 @@ async def resource_task_text(
     body = (
         json.loads(response.body) if isinstance(response.body, str) else response.body
     )
-    return f"{body.get('title') or ''}\n\n{body.get('description') or ''}".strip()
+    description = strip_html_comments(body.get("description") or "")
+    return f"{body.get('title') or ''}\n\n{description}".strip()
+
+
+def strip_html_comments(text: str) -> str:
+    """Text without HTML comments, the guidance that issue and merge request templates leave in.
+
+    An unclosed comment runs to the end, as it does when GitLab renders the description.
+    """
+    head, *comments = text.split("<!--")
+    return head + "".join(comment.partition("-->")[2] for comment in comments)
 
 
 async def route_default_model_by_classifier(
@@ -207,15 +216,10 @@ async def route_default_model_by_classifier(
     except asyncio.TimeoutError:
         answer = "timeout"
 
-    # A small answer is trusted only for a short request with no large keyword. A long request is rarely
-    # fully specified, and a large keyword hint means the task may be harder than it reads. Both go to
+    # A large keyword hint means the task may be harder than it reads, so a small answer for one goes to
     # medium, when the policy has one.
     raw_answer = answer
-    if (
-        answer == "small"
-        and "medium" in metadata_by_tag.by_tag
-        and (len(task) > _SMALL_MAX_CHARS or hint_tag == "large")
-    ):
+    if answer == "small" and "medium" in metadata_by_tag.by_tag and hint_tag == "large":
         answer = "medium"
 
     routed = metadata_by_tag.by_tag.get(answer)
