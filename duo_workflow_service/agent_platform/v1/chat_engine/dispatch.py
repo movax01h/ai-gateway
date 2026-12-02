@@ -181,10 +181,14 @@ def _placed_by_rails(
 ) -> TipState:
     """Place a turn in progress from Rails, which is the only signal for what leaves no mark on the tip.
 
+    Only called for a tip in a turn: the pre-run input checkpoint, or one with nodes to run next.
+
     ``rails_status`` says a turn stopped or failed. A stop of a session at rest with a question pending writes no
     checkpoint, so its tip is the one a session still waiting for the answer has, and a stop or a failure of a running
-    turn leaves a tip that still has nodes to run. ``waiting_on_user`` is ``Flow``'s signal that the turn waits on the
-    user: the entry arrived as a RESUME, which Rails sends from its awaiting statuses.
+    turn leaves a tip that still has nodes to run. ``waiting_on_user`` says the turn waits on the user: the entry
+    arrived as a RESUME, which Rails sends from its awaiting statuses. It stands in for the tip's pending interrupt
+    writes, the authoritative record of a waiting question, which the tip decoded from GraphQL doesn't carry until the
+    engine reads the paused questions at entry (epic gitlab-org&24616).
     """
     if ended_early := _ENDED_EARLY.get(rails_status or ""):
         return ended_early

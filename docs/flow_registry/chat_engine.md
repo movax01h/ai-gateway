@@ -105,14 +105,15 @@ says nothing. A status Rails reports can be stale, so it is the last resort. In 
      as a running turn's does.
    - A turn fails. The failure handler adds an error entry to `ui_chat_log` and writes no status.
 1. **LangGraph's pre-run input checkpoint** at the tip is a running turn. Nothing in it can be waiting yet.
-1. **An entry that arrived as a RESUME**, which Rails sends only from a status that waits on the user, waits at a gate
-   or a tool approval. That is what the table's pending `__interrupt__` writes stand for. Rails is the only signal
-   here too: the tip of a turn that waits has nodes to run, as a running turn's does.
+1. **A question pending at a gate or a tool approval** means the turn waits. The tip's pending `__interrupt__` writes
+   are the authoritative record of it: a gate's question is stored with the paused step (ADR-003 §6). The tip an entry
+   decodes from GraphQL carries no writes yet, so until [Addressing](https://gitlab.com/groups/gitlab-org/-/work_items/24616) has the engine read the paused questions on every
+   entry, dispatch takes an entry that arrived as a RESUME, which Rails sends only from a status that waits on the
+   user, in their place.
 1. **Anything else** is a running turn.
 
-Dispatch reads the channel values a checkpoint stores, not a snapshot, and doesn't read the pending writes, because they
-aren't a reliable signal: the checkpoint an entry decodes from GraphQL carries none, `GitLabWorkflow` keeps only
-interrupt writes, and a crash or an out-of-band state update can leave none. Whether a run is live is Rails's too, but
+Dispatch reads the status from the channel values a checkpoint stores, not from a snapshot: a status update that is
+still a pending write is lost on `GitLabWorkflow`, which keeps only interrupt writes. Whether a run is live is Rails's, but
 dispatch doesn't ask: Workhorse holds a lock on the session while a run is live and refuses a second one
 (`Failed to acquire lock on workflow`), so an entry that reaches dispatch has no other run beside it. Beyond these
 signals, the Rails status is a projection of the tip, reconciled toward it.
@@ -205,8 +206,8 @@ no `cancelled_turn`. Legacy `chat.Workflow` recovers the same way.
 `ChatFlow` overrides `Flow`'s stop recovery to leave the session at the tip. A message on a session Rails reports
 `stopped` or `failed` enters as a RECOVER_TURN. The graph input is a `Command`, so LangGraph keeps what the tip still
 had to run and runs it again, in the component the turn was in. A TURN would drop those tasks and start at the entry
-point. That is the right place only for a graph with one agent: in a pipeline of agents it restarts at the first one, and
-a stop in the reviewer would run the architect again.
+point. That is the right place only for a graph with one agent: in a flow of several agents it restarts at
+the first one, and a stop in the reviewer would run the architect again.
 
 What runs again doesn't act on what the user interrupted. The entry sets the status to `recovery`, which is an engine
 status of its own: Rails and the client see a running session, because the checkpointer maps it to the same checkpoint
