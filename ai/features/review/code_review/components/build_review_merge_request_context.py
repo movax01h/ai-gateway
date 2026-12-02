@@ -155,6 +155,14 @@ class BuildReviewMergeRequestContextInput(ProjectResourceInput):
             "lightweight mode, whose output is the list."
         ),
     )
+    include_renamed_files: Annotated[bool, InjectedToolArg] = Field(
+        default=False,
+        description=(
+            "Lightweight mode only. If True, <changed_files> also lists the files "
+            "that are only renamed. Such a file has no diff, so the list omits it "
+            "by default."
+        ),
+    )
 
 
 class BuildReviewMergeRequestContext(DuoBaseTool):
@@ -204,13 +212,16 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
             "include_instruction_format_hint", True
         )
         include_changed_files_list = kwargs.get("include_changed_files_list", False)
+        include_renamed_files = kwargs.get("include_renamed_files", False)
         context = await self._build_context(
             validation_result, only_diffs, lightweight, baseline_sha
         )
 
         if lightweight:
             return self._format_lightweight_output(
-                context, include_instruction_format_hint=include_instruction_format_hint
+                context,
+                include_instruction_format_hint=include_instruction_format_hint,
+                include_renamed_files=include_renamed_files,
             )
         return self._format_output(
             context,
@@ -262,17 +273,18 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
             diff_file_paths,
         )
 
-        # Lightweight mode: return only file paths and custom instructions
-        if lightweight:
-            return {
-                "file_paths": diff_file_paths,
-                "custom_instructions": custom_instructions,
-            }
-
         renamed_files = {}
         for diff in diffs_data:
             if diff.get("renamed_file", False):
                 renamed_files[diff.get("new_path")] = diff.get("old_path")
+
+        # Lightweight mode: return only file paths and custom instructions
+        if lightweight:
+            return {
+                "file_paths": diff_file_paths,
+                "renamed_files": renamed_files,
+                "custom_instructions": custom_instructions,
+            }
 
         review_scope, changed_lines = await self._resolve_review_scope(
             validation_result, mr_data, baseline_sha, diffs_and_paths
@@ -756,10 +768,19 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
             return None
 
     def _format_lightweight_output(
-        self, context: dict, include_instruction_format_hint: bool = True
+        self,
+        context: dict,
+        include_instruction_format_hint: bool = True,
+        include_renamed_files: bool = False,
     ) -> str:
         """Format lightweight output with only file paths and custom instructions."""
-        file_paths = "\n".join(f"- {path}" for path in context["file_paths"])
+        paths = context["file_paths"]
+        if include_renamed_files:
+            # A pure rename has no diff, so file_paths misses it; dict.fromkeys keeps
+            # the order and dedupes a rename that also changed content.
+            paths = dict.fromkeys([*paths, *context["renamed_files"]])
+        # A path can spell `</changed_files>`, so escape it like the full output does.
+        file_paths = "\n".join(f"- {escape_text(path)}" for path in paths)
         custom_instructions_section = format_instructions(
             context.get("custom_instructions", []),
             include_format_hint=include_instruction_format_hint,
