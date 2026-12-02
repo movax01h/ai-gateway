@@ -165,6 +165,36 @@ def test_lite_llm_completion_resolves_vertex_location(
     assert model.vertex_location == expected
 
 
+@pytest.mark.asyncio
+async def test_lite_llm_completion_fn_instances_share_one_http_client():
+    container = ContainerModels()
+    container.config.from_dict(
+        {
+            "custom_models": {"enabled": False, "user_id_header": None},
+            "bedrock_guardrail_config": None,
+            "fireworks_api_base_url": "",
+            "vertex_text_model": {"location": "us-east1"},
+            "vertexai_location": None,
+            "mock_model_responses": False,
+            "use_agentic_mock": False,
+        }
+    )
+
+    first = container.lite_llm_completion_fn(
+        model="codestral-2508", completion_type=CompletionType.TEXT
+    )
+    second = container.lite_llm_completion_fn(
+        model="codestral-2508", completion_type=CompletionType.TEXT
+    )
+
+    assert first is not second
+    assert first.http_async_client is second.http_async_client
+    assert first.http_async_client is container.http_async_client_fireworks()
+    assert isinstance(first.http_async_client, httpx.AsyncClient)
+
+    await container.http_async_client_fireworks().aclose()
+
+
 @pytest.mark.parametrize("vertexai_location", [None, "europe-west2"])
 def test_lite_llm_embedding_uses_vertexai_location(vertexai_location):
     container = ContainerModels()
