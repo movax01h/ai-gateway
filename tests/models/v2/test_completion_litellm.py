@@ -1,8 +1,10 @@
 # pylint: disable=too-many-lines
+import json
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import litellm
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
@@ -16,6 +18,7 @@ from ai_gateway.models.v2.completion_litellm import (
     CompletionLiteLLM,
     resolve_vertex_completion_location,
 )
+from ai_gateway.models.v2.container import ContainerModels
 
 
 @pytest.fixture(name="message_content")
@@ -315,6 +318,81 @@ class TestBuildCompletionArgs:
         )
         assert args["extra_headers"]["x-session-affinity"] == "test-session-123"
 
+    def test_fireworks_client_on_the_shared_http_client(self, fim_model):
+        fim_model.http_async_client = httpx.AsyncClient()
+        fim_model.request_timeout = 7
+
+        args = fim_model._build_completion_args(
+            "prompt",
+            None,
+            None,
+            False,
+            api_base="https://api.fireworks.ai/inference/v1",
+            api_key="test-key",
+        )
+
+        client = args["client"]
+        assert client.base_url == "https://api.fireworks.ai/inference/v1/"
+        assert client.api_key == "test-key"
+        assert client.timeout == 7
+        assert client.max_retries == 0
+
+    @pytest.mark.parametrize(
+        ("fixture_name", "with_pool", "kwargs"),
+        [
+            (
+                "fim_model",
+                False,
+                {"api_base": "https://api.fireworks.ai", "api_key": "test-key"},
+            ),
+            ("fim_model", True, {"api_base": "https://api.fireworks.ai"}),
+            ("fim_model", True, {"api_key": "test-key"}),
+            (
+                "text_model",
+                True,
+                {"api_base": "https://api.fireworks.ai", "api_key": "test-key"},
+            ),
+        ],
+    )
+    def test_no_client(self, request, fixture_name, with_pool, kwargs):
+        model = request.getfixturevalue(fixture_name)
+        if with_pool:
+            model.http_async_client = httpx.AsyncClient()
+
+        args = model._build_completion_args("prompt", None, None, False, **kwargs)
+
+        assert "client" not in args
+
+    def test_no_client_without_a_request_timeout(self, fim_model):
+        fim_model.http_async_client = httpx.AsyncClient()
+        fim_model.request_timeout = None
+
+        args = fim_model._build_completion_args(
+            "prompt",
+            None,
+            None,
+            False,
+            api_base="https://api.fireworks.ai",
+            api_key="test-key",
+        )
+
+        assert "client" not in args
+
+    def test_no_client_when_litellm_has_a_session(self, fim_model):
+        fim_model.http_async_client = httpx.AsyncClient()
+
+        with patch.object(litellm, "aclient_session", httpx.AsyncClient()):
+            args = fim_model._build_completion_args(
+                "prompt",
+                None,
+                None,
+                False,
+                api_base="https://api.fireworks.ai",
+                api_key="test-key",
+            )
+
+        assert "client" not in args
+
     def test_vertex_ai_location(self, text_model):
         args = text_model._build_completion_args(
             prompt="test",
@@ -433,6 +511,63 @@ def rate_limited_server_fixture():
     server.close()
 
 
+class KeepAliveServer:
+    """Answers text completions over keep-alive connections and counts the connections."""
+
+    def __init__(self):
+        self.connections = 0
+        server = self
+        body = json.dumps(
+            {
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "codestral-2508",
+                "choices": [{"index": 0, "text": "ok", "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+        ).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                server.connections += 1
+                super().setup()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length", 0)))
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_port}/inference/v1"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join()
+
+
+@pytest.fixture(name="keep_alive_server")
+def keep_alive_server_fixture():
+    server = KeepAliveServer()
+    yield server
+    server.close()
+
+
 class TestAGenerate:
     @pytest.fixture
     def fim_model(self):
@@ -536,6 +671,45 @@ class TestAGenerate:
             )
 
         assert rate_limited_server.requests == 1
+
+    @pytest.mark.asyncio
+    async def test_fireworks_on_the_shared_client_sends_one_request_per_attempt(
+        self, fim_model, messages, rate_limited_server
+    ):
+        fim_model.http_async_client = ContainerModels().http_async_client_fireworks()
+        fim_model.request_timeout = 5
+
+        def no_retry(*_args, **_kwargs):
+            return lambda fn: fn
+
+        with (
+            patch(
+                "ai_gateway.models.v2.completion_litellm.create_fireworks_retry_decorator",
+                new=no_retry,
+            ),
+            pytest.raises(litellm.RateLimitError),
+        ):
+            await fim_model._agenerate(
+                messages, api_base=rate_limited_server.url, api_key="test-key"
+            )
+
+        await fim_model.http_async_client.aclose()
+        assert rate_limited_server.requests == 1
+
+    @pytest.mark.asyncio
+    async def test_fireworks_calls_share_one_connection(
+        self, fim_model, messages, keep_alive_server
+    ):
+        fim_model.http_async_client = ContainerModels().http_async_client_fireworks()
+
+        for _ in range(3):
+            result = await fim_model._agenerate(
+                messages, api_base=keep_alive_server.url, api_key="test-key"
+            )
+            assert result.generations[0].message.content == "ok"
+
+        await fim_model.http_async_client.aclose()
+        assert keep_alive_server.connections == 1
 
 
 class TestStreamSync:

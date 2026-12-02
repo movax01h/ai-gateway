@@ -19,6 +19,7 @@ from typing import (
     override,
 )
 
+import httpx
 import litellm
 from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
@@ -27,6 +28,8 @@ from langchain_core.callbacks import (
 from langchain_core.language_models.chat_models import BaseChatModel, _ChatModelBinding
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from openai import AsyncOpenAI
+from pydantic import Field
 
 from ai_gateway.config import ConfigBedrockGuardrail
 from ai_gateway.model_selection.models import CompletionType
@@ -128,6 +131,10 @@ class CompletionLiteLLM(BaseChatModel):
     user_id_header: Optional[str] = None
     bedrock_guardrail_config: Optional[ConfigBedrockGuardrail] = None
     vertex_location: str = "us-central1"
+    # The HTTP client for Fireworks calls. Without it, each call opens a new connection.
+    http_async_client: Optional[httpx.AsyncClient] = Field(
+        default=None, exclude=True, repr=False
+    )
 
     class Config:
         arbitrary_types_allowed = True
@@ -185,6 +192,34 @@ class CompletionLiteLLM(BaseChatModel):
             raise ValueError("fim_format is required for FIM completion type")
         return self.fim_format.format(prefix=prefix, suffix=suffix or "")
 
+    def _fireworks_client(
+        self, api_base: Optional[str], api_key: Optional[str]
+    ) -> Optional[AsyncOpenAI]:
+        """Return an OpenAI SDK client that uses the shared HTTP client.
+
+        LiteLLM builds a new HTTP client for each text completion call that has no client, so each call pays for a DNS
+        lookup and a TCP and TLS handshake. The SDK client is a thin wrapper. Only the HTTP client lives across calls.
+
+        When the operator installs `litellm.aclient_session` (mutual TLS), LiteLLM already shares that session, and it
+        must stay in use.
+        """
+        if litellm.aclient_session is not None:
+            return None
+
+        if not (
+            self.http_async_client and api_base and api_key and self.request_timeout
+        ):
+            return None
+
+        return AsyncOpenAI(
+            api_key=api_key,
+            base_url=api_base,
+            http_client=self.http_async_client,
+            timeout=self.request_timeout,
+            # LiteLLM does not apply `_FIREWORKS_SDK_RETRIES_OFF` to a client that it did not build.
+            max_retries=0,
+        )
+
     def _build_completion_args(
         self,
         prompt: str,
@@ -231,6 +266,9 @@ class CompletionLiteLLM(BaseChatModel):
             if session_id:
                 completion_args.setdefault("extra_headers", {})
                 completion_args["extra_headers"]["x-session-affinity"] = session_id
+            client = self._fireworks_client(api_base, api_key)
+            if client:
+                completion_args["client"] = client
 
         if self.custom_llm_provider == "vertex_ai":
             completion_args["vertex_ai_location"] = (
