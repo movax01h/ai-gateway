@@ -37,12 +37,14 @@ from duo_workflow_service.bl_security.findings import (
 )
 from duo_workflow_service.bl_security.model_text import model_impact, model_title
 from duo_workflow_service.bl_security.target_files import resolve_target_files
+from duo_workflow_service.bl_security.units import SCAN_EFFORT_TIERS
 from duo_workflow_service.executor.action import _execute_action, _read_file_fully
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
 from duo_workflow_service.security.secret_redaction import redact_secrets
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.filesystem import validate_duo_context_exclusions
+from lib.context import get_model_metadata
 
 __all__ = ["BlWriteSastReport"]
 
@@ -58,6 +60,11 @@ _ANALYZER_VERSION = "0.1.0"
 
 # The first schema version that defines `scan.partial_scan`.
 _REPORT_SCHEMA_VERSION = "15.2.2"
+
+#: The `details` row that names the model and effort a finding came from. It sits on the finding
+#: because the customer compares runs across models; it is a fact about the finding's source, not
+#: pipeline state, so it belongs in the report where the anchor and triage state do not.
+_MODEL_DETAIL_NAME = "Model"
 
 _SEVERITY_MAP = {
     "critical": "Critical",
@@ -791,6 +798,32 @@ _COVERAGE_UNAVAILABLE = (
 )
 
 
+def _model_name() -> str:
+    """The model this run reviewed with, or "" when the run carried no model metadata.
+
+    `get_model_metadata()` returns the request's routed default, which is the model the review
+    prompts ran on, not the one the request started with. ``None`` means no metadata reached the
+    service and the prompt registry used a default of its own: the writer cannot name that model, so
+    it says nothing rather than guess.
+    """
+    metadata = get_model_metadata()
+    name = getattr(metadata, "friendly_name", None) if metadata else None
+    return str(name).strip() if name else ""
+
+
+def _model_detail(model: str, scan_effort: Optional[Any]) -> str:
+    """The `Model` value: ``Claude Sonnet 5.5 (low effort)``, or the bare name when no effort is known.
+
+    The effort is the scan setting that pruned the review, in the same words the coverage sentence
+    uses. It is checked against `SCAN_EFFORT_TIERS`, the table the flow's caps come from, so an
+    unrecognised value is left out instead of echoed back to the customer.
+    """
+    effort = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
+    if effort in SCAN_EFFORT_TIERS:
+        return f"{model} ({effort} effort)"
+    return model
+
+
 def _coverage_record(raw: Any) -> Optional[dict]:
     """One stage's coverage record, tolerant of a JSON-string context value."""
     if isinstance(raw, str):
@@ -902,6 +935,11 @@ class BlWriteSastReportInput(BaseModel):
         "(context:<prep>.tool_responses.units). Their `files` become "
         "`scan.reviewed_files`: repo-relative paths with '/' separators; an empty "
         "list means nothing was reviewed. Omitted when unknown.",
+    )
+    scan_effort: Optional[str] = Field(
+        default=None,
+        description="The scan effort tier (low|standard|high). Names the effort "
+        "on the `Model` row of every finding and in scan.messages. Optional.",
     )
     review_coverage: Optional[Any] = Field(
         default=None,
@@ -1109,12 +1147,14 @@ class BlWriteSastReport(DuoBaseTool):
         partial: bool = False,
         sources: Optional[dict] = None,
         reviewed_files: Optional[List[str]] = None,
+        model: str = "",
     ) -> dict:
         """Build the report; `partial` sets `scan.partial_scan` to `{"mode": "differential"}`.
 
         Only a `target_files` scan is partial, as with diff-based GitLab Advanced SAST. Any scan with a known
         reviewed set lists it in `scan.reviewed_files` (GitLab honors it for BLSA only); `[]` means nothing was
-        reviewed and the field is omitted when the set is unknown.
+        reviewed and the field is omitted when the set is unknown. `model` is the `Model` value written on
+        every finding and in `scan.messages`; empty writes neither.
         """
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
         identity = {
@@ -1196,6 +1236,14 @@ class BlWriteSastReport(DuoBaseTool):
             title = model_title(f.raw.get("title"))
             if title:
                 vuln["name"] = title
+            if model:
+                vuln["details"] = {
+                    _MODEL_DETAIL_NAME: {
+                        "type": "text",
+                        "name": _MODEL_DETAIL_NAME,
+                        "value": model,
+                    }
+                }
             # Only a scope_offset signature: GitLab matches on the highest-priority
             # algorithm present, and that ranks above hash and location.
             if signature:
@@ -1228,6 +1276,7 @@ class BlWriteSastReport(DuoBaseTool):
             # then how much of what it DID report is anchored at a located line
             # rather than a claimed one (see ANCHOR VERIFICATION).
             "messages": _coverage_messages(coverage or [])
+            + ([{"level": "info", "value": f"Model: {model}"}] if model else [])
             + [_anchor_message(findings)],
         }
         if partial:
@@ -1249,7 +1298,10 @@ class BlWriteSastReport(DuoBaseTool):
         target_files: Optional[Any] = None,
         reviewed_units: Optional[Any] = None,
         known_findings: Optional[Any] = None,
+        scan_effort: Optional[str] = None,
     ) -> str:
+        # The model is read here and passed down as a plain string, like `coverage`: a report built
+        # from a string is testable without a context var, and the value is resolved once.
         known = _usable_known(known_findings)
         # Only the writer's own pinning may set these; the model's copies are not trusted.
         untrusted = ("known_finding_id", "_pinned_k", "_known", "cwe_change_reason")
@@ -1318,6 +1370,7 @@ class BlWriteSastReport(DuoBaseTool):
             partial=partial,
             sources=sources,
             reviewed_files=reviewed,
+            model=_model_detail(_model_name(), scan_effort),
         )
         contents = json.dumps(report, ensure_ascii=False, indent=2)
 

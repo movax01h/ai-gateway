@@ -1,7 +1,7 @@
 """Tests for the deterministic bl_write_sast_report tool."""
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain_core.tools import ToolException
@@ -17,6 +17,7 @@ from duo_workflow_service.tools.bl_write_sast_report import (
     BlWriteSastReportInput,
 )
 from duo_workflow_service.tools.duo_base_tool import STABLE_VERSION_THRESHOLD
+from lib.context import current_model_metadata_with_size_context
 
 
 def _dedup():
@@ -59,6 +60,56 @@ def _audit(findings, **kwargs):
 def test_the_bl_tools_are_hidden_from_list_tools():
     # ListTools publishes only tools at or above STABLE_VERSION_THRESHOLD.
     assert BlWriteSastReport.tool_version < STABLE_VERSION_THRESHOLD
+
+
+class TestModelDetail:
+    """The `Model` value names the review model and the effort that pruned it."""
+
+    @pytest.mark.parametrize(
+        ("name", "scan_effort", "expected"),
+        [
+            ("Claude Sonnet 5.5", "low", "Claude Sonnet 5.5 (low effort)"),
+            ("Claude Sonnet 5.5", "  HIGH ", "Claude Sonnet 5.5 (high effort)"),
+            ("Claude Sonnet 5.5", None, "Claude Sonnet 5.5"),
+            ("Claude Sonnet 5.5", "turbo", "Claude Sonnet 5.5"),
+            ("Claude Sonnet 5.5", 7, "Claude Sonnet 5.5"),
+        ],
+    )
+    def test_the_effort_is_named_only_when_the_flow_declares_it(
+        self, name, scan_effort, expected
+    ):
+        # An unrecognised value is left out, never echoed back to the customer.
+        assert bl._model_detail(name, scan_effort) == expected
+
+    def test_the_name_is_the_routed_default_model(self):
+        # `get_model_metadata` reads the default of the by-tag object, which routing
+        # may have swapped: the row names the model that actually ran the prompts.
+        by_tag = MagicMock()
+        by_tag.get.return_value = by_tag.default
+        by_tag.default.friendly_name = "Claude Sonnet 5.5"
+        by_tag.by_tag = {}
+        token = current_model_metadata_with_size_context.set(by_tag)
+        try:
+            assert bl._model_name() == "Claude Sonnet 5.5"
+        finally:
+            current_model_metadata_with_size_context.reset(token)
+
+    def test_no_metadata_names_no_model(self):
+        token = current_model_metadata_with_size_context.set(None)
+        try:
+            assert bl._model_name() == ""
+        finally:
+            current_model_metadata_with_size_context.reset(token)
+
+    def test_a_metadata_with_no_friendly_name_names_no_model(self):
+        by_tag = MagicMock()
+        by_tag.get.return_value = by_tag.default
+        by_tag.default.friendly_name = None
+        token = current_model_metadata_with_size_context.set(by_tag)
+        try:
+            assert bl._model_name() == ""
+        finally:
+            current_model_metadata_with_size_context.reset(token)
 
 
 def test_the_report_writer_takes_no_project_id():
@@ -175,6 +226,37 @@ class TestBuildReport:
     def test_reviewed_files_omitted_when_unknown(self):
         scan = _writer()._build_report(_parsed([{"file": "a.py"}]))["scan"]
         assert "reviewed_files" not in scan
+
+    def test_the_model_row_names_the_model_and_effort(self):
+        report = _writer()._build_report(
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low effort)"
+        )
+
+        assert report["vulnerabilities"][0]["details"] == {
+            "Model": {
+                "type": "text",
+                "name": "Model",
+                "value": "Claude Sonnet 5.5 (low effort)",
+            }
+        }
+
+    def test_no_model_writes_no_row_and_no_message(self):
+        # No metadata reached the run, so the writer cannot name the model: a row
+        # saying "unknown" would read as a model called that.
+        report = _writer()._build_report(_parsed([{"file": "a.py"}]))
+        scan = report["scan"]
+
+        assert "details" not in report["vulnerabilities"][0]
+        assert not any(m["value"].startswith("Model:") for m in scan["messages"])
+
+    def test_the_model_message_sits_with_the_scan_disclosure(self):
+        scan = _writer()._build_report(
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low effort)"
+        )["scan"]
+        values = [m["value"] for m in scan["messages"]]
+
+        assert "Model: Claude Sonnet 5.5 (low effort)" in values
+        assert values[-1].startswith(bl._ANCHOR_MESSAGE_PREFIX)
 
     def test_empty_body_defaults_to_finding_name(self):
         report = _build_report([{"file": "a.py"}])
@@ -752,10 +834,10 @@ class TestTriageVerdictAudit:
         report = _build_report(out)
         vuln = report["vulnerabilities"][0]
         # The vulnerability object must not grow audit fields: it carries only
-        # the fixed set below. The anchor state and the triage clause + verdict
-        # are pipeline internals: they go to the log, never into `details`, and
-        # the RAW model-authored keys (`verdict` / `clause` / `evidence` /
-        # `triage_evidence`) are never emitted at all.
+        # the fixed set below. `details` holds the model row and nothing else; the
+        # anchor state and the triage clause + verdict are pipeline internals, they
+        # go to the log, and the RAW model-authored keys (`verdict` / `clause` /
+        # `evidence` / `triage_evidence`) are never emitted at all.
         assert set(vuln) == {
             "id",
             "name",
@@ -766,6 +848,7 @@ class TestTriageVerdictAudit:
             "raw_source_code_extract",
             "solution",
         }
+        assert "details" not in vuln
         assert not {"verdict", "clause", "evidence", "triage_evidence"} & set(vuln)
 
 

@@ -379,6 +379,10 @@ components:
       - from: "context:map_reviews_prep.tool_responses.units"
         as: "reviewed_units"
         optional: true
+      # The effort level, named beside the model on every finding.
+      - from: "context:inputs.agent_platform_bl_security_context.scan_effort"
+        as: "scan_effort"
+        optional: true
       # Each stage's coverage record becomes a sentence in scan.messages.
       # Optional, so a skipped stage still gets a report that calls its
       # coverage unknown.
