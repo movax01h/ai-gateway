@@ -67,7 +67,7 @@ def test_the_bl_tools_are_hidden_from_list_tools():
 
 
 class TestModelDetail:
-    """The `Model` value names the review model and the effort that pruned it."""
+    """The `Model` value: which model reviewed, which effort level capped it, and nothing invented."""
 
     @pytest.mark.parametrize(
         ("name", "scan_effort", "expected"),
@@ -80,10 +80,9 @@ class TestModelDetail:
             ("", "low", ""),
         ],
     )
-    def test_the_effort_is_named_only_when_the_flow_declares_it(
-        self, name, scan_effort, expected
-    ):
-        # An unrecognised value is left out, never echoed back to the customer.
+    def test_the_effort_is_named_beside_the_model(self, name, scan_effort, expected):
+        # A declared level is named after the model; anything else leaves the bare
+        # name, never echoed back to the customer.
         assert bl._model_detail(name, scan_effort) == expected
 
     @staticmethod
@@ -107,16 +106,13 @@ class TestModelDetail:
     def test_the_name_is_the_routed_default_model(self):
         # Routing swaps `default` to the model it picked, so the row names the model
         # that actually ran the prompts, not the one the by-tag table lists first.
-        routed = self._by_tag("claude_sonnet_5_5_vertex")
-        original = self._by_tag("claude_haiku_4_5_20251001_vertex")
-        routed.default = ModelMetadata(
-            llm_definition=routed.default.llm_definition,
-            name="claude_sonnet_5_5_vertex",
-            provider="gitlab",
+        asked = self._by_tag("claude_haiku_4_5_20251001_vertex")
+        routed = asked.model_copy(
+            update={"default": self._by_tag("claude_sonnet_5_5_vertex").default}
         )
 
+        assert self._name_with(asked) == "Claude Haiku 4.5"
         assert self._name_with(routed) == "Claude Sonnet 5.5"
-        assert self._name_with(original) != "Claude Sonnet 5.5"
 
     def test_no_metadata_names_no_model(self):
         assert self._name_with(None) == ""
