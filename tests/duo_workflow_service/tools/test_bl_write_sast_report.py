@@ -11,20 +11,11 @@ import duo_workflow_service.tools.bl_report as dedup_mod
 import duo_workflow_service.tools.bl_write_sast_report as bl
 from contract import contract_pb2
 from duo_workflow_service.bl_security.findings import TRIAGE_CLAUSE_MAX, Finding
-from duo_workflow_service.tools.bl_report import BlDedupFindings
 from duo_workflow_service.tools.bl_write_sast_report import (
     BlWriteSastReport,
     BlWriteSastReportInput,
 )
 from duo_workflow_service.tools.duo_base_tool import STABLE_VERSION_THRESHOLD
-
-
-def _dedup():
-    return BlDedupFindings(metadata={"outbox": object()})
-
-
-def _writer():
-    return BlWriteSastReport(metadata={"outbox": object()})
 
 
 # The writer's helpers take parsed findings. These run them on the dicts the
@@ -41,18 +32,18 @@ async def _verify_anchors(writer, findings, *args):
     return counts
 
 
-def _build_report(findings, *args, **kwargs):
-    return _writer()._build_report(_parsed(findings), *args, **kwargs)
+def _build_report(writer, findings, *args, **kwargs):
+    return writer._build_report(_parsed(findings), *args, **kwargs)
 
 
 def _collapse_after_reanchor(findings, *args):
     return [f.to_dict() for f in bl._collapse_after_reanchor(_parsed(findings), *args)]
 
 
-def _audit(findings, **kwargs):
+def _audit(writer, findings, **kwargs):
     """The per-finding audit records ``_build_report`` logs, in report order."""
     with capture_logs() as logs:
-        _build_report(findings, **kwargs)
+        _build_report(writer, findings, **kwargs)
     return [log for log in logs if log["event"] == "bl_write_sast_report finding"]
 
 
@@ -124,7 +115,7 @@ class TestHelpers:
 # BlWriteSastReport._build_report (sync)
 # --------------------------------------------------------------------------- #
 class TestBuildReport:
-    def test_schema_identity_and_cwe_identifier(self):
+    def test_schema_identity_and_cwe_identifier(self, bl_writer):
         findings = [
             {
                 "cwe": "CWE-639",
@@ -135,7 +126,7 @@ class TestBuildReport:
                 "code_excerpt": "Record.find(params[:id])",
             }
         ]
-        report = _build_report(findings)
+        report = _build_report(bl_writer, findings)
         # 15.2.2 is the first schema version defining `scan.partial_scan`.
         assert report["version"] == bl._REPORT_SCHEMA_VERSION == "15.2.2"
         # analyzer + scanner identity
@@ -156,28 +147,28 @@ class TestBuildReport:
         # id is a stable sha256 hex digest
         assert len(v["id"]) == 64
 
-    def test_no_cwe_fallback_identifier_and_differential(self):
+    def test_no_cwe_fallback_identifier_and_differential(self, bl_writer):
         findings = [{"file": "a.py", "line": 3, "body": "some finding"}]
-        report = _build_report(findings, partial=True)
+        report = _build_report(bl_writer, findings, partial=True)
         assert report["scan"]["partial_scan"] == {"mode": "differential"}
         v = report["vulnerabilities"][0]
         # no cwe -> synthetic bl_finding identifier, name without CWE prefix
         assert v["identifiers"][0]["type"] == "bl_finding"
         assert not v["name"].startswith("CWE-")
 
-    def test_reviewed_files_listed_without_partial_scan(self):
-        report = _writer()._build_report(
+    def test_reviewed_files_listed_without_partial_scan(self, bl_writer):
+        report = bl_writer._build_report(
             _parsed([{"file": "a.py"}]), reviewed_files=["a.py", "b.py"]
         )
         assert report["scan"]["reviewed_files"] == ["a.py", "b.py"]
         assert "partial_scan" not in report["scan"]
 
-    def test_reviewed_files_omitted_when_unknown(self):
-        scan = _writer()._build_report(_parsed([{"file": "a.py"}]))["scan"]
+    def test_reviewed_files_omitted_when_unknown(self, bl_writer):
+        scan = bl_writer._build_report(_parsed([{"file": "a.py"}]))["scan"]
         assert "reviewed_files" not in scan
 
-    def test_empty_body_defaults_to_finding_name(self):
-        report = _build_report([{"file": "a.py"}])
+    def test_empty_body_defaults_to_finding_name(self, bl_writer):
+        report = _build_report(bl_writer, [{"file": "a.py"}])
         assert report["vulnerabilities"][0]["name"] == "Business-logic finding in a.py"
 
 
@@ -186,7 +177,7 @@ class TestBuildReport:
 # --------------------------------------------------------------------------- #
 class TestReanchor:
     @pytest.mark.asyncio
-    async def test_relocates_to_excerpt_line(self, monkeypatch):
+    async def test_relocates_to_excerpt_line(self, bl_writer, monkeypatch):
         content = "class Foo\n  def show\n    Record.find(params[:id])\n  end\nend"
 
         async def _fake(metadata, action):
@@ -196,15 +187,15 @@ class TestReanchor:
         findings = [
             {"file": "a.rb", "new_line": 99, "code_excerpt": "Record.find(params[:id])"}
         ]
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
         assert counts[bl._ANCHOR_CORRECTED] == 1
         assert findings[0]["new_line"] == 3  # relocated to the real line
 
     @pytest.mark.asyncio
-    async def test_skips_findings_without_excerpt_or_file(self):
+    async def test_skips_findings_without_excerpt_or_file(self, bl_writer):
         findings = [{"file": "a.rb"}, {"code_excerpt": "x"}]
         with patch.object(bl, "_execute_action", new_callable=AsyncMock) as read:
-            counts = await _verify_anchors(_writer(), findings)
+            counts = await _verify_anchors(bl_writer, findings)
         read.assert_not_called()
         assert counts == {
             bl._ANCHOR_VERIFIED: 0,
@@ -241,7 +232,9 @@ class TestReanchor:
     @pytest.mark.parametrize(
         "path", [".env", ".ssh/id_rsa", "../etc/passwd", "app/../../x.rb"]
     )
-    async def test_a_denylisted_or_traversal_path_is_not_read(self, monkeypatch, path):
+    async def test_a_denylisted_or_traversal_path_is_not_read(
+        self, bl_writer, monkeypatch, path
+    ):
         """Model-written paths go through the always-on denylist and traversal guard, as ReadFile does."""
         read: list = []
 
@@ -252,14 +245,16 @@ class TestReanchor:
         monkeypatch.setattr(bl, "_execute_action", _fake)
         findings = [{"file": path, "new_line": 1, "code_excerpt": "SECRET"}]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts[bl._ANCHOR_UNVERIFIED] == 1
         assert findings[0]["anchor_reason"] == bl._ANCHOR_EXCLUDED
         assert read == []
 
     @pytest.mark.asyncio
-    async def test_a_repaired_path_on_the_denylist_is_not_read(self, monkeypatch):
+    async def test_a_repaired_path_on_the_denylist_is_not_read(
+        self, bl_writer, monkeypatch
+    ):
         """A path repair that lands on a denylisted file does not read it."""
         reads: list = []
 
@@ -272,14 +267,16 @@ class TestReanchor:
         monkeypatch.setattr(bl, "_execute_action", _fake)
         findings = [{"file": "id_rsa", "new_line": 1, "code_excerpt": "KEY"}]
 
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
 
         assert reads == ["id_rsa"]
         assert findings[0]["file"] == "id_rsa"
         assert findings[0]["anchor_reason"] == bl._ANCHOR_UNREADABLE
 
     @pytest.mark.asyncio
-    async def test_a_list_valued_file_is_unverified_not_raised(self, monkeypatch):
+    async def test_a_list_valued_file_is_unverified_not_raised(
+        self, bl_writer, monkeypatch
+    ):
         """A non-string ``file`` is read as text, so the pass records it unreadable instead of raising."""
 
         async def _fake(metadata, action):
@@ -288,13 +285,15 @@ class TestReanchor:
         monkeypatch.setattr(bl, "_execute_action", _fake)
         findings = [{"file": ["a.rb"], "new_line": 1, "code_excerpt": "Record.find"}]
 
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
 
         assert findings[0]["anchor_status"] == bl._ANCHOR_UNVERIFIED
         assert findings[0]["anchor_reason"] == bl._ANCHOR_UNREADABLE
 
     @pytest.mark.asyncio
-    async def test_read_failure_leaves_finding_and_caches_none(self, monkeypatch):
+    async def test_read_failure_leaves_finding_and_caches_none(
+        self, bl_writer, monkeypatch
+    ):
         async def _boom(metadata, action):
             raise RuntimeError("read blew up")
 
@@ -307,7 +306,7 @@ class TestReanchor:
                 "code_excerpt": "x",
             },  # second: cache hit -> None
         ]
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
         assert counts[bl._ANCHOR_UNVERIFIED] == 2
         # The line is KEPT (a correct finding is never discarded over a bad
         # coordinate), but it is marked as unchecked.
@@ -315,7 +314,7 @@ class TestReanchor:
         assert findings[0]["anchor_status"] == bl._ANCHOR_UNVERIFIED
 
     @pytest.mark.asyncio
-    async def test_loop_level_exception_is_swallowed(self, monkeypatch):
+    async def test_loop_level_exception_is_swallowed(self, bl_writer, monkeypatch):
         async def _fake(metadata, action):
             return "irrelevant"
 
@@ -328,7 +327,7 @@ class TestReanchor:
 
         # the per-finding try/except must swallow this and keep going
         findings = [{"file": "a.py", "code_excerpt": "x = 1"}]
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
         assert counts[bl._ANCHOR_VERIFIED] == 0
         # A finding whose verification BLEW UP is unverified, not fine.
         assert findings[0]["anchor_status"] == bl._ANCHOR_UNVERIFIED
@@ -339,7 +338,7 @@ class TestReanchor:
 # --------------------------------------------------------------------------- #
 class TestWriteExecute:
     @pytest.mark.asyncio
-    async def test_writes_report_and_publishes(self, monkeypatch):
+    async def test_writes_report_and_publishes(self, bl_writer, monkeypatch):
         content = "line1\nRecord.find(params[:id])\nline3"
         actions = {"read": 0, "write": None, "cmd": 0}
 
@@ -366,7 +365,7 @@ class TestWriteExecute:
                 }
             ]
         )
-        out = await _writer()._execute(findings)
+        out = await bl_writer._execute(findings)
         assert "Wrote 1 vulnerabilities" in out
         # One file write straight to the pinned path; no command is executed.
         assert actions["write"].filepath == "gl-sast-report.json"
@@ -378,17 +377,19 @@ class TestWriteExecute:
 
     @pytest.mark.asyncio
     async def test_an_executor_write_error_is_not_reported_as_success(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         async def _fail(metadata, action):
             raise ToolException("Action error: unable to create file")
 
         monkeypatch.setattr(bl, "_execute_action", _fail)
         with pytest.raises(ToolException, match="unable to create file"):
-            await _writer()._execute([{"file": "a.rb", "body": "x"}])
+            await bl_writer._execute([{"file": "a.rb", "body": "x"}])
 
     @pytest.mark.asyncio
-    async def test_an_error_only_in_the_response_text_is_not_success(self, monkeypatch):
+    async def test_an_error_only_in_the_response_text_is_not_success(
+        self, bl_writer, monkeypatch
+    ):
         # An executor that puts the failure in the response text, not the
         # error field, must not produce "Wrote N".
         async def _legacy(metadata, action):
@@ -396,11 +397,11 @@ class TestWriteExecute:
 
         monkeypatch.setattr(bl, "_execute_action", _legacy)
         with pytest.raises(ToolException, match="gl-sast-report.json failed"):
-            await _writer()._execute([{"file": "a.rb", "body": "x"}])
+            await bl_writer._execute([{"file": "a.rb", "body": "x"}])
 
     @pytest.mark.asyncio
     async def test_re_reports_converging_on_one_line_collapse_in_the_report(
-        self, monkeypatch
+        self, bl_writer, bl_dedup, monkeypatch
     ):
         # Dedup keyed on the claimed lines (1 and 40: different buckets), so
         # both survive it. Anchor correction moves both to line 2, and only
@@ -421,16 +422,18 @@ class TestWriteExecute:
             {**finding, "new_line": 1, "code_excerpt": excerpt},
             {**finding, "new_line": 40, "code_excerpt": excerpt},
         ]
-        assert len(await _dedup()._execute([findings])) == 2
+        assert len(await bl_dedup._execute([findings])) == 2
 
-        out = await _writer()._execute(findings)
+        out = await bl_writer._execute(findings)
 
         assert "Wrote 1 vulnerabilities" in out
         vulns = json.loads(writes["contents"])["vulnerabilities"]
         assert [v["location"]["start_line"] for v in vulns] == [2]
 
     @pytest.mark.asyncio
-    async def test_reanchor_exception_does_not_abort_write(self, monkeypatch):
+    async def test_reanchor_exception_does_not_abort_write(
+        self, bl_writer, monkeypatch
+    ):
         writes = {}
 
         async def _fake(metadata, action):
@@ -445,19 +448,19 @@ class TestWriteExecute:
 
         monkeypatch.setattr(BlWriteSastReport, "_verify_anchors", _boom)
 
-        out = await _writer()._execute([{"file": "a.rb", "body": "x", "line": 5}])
+        out = await bl_writer._execute([{"file": "a.rb", "body": "x", "line": 5}])
         assert "Wrote 1 vulnerabilities" in out
         assert "contents" in writes  # report still written despite reanchor failure
 
     @pytest.fixture
-    def written_scan(self):
+    def written_scan(self, bl_writer):
         """Run `_execute` against a mocked executor; return the written `scan`."""
         with patch.object(
             bl, "_execute_action", new_callable=AsyncMock, return_value="ok"
         ) as execute:
 
             async def run(**kwargs):
-                await _writer()._execute([{"file": "a.py"}], **kwargs)
+                await bl_writer._execute([{"file": "a.py"}], **kwargs)
                 writes = [
                     call.args[1].runWriteFile.contents
                     for call in execute.call_args_list
@@ -566,24 +569,26 @@ class TestAFailedUpstreamStepFailsTheStep:
         "findings",
         [None, "Error: x", "null", "42", '[{"cwe": "CWE-284"}] -- then it failed'],
     )
-    async def test_the_report_refuses_and_writes_nothing(self, writes, findings):
+    async def test_the_report_refuses_and_writes_nothing(
+        self, bl_writer, writes, findings
+    ):
         with pytest.raises(ToolException, match="earlier step most likely failed"):
-            await _writer().ainvoke({"findings": findings})
+            await bl_writer.ainvoke({"findings": findings})
         assert writes == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("findings", [{}, '{"error":"boom"}'])
-    async def test_the_report_refuses_a_dict(self, writes, findings):
+    async def test_the_report_refuses_a_dict(self, bl_writer, writes, findings):
         with pytest.raises(ToolException, match="earlier step most likely failed"):
-            await _writer().ainvoke({"findings": findings})
+            await bl_writer.ainvoke({"findings": findings})
         assert writes == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("findings", [[], "[]"])
     async def test_an_empty_list_still_writes_a_zero_finding_report(
-        self, writes, findings
+        self, bl_writer, writes, findings
     ):
-        out = await _writer().ainvoke({"findings": findings})
+        out = await bl_writer.ainvoke({"findings": findings})
         assert "Wrote 0 vulnerabilities" in out
         assert writes[0]["vulnerabilities"] == []
         assert writes[0]["scan"]["status"] == "success"
@@ -592,15 +597,17 @@ class TestAFailedUpstreamStepFailsTheStep:
     @pytest.mark.parametrize(
         "text", ["Error: tool failed on item [0]", 'Error: {"detail": "timeout"}']
     )
-    async def test_a_bracket_inside_an_error_string_is_not_parsed(self, writes, text):
+    async def test_a_bracket_inside_an_error_string_is_not_parsed(
+        self, bl_writer, bl_dedup, writes, text
+    ):
         with pytest.raises(ToolException, match="is not a findings list"):
-            await _dedup().ainvoke({"batches": text})
+            await bl_dedup.ainvoke({"batches": text})
         with pytest.raises(ToolException, match="is not a findings list"):
-            await _writer().ainvoke({"findings": text})
+            await bl_writer.ainvoke({"findings": text})
         assert writes == []
 
     @pytest.mark.asyncio
-    async def test_a_failed_write_raises_through_ainvoke(self, monkeypatch):
+    async def test_a_failed_write_raises_through_ainvoke(self, bl_writer, monkeypatch):
         async def _fail(metadata, action):
             if action.HasField("runWriteFile"):
                 raise ToolException("Action error: unable to create file")
@@ -608,7 +615,7 @@ class TestAFailedUpstreamStepFailsTheStep:
 
         monkeypatch.setattr(bl, "_execute_action", _fail)
         with pytest.raises(ToolException, match="unable to create file"):
-            await _writer().ainvoke({"findings": []})
+            await bl_writer.ainvoke({"findings": []})
 
 
 def _site(idx, line, cwe="CWE-639", excerpt=None, body=None):
@@ -625,21 +632,24 @@ def _site(idx, line, cwe="CWE-639", excerpt=None, body=None):
 
 
 class TestVulnerabilityIdDistinctness:
-    def _ids(self, findings):
-        report = _build_report(findings)
+    def _ids(self, writer, findings):
+        report = _build_report(writer, findings)
         return [v["id"] for v in report["vulnerabilities"]]
 
-    def test_sites_sharing_a_statement_get_distinct_ids(self):
+    def test_sites_sharing_a_statement_get_distinct_ids(self, bl_writer):
         # Same CWE, same file, identical excerpt -> the fingerprint alone would
         # give all three ONE id and the ingesting side would see a single vuln.
         shared = "return self.queryset"
-        ids = self._ids([_site(i, 100 + i * 50, excerpt=shared) for i in range(3)])
+        ids = self._ids(
+            bl_writer, [_site(i, 100 + i * 50, excerpt=shared) for i in range(3)]
+        )
         assert len(set(ids)) == 3
 
-    def test_excerptless_sites_sharing_a_body_get_distinct_ids(self):
+    def test_excerptless_sites_sharing_a_body_get_distinct_ids(self, bl_writer):
         # No excerpt -> fingerprint falls back to the body prefix, which N
         # sibling-pass findings about one missing control also share.
         ids = self._ids(
+            bl_writer,
             [
                 {
                     "cwe": "CWE-862",
@@ -648,32 +658,32 @@ class TestVulnerabilityIdDistinctness:
                     "body": "no role check on this action",
                 }
                 for ln in (10, 90, 300)
-            ]
+            ],
         )
         assert len(set(ids)) == 3
 
-    def test_unique_finding_id_stays_line_independent(self):
+    def test_unique_finding_id_stays_line_independent(self, bl_writer):
         # The anti-churn property: a lone finding's id must not move when the
         # (frequently wrong) line number does.
-        first = self._ids([_site(0, 100)])
-        moved = self._ids([_site(0, 512)])
+        first = self._ids(bl_writer, [_site(0, 100)])
+        moved = self._ids(bl_writer, [_site(0, 512)])
         assert first == moved
 
-    def test_same_site_reported_twice_keeps_one_id(self):
+    def test_same_site_reported_twice_keeps_one_id(self, bl_writer):
         # Identical statement AND identical line -> genuinely one vuln.
-        ids = self._ids([_site(0, 100), _site(0, 100)])
+        ids = self._ids(bl_writer, [_site(0, 100), _site(0, 100)])
         assert len(set(ids)) == 1
 
-    def test_a_relabelled_finding_keeps_its_id(self):
+    def test_a_relabelled_finding_keeps_its_id(self, bl_writer):
         # The customer-visible property the CWE-free key exists for: the same site,
         # quoted identically, re-labelled between runs must keep ONE id; with the
         # CWE in the key it would read downstream as one vuln resolved plus a new
         # one found.
-        run1 = self._ids([_site(0, 100, cwe="CWE-639")])
-        run2 = self._ids([_site(0, 100, cwe="CWE-862")])
+        run1 = self._ids(bl_writer, [_site(0, 100, cwe="CWE-639")])
+        run2 = self._ids(bl_writer, [_site(0, 100, cwe="CWE-862")])
         assert run1 == run2
 
-    def test_distinct_sites_are_told_apart_even_when_relabelled(self):
+    def test_distinct_sites_are_told_apart_even_when_relabelled(self, bl_writer):
         # The guard the CWE-free id makes load-bearing. Two genuinely different
         # sites quoting the same statement collide on (file, fingerprint), so only
         # the line can tell them apart. If _shared_fingerprints still keyed on the
@@ -682,17 +692,18 @@ class TestVulnerabilityIdDistinctness:
         # identical id.
         shared = "return self.queryset"
         ids = self._ids(
+            bl_writer,
             [
                 _site(0, 100, cwe="CWE-639", excerpt=shared),
                 _site(1, 400, cwe="CWE-862", excerpt=shared),
-            ]
+            ],
         )
         assert len(set(ids)) == 2
 
-    def test_cwe_is_still_reported_though_it_is_not_identity(self):
+    def test_cwe_is_still_reported_though_it_is_not_identity(self, bl_writer):
         # Out of the id is not out of the report: the CWE stays in `identifiers`,
         # which is what the Vulnerability Report displays and filters on.
-        report = _build_report([_site(0, 100, cwe="CWE-862")])
+        report = _build_report(bl_writer, [_site(0, 100, cwe="CWE-862")])
         ident = report["vulnerabilities"][0]["identifiers"][0]
         assert ident["type"] == "cwe"
         assert ident["name"] == "CWE-862"
@@ -734,13 +745,15 @@ class TestTriageVerdictAudit:
     """
 
     @pytest.mark.asyncio
-    async def test_audit_fields_do_not_change_dedup_or_the_report(self, monkeypatch):
+    async def test_audit_fields_do_not_change_dedup_or_the_report(
+        self, bl_writer, bl_dedup, monkeypatch
+    ):
         # Two reports of the SAME site that the adjudicator annotated
         # differently must still collapse to one: the audit fields are not part
         # of the dedup key, so instrumentation cannot inflate the finding count.
         rec = _LogRecorder()
         monkeypatch.setattr(dedup_mod, "_log", rec)
-        out = await _dedup()._execute(
+        out = await bl_dedup._execute(
             [
                 [
                     _finding(verdict="KEEP", clause="KEEP-cross-principal"),
@@ -749,7 +762,7 @@ class TestTriageVerdictAudit:
             ]
         )
         assert len(out) == 1
-        report = _build_report(out)
+        report = _build_report(bl_writer, out)
         vuln = report["vulnerabilities"][0]
         # The vulnerability object must not grow audit fields: it carries only
         # the fixed set below. The anchor state and the triage clause + verdict
@@ -827,10 +840,10 @@ _SCHEMA_LEVELS = {"info", "warn", "fatal"}
 # It is pipeline state, so it stays out of the customer-facing report.
 # --------------------------------------------------------------------------- #
 class TestTriageClauseReachesTheLog:
-    def test_the_clause_and_verdict_are_logged_and_not_reported(self):
+    def test_the_clause_and_verdict_are_logged_and_not_reported(self, bl_writer):
         findings = [_finding(verdict="KEEP", clause="KEEP-incorrect-guard")]
-        report = _build_report(findings)
-        (audit,) = _audit(findings)
+        report = _build_report(bl_writer, findings)
+        (audit,) = _audit(bl_writer, findings)
 
         # THE assertion: the arm that let this finding survive is in the log
         # line, keyed by the vulnerability id...
@@ -843,12 +856,14 @@ class TestTriageClauseReachesTheLog:
         assert "KEEP-incorrect-guard" not in json.dumps(report)
 
     @pytest.mark.asyncio
-    async def test_the_clause_survives_the_real_triage_path_end_to_end(self):
+    async def test_the_clause_survives_the_real_triage_path_end_to_end(
+        self, bl_writer, bl_dedup
+    ):
         # Not a hand-built dict: the same list the adjudicator returns, through
         # the audit + dedup layer that removes the DROPs, into the report. This
         # is what proves the field is actually available where the report is
         # assembled rather than only in the log.
-        out = await _dedup()._execute(
+        out = await bl_dedup._execute(
             [
                 [
                     _finding(
@@ -860,33 +875,33 @@ class TestTriageClauseReachesTheLog:
                 ]
             ]
         )
-        report = _build_report(out)
+        report = _build_report(bl_writer, out)
 
         assert [v["location"]["file"] for v in report["vulnerabilities"]] == ["keep.py"]
-        (audit,) = _audit(out)
+        (audit,) = _audit(bl_writer, out)
         assert audit[bl._TRIAGE_CLAUSE_DETAIL_KEY] == "KEEP-stale-authorization-state"
 
-    def test_an_unadjudicated_finding_says_so_rather_than_going_silent(self):
+    def test_an_unadjudicated_finding_says_so_rather_than_going_silent(self, bl_writer):
         # A finding that never went through triage carries no annotation. The
         # key is still emitted: absence would read as "adjudicated and fine".
-        (audit,) = _audit([_finding()])
+        (audit,) = _audit(bl_writer, [_finding()])
 
         assert bl._TRIAGE_VERDICT_DETAIL_KEY not in audit
         assert "no triage annotation" in audit[bl._TRIAGE_CLAUSE_DETAIL_KEY]
 
-    def test_a_verdict_with_no_clause_is_not_dressed_up_as_one(self):
+    def test_a_verdict_with_no_clause_is_not_dressed_up_as_one(self, bl_writer):
         # Three distinct states, three distinct strings: annotated, never
         # annotated, and annotated-without-a-reason. Collapsing the third into
         # either of the others invents a criterion the adjudicator never named.
-        (audit,) = _audit([_finding(verdict="KEEP")])
+        (audit,) = _audit(bl_writer, [_finding(verdict="KEEP")])
 
         assert audit[bl._TRIAGE_VERDICT_DETAIL_KEY] == "KEEP"
         assert "named no clause" in audit[bl._TRIAGE_CLAUSE_DETAIL_KEY]
 
-    def test_the_clause_is_bounded(self):
+    def test_the_clause_is_bounded(self, bl_writer):
         # The clause is LLM output. A 500-finding run must not be able to grow
         # the log without bound through it.
-        (audit,) = _audit([_finding(verdict="KEEP", clause="K" * 500)])
+        (audit,) = _audit(bl_writer, [_finding(verdict="KEEP", clause="K" * 500)])
 
         assert len(audit[bl._TRIAGE_CLAUSE_DETAIL_KEY]) == TRIAGE_CLAUSE_MAX
 
@@ -929,8 +944,9 @@ class TestScanCoverageIsDisclosedInTheReport:
     carry this, which is why nothing new is invented alongside it.
     """
 
-    def test_every_message_is_shaped_the_way_the_schema_defines(self):
+    def test_every_message_is_shaped_the_way_the_schema_defines(self, bl_writer):
         report = _build_report(
+            bl_writer,
             [{"file": "a.py"}],
             [_REVIEW_COVERAGE, _COMPLETE_COVERAGE, _TRIAGE_COVERAGE],
         )
@@ -945,8 +961,8 @@ class TestScanCoverageIsDisclosedInTheReport:
             # minLength: 1 in the schema.
             assert isinstance(message["value"], str) and message["value"]
 
-    def test_a_capped_stage_states_the_summary_and_the_truncation(self):
-        report = _build_report([{"file": "a.py"}], [_REVIEW_COVERAGE])
+    def test_a_capped_stage_states_the_summary_and_the_truncation(self, bl_writer):
+        report = _build_report(bl_writer, [{"file": "a.py"}], [_REVIEW_COVERAGE])
         levels = [(m["level"], m["value"]) for m in _messages(report)]
 
         # What was covered is INFO; a cap that actually bound is a WARNing,
@@ -956,51 +972,53 @@ class TestScanCoverageIsDisclosedInTheReport:
             ("warn", _REVIEW_TRUNCATION),
         ]
 
-    def test_a_complete_stage_gets_no_truncation_warning(self):
-        report = _build_report([{"file": "a.py"}], [_COMPLETE_COVERAGE])
+    def test_a_complete_stage_gets_no_truncation_warning(self, bl_writer):
+        report = _build_report(bl_writer, [{"file": "a.py"}], [_COMPLETE_COVERAGE])
 
         assert _messages(report) == [{"level": "info", "value": _COMPLETE_SUMMARY}]
 
-    def test_findings_truncated_by_triage_are_disclosed_too(self):
+    def test_findings_truncated_by_triage_are_disclosed_too(self, bl_writer):
         # The SECOND cap. Discovery coverage alone would still let a report of
         # 150 adjudicated findings out of 432 candidates read as the whole set.
-        report = _build_report([{"file": "a.py"}], [_TRIAGE_COVERAGE])
+        report = _build_report(bl_writer, [{"file": "a.py"}], [_TRIAGE_COVERAGE])
         warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
 
         assert warnings == [_TRIAGE_TRUNCATION]
 
-    def test_a_run_that_reports_no_coverage_says_so(self):
+    def test_a_run_that_reports_no_coverage_says_so(self, bl_writer):
         # THE failure mode this exists to close: silence is what made a partial
         # scan look complete, so an absent record must be stated, not skipped.
-        report = _build_report([{"file": "a.py"}], [None, None])
+        report = _build_report(bl_writer, [{"file": "a.py"}], [None, None])
         (message,) = _messages(report)
 
         assert message["level"] == "warn"
         assert "not reported" in message["value"]
         assert "must not be read as covering the whole repository" in message["value"]
 
-    def test_a_stage_record_that_arrives_as_json_text_still_counts(self):
+    def test_a_stage_record_that_arrives_as_json_text_still_counts(self, bl_writer):
         # Context values reach a tool as whatever the graph put there; a record
         # that survived a JSON round-trip must not silently disappear.
-        report = _build_report([{"file": "a.py"}], [json.dumps(_COMPLETE_COVERAGE)])
+        report = _build_report(
+            bl_writer, [{"file": "a.py"}], [json.dumps(_COMPLETE_COVERAGE)]
+        )
 
         assert _messages(report) == [{"level": "info", "value": _COMPLETE_SUMMARY}]
 
-    def test_unreadable_stage_records_are_ignored_not_fatal(self):
+    def test_unreadable_stage_records_are_ignored_not_fatal(self, bl_writer):
         # A malformed record must never break report generation -- it just
         # leaves that stage undisclosed, and with NO stage readable the report
         # falls back to saying coverage is unknown.
         assert bl._coverage_record("{not json") is None
         assert bl._coverage_record(7) is None
-        report = _build_report([{"file": "a.py"}], ["{not json", 7])
+        report = _build_report(bl_writer, [{"file": "a.py"}], ["{not json", 7])
 
         assert _messages(report) == [
             {"level": "warn", "value": bl._COVERAGE_UNAVAILABLE}
         ]
 
-    def test_a_record_with_no_counts_contributes_nothing(self):
+    def test_a_record_with_no_counts_contributes_nothing(self, bl_writer):
         report = _build_report(
-            [{"file": "a.py"}], [{"unit_noun": "review units", "emitted": 3}]
+            bl_writer, [{"file": "a.py"}], [{"unit_noun": "review units", "emitted": 3}]
         )
 
         assert _messages(report) == [
@@ -1009,21 +1027,23 @@ class TestScanCoverageIsDisclosedInTheReport:
 
     @pytest.mark.parametrize("emitted", ["", [], {}])
     def test_a_record_with_a_falsy_non_integer_emitted_contributes_nothing(
-        self, emitted
+        self, bl_writer, emitted
     ):
         record = {"dispatched": 3, "completed": 3, "errored": 0, "emitted": emitted}
 
-        report = _build_report([{"file": "a.py"}], [record])
+        report = _build_report(bl_writer, [{"file": "a.py"}], [record])
 
         assert _messages(report) == [
             {"level": "warn", "value": bl._COVERAGE_UNAVAILABLE}
         ]
 
     @pytest.mark.parametrize("key", ["emitted", "completed", "errored", "unread"])
-    def test_a_record_with_a_non_integer_count_contributes_nothing(self, key):
+    def test_a_record_with_a_non_integer_count_contributes_nothing(
+        self, bl_writer, key
+    ):
         record = {"dispatched": 3, "completed": 3, "errored": 0, key: "9"}
 
-        report = _build_report([{"file": "a.py"}], [record])
+        report = _build_report(bl_writer, [{"file": "a.py"}], [record])
 
         assert _messages(report) == [
             {"level": "warn", "value": bl._COVERAGE_UNAVAILABLE}
@@ -1031,7 +1051,7 @@ class TestScanCoverageIsDisclosedInTheReport:
 
     @pytest.mark.asyncio
     async def test_execute_carries_all_three_stages_into_the_written_file(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         # The end-to-end shape: the three coverage inputs the flow wires in
         # must land in the file that is actually published.
@@ -1044,7 +1064,7 @@ class TestScanCoverageIsDisclosedInTheReport:
 
         monkeypatch.setattr(bl, "_execute_action", _fake)
 
-        await _writer()._execute(
+        await bl_writer._execute(
             [{"file": "a.rb", "body": "x", "line": 5}],
             review_coverage=_REVIEW_COVERAGE,
             sibling_coverage=_COMPLETE_COVERAGE,
@@ -1161,8 +1181,8 @@ class TestDiscardedUnitsAreDisclosedInTheReport:
     to a clean one comes out of a scan missing part of its work.
     """
 
-    def test_a_lossy_stage_warns_even_though_no_cap_bound(self):
-        report = _build_report([{"file": "a.py"}], [_LOSSY_COVERAGE])
+    def test_a_lossy_stage_warns_even_though_no_cap_bound(self, bl_writer):
+        report = _build_report(bl_writer, [{"file": "a.py"}], [_LOSSY_COVERAGE])
         levels = [(m["level"], m["value"]) for m in _messages(report)]
 
         assert levels == [
@@ -1170,17 +1190,17 @@ class TestDiscardedUnitsAreDisclosedInTheReport:
             ("warn", _LOSSY_LOSS),
         ]
 
-    def test_a_stage_that_lost_nothing_adds_no_warning(self):
+    def test_a_stage_that_lost_nothing_adds_no_warning(self, bl_writer):
         clean = {**_LOSSY_COVERAGE, "completed": 40, "errored": 0, "unread": 0}
-        report = _build_report([{"file": "a.py"}], [clean])
+        report = _build_report(bl_writer, [{"file": "a.py"}], [clean])
 
         assert _messages(report) == [
             {"level": "info", "value": "Reviewed 40 of 40 review units."}
         ]
 
-    def test_a_record_without_a_unit_noun_says_units(self):
+    def test_a_record_without_a_unit_noun_says_units(self, bl_writer):
         record = {k: v for k, v in _LOSSY_COVERAGE.items() if k != "unit_noun"}
-        report = _build_report([{"file": "a.py"}], [record])
+        report = _build_report(bl_writer, [{"file": "a.py"}], [record])
 
         assert [(m["level"], m["value"]) for m in _messages(report)] == [
             ("info", "Reviewed 26 of 40 units."),
@@ -1191,11 +1211,11 @@ class TestDiscardedUnitsAreDisclosedInTheReport:
             ),
         ]
 
-    def test_a_capped_and_lossy_stage_reports_both_losses_apart(self):
+    def test_a_capped_and_lossy_stage_reports_both_losses_apart(self, bl_writer):
         # A cap that bound is a CHOICE; a discarded unit is a DEFECT. Collapsing
         # them into one message would let the second hide behind the first.
         both = {**_LOSSY_COVERAGE, "emitted": 100}
-        report = _build_report([{"file": "a.py"}], [both])
+        report = _build_report(bl_writer, [{"file": "a.py"}], [both])
         warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
 
         assert warnings == [
@@ -1204,8 +1224,8 @@ class TestDiscardedUnitsAreDisclosedInTheReport:
             _LOSSY_LOSS,
         ]
 
-    def test_every_loss_message_still_matches_the_schema(self):
-        report = _build_report([{"file": "a.py"}], [_LOSSY_COVERAGE])
+    def test_every_loss_message_still_matches_the_schema(self, bl_writer):
+        report = _build_report(bl_writer, [{"file": "a.py"}], [_LOSSY_COVERAGE])
 
         for message in _messages(report):
             assert set(message) == {"level", "value"}
@@ -1251,7 +1271,9 @@ def _reader(content):
 
 class TestAnchorVerificationOutcomes:
     @pytest.mark.asyncio
-    async def test_a_quote_found_at_the_claimed_line_is_verified(self, monkeypatch):
+    async def test_a_quote_found_at_the_claimed_line_is_verified(
+        self, bl_writer, monkeypatch
+    ):
         monkeypatch.setattr(bl, "_execute_action", _reader(_TWO_FUNCS))
         findings = [
             {
@@ -1261,7 +1283,7 @@ class TestAnchorVerificationOutcomes:
             }
         ]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts == {
             bl._ANCHOR_VERIFIED: 1,
@@ -1274,7 +1296,7 @@ class TestAnchorVerificationOutcomes:
 
     @pytest.mark.asyncio
     async def test_a_quote_found_elsewhere_moves_the_line_and_keeps_the_claim(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         """THE CASE THAT PAYS.
 
@@ -1293,7 +1315,7 @@ class TestAnchorVerificationOutcomes:
             }
         ]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts == {
             bl._ANCHOR_VERIFIED: 0,
@@ -1306,7 +1328,7 @@ class TestAnchorVerificationOutcomes:
 
     @pytest.mark.asyncio
     async def test_a_quote_that_is_nowhere_in_the_file_is_unverified_not_dropped(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         monkeypatch.setattr(bl, "_execute_action", _reader(_TWO_FUNCS))
         findings = [
@@ -1317,7 +1339,7 @@ class TestAnchorVerificationOutcomes:
             }
         ]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts == {
             bl._ANCHOR_VERIFIED: 0,
@@ -1331,7 +1353,7 @@ class TestAnchorVerificationOutcomes:
         assert "not appear" in findings[0]["anchor_reason"]
 
     @pytest.mark.asyncio
-    async def test_a_finding_with_no_quote_is_unverified(self, monkeypatch):
+    async def test_a_finding_with_no_quote_is_unverified(self, bl_writer, monkeypatch):
         """A pass whose output carries NO excerpt produces structurally uncheckable anchors.
 
         That is a fact about the run and belongs in the data, not an absence that reads as agreement.
@@ -1339,25 +1361,25 @@ class TestAnchorVerificationOutcomes:
         monkeypatch.setattr(bl, "_execute_action", _reader(_TWO_FUNCS))
         findings = [{"file": "container.go", "new_line": 5, "cwe": "CWE-639"}]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts[bl._ANCHOR_UNVERIFIED] == 1
         assert findings[0]["anchor_status"] == bl._ANCHOR_UNVERIFIED
         assert findings[0]["anchor_reason"] == bl._ANCHOR_NO_EXCERPT
 
     @pytest.mark.asyncio
-    async def test_a_finding_with_no_file_is_unverified(self, monkeypatch):
+    async def test_a_finding_with_no_file_is_unverified(self, bl_writer, monkeypatch):
         monkeypatch.setattr(bl, "_execute_action", _reader(_TWO_FUNCS))
         findings = [{"new_line": 5, "code_excerpt": "upload.Commit()"}]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts[bl._ANCHOR_UNVERIFIED] == 1
         assert "no file path" in findings[0]["anchor_reason"]
 
     @pytest.mark.asyncio
     async def test_a_finding_that_claimed_no_line_is_not_reported_as_a_corrected_claim(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         """0 and "never stated" are different facts.
 
@@ -1369,7 +1391,7 @@ class TestAnchorVerificationOutcomes:
         monkeypatch.setattr(bl, "_execute_action", _reader(_TWO_FUNCS))
         findings = [{"file": "container.go", "code_excerpt": "upload.Commit()"}]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts[bl._ANCHOR_CORRECTED] == 1
         assert findings[0]["new_line"] == 10
@@ -1378,7 +1400,7 @@ class TestAnchorVerificationOutcomes:
 
     @pytest.mark.asyncio
     async def test_all_three_outcomes_are_counted_separately_in_one_pass(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         monkeypatch.setattr(bl, "_execute_action", _reader(_TWO_FUNCS))
         findings = [
@@ -1388,7 +1410,7 @@ class TestAnchorVerificationOutcomes:
             {"file": "c.go", "new_line": 5},
         ]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts == {
             bl._ANCHOR_VERIFIED: 1,
@@ -1408,20 +1430,24 @@ class TestAnchorVerificationIsDisclosed:
     ``vulnerability.raw_source_code_extract``.
     """
 
-    def test_every_vulnerability_logs_an_explicit_anchor_state(self):
+    def test_every_vulnerability_logs_an_explicit_anchor_state(self, bl_writer):
         findings = [
             {"file": "a.go", "new_line": 3, "anchor_status": bl._ANCHOR_VERIFIED},
             {"file": "b.go", "new_line": 4, "anchor_status": bl._ANCHOR_UNVERIFIED},
         ]
 
-        states = [a[bl._ANCHOR_DETAIL_KEY] for a in _audit(findings)]
+        states = [a[bl._ANCHOR_DETAIL_KEY] for a in _audit(bl_writer, findings)]
         assert states == [bl._ANCHOR_VERIFIED, bl._ANCHOR_UNVERIFIED]
 
-    def test_an_unverified_anchor_is_distinguishable_from_a_verified_one(self):
+    def test_an_unverified_anchor_is_distinguishable_from_a_verified_one(
+        self, bl_writer
+    ):
         (verified,) = _audit(
+            bl_writer,
             [{"file": "a.go", "new_line": 3, "anchor_status": bl._ANCHOR_VERIFIED}],
         )
         (unverified,) = _audit(
+            bl_writer,
             [
                 {
                     "file": "a.go",
@@ -1439,8 +1465,9 @@ class TestAnchorVerificationIsDisclosed:
         assert verified[bl._ANCHOR_DETAIL_KEY] != unverified[bl._ANCHOR_DETAIL_KEY]
         assert "does not appear" in unverified[bl._ANCHOR_REASON_DETAIL_KEY]
 
-    def test_a_corrected_anchor_logs_the_line_originally_claimed(self):
+    def test_a_corrected_anchor_logs_the_line_originally_claimed(self, bl_writer):
         (audit,) = _audit(
+            bl_writer,
             [
                 {
                     "file": "container.go",
@@ -1455,20 +1482,23 @@ class TestAnchorVerificationIsDisclosed:
         assert audit[bl._ANCHOR_DETAIL_KEY] == bl._ANCHOR_CORRECTED
         assert audit[bl._ANCHOR_CLAIMED_DETAIL_KEY] == "4"
 
-    def test_a_finding_verification_never_saw_is_not_reported_as_verified(self):
+    def test_a_finding_verification_never_saw_is_not_reported_as_verified(
+        self, bl_writer
+    ):
         """``_verify_anchors`` is best-effort and ``_execute`` swallows its failure, so a report CAN be built from
         unannotated findings.
 
         Absent must not read as checked - that is the same collapse, arrived at
         from the other side.
         """
-        (audit,) = _audit([{"file": "a.go", "new_line": 3}])
+        (audit,) = _audit(bl_writer, [{"file": "a.go", "new_line": 3}])
 
         assert audit[bl._ANCHOR_DETAIL_KEY] == bl._ANCHOR_UNVERIFIED
         assert audit[bl._ANCHOR_REASON_DETAIL_KEY] == bl._ANCHOR_NOT_RUN
 
-    def test_the_verbatim_quote_travels_with_the_finding(self):
+    def test_the_verbatim_quote_travels_with_the_finding(self, bl_writer):
         report = _build_report(
+            bl_writer,
             [
                 {
                     "file": "a.go",
@@ -1484,21 +1514,22 @@ class TestAnchorVerificationIsDisclosed:
             "upload.Commit()"
         )
 
-    def test_no_quote_means_no_empty_extract_field(self):
-        report = _build_report([{"file": "a.go", "new_line": 3}])
+    def test_no_quote_means_no_empty_extract_field(self, bl_writer):
+        report = _build_report(bl_writer, [{"file": "a.go", "new_line": 3}])
 
         assert "raw_source_code_extract" not in report["vulnerabilities"][0]
 
-    def test_the_anchor_state_does_not_change_a_finding_id(self):
+    def test_the_anchor_state_does_not_change_a_finding_id(self, bl_writer):
         """Comparability guard.
 
         The vulnerability ``id`` is the identity downstream joins on. Anchor
         verification is disclosure and must not move IDs.
         """
         bare = _build_report(
-            [{"cwe": "CWE-862", "file": "a.go", "code_excerpt": "x()"}]
+            bl_writer, [{"cwe": "CWE-862", "file": "a.go", "code_excerpt": "x()"}]
         )["vulnerabilities"][0]["id"]
         annotated = _build_report(
+            bl_writer,
             [
                 {
                     "cwe": "CWE-862",
@@ -1512,8 +1543,9 @@ class TestAnchorVerificationIsDisclosed:
 
         assert bare == annotated
 
-    def test_a_clean_run_says_so_at_info_level(self):
+    def test_a_clean_run_says_so_at_info_level(self, bl_writer):
         report = _build_report(
+            bl_writer,
             [{"file": "a.go", "new_line": 3, "anchor_status": bl._ANCHOR_VERIFIED}],
         )
         message = _anchor_message(report)
@@ -1521,8 +1553,9 @@ class TestAnchorVerificationIsDisclosed:
         assert message["level"] == "info"
         assert "1 were found at the reported line" in message["value"]
 
-    def test_any_unverified_anchor_makes_the_disclosure_a_warning(self):
+    def test_any_unverified_anchor_makes_the_disclosure_a_warning(self, bl_writer):
         report = _build_report(
+            bl_writer,
             [
                 {"file": "a.go", "new_line": 3, "anchor_status": bl._ANCHOR_VERIFIED},
                 {"file": "b.go", "new_line": 4, "anchor_status": bl._ANCHOR_CORRECTED},
@@ -1536,8 +1569,10 @@ class TestAnchorVerificationIsDisclosed:
         assert "1 were moved" in message["value"]
         assert "1 could not be checked" in message["value"]
 
-    def test_a_report_with_no_findings_still_states_the_anchor_position(self):
-        report = _build_report([])
+    def test_a_report_with_no_findings_still_states_the_anchor_position(
+        self, bl_writer
+    ):
+        report = _build_report(bl_writer, [])
         message = _anchor_message(report)
 
         assert message["level"] == "info"
@@ -1547,7 +1582,7 @@ class TestAnchorVerificationIsDisclosed:
 class TestAnchorVerificationEndToEnd:
     @pytest.mark.asyncio
     async def test_execute_emits_all_three_states_into_the_written_report(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         """Each anchor outcome is distinguishable in the written report."""
         writes = {}
@@ -1593,7 +1628,7 @@ class TestAnchorVerificationEndToEnd:
         )
 
         with capture_logs() as logs:
-            out = await _writer()._execute(findings)
+            out = await bl_writer._execute(findings)
 
         assert "Wrote 4 vulnerabilities" in out
         report = json.loads(writes["contents"])
@@ -1611,7 +1646,7 @@ class TestAnchorVerificationEndToEnd:
         assert _anchor_message(report)["level"] == "warn"
 
     @pytest.mark.asyncio
-    async def test_the_outcome_mix_is_logged(self, monkeypatch):
+    async def test_the_outcome_mix_is_logged(self, bl_writer, monkeypatch):
         monkeypatch.setattr(bl, "_execute_action", _reader(_TWO_FUNCS))
         findings = json.dumps(
             [
@@ -1624,7 +1659,7 @@ class TestAnchorVerificationEndToEnd:
         )
 
         with capture_logs() as logs:
-            await _writer()._execute(findings)
+            await bl_writer._execute(findings)
 
         entry = next(
             log for log in logs if log["event"] == "bl_write_sast_report input"
@@ -1655,7 +1690,9 @@ class TestPostReanchorCollapse:
         return _fake
 
     @pytest.mark.asyncio
-    async def test_reports_of_one_site_collapse_after_reanchor(self, monkeypatch):
+    async def test_reports_of_one_site_collapse_after_reanchor(
+        self, bl_writer, monkeypatch
+    ):
         # ONE occurrence of the statement in the file, at line 4.
         content = "a\nb\nc\ntoken = params[:token]\ne\nf\ng\n"
         monkeypatch.setattr(bl, "_execute_action", self._writer_with(content))
@@ -1671,7 +1708,7 @@ class TestPostReanchorCollapse:
             }
             for claimed in (196, 222, 244, 270, 280, 379)
         ]
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
         assert counts[bl._ANCHOR_CORRECTED] == 6
         assert {f["new_line"] for f in findings} == {4}, (
             "all six should re-anchor to one line"
@@ -1683,7 +1720,7 @@ class TestPostReanchorCollapse:
         )
 
     @pytest.mark.asyncio
-    async def test_copy_pasted_sites_still_survive(self, monkeypatch):
+    async def test_copy_pasted_sites_still_survive(self, bl_writer, monkeypatch):
         # FIVE real occurrences of the same statement, 10 lines apart.
         lines = []
         for i in range(5):
@@ -1703,14 +1740,16 @@ class TestPostReanchorCollapse:
             }
             for i in range(5)
         ]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         out = _collapse_after_reanchor(findings)
         assert len(out) == 5, (
             f"five distinct copy-pasted sites must survive, got {len(out)}"
         )
 
     @pytest.mark.asyncio
-    async def test_distinct_statements_in_one_bucket_survive(self, monkeypatch):
+    async def test_distinct_statements_in_one_bucket_survive(
+        self, bl_writer, monkeypatch
+    ):
         # Two DIFFERENT statements that re-anchor into the same line bucket.
         content = "activate(user)\ndeactivate(user)\n"
         monkeypatch.setattr(bl, "_execute_action", self._writer_with(content))
@@ -1730,14 +1769,14 @@ class TestPostReanchorCollapse:
                 "body": "deactivate misses a role check",
             },
         ]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         # lines 1 and 2 -> same bucket (1//4 == 2//4 == 0); the excerpt keeps them apart
         out = _collapse_after_reanchor(findings)
         assert len(out) == 2, "different statements must not merge on a shared bucket"
 
     @pytest.mark.asyncio
     async def test_unverified_anchors_are_not_merged_on_a_guessed_line(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         # The excerpt is absent from the file: both stay `unverified`, keeping their
         # CLAIMED lines. They are different sites and must not be collapsed.
@@ -1758,7 +1797,7 @@ class TestPostReanchorCollapse:
                 "body": "two",
             },
         ]
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
         assert counts[bl._ANCHOR_UNVERIFIED] == 2
         out = _collapse_after_reanchor(findings)
         assert len(out) == 2, "unverified anchors keep claimed lines and stay distinct"
@@ -1786,7 +1825,7 @@ class TestContainmentCollapse:
 
     @pytest.mark.asyncio
     async def test_trailing_end_only_difference_collapses_keeping_fuller_quote(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         content = 'def revoke(conn, params) do\n  token = params["token"]\nend\n'
         monkeypatch.setattr(bl, "_execute_action", self._writer_with(content))
@@ -1806,7 +1845,7 @@ class TestContainmentCollapse:
                 "body": "revoke accepts a token without client authentication",
             },
         ]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         out = _collapse_after_reanchor(findings)
         assert len(out) == 1, (
             f"a trailing `end` is not a second defect, got {len(out)} findings"
@@ -1816,7 +1855,7 @@ class TestContainmentCollapse:
         )
 
     @pytest.mark.asyncio
-    async def test_sub_span_of_another_excerpt_collapses(self, monkeypatch):
+    async def test_sub_span_of_another_excerpt_collapses(self, bl_writer, monkeypatch):
         content = 'def revoke(conn, params) do\n  token = params["token"]\nend\n'
         monkeypatch.setattr(bl, "_execute_action", self._writer_with(content))
         findings = [
@@ -1836,7 +1875,7 @@ class TestContainmentCollapse:
                 "body": "the revoke token is read without authenticating the client",
             },
         ]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         out = _collapse_after_reanchor(findings)
         assert len(out) == 1, (
             f"a sub-span quote of one site is not a second defect, got {len(out)}"
@@ -1846,7 +1885,7 @@ class TestContainmentCollapse:
         )
 
     @pytest.mark.asyncio
-    async def test_extra_with_clause_collapses(self, monkeypatch):
+    async def test_extra_with_clause_collapses(self, bl_writer, monkeypatch):
         content = (
             "with {:ok, user} <- fetch(conn) do\n"
             "  with {:ok, app} <- fetch_app(conn) do\n"
@@ -1878,7 +1917,7 @@ class TestContainmentCollapse:
                 "body": "update writes another user's record",
             },
         ]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         out = _collapse_after_reanchor(findings)
         assert len(out) == 1, (
             f"one extra `with` clause is not a second defect, got {len(out)}"
@@ -1888,7 +1927,9 @@ class TestContainmentCollapse:
         )
 
     @pytest.mark.asyncio
-    async def test_substring_must_not_merge_distinct_handlers(self, monkeypatch):
+    async def test_substring_must_not_merge_distinct_handlers(
+        self, bl_writer, monkeypatch
+    ):
         """GUARD. ``activate(user)`` IS a substring of ``deactivate(user)``.
 
         These are two distinct handlers that re-anchor into one bucket in one file. A
@@ -1913,7 +1954,7 @@ class TestContainmentCollapse:
                 "body": "activate misses an admin role check",
             },
         ]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         assert {f["new_line"] for f in findings} == {1, 2}, (
             "both must land in one line bucket for this guard to be exercised"
         )
@@ -1924,7 +1965,9 @@ class TestContainmentCollapse:
         )
 
     @pytest.mark.asyncio
-    async def test_degenerate_structural_only_subset_does_not_merge(self, monkeypatch):
+    async def test_degenerate_structural_only_subset_does_not_merge(
+        self, bl_writer, monkeypatch
+    ):
         """GUARD -- a line-set of nothing but ``end`` is a subset of almost anything."""
         content = "update(user, params)\nend\n"
         monkeypatch.setattr(bl, "_execute_action", self._writer_with(content))
@@ -1944,14 +1987,16 @@ class TestContainmentCollapse:
                 "body": "a block terminator quoted on its own",
             },
         ]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         out = _collapse_after_reanchor(findings)
         assert len(out) == 2, (
             f"a structural-only excerpt must not be merged away, got {len(out)}"
         )
 
     @pytest.mark.asyncio
-    async def test_containment_does_not_cross_line_buckets(self, monkeypatch):
+    async def test_containment_does_not_cross_line_buckets(
+        self, bl_writer, monkeypatch
+    ):
         """Containment is scoped to an already-narrow group, so two real sites far apart in one file that quote the same
         statement both survive."""
         content = "run_query(sql)\n" + "pad\n" * 39 + "run_query(sql)\n"
@@ -1972,7 +2017,7 @@ class TestContainmentCollapse:
                 "body": "second site interpolates user input",
             },
         ]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         assert {f["new_line"] for f in findings} == {1, 41}, (
             "the two sites must re-anchor to different buckets"
         )
@@ -2042,7 +2087,7 @@ def cancel_order(order_id):
     return {"ok": True}
 """
 
-    async def _collapse(self, monkeypatch, *spans):
+    async def _collapse(self, writer, monkeypatch, *spans):
         async def _fake(metadata, action):
             return self.ORDERS_PY
 
@@ -2058,7 +2103,6 @@ def cancel_order(order_id):
             }
             for start, end, cwe in spans
         ]
-        writer = _writer()
         verifier = bl._AnchorVerifier(writer)
         await _verify_anchors(writer, findings, verifier)
         return [f["body"] for f in _collapse_after_reanchor(findings, verifier.cache)]
@@ -2073,14 +2117,16 @@ def cancel_order(order_id):
             ((32, 34), (34, 35)),
         ],
     )
-    async def test_quotes_of_one_handler_merge(self, monkeypatch, first, second):
+    async def test_quotes_of_one_handler_merge(
+        self, bl_writer, monkeypatch, first, second
+    ):
         out = await self._collapse(
-            monkeypatch, (*first, "CWE-639"), (*second, "CWE-639")
+            bl_writer, monkeypatch, (*first, "CWE-639"), (*second, "CWE-639")
         )
         assert out == [f"finding at {first[0]}"]
 
     @pytest.mark.asyncio
-    async def test_the_report_writer_merges_them(self, monkeypatch):
+    async def test_the_report_writer_merges_them(self, bl_writer, monkeypatch):
         writes = {}
 
         async def _fake(metadata, action):
@@ -2101,7 +2147,7 @@ def cancel_order(order_id):
             }
             for start, end in ((17, 20), (20, 20))
         ]
-        await _writer()._execute(json.dumps(findings))
+        await bl_writer._execute(json.dumps(findings))
         assert len(json.loads(writes["contents"])["vulnerabilities"]) == 1
 
     VIEWS_PY = """@login_required
@@ -2116,7 +2162,7 @@ def other(request):
     return None
 """
 
-    async def _collapse_views(self, monkeypatch, *excerpts):
+    async def _collapse_views(self, writer, monkeypatch, *excerpts):
         async def _fake(metadata, action):
             return self.VIEWS_PY
 
@@ -2125,18 +2171,17 @@ def other(request):
             {"cwe": "CWE-639", "file": "views.py", "new_line": 1, "code_excerpt": exc}
             for exc in excerpts
         ]
-        writer = _writer()
         verifier = bl._AnchorVerifier(writer)
         await _verify_anchors(writer, findings, verifier)
         return findings, _collapse_after_reanchor(findings, verifier.cache)
 
     @pytest.mark.asyncio
     async def test_a_decorator_first_quote_does_not_reach_the_next_function(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         lines = self.VIEWS_PY.splitlines()
         findings, out = await self._collapse_views(
-            monkeypatch, "\n".join(lines[0:4]), "\n".join(lines[4:7])
+            bl_writer, monkeypatch, "\n".join(lines[0:4]), "\n".join(lines[4:7])
         )
         assert findings[0]["new_line"] == 2
         assert len(out) == 2
@@ -2183,23 +2228,25 @@ def other(request):
         assert kept == [17]
 
     @pytest.mark.asyncio
-    async def test_different_functions_stay_apart(self, monkeypatch):
+    async def test_different_functions_stay_apart(self, bl_writer, monkeypatch):
         out = await self._collapse(
-            monkeypatch, (14, 14, "CWE-639"), (20, 20, "CWE-639")
+            bl_writer, monkeypatch, (14, 14, "CWE-639"), (20, 20, "CWE-639")
         )
         assert len(out) == 2
 
     @pytest.mark.asyncio
-    async def test_a_line_repeated_in_the_file_is_not_shared(self, monkeypatch):
+    async def test_a_line_repeated_in_the_file_is_not_shared(
+        self, bl_writer, monkeypatch
+    ):
         out = await self._collapse(
-            monkeypatch, (20, 22, "CWE-639"), (34, 35, "CWE-639")
+            bl_writer, monkeypatch, (20, 22, "CWE-639"), (34, 35, "CWE-639")
         )
         assert len(out) == 2
 
     @pytest.mark.asyncio
-    async def test_a_different_cwe_stays_apart(self, monkeypatch):
+    async def test_a_different_cwe_stays_apart(self, bl_writer, monkeypatch):
         out = await self._collapse(
-            monkeypatch, (11, 12, "CWE-639"), (12, 13, "CWE-862")
+            bl_writer, monkeypatch, (11, 12, "CWE-639"), (12, 13, "CWE-862")
         )
         assert len(out) == 2
 
@@ -2322,7 +2369,7 @@ class TestAnchorVerificationReadsTheWholeFile:
 
     @pytest.mark.asyncio
     async def test_a_quote_beyond_the_first_page_anchors_on_the_true_line(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         """A quote past the first page is located by reading the whole file.
 
@@ -2343,7 +2390,7 @@ class TestAnchorVerificationReadsTheWholeFile:
             }
         ]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert findings[0]["new_line"] == _TRUE_LINE, (
             f"anchor MOVED to line {findings[0]['new_line']} instead of "
@@ -2359,7 +2406,7 @@ class TestAnchorVerificationReadsTheWholeFile:
 
     @pytest.mark.asyncio
     async def test_a_quote_beyond_the_first_page_is_not_reported_missing(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         """The other half of the damage: a quote past the cut read as absent from the file.
 
@@ -2377,7 +2424,7 @@ class TestAnchorVerificationReadsTheWholeFile:
             }
         ]
 
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
 
         assert findings[0]["anchor_status"] != bl._ANCHOR_UNVERIFIED, (
             "a quote that IS in the file was reported absent -- the read was truncated"
@@ -2385,7 +2432,9 @@ class TestAnchorVerificationReadsTheWholeFile:
         assert findings[0]["new_line"] == _TRUE_LINE
 
     @pytest.mark.asyncio
-    async def test_a_non_paginating_executor_is_unaffected(self, monkeypatch):
+    async def test_a_non_paginating_executor_is_unaffected(
+        self, bl_writer, monkeypatch
+    ):
         """`_read_file_fully` is a documented no-op against a server that returns whole files.
 
         This is what keeps every footer-less fake in this module honest.
@@ -2395,7 +2444,7 @@ class TestAnchorVerificationReadsTheWholeFile:
             {"file": "container.go", "new_line": 10, "code_excerpt": "upload.Commit()"}
         ]
 
-        counts = await _verify_anchors(_writer(), findings)
+        counts = await _verify_anchors(bl_writer, findings)
 
         assert counts[bl._ANCHOR_VERIFIED] == 1
         assert findings[0]["new_line"] == 10
@@ -2410,11 +2459,11 @@ class TestFormatDisplayMessage:
     that reach `content`.
     """
 
-    def test_write_report_reports_findings_count_not_content(self):
+    def test_write_report_reports_findings_count_not_content(self, bl_writer):
         args = bl.BlWriteSastReportInput(
             findings=[{"cwe": "CWE-284", "code_excerpt": "y" * 10_000}]
         )
-        message = _writer().format_display_message(args, None)
+        message = bl_writer.format_display_message(args, None)
         assert message == "Writing SAST report for 1 findings"
         assert "y" * 100 not in message
 
@@ -2427,7 +2476,7 @@ class TestPartialScanMarking:
     """
 
     @staticmethod
-    async def _report(monkeypatch, **kwargs):
+    async def _report(writer, monkeypatch, **kwargs):
         written = {}
 
         async def _fake(metadata, action):
@@ -2435,7 +2484,7 @@ class TestPartialScanMarking:
             return "ok"
 
         monkeypatch.setattr(bl, "_execute_action", _fake)
-        await _writer()._execute([], **kwargs)
+        await writer._execute([], **kwargs)
         return json.loads(written["contents"])
 
     @staticmethod
@@ -2443,8 +2492,9 @@ class TestPartialScanMarking:
         return {"emitted": emitted, "dispatched": dispatched, "completed": dispatched}
 
     @pytest.mark.asyncio
-    async def test_a_target_files_scan_is_partial(self, monkeypatch):
+    async def test_a_target_files_scan_is_partial(self, bl_writer, monkeypatch):
         report = await self._report(
+            bl_writer,
             monkeypatch,
             target_files="app/a.rb, app/b.rb",
             review_coverage=self._coverage(2, 2),
@@ -2452,8 +2502,9 @@ class TestPartialScanMarking:
         assert report["scan"]["partial_scan"] == {"mode": "differential"}
 
     @pytest.mark.asyncio
-    async def test_a_capped_scan_is_full(self, monkeypatch):
+    async def test_a_capped_scan_is_full(self, bl_writer, monkeypatch):
         report = await self._report(
+            bl_writer,
             monkeypatch,
             review_coverage=self._coverage(200, 150),
             sibling_coverage=json.dumps(self._coverage(200, 150)),
@@ -2462,19 +2513,24 @@ class TestPartialScanMarking:
         assert "partial_scan" not in report["scan"]
 
     @pytest.mark.asyncio
-    async def test_a_scan_that_lost_units_is_full_and_says_so(self, monkeypatch):
+    async def test_a_scan_that_lost_units_is_full_and_says_so(
+        self, bl_writer, monkeypatch
+    ):
         loss = "2 of 10 review units are missing from the results (2 failed)."
         lossy = {"completed": 8, "errored": 2, "unit_noun": "review units"}
         report = await self._report(
-            monkeypatch, review_coverage={**self._coverage(10, 10), **lossy}
+            bl_writer, monkeypatch, review_coverage={**self._coverage(10, 10), **lossy}
         )
         assert "partial_scan" not in report["scan"]
         assert {"level": "warn", "value": loss} in report["scan"]["messages"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("target_files", [None, "", " , ;"])
-    async def test_a_full_uncapped_scan_is_not_partial(self, monkeypatch, target_files):
+    async def test_a_full_uncapped_scan_is_not_partial(
+        self, bl_writer, monkeypatch, target_files
+    ):
         report = await self._report(
+            bl_writer,
             monkeypatch,
             target_files=target_files,
             review_coverage=self._coverage(120, 120),
@@ -2534,7 +2590,7 @@ TOP = load()
         },
     }
 
-    def _vulns(self, lines, sources=None, status=bl._ANCHOR_VERIFIED):
+    def _vulns(self, writer, lines, sources=None, status=bl._ANCHOR_VERIFIED):
         findings = [
             {
                 "cwe": "CWE-639",
@@ -2547,38 +2603,38 @@ TOP = load()
         ]
         if sources is None:
             sources = {"app/orders.py": self.SOURCE}
-        return _build_report(findings, sources=sources)["vulnerabilities"]
+        return _build_report(writer, findings, sources=sources)["vulnerabilities"]
 
     def _signature(self, vuln):
         return vuln["tracking"]["items"][0]["signatures"][0]["value"]
 
     @pytest.mark.parametrize("line", [3, 4, 5, 6])
-    def test_decorator_def_and_body_quotes_share_one_signature(self, line):
-        (vuln,) = self._vulns([line])
+    def test_decorator_def_and_body_quotes_share_one_signature(self, bl_writer, line):
+        (vuln,) = self._vulns(bl_writer, [line])
         assert self._signature(vuln) == "app/orders.py|get_order[0]:639"
 
-    def test_same_cwe_bugs_in_one_function_are_numbered_by_line(self):
-        vulns = self._vulns([12, 11])
+    def test_same_cwe_bugs_in_one_function_are_numbered_by_line(self, bl_writer):
+        vulns = self._vulns(bl_writer, [12, 11])
         assert [self._signature(v) for v in vulns] == [
             "app/orders.py|refund[1]:639",
             "app/orders.py|refund[0]:639",
         ]
 
-    def test_different_functions_differ(self):
-        a, b = self._vulns([6, 11])
+    def test_different_functions_differ(self, bl_writer):
+        a, b = self._vulns(bl_writer, [6, 11])
         assert self._signature(a) != self._signature(b)
 
     @pytest.mark.parametrize("line", [14, 99])
-    def test_code_outside_any_function_is_module_scope(self, line):
-        (vuln,) = self._vulns([line])
+    def test_code_outside_any_function_is_module_scope(self, bl_writer, line):
+        (vuln,) = self._vulns(bl_writer, [line])
         assert self._signature(vuln) == "app/orders.py|<module>[0]:639"
 
     @pytest.mark.parametrize("sources", [{}, {"app/orders.py": None}])
-    def test_an_unread_file_gets_no_tracking(self, sources):
-        (vuln,) = self._vulns([6], sources)
+    def test_an_unread_file_gets_no_tracking(self, bl_writer, sources):
+        (vuln,) = self._vulns(bl_writer, [6], sources)
         assert "tracking" not in vuln
 
-    def test_an_unlocated_quote_gets_no_tracking_and_no_slot(self):
+    def test_an_unlocated_quote_gets_no_tracking_and_no_slot(self, bl_writer):
         findings = [
             {
                 "cwe": "CWE-639",
@@ -2592,11 +2648,15 @@ TOP = load()
             )
         ]
         sources = {"app/orders.py": self.SOURCE}
-        first, second = _build_report(findings, sources=sources)["vulnerabilities"]
+        first, second = _build_report(bl_writer, findings, sources=sources)[
+            "vulnerabilities"
+        ]
         assert "tracking" not in first
         assert self._signature(second) == "app/orders.py|refund[0]:639"
 
-    def test_findings_on_one_line_are_numbered_by_quote_not_input_order(self):
+    def test_findings_on_one_line_are_numbered_by_quote_not_input_order(
+        self, bl_writer
+    ):
         def _run(order):
             findings = [
                 {
@@ -2608,16 +2668,16 @@ TOP = load()
                 }
                 for quote in order
             ]
-            vulns = _build_report(findings, sources={"app/orders.py": self.SOURCE})[
-                "vulnerabilities"
-            ]
+            vulns = _build_report(
+                bl_writer, findings, sources={"app/orders.py": self.SOURCE}
+            )["vulnerabilities"]
             return {v["raw_source_code_extract"]: self._signature(v) for v in vulns}
 
         quotes = ["db.update(order_id)", "update(order_id)"]
         assert _run(quotes) == _run(list(reversed(quotes)))
 
     @pytest.mark.asyncio
-    async def test_the_written_report_carries_tracking(self, monkeypatch):
+    async def test_the_written_report_carries_tracking(self, bl_writer, monkeypatch):
         writes = {}
 
         async def _fake(metadata, action):
@@ -2634,13 +2694,13 @@ TOP = load()
             "code_excerpt": "db.update(order_id)",
             "body": "b",
         }
-        await _writer()._execute(json.dumps([finding]))
+        await bl_writer._execute(json.dumps([finding]))
         (vuln,) = json.loads(writes["contents"])["vulnerabilities"]
         assert self._signature(vuln) == "app/orders.py|refund[0]:639"
 
-    def test_tracking_matches_the_schema(self):
+    def test_tracking_matches_the_schema(self, bl_writer):
         jsonschema = pytest.importorskip("jsonschema")
-        (vuln,) = self._vulns([6])
+        (vuln,) = self._vulns(bl_writer, [6])
         jsonschema.validate(vuln["tracking"], self.TRACKING_SCHEMA)
         assert vuln["tracking"]["items"][0]["signatures"][0]["algorithm"] == (
             "scope_offset"
@@ -2691,7 +2751,7 @@ class TestPathRepair:
 
         return _fake
 
-    async def _run(self, monkeypatch, listing, files, line=3):
+    async def _run(self, writer, monkeypatch, listing, files, line=3):
         calls: list = []
         monkeypatch.setattr(bl, "_execute_action", self._fake(listing, calls))
         findings = [
@@ -2703,16 +2763,16 @@ class TestPathRepair:
             }
             for file in files
         ]
-        writer = _writer()
         verifier = bl._AnchorVerifier(writer)
         await _verify_anchors(writer, findings, verifier)
         return findings, _collapse_after_reanchor(findings, verifier.cache), calls
 
     @pytest.mark.asyncio
     async def test_a_dropped_prefix_is_repaired_and_merges_with_its_twin(
-        self, monkeypatch
+        self, bl_writer, monkeypatch
     ):
         findings, out, calls = await self._run(
+            bl_writer,
             monkeypatch,
             [self.REAL, "netbox/vpn/models.py"],
             [self.REAL, "vpn/graphql/schema.py", "vpn/graphql/schema.py"],
@@ -2724,25 +2784,25 @@ class TestPathRepair:
         assert calls == ["schema.py"]
 
     @pytest.mark.asyncio
-    async def test_an_ambiguous_basename_is_left_alone(self, monkeypatch):
+    async def test_an_ambiguous_basename_is_left_alone(self, bl_writer, monkeypatch):
         other = "netbox/other/vpn/graphql/schema.py"
         findings, _, _ = await self._run(
-            monkeypatch, [self.REAL, other], ["vpn/graphql/schema.py"]
+            bl_writer, monkeypatch, [self.REAL, other], ["vpn/graphql/schema.py"]
         )
         assert findings[0]["file"] == "vpn/graphql/schema.py"
         assert findings[0]["anchor_status"] == bl._ANCHOR_UNVERIFIED
 
     @pytest.mark.asyncio
-    async def test_no_match_is_left_alone(self, monkeypatch):
+    async def test_no_match_is_left_alone(self, bl_writer, monkeypatch):
         findings, _, _ = await self._run(
-            monkeypatch, ["netbox/vpn/models.py"], ["vpn/x.py"]
+            bl_writer, monkeypatch, ["netbox/vpn/models.py"], ["vpn/x.py"]
         )
         assert findings[0]["file"] == "vpn/x.py"
         assert "claimed_file" not in findings[0]
         assert findings[0]["anchor_status"] == bl._ANCHOR_UNVERIFIED
 
     @pytest.mark.asyncio
-    async def test_a_failed_lookup_is_left_alone(self, monkeypatch):
+    async def test_a_failed_lookup_is_left_alone(self, bl_writer, monkeypatch):
         async def _fake(metadata, action):
             if action.HasField("findFiles"):
                 raise RuntimeError("no listing")
@@ -2750,7 +2810,7 @@ class TestPathRepair:
 
         monkeypatch.setattr(bl, "_execute_action", _fake)
         findings = [{"cwe": "CWE-639", "file": "vpn/x.py", "code_excerpt": "x()"}]
-        await _verify_anchors(_writer(), findings)
+        await _verify_anchors(bl_writer, findings)
         assert findings[0]["file"] == "vpn/x.py"
         assert findings[0]["anchor_status"] == bl._ANCHOR_UNVERIFIED
 
@@ -2765,54 +2825,63 @@ class TestPathRepair:
             ],
         ],
     )
-    async def test_a_truncated_listing_is_left_alone(self, monkeypatch, listing):
+    async def test_a_truncated_listing_is_left_alone(
+        self, bl_writer, monkeypatch, listing
+    ):
         findings, _, _ = await self._run(
-            monkeypatch, listing, ["vpn/graphql/schema.py"]
+            bl_writer, monkeypatch, listing, ["vpn/graphql/schema.py"]
         )
         assert findings[0]["file"] == "vpn/graphql/schema.py"
         assert findings[0]["anchor_status"] == bl._ANCHOR_UNVERIFIED
 
     @pytest.mark.asyncio
-    async def test_an_exit_code_header_is_ignored(self, monkeypatch):
+    async def test_an_exit_code_header_is_ignored(self, bl_writer, monkeypatch):
         findings, _, _ = await self._run(
-            monkeypatch, ["Exit code: 0", self.REAL], ["vpn/graphql/schema.py"]
+            bl_writer,
+            monkeypatch,
+            ["Exit code: 0", self.REAL],
+            ["vpn/graphql/schema.py"],
         )
         assert findings[0]["file"] == self.REAL
 
     @pytest.mark.asyncio
-    async def test_an_unreadable_match_is_not_used(self, monkeypatch):
+    async def test_an_unreadable_match_is_not_used(self, bl_writer, monkeypatch):
         other = "netbox/old/vpn/graphql/schema.py"
         findings, _, _ = await self._run(
-            monkeypatch, [other], ["vpn/graphql/schema.py"]
+            bl_writer, monkeypatch, [other], ["vpn/graphql/schema.py"]
         )
         assert findings[0]["file"] == "vpn/graphql/schema.py"
         assert "claimed_file" not in findings[0]
 
     @pytest.mark.asyncio
-    async def test_lookups_stop_at_the_cap(self, monkeypatch):
+    async def test_lookups_stop_at_the_cap(self, bl_writer, monkeypatch):
         monkeypatch.setattr(bl, "_MAX_PATH_LOOKUPS", 0)
         findings, _, calls = await self._run(
-            monkeypatch, [self.REAL], ["vpn/graphql/schema.py"]
+            bl_writer, monkeypatch, [self.REAL], ["vpn/graphql/schema.py"]
         )
         assert calls == []
         assert findings[0]["file"] == "vpn/graphql/schema.py"
 
     @pytest.mark.asyncio
-    async def test_the_report_records_the_claimed_path(self, monkeypatch):
-        _, out, _ = await self._run(monkeypatch, [self.REAL], ["vpn/graphql/schema.py"])
-        (vuln,) = _build_report(out)["vulnerabilities"]
-        (audit,) = _audit(out)
+    async def test_the_report_records_the_claimed_path(self, bl_writer, monkeypatch):
+        _, out, _ = await self._run(
+            bl_writer, monkeypatch, [self.REAL], ["vpn/graphql/schema.py"]
+        )
+        (vuln,) = _build_report(bl_writer, out)["vulnerabilities"]
+        (audit,) = _audit(bl_writer, out)
         assert audit[bl._ANCHOR_CLAIMED_FILE_DETAIL_KEY] == "vpn/graphql/schema.py"
         assert vuln["location"]["file"] == self.REAL
 
     @pytest.mark.asyncio
-    async def test_a_repaired_path_keeps_its_line_correction(self, monkeypatch):
+    async def test_a_repaired_path_keeps_its_line_correction(
+        self, bl_writer, monkeypatch
+    ):
         """A finding that needs both a path repair and a line correction keeps both."""
         _, out, _ = await self._run(
-            monkeypatch, [self.REAL], ["vpn/graphql/schema.py"], line=1
+            bl_writer, monkeypatch, [self.REAL], ["vpn/graphql/schema.py"], line=1
         )
-        (vuln,) = _build_report(out)["vulnerabilities"]
-        (audit,) = _audit(out)
+        (vuln,) = _build_report(bl_writer, out)["vulnerabilities"]
+        (audit,) = _audit(bl_writer, out)
         assert vuln["location"]["file"] == self.REAL
         assert vuln["location"]["start_line"] == 3
         assert audit[bl._ANCHOR_DETAIL_KEY] == bl._ANCHOR_CORRECTED
@@ -2822,9 +2891,8 @@ class TestPathRepair:
 
 class TestExecuteOwnsTheAnchorCache:
     @pytest.mark.asyncio
-    async def test_files_read_before_a_raise_still_reach_the_collapse(self):
+    async def test_files_read_before_a_raise_still_reach_the_collapse(self, bl_writer):
         """``_execute`` hands the files read before the pass raised to ``_collapse_after_reanchor``."""
-        writer = BlWriteSastReport(metadata={"outbox": object()})
         findings = [
             {"file": "a.rb", "new_line": 1, "code_excerpt": "Record.find"},
             {"file": "b.rb", "new_line": 1, "code_excerpt": "Record.find"},
@@ -2851,7 +2919,7 @@ class TestExecuteOwnsTheAnchorCache:
                 bl, "_collapse_after_reanchor", wraps=bl._collapse_after_reanchor
             ) as collapse,
         ):
-            out = await writer._execute(findings)
+            out = await bl_writer._execute(findings)
         assert "Wrote 2 vulnerabilities" in out
         assert marks[0] == "a.rb" and "b.rb" in marks
         assert collapse.call_args.args[1] == {
