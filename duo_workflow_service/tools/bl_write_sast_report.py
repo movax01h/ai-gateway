@@ -66,6 +66,9 @@ _REPORT_SCHEMA_VERSION = "15.2.2"
 #: pipeline state, so it belongs in the report where the anchor and triage state do not.
 _MODEL_DETAIL_NAME = "Model"
 
+#: The scan-level message that names the same model, so a reader can find it without a finding.
+_MODEL_MESSAGE_PREFIX = "Model: "
+
 _SEVERITY_MAP = {
     "critical": "Critical",
     "high": "High",
@@ -799,30 +802,30 @@ _COVERAGE_UNAVAILABLE = (
 
 
 def _model_name() -> str:
-    """The model this run reviewed with, or "" when the run carried no model metadata.
+    """The model this run's prompts used, or "" when the run carried no model metadata.
 
-    `get_model_metadata()` returns the request's routed default, which is the model the review
-    prompts ran on, not the one the request started with. ``None`` means no metadata reached the
-    service and the prompt registry used a default of its own: the writer cannot name that model, so
-    it says nothing rather than guess.
+    The flow sets no per-step model, so every review prompt resolves the request's default, and this
+    reads that same default (`get_model_metadata`, after routing). A step that started naming its own
+    model would need this to follow it. ``None`` means no metadata reached the service and the prompt
+    registry used a default of its own: the writer cannot name that model, so it says nothing.
     """
     metadata = get_model_metadata()
-    if metadata is None:
-        return ""
-    # The friendly name is set when the metadata is built; a metadata that lacks it still has the
-    # model's own name in its definition, which is what models.yml calls the same thing.
-    name = getattr(metadata, "friendly_name", None) or getattr(
-        getattr(metadata, "llm_definition", None), "name", None
-    )
-    return str(name).strip() if name else ""
+    # A metadata missing the friendly name still has the model's own name in its definition, which
+    # is what models.yml calls the same thing. A blank one is treated the same way, not as a name.
+    name = ""
+    if metadata is not None:
+        name = (metadata.friendly_name or "").strip() or str(
+            metadata.llm_definition.name
+        ).strip()
+    return name
 
 
-def _model_detail(model: str, scan_effort: Optional[Any]) -> str:
+def _model_detail(model: str, scan_effort: Optional[str]) -> str:
     """The `Model` value: ``Claude Sonnet 5.5 (low effort)``, or the bare name when no effort is known.
 
-    The effort is the scan setting that pruned the review, in the same words the coverage sentence
-    uses. It is checked against `SCAN_EFFORT_TIERS`, the table the flow's caps come from, so an
-    unrecognised value is left out instead of echoed back to the customer.
+    The effort is the scan setting that capped the review, checked against `SCAN_EFFORT_TIERS`, the
+    table the flow's caps come from, so an unrecognised value is left out rather than echoed back to
+    a customer.
     """
     if not model:
         return ""
@@ -946,8 +949,9 @@ class BlWriteSastReportInput(BaseModel):
     )
     scan_effort: Optional[str] = Field(
         default=None,
-        description="The scan effort tier (low|standard|high). Names the effort "
-        "on the `Model` row of every finding and in scan.messages. Optional.",
+        description="The scan effort tier (low|standard|high) "
+        "(context:inputs.agent_platform_bl_security_context.scan_effort). Names "
+        "the effort on the `Model` row of every finding and in scan.messages.",
     )
     review_coverage: Optional[Any] = Field(
         default=None,
@@ -1284,7 +1288,11 @@ class BlWriteSastReport(DuoBaseTool):
             # then how much of what it DID report is anchored at a located line
             # rather than a claimed one (see ANCHOR VERIFICATION).
             "messages": _coverage_messages(coverage or [])
-            + ([{"level": "info", "value": f"Model: {model}"}] if model else [])
+            + (
+                [{"level": "info", "value": f"{_MODEL_MESSAGE_PREFIX}{model}"}]
+                if model
+                else []
+            )
             + [_anchor_message(findings)],
         }
         if partial:
@@ -1308,8 +1316,6 @@ class BlWriteSastReport(DuoBaseTool):
         known_findings: Optional[Any] = None,
         scan_effort: Optional[str] = None,
     ) -> str:
-        # The model is read here and passed down as a plain string, like `coverage`: a report built
-        # from a string is testable without a context var, and the value is resolved once.
         known = _usable_known(known_findings)
         # Only the writer's own pinning may set these; the model's copies are not trusted.
         untrusted = ("known_finding_id", "_pinned_k", "_known", "cwe_change_reason")
