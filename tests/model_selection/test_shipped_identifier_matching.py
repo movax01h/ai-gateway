@@ -39,8 +39,9 @@ def shipped_config_fixture() -> ModelSelectionConfig:
         ("anthropic/claude-haiku-4-5", None),
         ("openai/gpt-5.5-2026-04-23", "gpt_5_5"),
         ("openai/gpt-5.5", None),
-        ("openai/gpt-5", "gpt_5_alias"),
-        ("azure/gpt-5", None),
+        ("openai/gpt-5.1", "gpt_5_1_alias"),
+        ("openai/gpt-5", None),
+        ("azure/gpt-5.1", None),
     ],
 )
 def test_shipped_identifiers_match(shipped_config, identifier, expected):
