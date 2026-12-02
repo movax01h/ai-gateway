@@ -213,14 +213,18 @@ What runs again doesn't act on what the user interrupted. The entry sets the sta
 status of its own: Rails and the client see a running session, because the checkpointer maps it to the same checkpoint
 status as `Execution`. Writing `Execution` instead would send the approval's router past an approval nobody gave.
 
-The `recovery` status is part of the flow's state. LangGraph saves the entry's update with the first step the
-recovering run finishes, and every checkpoint after it carries `recovery` until the agent that claims the message sets
-`Execution` again. So the checkpoint says a recovery is under way, which Rails can't: it reports the session running.
-Entry dispatch reads it first. When a recovering run is cut off before an agent claimed the message, after a stop, a
-failure or a dropped connection, the next entry finds `recovery` at the tip, whatever Rails reports. A message recovers
-the turn again. A reconnect is rejected and asks for a new message, because the message the recovery was for lived only
-in its run's inbox. A recovery cut off before its first step leaves no mark, and dispatch falls back on Rails, as for the
-turn it recovers.
+The `recovery` status is part of the flow's state. The entry's `Command` writes it before any node runs, as a pending
+write on the tip: LangGraph saves no checkpoint for a `Command` input. The write reaches a checkpoint's stored state
+with the next checkpoint, the one saved after the recovering run's first step, and every checkpoint from there on
+carries `recovery` until the agent that claims the message sets `Execution` again. So the checkpoint says a recovery is
+under way, which Rails can't: it reports the session running. Entry dispatch reads it first, from the stored state and
+not from the pending write, which `GitLabWorkflow` doesn't keep because it stores only interrupt writes.
+
+When a recovering run is cut off before an agent claimed the message, after a stop, a failure or a dropped connection,
+the next entry finds `recovery` at the tip, whatever Rails reports. A message recovers the turn again. A reconnect is
+rejected and asks for a new message, because the message the recovery was for lived only in its run's inbox. A recovery
+cut off before its first step finished has `recovery` only in the pending write, so dispatch falls back on Rails, as for
+the turn it recovers.
 
 Every node of an agent component steps aside while the status is `recovery`, except the one that can end it. They share
 a base class, `BaseAgentComponentNode`, which decides when a node steps aside in one place, and each node says what

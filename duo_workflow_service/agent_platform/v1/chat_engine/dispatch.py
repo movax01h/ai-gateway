@@ -76,7 +76,8 @@ class EntryTip:
     where the checkpoint carries no pending writes. ``channels`` are the raw channel names the checkpoint stores,
     which a state snapshot filters down to the graph's own schema. ``pre_run_input`` marks LangGraph's input
     checkpoint, written before the first node of a run. ``status`` is the flow's status as the checkpoint stores it,
-    read from its channel values and not from a snapshot, which applies pending writes only one saver keeps.
+    read from its channel values and not from a snapshot, which applies pending writes that ``GitLabWorkflow`` doesn't
+    store: it keeps only interrupt writes.
     """
 
     next_nodes: tuple[str, ...]
@@ -164,8 +165,10 @@ def classify_tip(
 def _placed_by_checkpoint(tip: EntryTip) -> Optional[TipState]:
     """What the tip says on its own, or ``None`` when it leaves the session to Rails.
 
-    A recovery saves ``RECOVERY`` with its first step and keeps it until the agent that claims the message sets
-    ``EXECUTION``, so a tip that holds it is a recovery that ended before then. Rails reports such a session running.
+    The recovery's ``Command`` writes ``RECOVERY`` before any node runs, as a pending write on the tip, and it is in a
+    checkpoint's stored state from the checkpoint saved after the recovery's first step until the agent that claims the
+    message sets ``EXECUTION``. So a tip that holds it is a recovery that ended before then. Rails reports such a
+    session running.
     """
     if tip.channels & _LEGACY_CHAT_CHANNELS:
         return TipState.LEGACY
