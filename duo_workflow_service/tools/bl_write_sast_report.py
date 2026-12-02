@@ -835,6 +835,22 @@ def _model_detail(model: str, scan_effort: Optional[str]) -> str:
     return model
 
 
+def _add_model_row(finding: Finding, vuln: dict, model: str) -> None:
+    """Add the `Model` row to ``vuln``, keeping every row already there.
+
+    A finding may reach the writer with rows of its own, and another stage may add one later, so the row is
+    merged into `details` rather than assigned over it.
+    """
+    existing = finding.raw.get("details")
+    details = dict(existing) if isinstance(existing, dict) else {}
+    details[_MODEL_DETAIL_NAME] = {
+        "type": "text",
+        "name": _MODEL_DETAIL_NAME,
+        "value": model,
+    }
+    vuln["details"] = details
+
+
 def _coverage_record(raw: Any) -> Optional[dict]:
     """One stage's coverage record, tolerant of a JSON-string context value."""
     if isinstance(raw, str):
@@ -1249,15 +1265,7 @@ class BlWriteSastReport(DuoBaseTool):
             if title:
                 vuln["name"] = title
             if model:
-                # Merged, not assigned: another row on the same vulnerability must survive.
-                details = vuln.get("details")
-                details = dict(details) if isinstance(details, dict) else {}
-                details[_MODEL_DETAIL_NAME] = {
-                    "type": "text",
-                    "name": _MODEL_DETAIL_NAME,
-                    "value": model,
-                }
-                vuln["details"] = details
+                _add_model_row(f, vuln, model)
             # Only a scope_offset signature: GitLab matches on the highest-priority
             # algorithm present, and that ranks above hash and location.
             if signature:
