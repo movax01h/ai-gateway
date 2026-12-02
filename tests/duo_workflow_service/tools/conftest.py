@@ -4,6 +4,8 @@
 import pytest
 
 from contract import contract_pb2
+from duo_workflow_service.tools.bl_report import BlDedupFindings
+from duo_workflow_service.tools.bl_write_sast_report import BlWriteSastReport
 
 
 @pytest.fixture(autouse=True)
@@ -94,3 +96,15 @@ def create_mock_client_event_with_image_response(mime_type: str, data: bytes):
     mock_client_event = contract_pb2.ClientEvent()
     mock_client_event.actionResponse.CopyFrom(mock_action_response)
     return mock_client_event
+
+
+@pytest.fixture(name="bl_dedup")
+def dedup_fixture():
+    """A fresh BL dedup tool per test."""
+    return BlDedupFindings(metadata={"outbox": object()})
+
+
+@pytest.fixture(name="bl_writer")
+def writer_fixture():
+    """A fresh BL report writer per test."""
+    return BlWriteSastReport(metadata={"outbox": object()})
