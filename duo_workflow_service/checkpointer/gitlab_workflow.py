@@ -534,6 +534,9 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         self._paused_tasks: dict[str, set[str]] = defaultdict(set)
         self._resolved_tasks: dict[str, set[str]] = defaultdict(set)
         self._steps_with_a_pause: set[str] = set()
+        # The ID of the newest top-level checkpoint GitLab stored for this run. The workflow config holds the tip
+        # from before the run, so once the run has saved a checkpoint, this one is the latest.
+        self._newest_saved_checkpoint_id: Optional[str] = None
 
     @override
     @not_implemented_sync_method
@@ -1766,6 +1769,18 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         checkpoint_id = config.get("configurable", {}).get("checkpoint_id")
         checkpoint_ns = _requested_checkpoint_ns(config)
 
+        reads_saved_latest = (
+            not checkpoint_id
+            and checkpoint_ns == TOP_LEVEL_CHECKPOINT_NS
+            and self._newest_saved_checkpoint_id is not None
+        )
+        if reads_saved_latest:
+            # The latest checkpoint is the newest one this run saved, when it saved one. It is read back from GitLab
+            # by its ID, like any checkpoint that is asked for by ID. So a state update after the run, such as the
+            # error entry of a failed run, builds on what GitLab stored, with the writes GitLab holds for it, and
+            # not on the tip from before the run or on an object that the graph can still change.
+            checkpoint_id = self._newest_saved_checkpoint_id
+
         # execution path with checkpoint_id present is triggered when LangGraph needs to fetch specific checkpoint
         # (instead of a most recent one), this happens in following situations:
         # graph is being replayed from specific snapshot (see:
@@ -1803,6 +1818,12 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                         checkpoint["compressed_checkpoint"]
                     )
                 # else: checkpoint["checkpoint"] already exists from old instance, use as-is
+            if not checkpoint and reads_saved_latest:
+                # GitLab accepted this checkpoint, so "none" would be wrong: a state update would then build on an
+                # empty checkpoint and drop the whole session state.
+                raise CheckpointFetchError(
+                    f"The checkpoint this run saved last was not found: {checkpoint_id}"
+                )
             if checkpoint:
                 self._hydrate_incremental_state(
                     checkpoint, checkpoint["checkpoint"], checkpoint_ns
@@ -2217,6 +2238,10 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 else CheckpointSaveError
             )
             raise error_class(f"Failed to save checkpoint: {response.body}")
+
+        if checkpoint_ns == TOP_LEVEL_CHECKPOINT_NS:
+            # Only a checkpoint GitLab stored can be the latest one. A nested run has its own lineage.
+            self._newest_saved_checkpoint_id = checkpoint["id"]
 
         if incremental_enabled:
             # Advance the delta bookkeeping only for a checkpoint the server
