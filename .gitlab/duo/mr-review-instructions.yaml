@@ -473,6 +473,22 @@ instructions:
       1. A new hook is listed in the pre-commit checklist in `AGENTS.md`, for example under "Path-scoped checks".
         Why: agents read that list to know what the hooks run.
 
+  - name: Temporary workarounds
+    fileFilters:
+      - ".gitlab/duo/agent-config.yml"
+      - ".gitlab-ci.yml"
+      - ".gitlab/ci/**/*.yml"
+      - "**/*.py"
+      - "!tests/**/*"
+    instructions: |
+      For code or config that is described as temporary, a workaround, a shim or a backport of an upstream fix, verify:
+      1. The comment names the removal trigger (for example "remove once runner release X or later is deployed")
+        and links a tracking issue for the removal, not only the bug report that motivated the workaround.
+        Why: when the workaround turns into a silent no-op after the upstream fix ships, nothing reminds anyone to
+        delete it, and the code stays for years.
+      1. Known gaps the workaround does not cover (for example code paths that skip it) are recorded in that
+        tracking issue, not only in the MR description. Why: the MR description is hard to find once merged.
+
   - name: Multi-step provisioning and ingest scripts
     fileFilters:
       - "scripts/**/*.py"
