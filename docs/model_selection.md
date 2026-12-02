@@ -561,7 +561,7 @@ A session started by a mention is read differently, because the comment is the t
 
 The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, `large`, or `unsure` under a five-second timeout.
 An answer that names a tag in `models_for_tags` makes that tag's model the request's `default`.
-A `small` answer is raised to `medium` when the task is longer than 3,000 characters or a `large` keyword matched, because a request like that is rarely fully specified. This needs a `medium` tag in `models_for_tags`. The log line keeps the classifier's answer as `raw_answer`.
+A `small` answer is raised to `medium` when a `large` keyword matched, because the task may be harder than it reads. HTML comments, such as the guidance in issue and merge request templates, are removed from the issue or merge request text before routing, so they cannot match a keyword. This needs a `medium` tag in `models_for_tags`. The log line keeps the classifier's answer as `raw_answer`.
 `unsure`, a timeout, or an error keeps the configured `default_models`, and requests that name an explicit model `identifier` are never routed.
 
 Before the classifier runs, the task is scored against each tag's `keywords` with BM25, and the first matching tag (in the order tags are declared in `models_for_tags`) is passed to the classifier as a hint.
