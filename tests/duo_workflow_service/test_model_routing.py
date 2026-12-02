@@ -16,6 +16,7 @@ from duo_workflow_service.model_routing import (
     RoutingOutcome,
     resource_task_text,
     route_default_model,
+    strip_html_comments,
     track_routing_decision,
 )
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
@@ -120,19 +121,17 @@ async def test_medium_answer_routes_to_the_medium_tier(routable_context):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("flag_on")
-@pytest.mark.parametrize(
-    "goal",
-    [
-        "Add pagination " * 250,
-        "Fix the race condition in the cache warmer",
-    ],
-)
-async def test_small_answer_for_a_long_or_large_hinted_goal_goes_to_medium(
-    routable_context, goal
-):
+async def test_small_answer_for_a_large_hinted_goal_goes_to_medium(routable_context):
     registry = _registry(AsyncMock(return_value=AIMessage(content="small")))
 
-    decision = await route_default_model(goal, Mock(), None, None, Mock(), registry)
+    decision = await route_default_model(
+        "Fix the race condition in the cache warmer",
+        Mock(),
+        None,
+        None,
+        Mock(),
+        registry,
+    )
 
     assert decision.tag == "medium"
     assert current_model_metadata_context.get() is routable_context.by_tag["medium"]
@@ -145,7 +144,12 @@ async def test_small_guard_logs_the_raw_answer(routable_context):
 
     with capture_logs() as cap_logs:
         await route_default_model(
-            "Add pagination " * 250, Mock(), None, None, Mock(), registry
+            "Fix the race condition in the cache warmer",
+            Mock(),
+            None,
+            None,
+            Mock(),
+            registry,
         )
 
     classified = next(e for e in cap_logs if e["event"] == "Classified goal tier")
@@ -157,13 +161,13 @@ async def test_small_guard_logs_the_raw_answer(routable_context):
 @pytest.mark.parametrize(
     ("answer", "goal", "expected_tag"),
     [
-        ("large", "Add pagination " * 250, "large"),
+        ("large", "Fix the race condition in the cache warmer", "large"),
         ("medium", "Fix the race condition in the cache warmer", "medium"),
-        # Exactly at the limit is still short enough to stay small.
-        ("small", "x" * 3000, "small"),
+        # Length alone does not move a small answer.
+        ("small", "Add pagination " * 250, "small"),
     ],
 )
-async def test_small_guard_leaves_other_answers_and_short_goals_alone(
+async def test_small_guard_leaves_other_answers_and_unhinted_goals_alone(
     routable_context, answer, goal, expected_tag
 ):
     registry = _registry(AsyncMock(return_value=AIMessage(content=answer)))
@@ -172,6 +176,20 @@ async def test_small_guard_leaves_other_answers_and_short_goals_alone(
 
     assert decision.tag == expected_tag
     assert current_model_metadata_context.get() is routable_context.by_tag[expected_tag]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on", "routable_context")
+async def test_a_long_goal_is_capped_before_the_keyword_hint():
+    prompt = Mock(ainvoke=AsyncMock(return_value=AIMessage(content="small")))
+    registry = Mock(get_on_behalf=Mock(return_value=prompt))
+    goal = "x" * CLASSIFIER_MAX_CHARS + " fix the race condition"
+
+    await route_default_model(goal, Mock(), None, None, Mock(), registry)
+
+    inputs = prompt.ainvoke.call_args.args[0]
+    assert len(inputs["goal"]) == CLASSIFIER_MAX_CHARS
+    assert inputs["hint_tag"] is None
 
 
 @pytest.mark.asyncio
@@ -192,7 +210,12 @@ async def test_small_answer_stays_small_when_the_policy_has_no_medium_tag(
     registry = _registry(AsyncMock(return_value=AIMessage(content="small")))
 
     decision = await route_default_model(
-        "Add pagination " * 250, Mock(), None, None, Mock(), registry
+        "Fix the race condition in the cache warmer",
+        Mock(),
+        None,
+        None,
+        Mock(),
+        registry,
     )
 
     assert decision.tag == "small"
@@ -300,6 +323,42 @@ async def test_resource_task_text(envelope, expected):
     ]
 
     assert await resource_task_text(client, {"id": 3}, context) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Fix the typo", "Fix the typo"),
+        ("<!-- Describe the bug -->Fix the typo<!-- Add labels -->", "Fix the typo"),
+        ("Fix the typo<!-- never closed", "Fix the typo"),
+        ("<!--" * 100_000 + "-->Fix the typo", "Fix the typo"),
+    ],
+)
+def test_strip_html_comments(text, expected):
+    assert strip_html_comments(text) == expected
+
+
+@pytest.mark.asyncio
+async def test_resource_task_text_drops_template_comments():
+    description = (
+        "<!-- Describe the problem and how to reproduce it. -->" * 100 + "In README"
+    )
+    client = Mock()
+    client.aget = AsyncMock(
+        return_value=GitLabHttpResponse(
+            200, json.dumps({"title": "Fix typo", "description": description})
+        )
+    )
+    context = [
+        AdditionalContext(
+            category="agent_platform_resource_context",
+            content=json.dumps({"resource_type": "work_item", "resource_id": "7"}),
+        )
+    ]
+
+    assert (
+        await resource_task_text(client, {"id": 3}, context) == "Fix typo\n\nIn README"
+    )
 
 
 @pytest.mark.asyncio
