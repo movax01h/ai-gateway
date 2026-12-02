@@ -92,8 +92,14 @@ flowchart LR
 event. From the checkpoint the entry continues from, it reads the nodes LangGraph would run next, the raw channel names
 the checkpoint stores, and whether it is LangGraph's pre-run input checkpoint. From Rails it takes two signals. One is
 whether the entry arrived as a RESUME, which Rails sends only from a status that waits on the user. The other is a
-`stopped` or `failed` status, which says the turn at the tip is over: the tip alone can't tell such a turn from one
-that still runs. A tip with nodes to run next is a turn in progress. When the entry arrived as a RESUME, the turn
+`stopped` or `failed` status, which says the turn at the tip is over. A tip with nodes to run next is a turn in
+progress.
+
+The Rails status is the only thing that tells a stopped session apart, because a stop doesn't always leave a mark on the
+tip. A user can stop a session that is at rest with a question pending, at a gate or a tool approval. No run is live
+then, so the stop writes no checkpoint, and the tip is the same one a session still waiting for the answer has. On the
+next entry, DWS can't tell the two apart from the checkpoint. The same holds for a turn that was running when it
+stopped or failed: its tip still has nodes to run, as a running turn's does. When the entry arrived as a RESUME, the turn
 waits on the user at a gate or a tool approval, which is what the table's pending `__interrupt__` writes stand for.
 When Rails reports the session stopped or failed, the turn ended there. Otherwise it is running. The pre-run input
 checkpoint at the tip reads the same way, and never as waiting. Dispatch doesn't read the writes themselves, because
@@ -178,10 +184,10 @@ cutover. The directive invocation surface belongs to the commands track.
 
 ## Recovery
 
-A session rolls forward. A turn that stopped or failed is over where it ended, and the next message recovers it from the
-tip. Nothing walks back through the checkpoints, no checkpoint is pinned, and nothing leaves the transcript. Legacy
-`chat.Workflow` recovers the same way. `chat` and ambient flows keep `Flow`'s stop recovery, which rolls back to the
-newest `INPUT_REQUIRED` or `IDLE` checkpoint.
+Rolling forward is the only recovery strategy the chat engine supports. A turn that stopped or failed is over where it
+ended, and the next message recovers it from the tip. Nothing walks back through the checkpoints, no checkpoint is
+pinned, and nothing leaves the transcript, so there is no cancelled turn to tell the model about, and the engine writes
+no `cancelled_turn`. Legacy `chat.Workflow` recovers the same way.
 
 `ChatFlow` overrides `Flow`'s stop recovery to leave the session at the tip. A message on a session Rails reports
 `stopped` or `failed` enters as a RECOVER_TURN. The graph input is a `Command`, so LangGraph keeps what the tip still
@@ -192,6 +198,12 @@ a stop in the reviewer would run the architect again.
 What runs again doesn't act on what the user interrupted. The entry sets the status to `recovery`, which is an engine
 status of its own: Rails and the client see a running session, because the checkpointer maps it to the same checkpoint
 status as `Execution`. Writing `Execution` instead would send the approval's router past an approval nobody gave.
+
+The `recovery` status is part of the flow's state, so every checkpoint the recovering run saves carries it, until the
+agent that claims the message sets `Execution` again. The session's own status in the checkpoint therefore says that a
+recovery is under way, which Rails can't: Rails reports the session running. A later reconnect, for example after the
+recovering run was cut off before an agent claimed the message, can read the status from the tip to detect a session
+under recovery. Entry dispatch doesn't read it yet, and places a session from the Rails status alone.
 
 Every node of an agent component steps aside while the status is `recovery`, except the one that can end it. They share
 a base class, `BaseAgentComponentNode`, which decides when a node steps aside in one place, and each node says what

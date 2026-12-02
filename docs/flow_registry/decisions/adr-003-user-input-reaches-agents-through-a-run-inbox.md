@@ -97,7 +97,7 @@ checkpointed with the ack.
 Rendering a message that was there when the run started begins a new cycle budget. That includes a gate answer or
 feedback, because the user is back in the loop, whereas `chat_engine.md`'s stage 5 resets it only for plain input. A
 steer is a row the inbox receives after the run started, in arrival order. How it reaches a running gateway is the
-steering work's transport (epic 23954). A steer resets neither the budget nor `cancelled_turn`.
+steering work's transport (epic 23954). A steer doesn't reset the budget.
 
 ### 4. A row is consumed with the first durable checkpoint after the task that claimed it
 
@@ -176,8 +176,7 @@ engine never reads or writes it.
 
 A nested run claims through the run's inbox, so it shares the parent's pending rows and claims, and what it leaves
 stays pending for the parent. By default a subagent takes no unaddressed row (§5), because its parent speaks for it.
-A nested render is acked under the nested checkpoint namespace. A dispatch clears `cancelled_turn` from the
-subagent's state, so a subagent never reads the user's cancelled transcript.
+A nested render is acked under the nested checkpoint namespace.
 
 Delegations a supervisor creates are not mailbox rows. They're addressed to the subagent and never acked. The
 supervisor still writes the subsession `goal`, but the subagent's tail renders the delegated message, because a
@@ -238,14 +237,13 @@ resume doesn't rewrite `goal`.
 - **Audit.** Seeding the inbox emits `UserInputReceivedEvent` per row, as `get_event` does today, and decision rows
   keep the gate's approval tracking.
 - **A row left pending at a clean turn end** is Rails's to deliver as the next turn (epic 24022,
-  [issue 633289](https://gitlab.com/gitlab-org/gitlab/-/work_items/633289)). After a stop, a rollback or a regenerate,
+  [issue 633289](https://gitlab.com/gitlab-org/gitlab/-/work_items/633289)). After a stop or a regenerate,
   pending rows are handed back to the user as unsent, as the steering spike agreed; that comes with the server-side
   queue (epic 23954). The engine decides neither: it only leaves unclaimed rows pending.
 - **On the mailbox path, the raw message is no longer in any checkpoint.** The row keeps it, under the session's
   retention, and the checkpoint holds the render.
-- **A stop never un-consumes a row.** On the chat engine the session rolls forward, so the checkpoint that consumed
-  the row stays and its render stays in history. On a flow that rolls back, the stop discards that checkpoint, and
-  the model sees the row only in `cancelled_turn`, as its render.
+- **A stop never un-consumes a row.** The session rolls forward, so the checkpoint that consumed the row stays, and its
+  render stays in history.
 - **Checkpoints after a tool rejection with feedback change shape.** The calls stay unanswered until the agent runs. A
   gateway without this change fills them with a synthetic "interrupted" `ToolMessage` (`restore_message_consistency`).
 

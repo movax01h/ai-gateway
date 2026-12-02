@@ -170,7 +170,7 @@ branch on format:
   declares `template` is a code change and a deploy, exactly as adding a version to a table was. GitLab decides which
   sessions get that version, through per-session version resolution behind a feature flag.
 - A new-format prompt with no `message` gets the platform default, `{{ inbound_messages.text }}`, followed by the
-  attachments, as one user message. The cancelled-turn block is added by §6.
+  attachments, as one user message.
 - The default isn't legacy chat's `user` partial. A flow that needs legacy parity, such as the engine-owned chat
   configs, ships a `message` that renders the additional-context and slash-command partials as new-format partials
   (§7).
@@ -179,17 +179,15 @@ branch on format:
 
 ### 6. The tail renders the messages, and `goal` stays the session's purpose
 
-- The tail gets every variable the prefix gets, plus `inbound_messages` and `cancelled_turn`. `inbound_messages` holds
-  the messages claimed together, each with the same keys whatever its kind (`type`, `text`, `content` and
-  `decision`), and `inbound_messages.text` joins their text.
+- The tail gets every variable the prefix gets, plus `inbound_messages`, which holds the messages claimed together,
+  each with the same keys whatever its kind (`type`, `text`, `content` and `decision`). `inbound_messages.text` joins
+  their text.
 - Per-turn values, such as plan mode, stay out of the prefix, so it stays stable. A tail can render them as user-role
   content, frozen when the message renders, or the client can send a change once, as its own message.
 - ADR-002 defines the message, and ADR-003 delivers it. The `inputs` follow-up decides how authors reference it. The
   tail's `inbound_messages` should be whatever that input resolves to, under the same name.
-- The engine writes `cancelled_turn` with the input it belongs to (ADR-002 §7). The standard `<cancelled-turn>` block
-  goes on the render that includes that input, and no other. It's skipped when the tail places it itself, which means
-  the template references `cancelled_turn`, or when the author points the input elsewhere. Only a flow that rolls
-  back has one: on the chat engine `cancelled_turn` is always empty, and the block never renders.
+- The tail has no `cancelled_turn` and no `<cancelled-turn>` block. A stopped turn stays in history, because the
+  session rolls forward, so there is no cancelled transcript to render (ADR-002 §7).
 - `goal` is the session's purpose, and `inbound_messages` are the messages being answered. A tail that renders `goal`
   repeats the first message every turn. That's the author's call, and the docs spell out the difference.
 - A `directive` isn't rendered: the component that claims it runs it (ADR-002 §4), so it's never in
@@ -274,7 +272,6 @@ Classifying old-format layouts lives here, as a migration aid, not in the runtim
 - How a batch orders a pending directive, such as `/compact`, against the messages around it.
 - How providers treat a user message right after tool results, which some send as a user turn. Batching makes it one
   user message per claim, and a self-hosted smoke test settles the rest before steering ships.
-- Something clearer than a non-list input for excluding the cancelled-turn transcript.
 
 ## Alternatives considered
 
@@ -289,7 +286,7 @@ Classifying old-format layouts lives here, as a migration aid, not in the runtim
    every call or once still depends on the flow.
 1. **Messages rendered one at a time,** each as its own user message, merged per model at the `Prompt` level. It hides
    the merge from the author. A batch lets the template decide how several messages read.
-1. **A closed variable set for the tail** (`inbound_messages` and `cancelled_turn` only). Per-turn values like plan
+1. **A closed variable set for the tail** (`inbound_messages` only). Per-turn values like plan
    mode would have to live in the prefix and break the cache, and declared inputs couldn't reach the tail.
 1. **Render at read time,** as legacy chat does. A template change re-renders old messages on deploy, which silently
    rewrites history and breaks the cache.
