@@ -1,5 +1,5 @@
 import asyncio
-from typing import Any, Optional, Sequence, TypedDict
+from typing import Any, Callable, Optional, Sequence, TypedDict
 
 import pytest
 from langchain_core.runnables import RunnableConfig
@@ -14,13 +14,14 @@ from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
     Component,
     Decision,
-    Directive,
-    InboundMessage,
+    InboxItem,
     Message,
+    Recovery,
     RunInbox,
     TaskId,
     TextPart,
     User,
+    UserDirective,
     current_task_id,
 )
 
@@ -54,18 +55,18 @@ def _answer(id: str, in_reply_to: str) -> Answer:
     )
 
 
-def _directive(id: str, recipient: Optional[str] = None) -> Directive:
-    return Directive(id=id, text="/compact", recipient=recipient)
+def _directive(id: str, recipient: Optional[str] = None) -> UserDirective:
+    return UserDirective(id=id, text="/compact", recipient=recipient)
 
 
-def _inbox(*messages: InboundMessage, rows: Sequence[str] = ()) -> RunInbox:
+def _inbox(*messages: InboxItem, rows: Sequence[str] = ()) -> RunInbox:
     inbox = RunInbox()
     for message in messages:
         inbox.put(message, row=message.id in rows)
     return inbox
 
 
-def _ids(messages: Sequence[InboundMessage]) -> tuple[str, ...]:
+def _ids(messages: Sequence[InboxItem]) -> tuple[str, ...]:
     return tuple(message.id for message in messages)
 
 
@@ -173,7 +174,7 @@ class TestClaim:
         ids=["a claim", "an empty claim"],
     )
     async def test_a_task_claiming_again_gets_the_same_messages(
-        self, pending: tuple[InboundMessage, ...], expected: tuple[str, ...]
+        self, pending: tuple[InboxItem, ...], expected: tuple[str, ...]
     ):
         inbox = _inbox(*pending)
         claimed = inbox.claim(TASK, DEVELOPER)
@@ -215,6 +216,65 @@ class TestPut:
         inbox.put(_message("m-1", "developer"))
 
         assert _ids(inbox.claim(_task("task-2"), DEVELOPER)) == ()
+
+
+class TestPeek:
+    PENDING = (
+        _message("to-developer", "developer"),
+        _message("unaddressed"),
+        _answer("reply-to-ai-1", "ai-1"),
+        Recovery(id="recover-1"),
+    )
+
+    @pytest.mark.asyncio
+    async def test_it_reads_every_pending_item_in_arrival_order(self):
+        # Answers don't come first, as they do in a claim: nothing is being delivered.
+        assert _ids(_inbox(*self.PENDING).peek()) == (
+            "to-developer",
+            "unaddressed",
+            "reply-to-ai-1",
+            "recover-1",
+        )
+
+    @pytest.mark.asyncio
+    async def test_it_takes_nothing(self):
+        inbox = _inbox(*self.PENDING)
+
+        inbox.peek()
+
+        # The claim after a peek is the claim without one.
+        assert _ids(inbox.claim(TASK, DEVELOPER)) == (
+            "to-developer",
+            "unaddressed",
+            "recover-1",
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_claimed_item_is_not_pending(self):
+        inbox = _inbox(*self.PENDING)
+        inbox.claim(TASK, DEVELOPER)
+
+        assert _ids(inbox.peek()) == ("reply-to-ai-1",)
+
+
+class TestRecovery:
+    @pytest.mark.asyncio
+    async def test_the_agent_that_claims_the_message_claims_the_recovery_with_it(self):
+        # Both are unaddressed, and a claim takes everything its claimant takes at once, so the recovery is pending
+        # exactly as long as the message that recovers the turn.
+        inbox = _inbox(_message("turn-1"), Recovery(id="recover-1"))
+
+        assert _ids(inbox.claim(TASK, DEVELOPER)) == ("turn-1", "recover-1")
+        assert inbox.peek() == ()
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_never_claims_it(self):
+        # A subagent takes only what's addressed to its run, so the recovery waits for its supervisor.
+        inbox = _inbox(Recovery(id="recover-1"))
+        subagent = Claimant(recipient=Address.of("developer_agent/review_agent#call-7"))
+
+        assert inbox.claim(TASK, subagent) == ()
+        assert _ids(inbox.peek()) == ("recover-1",)
 
 
 class TestRowsClaimedBy:
@@ -269,17 +329,23 @@ class TestEventLoop:
     ):
         inbox = _inbox()
 
-        def claim() -> tuple[InboundMessage, ...]:
+        def claim() -> tuple[InboxItem, ...]:
             return inbox.claim(TASK, DEVELOPER)
 
-        async def claim_on_its_loop() -> tuple[InboundMessage, ...]:
-            return claim()
+        def peek() -> tuple[InboxItem, ...]:
+            return inbox.peek()
 
-        with pytest.raises(RuntimeError, match="event loop that made it"):
-            if on_another_loop:
-                await asyncio.to_thread(asyncio.run, claim_on_its_loop())
-            else:
-                await asyncio.to_thread(claim)
+        async def on_its_loop(
+            use: Callable[[], tuple[InboxItem, ...]],
+        ) -> tuple[InboxItem, ...]:
+            return use()
+
+        for use in (claim, peek):
+            with pytest.raises(RuntimeError, match="event loop that made it"):
+                if on_another_loop:
+                    await asyncio.to_thread(asyncio.run, on_its_loop(use))
+                else:
+                    await asyncio.to_thread(use)
 
 
 class _State(TypedDict, total=False):
@@ -308,7 +374,7 @@ class TestClaimsInAGraph:
     @pytest.mark.asyncio
     async def test_a_retried_task_reads_its_claim_back(self):
         inbox = _inbox(_message("m-1"))
-        claims: list[tuple[InboundMessage, ...]] = []
+        claims: list[tuple[InboxItem, ...]] = []
 
         async def agent(state: _State, *, runtime: Runtime) -> _State:
             claimant = Claimant(
@@ -337,7 +403,7 @@ class TestClaimsInAGraph:
     @pytest.mark.asyncio
     async def test_tasks_of_one_node_in_one_step_claim_apart(self):
         inbox = _inbox(_message("m-1"), _message("m-2"))
-        claims: list[tuple[InboundMessage, ...]] = []
+        claims: list[tuple[InboxItem, ...]] = []
 
         async def agent(state: _State, *, runtime: Runtime) -> _State:
             claims.append(inbox.claim(current_task_id(runtime), DEVELOPER))

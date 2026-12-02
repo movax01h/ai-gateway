@@ -7,10 +7,13 @@ from duo_workflow_service.agent_platform.core.inbox import (
     Decision,
     Directive,
     InboundMessage,
+    InternalDirective,
     InvalidInput,
     Message,
+    Recovery,
     TextPart,
     User,
+    UserDirective,
     inbound_message,
 )
 from duo_workflow_service.checkpointer.utils.serializer import CheckpointSerializer
@@ -39,8 +42,8 @@ class TestInboundMessageTypeDerivation:
         ("content", "sender", "in_reply_to", "choice", "expected"),
         [
             ([_text("Fix the build")], USER, None, None, Message),
-            ([_text("/compact")], USER, None, None, Directive),
-            ([_text("/compact keep the plan")], USER, None, None, Directive),
+            ([_text("/compact")], USER, None, None, UserDirective),
+            ([_text("/compact keep the plan")], USER, None, None, UserDirective),
             ([_text("/explain this")], USER, None, None, Message),
             ([_text("/home/me/notes.md")], USER, None, None, Message),
             ([_text("/compact")], SUPERVISOR, None, None, Message),
@@ -163,8 +166,8 @@ class TestInboundMessageTypeDerivation:
             "row-1", content, sender=USER, recipient="developer"
         )
 
-        assert directive == Directive(id="row-1", text=text, recipient="developer")
-        assert isinstance(directive, Directive)
+        assert directive == UserDirective(id="row-1", text=text, recipient="developer")
+        assert isinstance(directive, UserDirective)
         assert (directive.command, directive.argument) == ("compact", argument)
 
 
@@ -293,6 +296,50 @@ class TestInboundMessageValidation:
         assert message.text == "Hi"
 
 
+class TestDirectiveKinds:
+    """A directive is a signal for the system.
+
+    The user types one kind, and the engine issues the other.
+    """
+
+    def test_both_kinds_are_directives(self):
+        user_directive = inbound_message("row-1", [_text("/compact")], sender=USER)
+        recovery = Recovery(id="recover-1")
+
+        assert isinstance(user_directive, UserDirective)
+        assert isinstance(recovery, InternalDirective)
+        assert isinstance(user_directive, Directive)
+        assert isinstance(recovery, Directive)
+        assert not isinstance(recovery, UserDirective)
+
+    @pytest.mark.parametrize(
+        "kind",
+        [Directive, InternalDirective],
+        ids=["a directive", "an internal directive"],
+    )
+    def test_a_directive_is_built_as_one_of_its_kinds(self, kind):
+        with pytest.raises(TypeError, match="build one of its kinds"):
+            kind(id="row-1")
+
+    def test_an_internal_directive_has_no_text_and_no_sender(self):
+        # The engine issues it: nothing typed can be one, and no one sends it.
+        assert set(Recovery.model_fields) == {"id", "recipient", "type"}
+
+    def test_nothing_the_user_types_is_an_internal_directive(self):
+        message = inbound_message("row-1", [_text("/recover")], sender=USER)
+
+        assert isinstance(message, Message)
+
+    def test_an_internal_directive_never_loads_as_an_input(self):
+        # What a client sends, or a checkpoint holds, loads as an `InboundMessage`, which has no internal kind.
+        with pytest.raises(
+            ValidationError, match="does not match any of the expected tags"
+        ):
+            TypeAdapter(InboundMessage).validate_python(
+                {"type": "recovery", "id": "row-1"}
+            )
+
+
 class TestInboundMessageShape:
     @pytest.mark.parametrize(
         ("content", "fields", "keys"),
@@ -334,7 +381,7 @@ class TestInboundMessageShape:
         "message",
         [
             Message(id="row-1", content=(_text_part("Hi"),), sender=SUPERVISOR),
-            Directive(id="row-2", text="/compact", recipient="developer"),
+            UserDirective(id="row-2", text="/compact", recipient="developer"),
             Answer(
                 id="row-3",
                 in_reply_to="msg-1",

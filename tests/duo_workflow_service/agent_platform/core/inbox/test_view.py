@@ -4,7 +4,11 @@ from typing import Any
 
 import pytest
 
-from duo_workflow_service.agent_platform.core.inbox import User, inbound_message
+from duo_workflow_service.agent_platform.core.inbox import (
+    Recovery,
+    User,
+    inbound_message,
+)
 from duo_workflow_service.agent_platform.core.inbox.message import (
     Decision,
     InvalidInput,
@@ -84,4 +88,11 @@ class TestTheMessagesRenderedTogether:
     def test_a_message_without_text_leaves_no_blank_line(self):
         view = inbound_messages_view([_AN_ANSWER, _A_MESSAGE])
 
+        assert view.text == "fix the pipeline"
+
+    def test_an_internal_directive_never_reaches_a_template(self):
+        # The engine issues it for a component to act on, and it has none of the fields a template reads.
+        view = inbound_messages_view([Recovery(id="recover-1"), _A_MESSAGE])
+
+        assert view == [MessageView.of(_A_MESSAGE)]
         assert view.text == "fix the pipeline"
