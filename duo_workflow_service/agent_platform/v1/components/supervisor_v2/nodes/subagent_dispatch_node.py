@@ -282,6 +282,10 @@ class SubagentDispatchNode:
         status the engine wrote. The ``Recovery`` in the inbox is how this node knows. It records the call as an error,
         like any other run that ended without an answer, because ``DelegationCollectNode`` answers every dispatched call
         from a record and treats a missing one as a broken run.
+
+        The error says only what is known: there is no result. A saver that stores only interrupt writes keeps nothing
+        of a dispatch that finished before the stop, so this node runs again for it too, and the subagent may have done
+        the work already.
         """
         self._logger.info(
             "Not running the subagent: the turn is being recovered",
@@ -292,7 +296,10 @@ class SubagentDispatchNode:
             SubsessionRun(
                 subsession_id=subsession_id,
                 status=DelegationStatus.ERROR,
-                error="The delegation was interrupted before the subagent finished.",
+                error=(
+                    "The turn was stopped. There is no result for this task. "
+                    "The subagent may have done some or all of the work."
+                ),
                 final_answer=None,
             )
         )

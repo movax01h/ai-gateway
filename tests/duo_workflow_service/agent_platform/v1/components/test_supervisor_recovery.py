@@ -281,7 +281,7 @@ async def test_a_parallel_supervisor_starts_no_subagent_that_stopped_at_its_appr
     assert calls == ["supervisor"]
     history = result["conversation_history"]["supervisor"]
     delegation_result = next(m for m in history if isinstance(m, ToolMessage))
-    assert "interrupted before the subagent finished" in delegation_result.content
+    assert "There is no result for this task" in delegation_result.content
     assert history[-1].content == "I read the message."
     # The supervisor's agent claimed the ``Recovery`` with the message, so the recovery is over and nothing is left to
     # stop a later dispatch.

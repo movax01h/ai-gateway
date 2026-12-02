@@ -369,7 +369,7 @@ class TestSubagentDispatchNodeRecovery:
         assert record["status"] == DelegationStatus.ERROR
         assert record["subsession_id"] == 1
         assert record["final_answer"] is None
-        assert "interrupted before the subagent finished" in record["error"]
+        assert "There is no result for this task" in record["error"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
