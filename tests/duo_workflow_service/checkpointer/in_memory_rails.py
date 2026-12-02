@@ -43,6 +43,8 @@ class InMemoryRails:
     def __init__(self) -> None:
         self._rows: list[dict[str, Any]] = []
         self._last_write_id = 0
+        # Every status event the gateway sent, oldest first.
+        self.status_events: list[str] = []
 
     def workflow_config(self) -> dict[str, Any]:
         top = [row for row in self._rows if row["checkpoint_ns"] is None]
@@ -116,8 +118,19 @@ class InMemoryRails:
         )
         return GitLabHttpResponse(status_code=200, body={})
 
-    async def apatch(self, _path: str, **_kwargs: Any) -> GitLabHttpResponse:
+    async def apatch(
+        self, path: str, body: Optional[str] = None, **_kwargs: Any
+    ) -> GitLabHttpResponse:
+        if status_event := json.loads(body or "{}").get("status_event"):
+            self.status_events.append(status_event)
         return GitLabHttpResponse(status_code=200, body={})
+
+    def stored(self) -> list[dict[str, Any]]:
+        """The top-level checkpoints GitLab holds, oldest first."""
+        return sorted(
+            (row for row in self._rows if row["checkpoint_ns"] is None),
+            key=lambda row: row["thread_ts"],
+        )
 
     def stored_interrupts(self) -> list[tuple[str, bool]]:
         """Every interrupt row GitLab holds, oldest first, as its task and whether it has an interrupt in it.
