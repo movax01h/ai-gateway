@@ -201,6 +201,7 @@ class ModelRequestInstrumentator:
             self.prompt_name = prompt_name or _UNKNOWN_PROMPT_NAME
             self.finish_reason = "unknown"
             self.duration_s: Optional[float] = None
+            self.first_chunk_time: Optional[float] = None
             self.finished = False
 
         def start(self):
@@ -229,6 +230,21 @@ class ModelRequestInstrumentator:
                     )
 
             INFERENCE_IN_FLIGHT_GAUGE.labels(**self.labels).inc()
+
+        def register_chunk(self):
+            """Register a streamed chunk from the model.
+
+            Only the first call after the start of a model run records a time. `finish()` logs it as
+            `time_to_first_chunk_s`, measured from the start of the request, so failed attempts and backoff count.
+
+            A chunk also sets `streaming`, because a call through `ainvoke` streams when a streaming callback handler
+            is attached, for example in a LangGraph `messages` stream.
+            """
+            if self.first_chunk_time is not None:
+                return
+
+            self.first_chunk_time = time.perf_counter()
+            self.streaming = True
 
         def register_error(self, exception: Optional[Exception] = None):
             self.error = True
@@ -387,11 +403,17 @@ class ModelRequestInstrumentator:
 
             self.duration_s = time.perf_counter() - self.start_time
             detail_labels = self._detail_labels()
+            first_chunk_fields = (
+                {"time_to_first_chunk_s": self.first_chunk_time - self.start_time}
+                if self.first_chunk_time is not None
+                else {}
+            )
 
             logger.info(
                 "Request to LLM complete",
                 source=__name__,
                 duration_s=self.duration_s,
+                **first_chunk_fields,
                 **detail_labels,
             )
 

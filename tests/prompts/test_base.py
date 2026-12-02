@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, List, Optional, Type, cast
 from unittest import mock
 from unittest.mock import Mock, call
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -21,8 +22,16 @@ from anthropic import InternalServerError as AnthropicInternalServerError
 from anthropic._exceptions import OverloadedError as AnthropicOverloadedError
 from gitlab_cloud_connector import GitLabUnitPrimitive, WrongUnitPrimitives
 from jinja2.exceptions import SecurityError, TemplateRuntimeError
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.messages.ai import UsageMetadata
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.prompt_values import ChatPromptValue
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableConfig
@@ -87,6 +96,7 @@ from ai_gateway.prompts.base import (
     _jinja2_variables_recursive_cache,
     _log_before_backoff_sleep,
     _log_retries_exhausted,
+    _ModelChunkCallbackHandler,
     _record_attempt_start,
     jinja_env,
     parse_json,
@@ -2186,6 +2196,33 @@ def _requests_for(model_name: str) -> float:
     )
 
 
+class _StreamingHandler(BaseCallbackHandler):
+    """Matches the `_StreamingCallbackHandler` protocol of langchain_core, which LangGraph uses for `messages`."""
+
+    def tap_output_aiter(self, run_id, output):
+        return output
+
+    def tap_output_iter(self, run_id, output):
+        return output
+
+
+class TestModelChunkCallbackHandler:
+    @pytest.mark.parametrize(
+        "send_chunk",
+        [
+            lambda handler: handler.on_llm_new_token("Hi", run_id=uuid4()),
+            lambda handler: handler.on_stream_event({}, run_id=uuid4()),
+        ],
+        ids=["on_llm_new_token", "on_stream_event"],
+    )
+    def test_registers_the_chunk(self, send_chunk: Callable[[Any], None]):
+        watcher = Mock()
+
+        send_chunk(_ModelChunkCallbackHandler(watcher))
+
+        watcher.register_chunk.assert_called_once_with()
+
+
 class TestPromptRequestedModel:
     @pytest.fixture(name="is_custom_model")
     def is_custom_model_fixture(self):
@@ -2247,6 +2284,73 @@ class TestPromptRequestedModel:
         [entry] = [log for log in logs if log["event"] == "Request to LLM complete"]
         assert entry["model_name"] == "requested-model"
         assert _requests_for("requested-model") == before + 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call", ["astream", "atransform", "ainvoke"])
+    async def test_streamed_request_logs_time_to_first_chunk(
+        self, prompt: Prompt, call: str
+    ):
+        async def inputs():
+            yield {"name": "Duo", "content": "Hi"}
+
+        with capture_logs() as logs:
+            if call == "astream":
+                async for _ in prompt.astream({"name": "Duo", "content": "Hi"}):
+                    pass
+            elif call == "atransform":
+                async for _ in prompt.atransform(inputs()):
+                    pass
+            else:
+                # A streaming handler, as in a LangGraph `messages` stream, makes `ainvoke` stream the model call
+                await prompt.ainvoke(
+                    {"name": "Duo", "content": "Hi"},
+                    {"callbacks": [_StreamingHandler()]},
+                )
+
+        [entry] = [log for log in logs if log["event"] == "Request to LLM complete"]
+        assert 0 <= entry["time_to_first_chunk_s"] <= entry["duration_s"]
+        assert entry["streaming"] == "yes"
+
+    @pytest.mark.asyncio
+    async def test_retried_request_logs_first_chunk_of_the_answering_attempt(
+        self, prompt: Prompt
+    ):
+        attempts = 0
+
+        async def flaky_astream(*_args, **_kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                yield ChatGenerationChunk(message=AIMessageChunk(content=""))
+                raise httpx.ReadError("Connection reset by peer")
+            await real_sleep(0.3)
+            yield ChatGenerationChunk(message=AIMessageChunk(content="Hello"))
+
+        real_sleep = asyncio.sleep
+        with (
+            mock.patch.object(FakeModel, "_astream", flaky_astream),
+            mock.patch("ai_gateway.prompts.base.asyncio.sleep"),
+            capture_logs() as logs,
+        ):
+            await prompt.ainvoke(
+                {"name": "Duo", "content": "Hi"},
+                {"callbacks": [_StreamingHandler()]},
+            )
+
+        assert attempts == 2
+        [entry] = [log for log in logs if log["event"] == "Request to LLM complete"]
+        assert entry["time_to_first_chunk_s"] >= 0.3
+
+    @pytest.mark.asyncio
+    async def test_request_without_stream_logs_no_time_to_first_chunk(
+        self, prompt: Prompt
+    ):
+        with capture_logs() as logs:
+            await prompt.ainvoke({"name": "Duo", "content": "Hi"})
+
+        [entry] = [log for log in logs if log["event"] == "Request to LLM complete"]
+        assert "time_to_first_chunk_s" not in entry
+        assert entry["streaming"] == "no"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("model_error", [ValueError("model failed")])

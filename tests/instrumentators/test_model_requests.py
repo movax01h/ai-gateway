@@ -751,6 +751,45 @@ class TestWatchContainer:
         assert mock_counters.mock_calls.count(mock.call().inc()) == 1
         assert mock_histograms.mock_calls.count(mock.call().observe(5)) == 1
 
+    @mock.patch("prometheus_client.Gauge.labels")
+    @mock.patch("prometheus_client.Counter.labels")
+    @mock.patch("prometheus_client.Histogram.labels")
+    @mock.patch("time.perf_counter")
+    def test_finish_logs_time_to_first_chunk(
+        self, time_counter, _mock_histograms, mock_counters, _mock_gauges, container
+    ):
+        # Only the first chunk reads the clock: the second `register_chunk()` would raise `StopIteration` otherwise.
+        time_counter.side_effect = [10, 12, 15]
+
+        container.start()
+        container.register_chunk()
+        container.register_chunk()
+
+        with capture_logs() as cap_logs:
+            container.finish()
+
+        assert cap_logs[0]["time_to_first_chunk_s"] == 2
+        assert cap_logs[0]["duration_s"] == 5
+        assert cap_logs[0]["streaming"] == "yes"
+        mock_counters.assert_called_with(**{**DEFAULT_ARGS, "streaming": "yes"})
+
+    @mock.patch("prometheus_client.Gauge.labels")
+    @mock.patch("prometheus_client.Counter.labels")
+    @mock.patch("prometheus_client.Histogram.labels")
+    @mock.patch("time.perf_counter")
+    def test_finish_without_chunks_logs_no_time_to_first_chunk(
+        self, time_counter, _mock_histograms, _mock_counters, _mock_gauges, container
+    ):
+        time_counter.side_effect = [10, 15]
+
+        container.start()
+
+        with capture_logs() as cap_logs:
+            container.finish()
+
+        assert "time_to_first_chunk_s" not in cap_logs[0]
+        assert cap_logs[0]["streaming"] == "no"
+
 
 class TestModelRequestInstrumentator:
     @mock.patch("prometheus_client.Gauge.labels")
