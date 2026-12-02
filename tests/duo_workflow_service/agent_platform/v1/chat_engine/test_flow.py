@@ -35,11 +35,20 @@ from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.state import MessageTypeEnum, WorkflowStatusEnum
 from duo_workflow_service.workflows.abstract_workflow import GraphInvocation
 from lib.events import GLReportingEventContext
+from tests.duo_workflow_service.agent_platform.v1.chat_engine.chat_session import (
+    ChatSession,
+    tool_after_each_user_message,
+    tool_then_done,
+)
 from tests.duo_workflow_service.agent_platform.v1.chat_engine.template_chat import (
     AGENT,
     RecordingModel,
     chat_graph,
     template_chat_flow,
+)
+from tests.duo_workflow_service.checkpointer.in_memory_rails import (
+    GraphQLTipRails,
+    InMemoryRails,
 )
 
 _SESSION = "chat-session-1"
@@ -646,6 +655,61 @@ class TestAMessageIsDeliveredOnce:
             await _turn(flow, compiled, WorkflowStatusEventEnum.RESUME, "   ")
 
         assert len(model.calls) == 1
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+@pytest.mark.parametrize(
+    "rails_class",
+    [InMemoryRails, GraphQLTipRails],
+    ids=["tip read over REST", "tip from the workflow config"],
+)
+class TestAReconnectAfterAFailedRun:
+    """A failed run stores its error entry on top of what the run saved, so a reconnect goes on from there."""
+
+    @pytest.mark.asyncio
+    async def test_after_a_failed_first_run_it_runs_the_turn_again(self, rails_class):
+        rails = rails_class()
+        session = ChatSession(rails)
+        failed = await session.request("created", "hello", fail_on_call=1)
+        assert isinstance(failed.last_error, RuntimeError)
+        last_of_the_run, error_entry = rails.stored()[-2:]
+        assert error_entry["metadata"]["source"] == "update"
+        assert error_entry["parent_ts"] == last_of_the_run["thread_ts"]
+
+        retry = await session.request("failed")
+
+        assert retry.last_error is None
+        assert retry.client_events[-1][FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+        assert len(retry.conversations()) == 1
+        assert rails.status_events == ["start", "drop", "retry", "require_input"]
+
+    @pytest.mark.asyncio
+    async def test_after_a_failed_later_run_it_goes_on_from_the_step_that_failed(
+        self, rails_class
+    ):
+        rails = rails_class()
+        session = ChatSession(rails, tools=True)
+        await session.request("created", "hello", respond=tool_then_done)
+        # The second turn: the agent asks for a tool, the tool runs, and the next model call fails.
+        failed = await session.request(
+            "input_required",
+            "next",
+            respond=tool_after_each_user_message,
+            fail_on_call=2,
+        )
+        assert isinstance(failed.last_error, RuntimeError)
+        last_of_the_run, error_entry = rails.stored()[-2:]
+        assert error_entry["metadata"]["source"] == "update"
+        assert error_entry["parent_ts"] == last_of_the_run["thread_ts"]
+
+        retry = await session.request("failed", respond=tool_after_each_user_message)
+
+        assert retry.last_error is None
+        # The turn's message and its tool result are still in the history the model reads.
+        assert retry.conversations() == [
+            ["hello", "", "ran ls", "done", "next", "", "ran ls"]
+        ]
+        assert retry.client_events[-1][FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")

@@ -19,6 +19,7 @@ from langgraph.checkpoint.base import (
     Checkpoint,
     CheckpointMetadata,
     CheckpointTuple,
+    empty_checkpoint,
 )
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.errors import GraphRecursionError
@@ -8588,3 +8589,224 @@ class TestAPausedStepOverSeveralRequests:
 
         # A row for each pause, at the nested run and at its dispatch, and none for a task that finished.
         assert [has_one for _task, has_one in rails.stored_interrupts()] == [True] * 4
+
+
+class _TwoStepState(TypedDict, total=False):
+    trail: Annotated[list[str], operator.add]
+    fail: bool
+    ask: bool
+
+
+def _two_steps() -> StateGraph:
+    """A graph of two steps, whose second step fails or asks when the state says so."""
+
+    async def first(state: _TwoStepState) -> _TwoStepState:
+        return {"trail": ["first"]}
+
+    async def second(state: _TwoStepState) -> _TwoStepState:
+        if state.get("fail"):
+            raise RuntimeError("The second step failed")
+        if state.get("ask"):
+            interrupt("a question")
+        return {"trail": ["second"]}
+
+    graph = StateGraph(_TwoStepState)
+    graph.add_node("first", first)
+    graph.add_node("second", second)
+    graph.add_edge(START, "first")
+    graph.add_edge("first", "second")
+    graph.add_edge("second", END)
+    return graph
+
+
+class TestTheLatestCheckpointOfARunThatSaved:
+    """Once a run saved a checkpoint, that one is the latest, and not the tip the run started from."""
+
+    _CONFIG: RunnableConfig = {"configurable": {"thread_id": "1"}}
+
+    @staticmethod
+    def _save(
+        checkpoint_ns: str = TOP_LEVEL_CHECKPOINT_NS, **channel_values: Any
+    ) -> tuple[RunnableConfig, Checkpoint, CheckpointMetadata, ChannelVersions]:
+        """A save of a new checkpoint, as LangGraph hands it to the saver."""
+        return (
+            {"configurable": {"thread_id": "1", "checkpoint_ns": checkpoint_ns}},
+            {**empty_checkpoint(), "channel_values": channel_values},
+            {"source": "loop", "step": 0, "parents": {}},
+            {},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class",
+        [InMemoryRails, GraphQLTipRails],
+        ids=["tip read over REST", "tip from the workflow config"],
+    )
+    @pytest.mark.parametrize(
+        "runs_before", [0, 1], ids=["the first run", "a later run"]
+    )
+    async def test_a_state_update_after_a_failed_run_builds_on_the_runs_last_checkpoint(
+        self, rails_class: type[InMemoryRails], runs_before: int
+    ):
+        rails = rails_class()
+        graph = _two_steps()
+        for _ in range(runs_before):
+            await graph.compile(checkpointer=gitlab_savers(rails)()).ainvoke(
+                {"trail": []}, self._CONFIG
+            )
+        failed = graph.compile(checkpointer=gitlab_savers(rails)())
+        with pytest.raises(RuntimeError, match="The second step failed"):
+            await failed.ainvoke({"fail": True}, self._CONFIG)
+        last_of_the_run = rails.stored()[-1]
+
+        # What a failed run does to store its error entry.
+        await failed.aupdate_state(self._CONFIG, {"trail": ["error entry"]})
+
+        update = rails.stored()[-1]
+        assert update["metadata"]["source"] == "update"
+        assert update["parent_ts"] == last_of_the_run["thread_ts"]
+        assert update["checkpoint"]["channel_values"]["trail"] == [
+            *["first", "second"] * runs_before,
+            "first",
+            "error entry",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_save_that_gitlab_refused_is_not_the_latest(self):
+        rails = InMemoryRails()
+        saver = gitlab_savers(rails)()
+        stored = self._save(trail=["stored"])
+        await saver.aput(*stored)
+        with (
+            patch.object(
+                rails,
+                "apost",
+                AsyncMock(return_value=GitLabHttpResponse(status_code=500, body={})),
+            ),
+            pytest.raises(CheckpointSaveError),
+        ):
+            await saver.aput(*self._save(trail=["refused"]))
+
+        latest = await saver.aget_tuple(self._CONFIG)
+
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == stored[1]["id"]
+
+    @pytest.mark.asyncio
+    async def test_a_checkpoint_of_a_nested_run_is_not_the_latest_of_the_flow(self):
+        saver = gitlab_savers(InMemoryRails())()
+        of_the_flow = self._save(trail=["flow"])
+        await saver.aput(*of_the_flow)
+
+        await saver.aput(*self._save(_NESTED_CHECKPOINT_NS, trail=["nested"]))
+
+        latest = await saver.aget_tuple(self._CONFIG)
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == of_the_flow[1]["id"]
+        assert latest.checkpoint["channel_values"] == {"trail": ["flow"]}
+
+    @pytest.mark.asyncio
+    async def test_a_nested_run_that_saved_first_leaves_the_flow_with_no_latest_checkpoint(
+        self,
+    ):
+        saver = gitlab_savers()()
+
+        await saver.aput(*self._save(_NESTED_CHECKPOINT_NS, trail=["nested"]))
+
+        assert await saver.aget_tuple(self._CONFIG) is None
+
+    @pytest.mark.asyncio
+    async def test_a_nested_run_is_not_answered_with_the_checkpoint_the_flow_saved(
+        self,
+    ):
+        saver = gitlab_savers()()
+        await saver.aput(*self._save(trail=["flow"]))
+
+        latest_of_the_nested_run = await saver.aget_tuple(
+            {"configurable": {"thread_id": "1", "checkpoint_ns": _NESTED_CHECKPOINT_NS}}
+        )
+
+        assert latest_of_the_nested_run is None
+
+    @pytest.mark.asyncio
+    async def test_the_latest_checkpoint_comes_with_the_interrupt_the_run_stored_for_it(
+        self,
+    ):
+        paused = _two_steps().compile(checkpointer=gitlab_savers(InMemoryRails())())
+        await paused.ainvoke({"ask": True}, self._CONFIG)
+
+        snapshot = await paused.aget_state(self._CONFIG)
+
+        assert [pending.value for pending in snapshot.interrupts] == ["a question"]
+
+    @pytest.mark.asyncio
+    async def test_the_latest_checkpoint_is_the_one_gitlab_stored_and_not_the_object_that_was_saved(
+        self,
+    ):
+        saver = gitlab_savers(InMemoryRails())()
+        save = self._save(trail=["stored"])
+        await saver.aput(*save)
+
+        # A graph goes on with the values it handed to the saver.
+        save[1]["channel_values"]["trail"].append("changed after the save")
+
+        latest = await saver.aget_tuple(self._CONFIG)
+        assert latest is not None
+        assert latest.checkpoint["channel_values"] == {"trail": ["stored"]}
+
+    @pytest.mark.asyncio
+    async def test_with_incremental_checkpoints_the_latest_is_read_by_thread_ts(
+        self,
+        incremental_enabled,
+        gitlab_workflow,
+        http_client,
+        checkpoint_data,
+        checkpoint_metadata,
+        compressed_checkpoint_data,
+    ):
+        """Every new session has incremental checkpoints, so this is the read that GitLab.com serves."""
+        checkpoint = checkpoint_data[0]["checkpoint"]
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
+        http_client.aget.return_value = GitLabHttpResponse(
+            status_code=200, body=compressed_checkpoint_data[0]
+        )
+
+        latest = await gitlab_workflow.aget_tuple(self._CONFIG)
+
+        http_client.aget.assert_called_once()
+        assert (
+            f"by_thread_ts?thread_ts={checkpoint['id']}"
+            in http_client.aget.call_args[1]["path"]
+        )
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == checkpoint["id"]
+
+    @pytest.mark.asyncio
+    async def test_with_incremental_checkpoints_a_saved_latest_that_is_not_found_raises(
+        self,
+        incremental_enabled,
+        gitlab_workflow,
+        http_client,
+        checkpoint_data,
+        checkpoint_metadata,
+    ):
+        checkpoint = checkpoint_data[0]["checkpoint"]
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
+        http_client.aget.return_value = GitLabHttpResponse(status_code=404, body={})
+
+        with pytest.raises(CheckpointFetchError, match="saved last was not found"):
+            await gitlab_workflow.aget_tuple(self._CONFIG)
+
+    @pytest.mark.asyncio
+    async def test_a_saved_latest_that_the_listing_does_not_have_raises(
+        self, gitlab_workflow, http_client, checkpoint_data, checkpoint_metadata
+    ):
+        checkpoint = checkpoint_data[0]["checkpoint"]
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
+        http_client.aget.return_value = GitLabHttpResponse(status_code=200, body=[])
+
+        with pytest.raises(CheckpointFetchError, match="saved last was not found"):
+            await gitlab_workflow.aget_tuple(self._CONFIG)
