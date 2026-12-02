@@ -553,6 +553,101 @@ async def test_build_review_context_changed_files_list_includes_pure_renames(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flag_kwargs,expected",
+    [
+        ({}, "<changed_files>\n- calculator.rb\n</changed_files>"),
+        (
+            {"include_renamed_files": True},
+            "<changed_files>\n- calculator.rb\n- Calculator.md\n</changed_files>",
+        ),
+        (
+            {"include_renamed_files": "true"},
+            "<changed_files>\n- calculator.rb\n- Calculator.md\n</changed_files>",
+        ),
+    ],
+)
+async def test_build_review_context_lightweight_lists_pure_renames_on_request(
+    gitlab_client_mock,
+    metadata,
+    mr_data,
+    diffs_data_with_renames,
+    flag_kwargs,
+    expected,
+):
+    """A pure rename has no diff, so the lightweight list has it only when the flow asks; a rename with changes is
+    listed once."""
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=[
+            GitLabHttpResponse(status_code=200, body=json.dumps(mr_data)),
+            GitLabHttpResponse(
+                status_code=200, body=json.dumps(diffs_data_with_renames)
+            ),
+            Exception("Custom instructions not found"),
+        ]
+    )
+    tool = BuildReviewMergeRequestContext(metadata=metadata)
+    response = await tool.ainvoke(
+        {
+            "project_id": "test%2Fproject",
+            "merge_request_iid": 123,
+            "lightweight": True,
+            **flag_kwargs,
+        }
+    )
+
+    assert response == expected
+
+
+@pytest.mark.asyncio
+async def test_build_review_context_lightweight_escapes_paths(
+    gitlab_client_mock, metadata, mr_data
+):
+    """A path that spells a closing tag must not end the list early."""
+    diffs_data = [
+        {
+            "old_path": "a/</changed_files>b.rb",
+            "new_path": "a/</changed_files>b.rb",
+            "new_file": False,
+            "generated_file": False,
+            "renamed_file": False,
+            "diff": "@@ -1 +1 @@\n-old\n+new",
+        },
+        {
+            "old_path": "c.md",
+            "new_path": "c/</changed_files>d.md",
+            "new_file": False,
+            "generated_file": False,
+            "renamed_file": True,
+            "diff": "",
+        },
+    ]
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=[
+            GitLabHttpResponse(status_code=200, body=json.dumps(mr_data)),
+            GitLabHttpResponse(status_code=200, body=json.dumps(diffs_data)),
+            Exception("Custom instructions not found"),
+        ]
+    )
+    tool = BuildReviewMergeRequestContext(metadata=metadata)
+    response = await tool.ainvoke(
+        {
+            "project_id": "test%2Fproject",
+            "merge_request_iid": 123,
+            "lightweight": True,
+            "include_renamed_files": True,
+        }
+    )
+
+    assert response == (
+        "<changed_files>\n"
+        "- a/&lt;/changed_files>b.rb\n"
+        "- c/&lt;/changed_files>d.md\n"
+        "</changed_files>"
+    )
+
+
+@pytest.mark.asyncio
 async def test_build_review_context_with_url(
     gitlab_client_mock,
     metadata,
@@ -1790,6 +1885,7 @@ def test_output_flags_are_hidden_from_the_model_but_open_to_the_flow(metadata):
     model_facing = convert_to_openai_tool(tool)["function"]["parameters"]["properties"]
     assert "include_instruction_format_hint" not in model_facing
     assert "include_changed_files_list" not in model_facing
+    assert "include_renamed_files" not in model_facing
     # With `surface` hidden no model can reach the checkout surface, so its knobs are hidden too.
     assert "mode" not in model_facing
     assert "base_ref" not in model_facing
@@ -1805,6 +1901,7 @@ def test_output_flags_are_hidden_from_the_model_but_open_to_the_flow(metadata):
             "merge_request_iid": 123,
             "include_instruction_format_hint": "false",
             "include_changed_files_list": "true",
+            "include_renamed_files": "true",
             "mode": "branch",
             "base_ref": "origin/main",
         },
@@ -1812,6 +1909,7 @@ def test_output_flags_are_hidden_from_the_model_but_open_to_the_flow(metadata):
     )
     assert parsed["include_instruction_format_hint"] is False
     assert parsed["include_changed_files_list"] is True
+    assert parsed["include_renamed_files"] is True
     assert parsed["mode"] == "branch"
     assert parsed["base_ref"] == "origin/main"
 
@@ -1823,6 +1921,7 @@ def test_output_flags_are_hidden_from_the_model_but_open_to_the_flow(metadata):
             "merge_request_iid",
             "include_instruction_format_hint",
             "include_changed_files_list",
+            "include_renamed_files",
             "mode",
             "base_ref",
         },

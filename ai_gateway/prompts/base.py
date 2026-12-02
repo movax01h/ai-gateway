@@ -800,6 +800,26 @@ def jinja2_formatter(template: str, /, **kwargs: Any) -> str:
 DEFAULT_FORMATTER_MAPPING["jinja2"] = jinja2_formatter
 
 
+class _ModelChunkCallbackHandler(BaseCallbackHandler):
+    """Register each streamed model chunk with the watcher of the request."""
+
+    run_inline = True
+
+    def __init__(self, watcher: ModelRequestInstrumentator.WatchContainer):
+        self.watcher = watcher
+
+    def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+        # A retry starts a new model run, so the time of a failed attempt must not count.
+        self.watcher.first_chunk_time = None
+
+    def on_llm_new_token(self, *args: Any, **kwargs: Any) -> None:
+        self.watcher.register_chunk()
+
+    def on_stream_event(self, *args: Any, **kwargs: Any) -> None:
+        # When a handler inherits `_V2StreamingCallbackHandler`, the model sends protocol events instead of tokens.
+        self.watcher.register_chunk()
+
+
 class PromptLoggingHandler(BaseCallbackHandler):
     """Logs the full prompt that is sent to the LLM."""
 
@@ -1267,6 +1287,19 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
         )
 
     @staticmethod
+    def _with_chunk_callback(
+        config: RunnableConfig,
+        watcher: ModelRequestInstrumentator.WatchContainer,
+    ) -> RunnableConfig:
+        """Add a callback that gives the watcher the time of the first model chunk.
+
+        The callback goes in the config so that it also sees the chunks of a call through ``ainvoke`` that streams.
+        """
+        return merge_configs(
+            config, {"callbacks": [_ModelChunkCallbackHandler(watcher)]}
+        )
+
+    @staticmethod
     def _make_usage_callback(
         config: Optional[RunnableConfig],
     ) -> tuple[UsageMetadataCallbackHandler, RunnableConfig]:
@@ -1308,6 +1341,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             internal_event_client=self.internal_event_client,
             prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
+            config = self._with_chunk_callback(config, watcher)
             await asyncio.gather(
                 *[
                     cb.on_before_llm_call(operation_type)
@@ -1349,6 +1383,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             internal_event_client=self.internal_event_client,
             prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
+            config = self._with_chunk_callback(config, watcher)
             # The usage metadata callback only totals the usage at the `on_llm_end` event, so we need to be able to
             # yield the last stream item _after_ that event. Otherwise we'd need to yield an extra event just for the
             # usage metadata. To do this, we yield with a 1-item offset.
@@ -1397,6 +1432,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             internal_event_client=self.internal_event_client,
             prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
+            config = self._with_chunk_callback(config, watcher)
             # See `astream` comments for why we yield off by one
             previous_item: BaseMessage | None = None
 
