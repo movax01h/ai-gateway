@@ -346,6 +346,22 @@ class TestCoverageIsReported:
         assert all(i.get("optional") is True for i in wired.values())
 
 
+class TestModelDetailWiring:
+    """The report names the effort level beside the model on every finding."""
+
+    def test_the_report_reads_the_scan_effort(self):
+        assert _input("write_report", "scan_effort")["from"] == EFFORT_KEY
+
+    def test_it_is_optional_and_a_report_argument(self):
+        assert _input("write_report", "scan_effort").get("optional") is True
+        fields = (
+            _registered_tools()["bl_write_sast_report"]
+            .model_fields["args_schema"]
+            .default.model_fields
+        )
+        assert "scan_effort" in fields
+
+
 class TestDiscoveryDials:
     """The discovery literals, resolved through the tool's own resolvers."""
 

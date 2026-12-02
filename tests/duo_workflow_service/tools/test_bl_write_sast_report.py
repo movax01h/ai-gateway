@@ -125,6 +125,37 @@ class TestModelDetail:
 
         assert self._name_with(metadata) == "Claude Sonnet 5.5"
 
+    def test_execute_writes_the_row_from_the_run_s_metadata(self, monkeypatch):
+        # The entry point: the row comes from the context, never from the tool's
+        # arguments, so this is the spec that fails if the join is dropped.
+        written = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runWriteFile"):
+                written["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        token = current_model_metadata_with_size_context.set(
+            self._by_tag("claude_sonnet_5_5_vertex")
+        )
+        try:
+            asyncio.run(
+                _writer()._execute(
+                    [{"file": "a.rb", "body": "x"}], scan_effort="standard"
+                )
+            )
+        finally:
+            current_model_metadata_with_size_context.reset(token)
+
+        report = json.loads(written["contents"])
+        assert report["vulnerabilities"][0]["details"]["Model"]["value"] == (
+            "Claude Sonnet 5.5 (standard effort)"
+        )
+        assert "Model: Claude Sonnet 5.5 (standard effort)" in [
+            m["value"] for m in report["scan"]["messages"]
+        ]
+
     def test_execute_writes_no_row_when_no_metadata_reached_the_run(self, monkeypatch):
         # The path the approved rule names: no metadata, no row, even with an effort set.
         written = {}
@@ -143,6 +174,7 @@ class TestModelDetail:
         finally:
             current_model_metadata_with_size_context.reset(token)
 
+        assert written["contents"]
         report = json.loads(written["contents"])
         assert "details" not in report["vulnerabilities"][0]
         assert not any(
@@ -277,6 +309,57 @@ class TestBuildReport:
                 "value": "Claude Sonnet 5.5 (low effort)",
             }
         }
+
+    def test_the_row_is_on_every_finding_not_only_the_first(self):
+        report = _writer()._build_report(
+            _parsed(
+                [
+                    {"file": "a.py", "new_line": 1, "body": "one"},
+                    {"file": "b.py", "new_line": 2, "body": "two"},
+                    {"file": "c.py", "new_line": 3, "body": "three"},
+                ]
+            ),
+            model="Claude Sonnet 5.5 (low effort)",
+        )
+
+        assert [v["details"]["Model"]["value"] for v in report["vulnerabilities"]] == [
+            "Claude Sonnet 5.5 (low effort)"
+        ] * 3
+
+    def test_the_row_matches_the_schema(self):
+        # Abridged from sast-report-format.json 15.2.2: `details` is a map of named,
+        # typed fields, and a `text` field carries `name` and `value`. A row the
+        # schema rejects breaks ingestion for every finding in the report.
+        jsonschema = pytest.importorskip("jsonschema")
+        text_field = {
+            "allOf": [
+                {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": {"type": "string", "minLength": 1},
+                        "description": {"type": "string"},
+                    },
+                },
+                {
+                    "type": "object",
+                    "required": ["type", "value"],
+                    "properties": {
+                        "type": {"const": "text"},
+                        "value": {"type": "string"},
+                    },
+                },
+            ]
+        }
+        schema = {
+            "type": "object",
+            "patternProperties": {"^.*$": text_field},
+        }
+        report = _writer()._build_report(
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low effort)"
+        )
+
+        jsonschema.validate(report["vulnerabilities"][0]["details"], schema)
 
     def test_no_model_writes_no_row_and_no_message(self):
         # No metadata reached the run, so the writer cannot name the model: a row
