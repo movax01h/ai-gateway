@@ -70,6 +70,11 @@ spec:
         initial_delay_seconds: 5
         period_seconds: 10
         failure_threshold: 3
+      liveness_probe:
+        port: 8130
+        path: /-/liveness
+        period_seconds: 15
+        failure_threshold: 3
       resources:
         limits:
           cpu: "200m"
