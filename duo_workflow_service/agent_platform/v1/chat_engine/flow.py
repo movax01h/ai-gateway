@@ -327,11 +327,13 @@ def _entry_tip(
 ) -> Optional[EntryTip]:
     if checkpoint is None:
         return None
+    channel_values = checkpoint.checkpoint.get("channel_values", {})
     return EntryTip(
         next_nodes=snapshot.next,
-        channels=frozenset(checkpoint.checkpoint.get("channel_values", {})),
+        channels=frozenset(channel_values),
         pre_run_input=(checkpoint.metadata or {}).get("source")
         == CheckpointSourceEnum.INPUT,
+        status=channel_values.get(FlowStateKeys.STATUS),
     )
 
 

@@ -1007,6 +1007,39 @@ class TestATurnThatEndedEarlyRollsForward:
         assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
 
     @pytest.mark.asyncio
+    async def test_a_recovery_cut_off_before_its_agent_read_the_message(
+        self, session, model, tool
+    ):
+        """The checkpoint says the recovery is under way, though Rails reports the session running, as after a drop."""
+        await session.send("hello", "created")
+        await session.ends_early("post a comment", "idle", tool.started)
+        model.stalls = asyncio.Event()
+        await session.ends_early("use bar, not foo", "stopped", model.stalls)
+        model.stalls = None
+        tip = await session.graph().checkpointer.aget_tuple(_GRAPH_CONFIG)
+        assert (
+            tip.checkpoint["channel_values"][FlowStateKeys.STATUS]
+            == WorkflowStatusEnum.RECOVERY
+        )
+
+        # The message the recovery was for lived only in its run's inbox, so a replay would recover without it.
+        with pytest.raises(
+            EntryRejectedException, match="waiting for your next message"
+        ):
+            await session.send("", "running")
+        state = await session.send("go on", "running")
+
+        assert model.conversation() == [
+            "hello",
+            "answer 1",
+            "post a comment",
+            "I'll post the comment",
+            _INTERRUPTED,
+            "go on",
+        ]
+        assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+
+    @pytest.mark.asyncio
     async def test_a_message_the_model_never_read_is_not_replayed(self, session, model):
         """The stopped turn's message lived in its run's inbox, so only its transcript entry is left."""
         model.responses = [AIMessage(content="answer 1"), AIMessage(content="answer 2")]

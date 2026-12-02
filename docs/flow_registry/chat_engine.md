@@ -89,23 +89,33 @@ flowchart LR
 ## Where a turn begins
 
 `ChatFlow` classifies every entry in `_resolve_graph_invocation`, after the checkpointer has sent the entry's status
-event. From the checkpoint the entry continues from, it reads the nodes LangGraph would run next, the raw channel names
-the checkpoint stores, and whether it is LangGraph's pre-run input checkpoint. From Rails it takes two signals. One is
-whether the entry arrived as a RESUME, which Rails sends only from a status that waits on the user. The other is a
-`stopped` or `failed` status, which says the turn at the tip is over. A tip with nodes to run next is a turn in
-progress.
+event. It reads the checkpoint the entry continues from first, and takes a signal from Rails only where the checkpoint
+says nothing. A status Rails reports can be stale, so it is the last resort. In order:
 
-The Rails status is the only thing that tells a stopped session apart, because a stop doesn't always leave a mark on the
-tip. A user can stop a session that is at rest with a question pending, at a gate or a tool approval. No run is live
-then, so the stop writes no checkpoint, and the tip is the same one a session still waiting for the answer has. On the
-next entry, DWS can't tell the two apart from the checkpoint. The same holds for a turn that was running when it
-stopped or failed: its tip still has nodes to run, as a running turn's does. When the entry arrived as a RESUME, the turn
-waits on the user at a gate or a tool approval, which is what the table's pending `__interrupt__` writes stand for.
-When Rails reports the session stopped or failed, the turn ended there. Otherwise it is running. The pre-run input
-checkpoint at the tip reads the same way, and never as waiting. Dispatch doesn't read the writes themselves, because
-they aren't a reliable signal: the checkpoint an entry decodes from GraphQL carries none, and a crash or an
-out-of-band state update can leave none. Beyond those two signals, the Rails status is a projection of the tip,
-reconciled toward it.
+1. **No checkpoint** starts the session.
+1. **A channel only `chat.Workflow` declares** is a legacy session.
+1. **No nodes to run next**, outside LangGraph's pre-run input checkpoint, is the boundary.
+1. **A `recovery` status** in the checkpoint's channel values is a recovery that ended before an agent claimed its
+   message (see [Recovery](#recovery)). Rails reports such a session running.
+1. **A `stopped` or `failed` status from Rails** says the turn at the tip is over. Rails is the only signal here,
+   because none of these leaves a mark on the tip:
+   - A user stops a session that is at rest with a question pending, at a gate or a tool approval. No run is live,
+     so the stop writes no checkpoint, and the tip is the one a session still waiting for the answer has.
+   - A user stops a running turn. A cancelled run writes no checkpoint and no state, so the tip still has nodes to run,
+     as a running turn's does.
+   - A turn fails. The failure handler adds an error entry to `ui_chat_log` and writes no status.
+1. **LangGraph's pre-run input checkpoint** at the tip is a running turn. Nothing in it can be waiting yet.
+1. **An entry that arrived as a RESUME**, which Rails sends only from a status that waits on the user, waits at a gate
+   or a tool approval. That is what the table's pending `__interrupt__` writes stand for. Rails is the only signal
+   here too: the tip of a turn that waits has nodes to run, as a running turn's does.
+1. **Anything else** is a running turn.
+
+Dispatch reads the channel values a checkpoint stores, not a snapshot, and doesn't read the pending writes, because they
+aren't a reliable signal: the checkpoint an entry decodes from GraphQL carries none, `GitLabWorkflow` keeps only
+interrupt writes, and a crash or an out-of-band state update can leave none. Whether a run is live is Rails's too, but
+dispatch doesn't ask: Workhorse holds a lock on the session while a run is live and refuses a second one
+(`Failed to acquire lock on workflow`), so an entry that reaches dispatch has no other run beside it. Beyond these
+signals, the Rails status is a projection of the tip, reconciled toward it.
 
 | Tip | Event | Mode | Mechanism |
 |-----|-------|------|-----------|
@@ -115,6 +125,9 @@ reconciled toward it.
 | Stopped or failed mid-turn | message | RECOVER_TURN | Continue the tip: what it still had to run runs again, with the message in the run's inbox and the engine's recovery beside it. See [Recovery](#recovery) |
 | Stopped or failed mid-turn | approval or rejection | REJECT | Stale event, structured error. A stop ends what the turn waited for, and a failure leaves nothing paused to answer |
 | Stopped mid-turn | reconnect, no message | REJECT | An error that says the session waits for the next message |
+| Recovery under way: `recovery` in the checkpoint, whatever Rails reports | message | RECOVER_TURN | Continue the tip, as after a stop. See [Recovery](#recovery) |
+| Recovery under way | approval or rejection | REJECT | Stale event, structured error. The recovery ended what the turn waited for |
+| Recovery under way | reconnect, no message | REJECT | An error that says the session waits for the next message. The message the recovery was for lived only in its run's inbox, so a replay would recover the turn without it. Becomes RECOVER_TURN once the Rails mailbox delivers, because the message is then still waiting |
 | Mid-turn, running | message, approval or rejection | REJECT | An error that asks the user to retry first. No message is dropped, and a decision has nothing paused to answer |
 | Pending `__interrupt__` writes | message | RESUME | `Command(resume=)`: the message answers the wait, see [What crosses the line inbound](#what-crosses-the-line-inbound) |
 | Mid-turn at rest, waiting, running or failed | reconnect, no message | RETRY | Replay from the tip, unchanged. A client can offer it as `/retry` |
@@ -199,11 +212,14 @@ What runs again doesn't act on what the user interrupted. The entry sets the sta
 status of its own: Rails and the client see a running session, because the checkpointer maps it to the same checkpoint
 status as `Execution`. Writing `Execution` instead would send the approval's router past an approval nobody gave.
 
-The `recovery` status is part of the flow's state, so every checkpoint the recovering run saves carries it, until the
-agent that claims the message sets `Execution` again. The session's own status in the checkpoint therefore says that a
-recovery is under way, which Rails can't: Rails reports the session running. A later reconnect, for example after the
-recovering run was cut off before an agent claimed the message, can read the status from the tip to detect a session
-under recovery. Entry dispatch doesn't read it yet, and places a session from the Rails status alone.
+The `recovery` status is part of the flow's state. LangGraph saves the entry's update with the first step the
+recovering run finishes, and every checkpoint after it carries `recovery` until the agent that claims the message sets
+`Execution` again. So the checkpoint says a recovery is under way, which Rails can't: it reports the session running.
+Entry dispatch reads it first. When a recovering run is cut off before an agent claimed the message, after a stop, a
+failure or a dropped connection, the next entry finds `recovery` at the tip, whatever Rails reports. A message recovers
+the turn again. A reconnect is rejected and asks for a new message, because the message the recovery was for lived only
+in its run's inbox. A recovery cut off before its first step leaves no mark, and dispatch falls back on Rails, as for the
+turn it recovers.
 
 Every node of an agent component steps aside while the status is `recovery`, except the one that can end it. They share
 a base class, `BaseAgentComponentNode`, which decides when a node steps aside in one place, and each node says what

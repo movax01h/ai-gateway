@@ -27,9 +27,13 @@ def _tip(
     *next_nodes: str,
     channels: frozenset[str] = _FLOW_CHANNELS | _LANGGRAPH_CHANNELS,
     pre_run_input: bool = False,
+    status: str | None = None,
 ) -> EntryTip:
     return EntryTip(
-        next_nodes=next_nodes, channels=channels, pre_run_input=pre_run_input
+        next_nodes=next_nodes,
+        channels=channels,
+        pre_run_input=pre_run_input,
+        status=status,
     )
 
 
@@ -37,6 +41,8 @@ BOUNDARY = _tip()
 IN_TURN = _tip("chat_agent#tool_approval_fetch")
 INPUT_CHECKPOINT = _tip("__start__", pre_run_input=True)
 LEGACY = _tip(channels=_FLOW_CHANNELS | {"plan", "last_human_input"})
+# A recovery that saved a step, the tool node stepping aside, and ended before its agent claimed the message.
+RECOVERING = _tip("chat_agent#agent", status="recovery")
 
 MESSAGE = EntryEvent(EntryEventKind.MESSAGE)
 DECISION = EntryEvent(EntryEventKind.DECISION)
@@ -91,6 +97,17 @@ def test_entry_event_from_request(has_user_content, decision, pinned, expected):
         (INPUT_CHECKPOINT, False, "stopped", TipState.STOPPED),
         (_tip("chat_agent#tools"), False, "failed", TipState.FAILED),
         (INPUT_CHECKPOINT, False, "failed", TipState.FAILED),
+        (
+            _tip("chat_agent#tools", status="execution"),
+            False,
+            "stopped",
+            TipState.STOPPED,
+        ),
+        (RECOVERING, False, "running", TipState.RECOVERING),
+        (RECOVERING, False, "stopped", TipState.RECOVERING),
+        (RECOVERING, False, "failed", TipState.RECOVERING),
+        (RECOVERING, True, "tool_call_approval_required", TipState.RECOVERING),
+        (_tip(status="recovery"), False, "running", TipState.BOUNDARY),
         (LEGACY, True, "idle", TipState.LEGACY),
         (
             _tip(channels=_FLOW_CHANNELS | {"plan"}, pre_run_input=True),
@@ -134,6 +151,12 @@ def test_entry_event_from_request(has_user_content, decision, pinned, expected):
         "a_turn_stopped_before_its_first_node",
         "a_turn_rails_says_failed",
         "a_turn_that_failed_before_its_first_node",
+        "a_status_the_checkpoint_does_not_say_leaves_it_to_rails",
+        "a_recovery_rails_says_is_running",
+        "a_recovery_the_user_stopped",
+        "a_recovery_that_failed",
+        "a_recovery_rails_says_waits_on_the_user",
+        "nothing_next_is_the_boundary_whatever_the_status",
         "a_channel_only_legacy_chat_declares_is_legacy",
         "legacy_outranks_a_stop",
         "the_first_turn_input_checkpoint_stores_only_langgraph_channels",
@@ -351,6 +374,45 @@ def test_a_turn_that_ended_early_takes_a_message_only(tip, rails_status, event, 
 
     assert dispatch.mode is EntryMode.REJECT
     assert reason in dispatch.reason
+
+
+@pytest.mark.parametrize(
+    "rails_status",
+    ["running", "stopped", "failed", "tool_call_approval_required", None],
+)
+@pytest.mark.parametrize(
+    "event,mode,reason",
+    [
+        (MESSAGE, EntryMode.RECOVER_TURN, None),
+        (DECISION, EntryMode.REJECT, "decision is stale"),
+        (RECONNECT, EntryMode.REJECT, "waiting for your next message"),
+    ],
+    ids=[
+        "a_message_recovers_the_turn",
+        "a_decision_is_stale",
+        "a_reconnect_asks_for_a_message",
+    ],
+)
+def test_a_recovery_that_ended_takes_a_message_whatever_rails_says(
+    rails_status, event, mode, reason
+):
+    """The checkpoint says a recovery is under way, and a status Rails reports can be stale.
+
+    A reconnect would replay the recovery without the message it was for, which only its run's inbox held.
+    """
+    dispatch = classify_entry(
+        RECOVERING,
+        event,
+        waiting_on_user=rails_status == "tool_call_approval_required",
+        rails_status=rails_status,
+    )
+
+    assert dispatch.mode is mode
+    assert dispatch.tip_state is TipState.RECOVERING
+    if reason is None:
+        assert dispatch.reason is None
+    else:
+        assert reason in dispatch.reason
 
 
 def test_a_reject_is_an_invalid_request_not_a_failure():
