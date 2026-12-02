@@ -1,6 +1,16 @@
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Annotated, ClassVar, Iterable, Literal, Mapping, Optional, Self
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Iterable,
+    Literal,
+    Mapping,
+    Optional,
+    Self,
+    TypeAlias,
+)
 
 from pydantic import (
     BaseModel,
@@ -28,10 +38,14 @@ __all__ = [
     "Decision",
     "Directive",
     "InboundMessage",
+    "InboxItem",
+    "InternalDirective",
     "InvalidInput",
     "Message",
+    "Recovery",
     "Sender",
     "User",
+    "UserDirective",
     "inbound_message",
 ]
 
@@ -249,7 +263,25 @@ class Message(_WithParts):
 
 
 class Directive(_Inbound):
-    """A platform directive from the user, which the component that claims it runs instead of rendering.
+    """A signal for the system, which the component that claims it acts on instead of rendering for a model.
+
+    There are two kinds, and what each one validates follows from who can make it. A `UserDirective` is typed by the
+    user, so it is parsed from their text and checked as their input. An `InternalDirective` is issued by the engine,
+    so it has no text to parse and no sender. A directive is always built as one of its kinds.
+    """
+
+    recipient: Optional[str] = None
+
+    def model_post_init(self, context: Any, /) -> None:
+        # Only a kind names its `type`, which is what a directive saves and loads by.
+        if "type" not in type(self).model_fields:
+            raise TypeError(
+                f"{type(self).__name__} is a family of directives: build one of its kinds."
+            )
+
+
+class UserDirective(Directive):
+    """A platform directive from the user, such as `/compact`, which the component that claims it runs.
 
     Its `sender` is always the user, because only the user runs one. `command` and `argument` are parsed from `text`,
     so they can't disagree with it.
@@ -261,7 +293,6 @@ class Directive(_Inbound):
     # Fixed, so a saved directive from anyone else fails to load instead of reading as the user's.
     sender: User = User()
     text: str
-    recipient: Optional[str] = None
 
     @classmethod
     def from_parts(
@@ -313,6 +344,27 @@ class Directive(_Inbound):
         raise ValueError(f"{self.text!r} isn't a platform directive.")
 
 
+class InternalDirective(Directive):
+    """A directive the engine issues for components to act on, which no client can send and no model reads.
+
+    It is never built from input: `inbound_message` builds only the kinds in `InboundMessage`, and what a client sends
+    or a checkpoint holds loads as one of those. So it has no text that anything typed could match, and no sender to
+    claim anyone's authority with. It lives only in the run's inbox, which is never stored, and the view a prompt
+    renders leaves it out. The class says what it is.
+    """
+
+
+class Recovery(InternalDirective):
+    """Says that the user's message beside it recovers a turn which stopped or failed.
+
+    The flow's ``recovery`` status says the same to every node that reads state. This is for the one that can't: a
+    parallel supervisor's dispatched run gets the state its ``Send`` carried, saved before the stop. It is claimed with
+    the message, so it is pending exactly as long as the recovery.
+    """
+
+    type: Literal["recovery"] = "recovery"
+
+
 class Answer(_WithParts):
     """An input gate's answer, or an approval decision with or without feedback.
 
@@ -347,8 +399,14 @@ class Answer(_WithParts):
         return self
 
 
-# Saved with its `type`, so a saved message loads back as its own class.
-InboundMessage = Annotated[Message | Directive | Answer, Field(discriminator="type")]
+# What a client sends or a checkpoint holds, saved with its `type` so it loads back as its own class. It has no
+# internal kind, so none can load from either.
+InboundMessage = Annotated[
+    Message | UserDirective | Answer, Field(discriminator="type")
+]
+
+# What a run's inbox holds: the inputs, and the directives the engine puts beside them.
+InboxItem: TypeAlias = Message | UserDirective | Answer | InternalDirective
 
 
 def inbound_message(
@@ -395,7 +453,7 @@ def inbound_message(
         # and `Message` reports what's wrong with it, the directive's fields included.
         if isinstance(sender, User):
             with suppress(ValueError):
-                return Directive.from_parts(id, parts, recipient)
+                return UserDirective.from_parts(id, parts, recipient)
         return Message(id=id, content=parts, sender=sender, recipient=recipient)
     except ValueError as error:
         return InvalidInput.from_error(error)

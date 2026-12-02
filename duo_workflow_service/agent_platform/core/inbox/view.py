@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict
 from duo_workflow_service.agent_platform.core.inbox.message import (
     Decision,
     InboundMessage,
+    InboxItem,
+    InternalDirective,
 )
 from duo_workflow_service.agent_platform.core.inbox.part import Part
 
@@ -65,7 +67,7 @@ class InboundMessagesView(list[MessageView]):
         return "\n\n".join(message.text for message in self if message.text)
 
 
-def inbound_messages_view(messages: Iterable[InboundMessage]) -> InboundMessagesView:
+def inbound_messages_view(messages: Iterable[InboxItem]) -> InboundMessagesView:
     """Build what a prompt's `message` block reads for the messages rendered together.
 
     Args:
@@ -73,6 +75,11 @@ def inbound_messages_view(messages: Iterable[InboundMessage]) -> InboundMessages
             plain mappings, loads them back as messages first.
 
     Returns:
-        The view a template renders.
+        The view a template renders. An internal directive is left out: the engine issued it for a component to act
+        on, and no model reads it.
     """
-    return InboundMessagesView(MessageView.of(message) for message in messages)
+    return InboundMessagesView(
+        MessageView.of(message)
+        for message in messages
+        if not isinstance(message, InternalDirective)
+    )

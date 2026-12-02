@@ -1,5 +1,7 @@
 """Test suite for DelegationCollectNode."""
 
+from unittest.mock import Mock
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -14,6 +16,7 @@ from duo_workflow_service.agent_platform.v1.components.supervisor_v2.nodes.deleg
     DelegationStatus,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowStateKeys, IOKey
+from duo_workflow_service.entities import WorkflowStatusEnum
 from lib.internal_events.event_enum import EventEnum
 
 
@@ -312,6 +315,60 @@ class TestDelegationCollectNodeFatalErrors:
 
         with pytest.raises(DelegationFatalError, match="No subsession run recorded"):
             await collect_node.run(state, config={})
+
+
+class TestDelegationCollectNodeFailureLogLevel:
+    """Tests for the level a failed run record is logged at."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status,expected_level,other_level",
+        [
+            pytest.param(WorkflowStatusEnum.RECOVERY, "info", "error", id="recovering"),
+            pytest.param(WorkflowStatusEnum.EXECUTION, "error", "info", id="executing"),
+        ],
+    )
+    async def test_a_failed_run_is_logged_at_info_only_while_recovering(
+        self,
+        supervisor_name,
+        delegate_task_cls,
+        subsession_run_key_factory,
+        supervisor_history_runtime_key,
+        ui_history,
+        delegation_tracker,
+        supervisor_flow_state,
+        make_run_record,
+        status,
+        expected_level,
+        other_level,
+    ):
+        """While recovering, an error record is the one a skipped dispatch writes, so it is no failure to alert on."""
+        logger = Mock()
+        collect_node = DelegationCollectNode(
+            name=f"{supervisor_name}#delegation_collect",
+            delegate_task_cls=delegate_task_cls,
+            subsession_run_key_factory=subsession_run_key_factory,
+            supervisor_history_key=supervisor_history_runtime_key,
+            ui_history=ui_history,
+            tracker=delegation_tracker,
+            logger=logger,
+        )
+        state = _state_with(
+            supervisor_flow_state,
+            supervisor_name,
+            [_turn(_delegate_call())],
+            {"c1": make_run_record(status=DelegationStatus.ERROR, error="boom")},
+        )
+        state[FlowStateKeys.STATUS] = status
+
+        await collect_node.run(state, config={})
+
+        getattr(logger, expected_level).assert_called_once_with(
+            "Subagent invocation failed: boom",
+            subagent_name="developer",
+            subsession_id=1,
+        )
+        getattr(logger, other_level).assert_not_called()
 
 
 class TestDelegationCollectNodeUILog:
