@@ -270,7 +270,8 @@ class ChatFlow(Flow):
         """A message recovering a turn that stopped or failed, as one update to the state the tip holds.
 
         Not graph input: input makes LangGraph drop what the tip still had to run, and a `Command` leaves it. The
-        update is applied before the nodes run, so it is saved with the first step.
+        update is written before any node runs, as a pending write on the tip, and reaches a checkpoint's stored state
+        with the checkpoint saved after the first step.
 
         The status is ``RECOVERY``, not ``EXECUTION``. The approval's router reads the status, and ``EXECUTION`` would
         send the flow past an approval nobody gave, as it did when this entry wrote it. ``RECOVERY`` is what the nodes
