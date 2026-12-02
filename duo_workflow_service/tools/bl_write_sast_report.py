@@ -835,14 +835,14 @@ def _model_detail(model: str, scan_effort: Optional[str]) -> str:
     return model
 
 
-def _add_model_row(finding: Finding, vuln: dict, model: str) -> None:
-    """Add the `Model` row to ``vuln``, keeping every row already there.
+def _add_model_row(vuln: dict, model: str) -> None:
+    """Add the `Model` row to ``vuln``, beside any row the writer already put there.
 
-    A finding may reach the writer with rows of its own, and another stage may add one later, so the row is
-    merged into `details` rather than assigned over it.
+    Never from the finding's own `details`: that dict is model output, and a value that is not a typed row
+    makes the whole report schema-invalid. A stage that adds a row adds it here, on the vulnerability.
     """
-    existing = finding.raw.get("details")
-    details = dict(existing) if isinstance(existing, dict) else {}
+    details = vuln.get("details")
+    details = dict(details) if isinstance(details, dict) else {}
     details[_MODEL_DETAIL_NAME] = {
         "type": "text",
         "name": _MODEL_DETAIL_NAME,
@@ -1265,7 +1265,7 @@ class BlWriteSastReport(DuoBaseTool):
             if title:
                 vuln["name"] = title
             if model:
-                _add_model_row(f, vuln, model)
+                _add_model_row(vuln, model)
             # Only a scope_offset signature: GitLab matches on the highest-priority
             # algorithm present, and that ranks above hash and location.
             if signature:

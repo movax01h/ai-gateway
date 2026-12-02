@@ -1,6 +1,5 @@
 """Tests for the deterministic bl_write_sast_report tool."""
 
-import asyncio
 import json
 from typing import Optional
 from unittest.mock import AsyncMock, patch
@@ -86,14 +85,21 @@ class TestModelDetail:
         assert bl._model_detail(name, scan_effort) == expected
 
     @staticmethod
-    def _by_tag(identifier: str, by_tag: Optional[dict] = None):
-        """A real by-tag metadata whose default is the model `identifier` names."""
+    def _by_tag(identifier: str, friendly_name: Optional[str] = None):
+        """A real by-tag metadata whose default is the model `identifier` names.
+
+        `friendly_name` is set explicitly, because the real builder always fills it: leaving it out
+        would test a metadata this service never receives.
+        """
         definition = ModelSelectionConfig.instance().get_model(identifier)
         return ModelMetadataByTag(
             default=ModelMetadata(
-                llm_definition=definition, name=identifier, provider="gitlab"
+                llm_definition=definition,
+                name=identifier,
+                provider="gitlab",
+                friendly_name=friendly_name,
             ),
-            by_tag=by_tag or {},
+            by_tag={},
         )
 
     def _name_with(self, metadata) -> str:
@@ -117,15 +123,25 @@ class TestModelDetail:
     def test_no_metadata_names_no_model(self):
         assert self._name_with(None) == ""
 
-    def test_a_metadata_with_no_friendly_name_falls_back_to_the_definition(self):
-        # The metadata the interceptor builds sets the friendly name; one that lacks it is
-        # still named by its definition rather than producing an empty "unknown" row.
-        metadata = self._by_tag("claude_sonnet_5_5_vertex")
-        metadata.default.friendly_name = None
+    @pytest.mark.parametrize(
+        ("friendly_name", "expected"),
+        [
+            ("Claude Sonnet 5.5", "Claude Sonnet 5.5"),
+            ("  ", "Claude Sonnet 5.5"),
+            (None, "Claude Sonnet 5.5"),
+        ],
+        ids=["friendly-name-wins", "blank-falls-back", "missing-falls-back"],
+    )
+    def test_the_friendly_name_wins_and_a_blank_one_falls_back(
+        self, friendly_name, expected
+    ):
+        # A blank or missing friendly name is not a name: it falls back rather than erasing the row.
+        metadata = self._by_tag("claude_sonnet_5_5_vertex", friendly_name)
 
-        assert self._name_with(metadata) == "Claude Sonnet 5.5"
+        assert self._name_with(metadata) == expected
 
-    def test_execute_writes_the_row_from_the_run_s_metadata(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_execute_writes_the_row_from_the_run_s_metadata(self):
         # The entry point: the row comes from the context, never from the tool's
         # arguments, so this is the spec that fails if the join is dropped.
         written = {}
@@ -135,16 +151,15 @@ class TestModelDetail:
                 written["contents"] = action.runWriteFile.contents
             return "ok"
 
-        monkeypatch.setattr(bl, "_execute_action", _fake)
         token = current_model_metadata_with_size_context.set(
             self._by_tag("claude_sonnet_5_5_vertex")
         )
         try:
-            asyncio.run(
-                _writer()._execute(
+            with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+                execute.side_effect = _fake
+                await _writer()._execute(
                     [{"file": "a.rb", "body": "x"}], scan_effort="standard"
                 )
-            )
         finally:
             current_model_metadata_with_size_context.reset(token)
 
@@ -156,7 +171,8 @@ class TestModelDetail:
             m["value"] for m in report["scan"]["messages"]
         ]
 
-    def test_execute_writes_no_row_when_no_metadata_reached_the_run(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_execute_writes_no_row_when_no_metadata_reached_the_run(self):
         # The path the approved rule names: no metadata, no row, even with an effort set.
         written = {}
 
@@ -165,12 +181,13 @@ class TestModelDetail:
                 written["contents"] = action.runWriteFile.contents
             return "ok"
 
-        monkeypatch.setattr(bl, "_execute_action", _fake)
         token = current_model_metadata_with_size_context.set(None)
         try:
-            asyncio.run(
-                _writer()._execute([{"file": "a.rb", "body": "x"}], scan_effort="low")
-            )
+            with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+                execute.side_effect = _fake
+                await _writer()._execute(
+                    [{"file": "a.rb", "body": "x"}], scan_effort="low"
+                )
         finally:
             current_model_metadata_with_size_context.reset(token)
 
@@ -326,24 +343,42 @@ class TestBuildReport:
             "Claude Sonnet 5.5 (low effort)"
         ] * 3
 
-    def test_a_row_already_on_the_finding_survives(self):
-        # A finding can reach the writer carrying rows of its own; the model row is
-        # merged beside them, never assigned over the dict.
+    @pytest.mark.parametrize(
+        "written",
+        [
+            {"x": "y"},
+            {"Other": "not a row"},
+            {"Other": {"name": "Other"}},
+            "not a dict",
+            ["a", "list"],
+        ],
+    )
+    def test_details_a_finding_carries_are_never_copied(self, written):
+        # `details` on a finding is model output. Copying it would let the model put
+        # anything into a customer report, and one bad row makes the report invalid.
         report = _writer()._build_report(
-            _parsed(
-                [
-                    {
-                        "file": "a.py",
-                        "details": {
-                            "Other": {"type": "text", "name": "Other", "value": "kept"}
-                        },
-                    }
-                ]
-            ),
+            _parsed([{"file": "a.py", "details": written}]),
             model="Claude Sonnet 5.5 (low effort)",
         )
 
         assert report["vulnerabilities"][0]["details"] == {
+            "Model": {
+                "type": "text",
+                "name": "Model",
+                "value": "Claude Sonnet 5.5 (low effort)",
+            }
+        }
+
+    def test_a_row_the_writer_already_built_is_kept(self):
+        # Rows another stage builds land on the vulnerability, not on the finding,
+        # and the model row is merged beside them.
+        vuln = {
+            "details": {"Other": {"type": "text", "name": "Other", "value": "kept"}}
+        }
+
+        bl._add_model_row(vuln, "Claude Sonnet 5.5 (low effort)")
+
+        assert vuln["details"] == {
             "Other": {"type": "text", "name": "Other", "value": "kept"},
             "Model": {
                 "type": "text",
