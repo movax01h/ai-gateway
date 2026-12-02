@@ -24,6 +24,7 @@ from duo_workflow_service.slash_commands.goal_parser import parse as parse_slash
 
 __all__ = [
     "Answer",
+    "Choice",
     "Component",
     "Decision",
     "Directive",
@@ -125,6 +126,9 @@ class _WithParts(_Inbound):
         return "\n".join(part.text for part in self.content)
 
 
+Choice = Literal["approve", "reject"]
+
+
 class Decision(BaseModel):
     """A user's decision on an approval, with the attribution the gate records for each tool call.
 
@@ -134,7 +138,7 @@ class Decision(BaseModel):
 
     model_config = _MESSAGE_CONFIG
 
-    choice: Literal["approve", "reject"]
+    choice: Choice
     approval_source: Optional[str] = None
     policy_ref: Optional[Mapping[str, str]] = None
 
