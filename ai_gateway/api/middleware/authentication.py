@@ -15,25 +15,71 @@ from starlette.authentication import (
     AuthenticationError,
     HTTPConnection,
 )
+from starlette.datastructures import MutableHeaders
 from starlette.middleware import Middleware
 from starlette.middleware.authentication import (
     AuthenticationBackend,
     AuthenticationMiddleware,
 )
 from starlette.responses import JSONResponse
+from starlette.types import Message, Receive, Scope, Send
 from starlette_context import context as starlette_context
 
 from ai_gateway.api.middleware.base import _PathResolver
 from ai_gateway.api.timing import timing
+from ai_gateway.config import get_config
 from lib.context import StarletteUser, cloud_connector_token_context_var
-from lib.context.model import paid_credit_models_allowed_ctx
+from lib.context.model import (
+    ModelBoundaryCheck,
+    model_boundary_check_ctx,
+    model_boundary_ctx,
+    paid_credit_models_allowed_ctx,
+)
 from lib.jwt import (
     MISSING_SAAS_ROOT_NAMESPACE_CLAIM_ERROR,
     lacks_saas_root_namespace_claim,
     paid_credit_models_allowed_from_claims_extra,
 )
+from lib.jwt.model_boundary import (
+    MODEL_BOUNDARY_APPLIED_HEADER,
+    MODEL_BOUNDARY_HEADER,
+    applied_policy_versions,
+    resolve_model_boundary,
+)
 
 log = logging.getLogger("authentication")
+
+
+class _ConfirmingAuthenticationMiddleware(AuthenticationMiddleware):
+    """Authentication, then the model boundary acknowledgement on the HTTP response to every request a boundary check
+    ran on, refusals included.
+
+    The sender (Rails, or Workhorse for code suggestions) refuses a successful response that doesn't confirm the policy
+    versions it expected. A request with no readable boundary gets no confirmation, and nothing produced inside the app,
+    such as a proxied provider's headers, can supply one. Neither does a request no check ran on: a route that runs no
+    model, such as docs search, or one that runs a model without checking it.
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await super().__call__(scope, receive, send)
+            return
+
+        async def send_with_confirmation(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                del headers[MODEL_BOUNDARY_APPLIED_HEADER]
+                check = model_boundary_check_ctx.get()
+                confirmation = (
+                    applied_policy_versions(model_boundary_ctx.get())
+                    if check and check.ran
+                    else None
+                )
+                if confirmation is not None:
+                    headers.append(MODEL_BOUNDARY_APPLIED_HEADER, confirmation)
+            await send(message)
+
+        await super().__call__(scope, receive, send_with_confirmation)
 
 
 class MiddlewareAuthentication(Middleware):
@@ -57,6 +103,9 @@ class MiddlewareAuthentication(Middleware):
             """
             Ref: https://www.starlette.io/authentication/
             """
+
+            model_boundary_ctx.set(None)
+            model_boundary_check_ctx.set(ModelBoundaryCheck())
 
             if self.path_resolver.skip_path(conn.scope["path"]):
                 return None
@@ -131,6 +180,15 @@ class MiddlewareAuthentication(Middleware):
                 )
             )
 
+            # Resolved once, from the verified token, so that every model this request runs is checked against it.
+            model_boundary_ctx.set(
+                resolve_model_boundary(
+                    cloud_connector_user.claims,
+                    conn.headers.get(MODEL_BOUNDARY_HEADER),
+                    get_config().gitlab_url,
+                )
+            )
+
             return AuthCredentials(cloud_connector_user.claims.scopes), StarletteUser(
                 cloud_connector_user,
                 cloud_connector_token,
@@ -159,7 +217,7 @@ class MiddlewareAuthentication(Middleware):
         path_resolver = _PathResolver.from_optional_list(skip_endpoints)
 
         super().__init__(
-            AuthenticationMiddleware,
+            _ConfirmingAuthenticationMiddleware,
             backend=MiddlewareAuthentication.AuthBackend(
                 oidc_auth_provider,
                 bypass_auth,

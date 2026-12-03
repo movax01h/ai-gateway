@@ -27,7 +27,7 @@ from ai_gateway.feature_allowlist import (
     note_prompt_feature,
     prompt_model_check_context,
 )
-from ai_gateway.model_selection import ModelSelectionError
+from ai_gateway.model_selection import ModelBoundaryRefusal, ModelSelectionError
 from ai_gateway.prompts import BasePromptRegistry, Prompt
 from ai_gateway.prompts.registry import feature_setting_for_prompt_id
 from lib.context import (
@@ -173,6 +173,9 @@ async def _invoke(
                 log_context={"path": request.url.path},
             )
         prompt_registry.track_request(prompt.unit_primitive, internal_event_category)
+    except ModelBoundaryRefusal:
+        # The app's handler answers with the refusal body at the top level.
+        raise
     except ModelSelectionError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except ParseConstraintError:

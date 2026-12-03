@@ -16,6 +16,8 @@ from pyfakefs.fake_filesystem import FakeFilesystem
 
 from ai_gateway.catalog import CatalogDocuments, CatalogLoadError, CatalogProvider
 from ai_gateway.config import ConfigModelCatalog
+from ai_gateway.model_selection import ModelProvenance
+from ai_gateway.model_selection import model_selection_config as module
 from ai_gateway.model_selection.model_selection_config import (
     MODEL_RESTRICTIONS_CONFIG_PATH,
     ChatAnthropicDefinition,
@@ -2918,3 +2920,239 @@ class TestCatalogSnapshot:
             instance = ModelSelectionConfig.instance()
 
         assert instance.catalog_storage == "repo"
+
+
+def _provenance_model(identifier, base_model=None, provider="Anthropic", family=None):
+    lines = [
+        f"  - name: {identifier}",
+        f"    gitlab_identifier: {identifier}",
+        "    max_context_tokens: 1000",
+        "    model_class_provider: litellm",
+        "    params:",
+        f"      model: {identifier}",
+    ]
+    if provider:
+        lines.append(f"    provider: {provider}")
+    if base_model:
+        lines.append(f"    base_model: {base_model}")
+    if family:
+        lines.append("    family:")
+        lines.extend(f"      - {tag}" for tag in family)
+    return "\n".join(lines)
+
+
+def _provenance_provenance(*base_models):
+    return "".join(
+        dedent(f"""
+            {base_model}:
+                developer: "Acme"
+                developer_country: US
+                family: "Acme"
+            """)
+        for base_model in base_models
+    )
+
+
+class TestModelProvenance:
+    @pytest.fixture(name="write_catalog")
+    def write_catalog_fixture(self, tmp_path, monkeypatch):
+        def write(models: list[str], provenance: str | None = ""):
+            models_path = tmp_path / "models.yml"
+            models_path.write_text("models:\n" + "\n".join(models) + "\n")
+            unit_primitives_path = tmp_path / "unit_primitives.yml"
+            unit_primitives_path.write_text("configurable_unit_primitives: []\n")
+            restrictions_path = tmp_path / "model_restrictions.yml"
+            restrictions_path.write_text("restricted_models: []\n")
+            provenance_path = tmp_path / "model_provenance.yml"
+            if provenance is not None:
+                provenance_path.write_text(provenance)
+
+            monkeypatch.setattr(module, "MODELS_CONFIG_PATH", models_path)
+            monkeypatch.setattr(
+                module, "UNIT_PRIMITIVE_CONFIG_PATH", unit_primitives_path
+            )
+            monkeypatch.setattr(
+                module, "MODEL_RESTRICTIONS_CONFIG_PATH", restrictions_path
+            )
+            monkeypatch.setattr(module, "MODEL_PROVENANCE_CONFIG_PATH", provenance_path)
+            return ModelSelectionConfig(default_models_override={})
+
+        return write
+
+    def test_shipped_catalog_passes_validation(self):
+        ModelSelectionConfig(default_models_override={}).validate()
+
+    def test_every_hosted_model_in_shipped_catalog_has_a_readable_origin(self):
+        config = ModelSelectionConfig(default_models_override={})
+
+        hosted = [d for d in config.get_llm_definitions().values() if d.provider]
+
+        assert hosted
+        for definition in hosted:
+            assert config.provenance_for(definition.base_model) is not None, (
+                definition.gitlab_identifier
+            )
+
+    def test_hosted_model_without_base_model_fails(self, write_catalog):
+        config = write_catalog([_provenance_model("m_a")], _provenance_provenance())
+
+        with pytest.raises(ValueError, match="'m_a' has a provider but no base_model"):
+            config.validate()
+
+    def test_base_model_without_provenance_entry_fails(self, write_catalog):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")], _provenance_provenance("other")
+        )
+
+        with pytest.raises(ValueError, match="base_model 'm' has no entry"):
+            config.validate()
+
+    def test_provenance_entry_without_base_model_fails(self, write_catalog):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")],
+            _provenance_provenance("m", "stale"),
+        )
+
+        with pytest.raises(ValueError, match="entry 'stale' matches no base_model"):
+            config.validate()
+
+    def test_missing_provenance_file_fails_validation_of_hosted_models(
+        self, write_catalog
+    ):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")], provenance=None
+        )
+
+        with pytest.raises(ValueError, match="base_model 'm' has no entry"):
+            config.validate()
+
+    def test_variants_that_disagree_on_family_fail(self, write_catalog):
+        config = write_catalog(
+            [
+                _provenance_model("m_a", base_model="m", family=["claude"]),
+                _provenance_model("m_b", base_model="m", provider="Bedrock"),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        with pytest.raises(ValueError, match="Variants of base_model 'm' disagree"):
+            config.validate()
+
+    def test_family_drift_names_the_identifiers_that_disagree(self, write_catalog):
+        config = write_catalog(
+            [
+                _provenance_model(
+                    "claude_opus_4_6", base_model="claude_opus_4_6", family=["claude"]
+                ),
+                _provenance_model(
+                    "claude_opus_4_6_other", base_model="claude_opus_4_6"
+                ),
+            ],
+            _provenance_provenance("claude_opus_4_6"),
+        )
+
+        with pytest.raises(ValueError, match=r"claude_opus_4_6_other: \[\]"):
+            config.validate()
+
+    @pytest.mark.parametrize("exempt", sorted(module._FAMILY_CHECK_EXEMPT_IDENTIFIERS))
+    def test_exempt_identifier_may_drift_on_family(self, write_catalog, exempt):
+        config = write_catalog(
+            [
+                _provenance_model("sibling", base_model="m", family=["claude"]),
+                _provenance_model(exempt, base_model="m", provider="Bedrock"),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        config.validate()
+
+    @pytest.mark.parametrize("exempt", sorted(module._FAMILY_CHECK_EXEMPT_IDENTIFIERS))
+    def test_exempt_identifier_still_drifts_in_the_shipped_catalog(self, exempt):
+        models = yaml.safe_load(module.MODELS_CONFIG_PATH.read_text())["models"]
+        by_id = {m["gitlab_identifier"]: m for m in models}
+        entry = by_id[exempt]
+        base = entry.get("base_model") or exempt
+
+        def tags(model):
+            return (
+                frozenset(model.get("family") or ())
+                - module._PROVIDER_FORMAT_FAMILY_TAGS
+            )
+
+        siblings = [
+            m
+            for m in models
+            if (m.get("base_model") or m["gitlab_identifier"]) == base
+            and m["gitlab_identifier"] != exempt
+        ]
+
+        assert any(tags(m) != tags(entry) for m in siblings), (
+            f"{exempt}'s family now matches its siblings in models.yml: "
+            "remove it from _FAMILY_CHECK_EXEMPT_IDENTIFIERS"
+        )
+
+    def test_exemption_does_not_hide_drift_between_other_variants(self, write_catalog):
+        config = write_catalog(
+            [
+                _provenance_model("sibling_a", base_model="m", family=["claude"]),
+                _provenance_model(
+                    "sibling_b", base_model="m", provider="Vertex", family=["gpt_5"]
+                ),
+                _provenance_model(
+                    "claude_opus_4_6_bedrock", base_model="m", provider="Bedrock"
+                ),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        with pytest.raises(ValueError, match="Variants of base_model 'm' disagree"):
+            config.validate()
+
+    def test_variants_may_differ_on_completion_format(self, write_catalog):
+        config = write_catalog(
+            [
+                _provenance_model(
+                    "m_a", base_model="m", family=["completion_text", "codestral"]
+                ),
+                _provenance_model(
+                    "m_b",
+                    base_model="m",
+                    provider="Fireworks",
+                    family=["completion_fim", "codestral"],
+                ),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        config.validate()
+
+    def test_model_without_provider_needs_no_origin(self, write_catalog):
+        config = write_catalog(
+            [_provenance_model("self_hosted", provider=None)], _provenance_provenance()
+        )
+
+        config.validate()
+        assert config.provenance_for(None) is None
+
+    def test_provenance_for_known_base_model(self, write_catalog):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")], _provenance_provenance("m")
+        )
+
+        assert config.provenance_for("m") == ModelProvenance(
+            developer="Acme", developer_country="US", family="Acme"
+        )
+
+    @pytest.mark.parametrize("base_model", ["unknown", "", None])
+    def test_provenance_for_unreadable_origin_is_none(self, write_catalog, base_model):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")], _provenance_provenance("m")
+        )
+
+        assert config.provenance_for(base_model) is None
+
+    def test_unknown_provenance_field_is_rejected(self):
+        with pytest.raises(ValidationError):
+            ModelProvenance(
+                developer="Acme", developer_country="US", family="Acme", website="x"
+            )

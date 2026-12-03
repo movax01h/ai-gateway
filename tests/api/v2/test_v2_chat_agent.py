@@ -46,6 +46,7 @@ from ai_gateway.model_selection.model_selection_config import (
 from ai_gateway.models.base_chat import Role
 from ai_gateway.prompts.typing import Model
 from lib.context import token_usage
+from lib.internal_events import InternalEventsClient
 
 
 @pytest.fixture(name="fast_api_router", scope="class")
@@ -1147,6 +1148,123 @@ class TestChatAgent:
             "sidecar_test_request_duo_classic_chat",
             category="ai_gateway.api.v2.chat.agent",
         )
+
+
+def _post_with_routed_events(mock_client, routed_events, json):
+    with patch.object(
+        InternalEventsClient,
+        "routes_to_proxy",
+        side_effect=lambda name: name in routed_events,
+    ):
+        return mock_client.post(
+            "/chat/agent",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+            },
+            json=json,
+        )
+
+
+_CLASSIC_CHAT_REQUEST = {
+    "messages": [
+        Message(role=Role.USER, content="Basic request").model_dump(mode="json"),
+        Message(role=Role.ASSISTANT, content=None, agent_scratchpad=[]).model_dump(
+            mode="json"
+        ),
+    ],
+}
+
+
+@pytest.mark.usefixtures("mock_model", "mocked_tools")
+class TestChatAgentProxyRoutedShadow:
+    @pytest.mark.parametrize("routed_events", [[], ["request_some_other_event"]])
+    def test_shadow_event_sent_when_request_event_is_not_routed(
+        self,
+        mock_client: TestClient,
+        mock_track_internal_event,
+        mock_track_unified_event,
+        routed_events,
+    ):
+        response = _post_with_routed_events(
+            mock_client, routed_events, _CLASSIC_CHAT_REQUEST
+        )
+
+        assert response.status_code == 200
+        mock_track_internal_event.assert_called_once_with(
+            "request_duo_classic_chat",
+            category="ai_gateway.api.v2.chat.agent",
+        )
+        mock_track_unified_event.assert_called_once_with(
+            "sidecar_test_request_duo_classic_chat",
+            category="ai_gateway.api.v2.chat.agent",
+        )
+
+    def test_shadow_event_skipped_when_request_event_is_routed(
+        self,
+        mock_client: TestClient,
+        mock_track_internal_event,
+        mock_track_unified_event,
+    ):
+        response = _post_with_routed_events(
+            mock_client, ["request_duo_classic_chat"], _CLASSIC_CHAT_REQUEST
+        )
+
+        assert response.status_code == 200
+        mock_track_internal_event.assert_called_once_with(
+            "request_duo_classic_chat",
+            category="ai_gateway.api.v2.chat.agent",
+        )
+        mock_track_unified_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "auth_user",
+    [CloudConnectorUser(authenticated=True, claims=UserClaims(scopes=["duo_chat"]))],
+)
+@pytest.mark.parametrize("config_values", [{"custom_models": {"enabled": True}}])
+@pytest.mark.usefixtures("auth_user", "mock_model", "config_values")
+class TestChatAgentProxyRoutedShadowDuoChat:
+    @staticmethod
+    def _request():
+        return AgentRequest(
+            messages=[Message(role=Role.USER, content="@GitLabDuo explain this diff")]
+        ).model_dump(mode="json")
+
+    @pytest.mark.parametrize("routed_events", [[], ["request_duo_classic_chat"]])
+    def test_duo_chat_shadow_sent_when_not_routed(
+        self,
+        mock_client: TestClient,
+        mock_track_internal_event,
+        mock_track_unified_event,
+        routed_events,
+    ):
+        response = _post_with_routed_events(mock_client, routed_events, self._request())
+
+        assert response.status_code == 200
+        mock_track_internal_event.assert_called_once_with(
+            "request_duo_chat", category="ai_gateway.api.v2.chat.agent"
+        )
+        mock_track_unified_event.assert_called_once_with(
+            "sidecar_test_request_duo_chat",
+            category="ai_gateway.api.v2.chat.agent",
+        )
+
+    def test_duo_chat_shadow_skipped_when_routed(
+        self,
+        mock_client: TestClient,
+        mock_track_internal_event,
+        mock_track_unified_event,
+    ):
+        response = _post_with_routed_events(
+            mock_client, ["request_duo_chat"], self._request()
+        )
+
+        assert response.status_code == 200
+        mock_track_internal_event.assert_called_once_with(
+            "request_duo_chat", category="ai_gateway.api.v2.chat.agent"
+        )
+        mock_track_unified_event.assert_not_called()
 
 
 @pytest.mark.usefixtures("mock_model", "mocked_tools", "mock_track_internal_event")

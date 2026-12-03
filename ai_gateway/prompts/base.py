@@ -94,6 +94,7 @@ from ai_gateway.model_selection import (
     ensure_paid_credits_model_access,
     ensure_restricted_model_access,
 )
+from ai_gateway.model_selection.boundary import check_model_metadata
 from ai_gateway.model_selection.model_selection_config import fallback_models
 from ai_gateway.model_selection.models import (
     BaseModelParams,
@@ -951,6 +952,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             system_prefix_index,
         )
 
+        check_model_metadata(model_metadata, requested=config.model.params.model)
         # Default-deny for restricted models, on every name the model can be reached
         # by: the resolved definition, a custom-provider identifier, a raw model string, or a fallback.
         model_names = {

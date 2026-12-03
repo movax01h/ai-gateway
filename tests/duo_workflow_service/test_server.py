@@ -55,7 +55,10 @@ from ai_gateway.model_metadata import (
     ModelMetadataByTag,
     TypeModelMetadata,
 )
-from ai_gateway.model_selection import ModelSelectionConfig, RestrictedModelAccessError
+from ai_gateway.model_selection import (
+    ModelSelectionConfig,
+    RestrictedModelAccessError,
+)
 from ai_gateway.model_selection.model_selection_config import LLMDefinition
 from ai_gateway.model_selection.models import BaseModelParams, ModelClassProvider
 from ai_gateway.prompts import BasePromptRegistry, Prompt
@@ -95,7 +98,9 @@ from duo_workflow_service.flow_request import (
     RegistryFlowRequest,
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
-from duo_workflow_service.interceptors.authentication_interceptor import current_user
+from duo_workflow_service.interceptors.authentication_interceptor import (
+    current_user,
+)
 from duo_workflow_service.interceptors.metadata_context_interceptor import (
     MetadataContextInterceptor,
 )

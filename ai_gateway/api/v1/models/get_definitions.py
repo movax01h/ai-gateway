@@ -11,6 +11,7 @@ from ai_gateway.model_selection.types import (
     DevConfig,
     FeatureDeprecatedModel,
 )
+from lib.jwt.model_boundary import MODEL_BOUNDARY_VERSION
 
 router = APIRouter()
 
@@ -36,11 +37,38 @@ class _GetModelResponseModel(BaseModel):
     name: str
     identifier: str
     provider: str | None = None
+    base_model: str | None = None
+    family: str | None = None
     deprecation: DeprecationInfo | None = None
     description: str | None = None
     cost_indicator: str | None = None
     requires_paid_credits: bool = True
     effort_levels: list[str] = []
+
+
+def _origin_fields(
+    selection_config: ModelSelectionConfig, definition: LLMDefinition | None
+) -> dict:
+    provenance = selection_config.provenance_for(
+        definition.base_model if definition else None
+    )
+    if definition is None or provenance is None:
+        return {}
+    return {
+        "base_model": definition.base_model,
+        "family": provenance.family,
+    }
+
+
+def _shared_origin_fields(
+    selection_config: ModelSelectionConfig,
+    definitions: list[LLMDefinition | None],
+) -> dict:
+    # A load-balanced default only has an origin when every model behind it has the same one.
+    base_models = {d.base_model if d else None for d in definitions}
+    if len(base_models) != 1:
+        return {}
+    return _origin_fields(selection_config, definitions[0])
 
 
 class _GetModelResponseUnitPrimitive(BaseModel):
@@ -63,6 +91,9 @@ class _GetModelResponseUnitPrimitive(BaseModel):
 class _GetModelResponse(BaseModel):
     models: list[_GetModelResponseModel]
     unit_primitives: list[_GetModelResponseUnitPrimitive]
+    # GitLab sends a request that relies on the model boundary only to a gateway
+    # that reports the claim shape it enforces.
+    model_boundary_version: int = MODEL_BOUNDARY_VERSION
 
 
 def _shared_effort_levels(definitions: list[LLMDefinition | None]) -> list[str]:
@@ -113,6 +144,10 @@ async def get_models():
                 identifier=pseudo_identifier,
                 provider=_LOAD_BALANCED_PROVIDER,
                 description=_LOAD_BALANCED_DESCRIPTION,
+                **_shared_origin_fields(
+                    selection_config,
+                    [llm_definitions.get(model_id) for model_id in default_models],
+                ),
                 cost_indicator=(
                     first_definition.cost_indicator if first_definition else None
                 ),
@@ -159,6 +194,7 @@ async def get_models():
             cost_indicator=definition.cost_indicator,
             requires_paid_credits=definition.requires_paid_credits,
             effort_levels=list(definition.effort_levels),
+            **_origin_fields(selection_config, definition),
         )
         for definition in llm_definitions.values()
     ]

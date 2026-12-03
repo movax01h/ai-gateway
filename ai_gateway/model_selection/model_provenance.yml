@@ -1,0 +1,155 @@
+# One entry per base_model in models.yml; `make check-model-selection` fails if a base_model has no entry here
+# or an entry here has no base_model. See docs/model_selection.md.
+#
+# family: the lab's model line as shown to users, for example Claude, GPT or Gemini. Unrelated to the
+# prompt-routing `family` list in models.yml.
+
+claude_fable_5:
+  family: "Claude"
+
+claude_fable_5_1:
+  family: "Claude"
+
+claude_fable_5_2:
+  family: "Claude"
+
+claude_haiku_4_5:
+  family: "Claude"
+
+claude_haiku_5_5:
+  family: "Claude"
+
+claude_mythos_5_1:
+  family: "Claude"
+
+claude_mythos_5_2:
+  family: "Claude"
+
+claude_opus_4_5:
+  family: "Claude"
+
+claude_opus_4_6:
+  family: "Claude"
+
+claude_opus_4_7:
+  family: "Claude"
+
+claude_opus_4_8:
+  family: "Claude"
+
+claude_opus_5:
+  family: "Claude"
+
+claude_opus_5_5:
+  family: "Claude"
+
+claude_sonnet_4_5:
+  family: "Claude"
+
+claude_sonnet_4_6:
+  family: "Claude"
+
+claude_sonnet_5:
+  family: "Claude"
+
+claude_sonnet_5_5:
+  family: "Claude"
+
+codestral_2501:
+  family: "Codestral"
+
+codestral_2508:
+  family: "Codestral"
+
+gemini_3_1_pro_preview:
+  family: "Gemini"
+
+gemini_3_5_flash:
+  family: "Gemini"
+
+gemini_3_7_flash:
+  family: "Gemini"
+
+gemini_3_8_flash:
+  family: "Gemini"
+
+gemini_4_argon:
+  family: "Gemini"
+
+gemini_4_carbon:
+  family: "Gemini"
+
+gemini_4_hydrogen:
+  family: "Gemini"
+
+gemini_4_neon:
+  family: "Gemini"
+
+glm_5_3:
+  family: "GLM"
+
+gpt_5:
+  family: "GPT"
+
+gpt_5_2:
+  family: "GPT"
+
+gpt_5_3_codex:
+  family: "GPT"
+
+gpt_5_4:
+  family: "GPT"
+
+gpt_5_4_mini:
+  family: "GPT"
+
+gpt_5_4_nano:
+  family: "GPT"
+
+gpt_5_5:
+  family: "GPT"
+
+gpt_5_6_luna:
+  family: "GPT"
+
+gpt_5_6_sol:
+  family: "GPT"
+
+gpt_5_6_terra:
+  family: "GPT"
+
+gpt_6_1_sol:
+  family: "GPT"
+
+gpt_6_1_terra:
+  family: "GPT"
+
+gpt_6_2_astra:
+  family: "GPT"
+
+gpt_6_2_sol:
+  family: "GPT"
+
+gpt_6_astra:
+  family: "GPT"
+
+gpt_6_luna:
+  family: "GPT"
+
+gpt_6_sol:
+  family: "GPT"
+
+kimi_k3:
+  family: "Kimi"
+
+kimi_k3_1_pro:
+  family: "Kimi"
+
+minimax_m3:
+  family: "Minimax"
+
+qwen_3_8_27b:
+  family: "Qwen"
+
+text_embedding_005:
+  family: "Text Embedding"

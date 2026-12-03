@@ -64,6 +64,7 @@ from ai_gateway.model_metadata import (
     create_model_metadata,
 )
 from ai_gateway.model_selection import LLMDefinition
+from ai_gateway.model_selection.boundary import check_model, check_self_hosted_model
 from ai_gateway.models import KindLiteLlmModel, KindModelProvider
 from ai_gateway.models.base import TokensConsumptionMetadata
 from ai_gateway.prompts import BasePromptRegistry
@@ -428,19 +429,23 @@ def _build_code_generations(
     # If we didn't use the prompt registry, we have to track the internal event manually
     _track_code_suggestions_event(tracking_event, internal_event_client)
 
+    # These branches build no Prompt, so the model boundary is checked here. Their models have no catalog entry.
     if payload.model_provider == KindModelProvider.ANTHROPIC:
+        check_model(None, payload.model_name, uncatalogued=True)
         return _resolve_code_generations_anthropic_chat(
             payload,
             generations_anthropic_chat_factory,
         )
 
     if payload.model_provider == KindModelProvider.LITELLM:
+        check_self_hosted_model(None, payload.model_name, uncatalogued=True)
         return generations_litellm_factory(
             model__name=payload.model_name,
             model__endpoint=payload.model_endpoint,
             model__api_key=payload.model_api_key,
         )
 
+    check_model(None, payload.model_name, uncatalogued=True)
     return generations_vertex_factory()
 
 

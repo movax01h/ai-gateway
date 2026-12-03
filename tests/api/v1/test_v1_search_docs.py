@@ -14,6 +14,12 @@ from ai_gateway.api.v1.search.typing import (
     SearchResponseMetadata,
     SearchResult,
 )
+from lib.jwt.model_boundary import (
+    MODEL_BOUNDARY_APPLIED_HEADER,
+    MODEL_BOUNDARY_CLAIM,
+    applied_policy_versions,
+    resolve_model_boundary,
+)
 
 
 @pytest.fixture(name="fast_api_router", scope="class")
@@ -149,3 +155,59 @@ async def test_missing_authentication(
     )
 
     assert response.status_code == 401
+
+
+# Docs search runs no model, so no boundary check runs and nothing is confirmed. Rails doesn't expect a confirmation
+# there.
+@pytest.mark.parametrize(
+    "auth_user",
+    [
+        CloudConnectorUser(
+            authenticated=True,
+            claims=UserClaims(
+                scopes=["documentation_search"],
+                extra={
+                    MODEL_BOUNDARY_CLAIM: {
+                        "v": 1,
+                        "gitlab_hosted_models_allowed": True,
+                        "self_hosted_models_allowed": True,
+                        "levels": [{"set_by": "instance", "policy_version": 3}],
+                    }
+                },
+            ),
+        )
+    ],
+)
+def test_a_boundary_is_not_confirmed(
+    mock_client: TestClient,
+    mock_track_internal_event,
+    request_body: dict,
+):
+    resolved = []
+
+    def resolve(*args, **kwargs):
+        resolved.append(resolve_model_boundary(*args, **kwargs))
+        return resolved[-1]
+
+    with (
+        patch(
+            "ai_gateway.api.middleware.authentication.resolve_model_boundary",
+            side_effect=resolve,
+        ),
+        patch(
+            "ai_gateway.searches.search.VertexAISearch.search_with_retry",
+            return_value=[],
+        ),
+    ):
+        response = mock_client.post(
+            "/search/gitlab-docs",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+            },
+            json=request_body,
+        )
+
+    assert response.status_code == 200
+    assert [applied_policy_versions(boundary) for boundary in resolved] == ["v1:3"]
+    assert response.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == []

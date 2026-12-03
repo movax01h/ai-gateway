@@ -20,6 +20,7 @@ from ai.apps.aigw.server import (
     create_fast_api_server,
     custom_http_exception_handler,
     model_api_exception_handler,
+    model_boundary_refusal_handler,
     prompt_too_long_exception_handler,
     restricted_model_access_exception_handler,
     setup_custom_exception_handlers,
@@ -47,7 +48,7 @@ from ai_gateway.config import (
     ConfigRequestBodyLimit,
 )
 from ai_gateway.container import ContainerApplication
-from ai_gateway.model_selection import RestrictedModelAccessError
+from ai_gateway.model_selection import ModelBoundaryRefusal, RestrictedModelAccessError
 from ai_gateway.models import ModelAPIError
 from ai_gateway.models.base import ModelAPICallError
 from ai_gateway.structured_logging import setup_logging
@@ -626,6 +627,7 @@ def test_setup_custom_exception_handlers(app, monkeypatch):
         mock.call(
             RestrictedModelAccessError, restricted_model_access_exception_handler
         ),
+        mock.call(ModelBoundaryRefusal, model_boundary_refusal_handler),
         mock.call(ClientDisconnectedError, client_disconnected_exception_handler),
     ]
 
@@ -648,6 +650,33 @@ def test_custom_http_exception_handler(app):
 
     assert response.status_code == 400
     assert response.json() == {"detail": "Test Exception"}
+
+
+def test_model_boundary_refusal_handler_logs_the_refusal_as_fields(app):
+    @app.get("/test")
+    def test_route():
+        raise ModelBoundaryRefusal(
+            "boundary.model", "acme", 7, "claude_opus_5", "acme doesn't allow it."
+        )
+
+    setup_custom_exception_handlers(app)
+
+    with patch("ai.apps.aigw.server.context") as mock_context:
+        response = TestClient(app).get("/test")
+
+    mock_context.__setitem__.assert_called_once_with(
+        "http_exception_details", "acme doesn't allow it."
+    )
+    mock_context.update.assert_called_once_with(
+        {
+            "model_boundary_outcome": "refused",
+            "model_boundary_rule": "boundary.model",
+            "model_boundary_set_by": "acme",
+            "model_boundary_policy_version": 7,
+            "model_boundary_requested_model": "claude_opus_5",
+        }
+    )
+    assert response.status_code == 403
 
 
 def test_client_disconnected_exception_handler(app):

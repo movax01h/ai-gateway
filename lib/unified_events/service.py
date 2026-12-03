@@ -20,6 +20,7 @@ from lib.internal_events.context import (
     tracked_internal_events,
 )
 from lib.unified_events.context import DeploymentType, EventConstructContext, Realm
+from lib.unified_events.metrics import ProxyRoutedFallbackReason
 
 __all__ = ["UnifiedEventService"]
 
@@ -59,28 +60,57 @@ class UnifiedEventService:
         )
         self._pending = threading.BoundedSemaphore(self.MAX_PENDING_EVENTS)
 
+    @property
+    def enabled(self) -> bool:
+        """Whether the events sidecar is enabled."""
+        return self._enabled
+
     def track(
         self,
         event_name: str,
         additional_properties: Optional[InternalEventAdditionalProperties] = None,
         category: Optional[str] = "default_category",
+        routed: bool = False,
         **kwargs: Any,
-    ) -> None:
+    ) -> Optional[ProxyRoutedFallbackReason]:
         """Track an event by POSTing it to the events sidecar.
 
         Never raises: a failure here must not fail the request being tracked.
+
+        Args:
+            routed: The event is routed only through the proxy. Taken here so
+                it is not passed on as an extra event property.
+
+        Returns:
+            None if the event was submitted to the executor. Otherwise why it
+            was not (disabled, validation failed, too many sends pending, or
+            anything raised before the submit). Callers
+            use a reason to fall back to another path, so one must never be
+            returned after a submit.
         """
         if not self._enabled:
-            return
+            return ProxyRoutedFallbackReason.NOT_QUEUED
 
         try:
-            self._track(event_name, additional_properties, category, **kwargs)
+            reason = self._track(event_name, additional_properties, category, **kwargs)
         except Exception as e:
             self._logger.error(
                 "Failed to track unified event",
                 event_name=event_name,
                 error=str(e),
             )
+            return ProxyRoutedFallbackReason.NOT_QUEUED
+
+        if reason is None:
+            try:
+                tracked_internal_events.get().add(event_name)
+            except Exception as e:
+                self._logger.error(
+                    "Failed to record tracked unified event",
+                    event_name=event_name,
+                    error=str(e),
+                )
+        return reason
 
     def _track(
         self,
@@ -88,7 +118,7 @@ class UnifiedEventService:
         additional_properties: Optional[InternalEventAdditionalProperties],
         category: Optional[str],
         **kwargs: Any,
-    ) -> None:
+    ) -> Optional[ProxyRoutedFallbackReason]:
         if additional_properties is None:
             additional_properties = InternalEventAdditionalProperties()
 
@@ -133,7 +163,7 @@ class UnifiedEventService:
 
         event_construct = self._build_event_construct(event_name, context, extra)
         if event_construct is None:
-            return
+            return ProxyRoutedFallbackReason.INVALID
 
         body = event_construct.model_dump(exclude_none=True)
         body["category"] = _truncate(
@@ -157,7 +187,7 @@ class UnifiedEventService:
                 event_name=event_name,
                 max_pending=self.MAX_PENDING_EVENTS,
             )
-            return
+            return ProxyRoutedFallbackReason.QUEUE_FULL
 
         try:
             self._logger.info("Tracking unified event", event_name=event_name)
@@ -165,7 +195,7 @@ class UnifiedEventService:
         except Exception:
             self._pending.release()
             raise
-        tracked_internal_events.get().add(event_name)
+        return None
 
     def _post_event(self, event_name: str, body: Dict[str, Any]) -> None:
         try:

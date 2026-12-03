@@ -339,3 +339,74 @@ class TestUsageQuotaWithModelName:
             model_metadata = call_args[1]["model_metadata"]
             assert model_metadata is not None
             assert model_metadata.name == model_name
+
+
+class TestProxyAnthropicBeforeTheBoundaryCheck:
+    """Nothing on ``/v1/proxy/*`` checks the model boundary yet: the proxy routes apply it from ai-assist position 3.
+
+    So a proxied answer doesn't confirm a boundary that wasn't applied, and Rails refuses it instead of counting the
+    model as checked.
+    """
+
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self, unit_primitive):
+        return CloudConnectorUser(
+            authenticated=True,
+            claims=UserClaims(
+                scopes=[unit_primitive],
+                gitlab_instance_id="1",
+                extra={
+                    "gitlab_project_id": "1",
+                    "gitlab_namespace_id": "1",
+                    "gitlab_root_namespace_id": "1",
+                    "gitlab_model_boundary": {
+                        "v": 1,
+                        "gitlab_hosted_models_allowed": True,
+                        "self_hosted_models_allowed": True,
+                        "levels": [
+                            {
+                                "set_by": "acme",
+                                "policy_version": 7,
+                                "families": ["Claude"],
+                            }
+                        ],
+                    },
+                },
+            ),
+        )
+
+    @pytest.mark.usefixtures("mock_track_internal_event")
+    def test_a_proxied_answer_is_not_confirmed(
+        self, mock_client, unit_primitive, mock_proxy_model
+    ):
+        with (
+            patch(
+                "ai_gateway.proxy.clients.ProxyClient.proxy",
+                return_value={"response": "test"},
+            ),
+            patch(
+                "ai_gateway.proxy.clients.AnthropicProxyModelFactory.factory",
+                new_callable=AsyncMock,
+                return_value=mock_proxy_model,
+            ),
+        ):
+            response = mock_client.post(
+                "/proxy/anthropic/",
+                headers={
+                    "Authorization": "Bearer 12345",
+                    "X-Gitlab-Authentication-Type": "oidc",
+                    "X-Gitlab-Unit-Primitive": unit_primitive,
+                    "X-Gitlab-Instance-Id": "1",
+                    "X-Gitlab-Project-Id": "1",
+                    "X-Gitlab-Namespace-Id": "1",
+                    "x-gitlab-root-namespace-id": "1",
+                },
+                json={
+                    "model": "claude-3-5-haiku-20241022",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "Hi, how are you?"}],
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.headers.get_list("x-gitlab-model-boundary-applied") == []
