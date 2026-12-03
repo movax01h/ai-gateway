@@ -46,12 +46,26 @@ from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag, is_feature_enabled
 from lib.internal_events.client import InternalEventsClient
 
-__all__ = ["FlowGraph", "FlowGraphBuilder", "declared_edges", "reachable"]
+__all__ = [
+    "FlowGraph",
+    "FlowGraphBuilder",
+    "auto_mode_classifier_reviews",
+    "declared_edges",
+    "reachable",
+]
 
 
 # The graph a flow compiles to. Its runtime context is the run's inbox (see `build`), but a component's `attach` takes
 # any `StateGraph`, so the context type stays open here instead of repeating `RunInbox` in every component.
 FlowGraph = StateGraph[Any, Any, Any, Any]
+
+
+def auto_mode_classifier_reviews(flow_config: FlowConfig) -> bool:
+    """Whether the auto mode classifier reviews this flow: one in ``AUTO_MODE_CLASSIFIER_FLOWS``, with the flag on."""
+    flow_identity = (flow_config.config_id, flow_config.config_version)
+    return flow_identity in AUTO_MODE_CLASSIFIER_FLOWS and is_feature_enabled(
+        FeatureFlag.DUO_AUTO_MODE_CLASSIFIER
+    )
 
 
 class FlowGraphBuilder:
@@ -262,10 +276,7 @@ class FlowGraphBuilder:
         step of the flow, and holds only its read-only tools, without the session's MCP tools. ``None`` builds no
         classifier, so promoted calls go to the approval card while the flag is on.
         """
-        flow_identity = (flow_config.config_id, flow_config.config_version)
-        if flow_identity not in AUTO_MODE_CLASSIFIER_FLOWS or not is_feature_enabled(
-            FeatureFlag.DUO_AUTO_MODE_CLASSIFIER
-        ):
+        if not auto_mode_classifier_reviews(flow_config):
             return None
 
         comp_config = tool_approval_reviewer_config()

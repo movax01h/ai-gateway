@@ -35,7 +35,10 @@ from duo_workflow_service.agent_platform.v1.catalog.errors import (
 )
 from duo_workflow_service.agent_platform.v1.catalog.fetch import fetch_catalog_agents
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
-from duo_workflow_service.agent_platform.v1.flows.graph_builder import FlowGraphBuilder
+from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
+    FlowGraphBuilder,
+    auto_mode_classifier_reviews,
+)
 from duo_workflow_service.agent_platform.v1.flows.inputs import (
     CANCELLED_TURN_CATEGORY,
     cancelled_turn_context,
@@ -296,6 +299,10 @@ class Flow(AbstractWorkflow):
     @override
     def _registry_flow_id(self) -> Optional[str]:
         return self._config.config_id
+
+    @override
+    def _auto_mode_classifier_reviews(self) -> bool:
+        return auto_mode_classifier_reviews(self._config)
 
     @override
     def get_workflow_state(  # type: ignore[override]
