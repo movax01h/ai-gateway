@@ -8589,6 +8589,34 @@ async def test_execute_workflow_denies_restricted_model_for_instance_token(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("restricted_model_metadata")
 @patch("duo_workflow_service.server.resolve_flow")
+@patch.dict(
+    os.environ,
+    {
+        **RESTRICTED_MODEL_ENV,
+        "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": "true",
+        "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS": "bl_security",
+    },
+)
+async def test_execute_workflow_open_gated_flow_keeps_restricted_models_denied(
+    mock_resolve_flow, mock_context
+):
+    """An open gated flow runs on any instance, but not with restricted models."""
+    current_user.set(_instance_user(realm="self-managed", extra=BL_SECURITY_CLAIM))
+
+    with pytest.raises(grpc.RpcError):
+        await _execute_registry_flow(
+            "bl_security", mock_context, mock_resolve_flow, MagicMock()
+        )
+
+    mock_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.PERMISSION_DENIED, "Model not available for this flow"
+    )
+    mock_resolve_flow.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("restricted_model_metadata")
+@patch("duo_workflow_service.server.resolve_flow")
 @patch.dict(os.environ, RESTRICTED_MODEL_ENV)
 async def test_execute_workflow_denies_other_flow_for_instance_token_flow_claim(
     mock_resolve_flow, mock_context

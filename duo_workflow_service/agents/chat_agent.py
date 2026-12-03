@@ -61,6 +61,14 @@ from duo_workflow_service.gitlab.gitlab_instance_info_service import (
     GitLabInstanceInfoService,
 )
 from duo_workflow_service.gitlab.gitlab_service_context import GitLabServiceContext
+from duo_workflow_service.policies.tool_call_policy import (
+    ALLOW,
+    ASK,
+    ToolCallPolicyUnavailable,
+    ToolCallVerdict,
+    log_applied_verdict,
+    record_tool_call_policy_verdict,
+)
 from duo_workflow_service.slash_commands.error_handler import (
     SlashCommandValidationError,
 )
@@ -167,11 +175,12 @@ class ChatAgent:
         preapproved_tools: List[str],
         state: ChatWorkflowState,
         max_tool_calls: Optional[int] = None,
-    ) -> tuple[bool, list[UiChatLog], list[str], dict[str, str]]:
+    ) -> tuple[bool, list[UiChatLog], list[str], dict[str, str], dict[str, str]]:
         approval_required = False
         approval_messages = []
         requested_ids: list[str] = []
         skip_sources: dict[str, str] = {}
+        policy_denials: dict[str, str] = {}
 
         # Calls past the limit are skipped without running, so they need no approval.
         for call in message.tool_calls[:max_tool_calls]:
@@ -197,6 +206,16 @@ class ChatAgent:
                 needs_approval, skip_source = await self._resolve_approval(
                     tool_name, tool_args
                 )
+
+            policy_verdict = await self._tool_call_policy_verdict(
+                tool_name, tool_args, call.get("id")
+            )
+            verdict = policy_verdict.stricter(ASK if needs_approval else ALLOW)
+            if verdict.decision == "deny":
+                if call_id := call.get("id"):
+                    policy_denials[call_id] = verdict.message
+                continue
+            needs_approval = verdict.decision == "ask"
 
             if not needs_approval:
                 record_approval_source(call.get("id"), skip_source)
@@ -240,6 +259,14 @@ class ChatAgent:
                     },
                 )
 
+                if verdict.message:
+                    approval_messages.append(
+                        self._make_agent_entry(
+                            verdict.message,
+                            f"{call_id}-policy" if call_id else None,
+                        )
+                    )
+
                 approval_messages.append(
                     UiChatLog(
                         message_type=MessageTypeEnum.REQUEST,
@@ -254,7 +281,13 @@ class ChatAgent:
                     )
                 )
 
-        return approval_required, approval_messages, requested_ids, skip_sources
+        return (
+            approval_required,
+            approval_messages,
+            requested_ids,
+            skip_sources,
+            policy_denials,
+        )
 
     async def _resolve_approval(
         self, tool_name: str, tool_args: dict
@@ -284,6 +317,33 @@ class ChatAgent:
         if resolved is None:
             return True, ApprovalSource.PREAPPROVED_CONFIG
         return False, resolved
+
+    async def _tool_call_policy_verdict(
+        self, tool_name: str, tool_args: dict, tool_call_id: str | None
+    ) -> ToolCallVerdict:
+        try:
+            verdict = await self.toolset.tool_call_policy_verdict(tool_name, tool_args)
+        except ToolCallPolicyUnavailable:
+            return ALLOW
+        except Exception:
+            log.warning(
+                "Could not get the tool call policy verdict, leaving it to the check before the tool runs",
+                tool_name=tool_name,
+                exc_info=True,
+            )
+            return ALLOW
+
+        if verdict.decision == "ask" and not self._allow_agent_to_request_user:
+            log_applied_verdict(tool_name, tool_call_id, "ask", "deny")
+            verdict = ToolCallVerdict("deny", verdict.message)
+        elif verdict.decision != "allow":
+            log_applied_verdict(
+                tool_name, tool_call_id, verdict.decision, verdict.decision
+            )
+
+        record_tool_call_policy_verdict(tool_call_id, tool_name, verdict)
+
+        return verdict
 
     def _handle_wrong_messages_order_for_tool_execution(
         self, history: List[BaseMessage]
@@ -522,6 +582,7 @@ class ChatAgent:
             approval_messages,
             requested_ids,
             skip_sources,
+            policy_denials,
         ) = await self._get_approvals(
             agent_response, preapproved_tools, state, max_tool_calls
         )
@@ -554,6 +615,7 @@ class ChatAgent:
             # calls in the same batch.
             result["tool_call_approval_requested"] = requested_ids
             result["tool_call_skip_sources"] = skip_sources
+            result["tool_call_policy_denials"] = policy_denials
 
     def _create_error_response(self, error: Exception) -> Dict[str, Any]:
         log.info("We are hitting an error while making an llm call.")

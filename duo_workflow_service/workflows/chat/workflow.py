@@ -70,6 +70,10 @@ from duo_workflow_service.errors.typing import (
 from duo_workflow_service.gitlab.gitlab_api import Checkpoint as GitLabCheckpoint
 from duo_workflow_service.interceptors.route import support_self_hosted_billing
 from duo_workflow_service.monitoring import duo_workflow_metrics
+from duo_workflow_service.policies.tool_call_policy import (
+    ToolCallVerdict,
+    record_tool_call_policy_verdict,
+)
 from duo_workflow_service.tracking.errors import log_workflow_failure
 from duo_workflow_service.workflows.abstract_workflow import AbstractWorkflow
 from duo_workflow_service.workflows.chat.commands import (
@@ -1111,8 +1115,16 @@ class Workflow(AbstractWorkflow):
                 and tool_call.get("id") in requested_ids
             ]
             skip_sources = channel_values.get("tool_call_skip_sources") or {}
+            policy_denials = channel_values.get("tool_call_policy_denials") or {}
             for tool_call in tool_calls:
                 tool_call_id = tool_call.get("id")
+                if isinstance(policy_denials, dict) and tool_call_id in policy_denials:
+                    record_tool_call_policy_verdict(
+                        tool_call_id,
+                        tool_call.get("name", ""),
+                        ToolCallVerdict("deny", str(policy_denials[tool_call_id])),
+                    )
+                    continue
                 if decided_ids and tool_call_id not in decided_ids:
                     self._agent.toolset.replay_skip_source(
                         tool_call, skip_sources, self._preapproved_tools or []

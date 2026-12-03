@@ -19,6 +19,8 @@ from langchain_core.messages import ToolCall
 from pydantic import BaseModel, ValidationError
 
 from duo_workflow_service.entities.state import ApprovalSource
+from duo_workflow_service.policies.tool_call_policy import ALLOW, ToolCallVerdict
+from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from lib.context import record_approval_source
 
 log = structlog.stdlib.get_logger(__name__)
@@ -320,6 +322,16 @@ class Toolset(collections.abc.Mapping):
         # The privilege pre-approved set is already excluded above, so a
         # policy "approved" answer can only come from a session approval.
         return ApprovalSource.SESSION_APPROVAL
+
+    async def tool_call_policy_verdict(
+        self, tool_name: str, tool_args: dict[str, Any]
+    ) -> ToolCallVerdict:
+        tool = self._executable_tools.get(tool_name)
+
+        if not isinstance(tool, DuoBaseTool):
+            return ALLOW
+
+        return await tool.tool_call_policy_verdict(tool_args)
 
     @staticmethod
     def _validate_tool_options(

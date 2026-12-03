@@ -52,6 +52,7 @@ from duo_workflow_service.errors.typing import (
     ToolApprovalUnavailableError,
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
+from duo_workflow_service.policies.tool_call_policy import ALLOW, ToolCallVerdict
 from duo_workflow_service.tools.toolset import Toolset
 from duo_workflow_service.workflows.abstract_workflow import (
     ToolAccessPolicies,
@@ -148,6 +149,7 @@ def mock_chat_agent_fixture(mock_prompt_adapter, mock_tools_registry):
 
     mock_toolset = Mock(spec=Toolset)
     mock_toolset.validate_tool_call.return_value = None
+    mock_toolset.tool_call_policy_verdict = AsyncMock(return_value=ALLOW)
     agent = ChatAgent(
         name="test_prompt",
         prompt_adapter=mock_prompt_adapter,
@@ -744,6 +746,7 @@ def _gitlab_checkpoint_with_history(
     conversation_history: dict,
     requested_ids: list | None = None,
     skip_sources: dict | None = None,
+    policy_denials: dict | None = None,
 ) -> dict:
     """Build a GitLabCheckpoint dict in the real production shape.
 
@@ -764,8 +767,55 @@ def _gitlab_checkpoint_with_history(
         channel_values["tool_call_approval_requested"] = requested_ids
     if skip_sources is not None:
         channel_values["tool_call_skip_sources"] = skip_sources
+    if policy_denials is not None:
+        channel_values["tool_call_policy_denials"] = policy_denials
     inner = {"channel_values": channel_values}
     return {"compressedCheckpoint": compress_checkpoint(inner)}  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested_ids", [["c2"], None], ids=["mixed_batch", "old_checkpoint"]
+)
+async def test_record_approved_tool_sources_refuses_the_calls_a_policy_denied(
+    workflow_with_project, requested_ids
+):
+    workflow = workflow_with_project
+    workflow._agent = Mock()
+    workflow._agent.name = "test_prompt"
+    workflow._approval = contract_pb2.Approval(
+        approval=contract_pb2.Approval.Approved(
+            approval_source=contract_pb2.Approval.APPROVAL_SOURCE_USER_EXPLICIT,
+        )
+    )
+    pending = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "c1", "name": "run_command", "args": {"command": "npm publish"}},
+            {"id": "c2", "name": "read_file", "args": {"path": "/a"}},
+        ],
+    )
+    checkpoint_tuple = _gitlab_checkpoint_with_history(
+        {"test_prompt": [pending]},
+        requested_ids=requested_ids,
+        policy_denials={"c1": "Publishing is blocked"},
+    )
+
+    init_approval_sources()
+    try:
+        with patch(
+            "duo_workflow_service.workflows.chat.workflow.record_tool_call_policy_verdict"
+        ) as record_verdict:
+            workflow._record_approved_tool_sources(checkpoint_tuple)
+
+        assert get_approval_source("c1") is None
+        assert get_approval_source("c2") == "user_explicit"
+    finally:
+        approval_sources.set(None)
+
+    record_verdict.assert_called_once_with(
+        "c1", "run_command", ToolCallVerdict("deny", "Publishing is blocked")
+    )
 
 
 @pytest.mark.asyncio

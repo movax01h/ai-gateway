@@ -7,6 +7,7 @@ from typing import (
     NamedTuple,
     Optional,
     Type,
+    cast,
     final,
     overload,
     override,
@@ -18,7 +19,7 @@ from langchain_core.tools import BaseTool, ToolException
 from packaging.version import Version
 from pydantic import BaseModel, Field
 
-from duo_workflow_service.entities.state import SourceLink
+from duo_workflow_service.entities.state import ApprovalSource, SourceLink
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient, GitLabHttpResponse
 from duo_workflow_service.gitlab.url_parser import GitLabUrlParseError, GitLabUrlParser
@@ -26,8 +27,11 @@ from duo_workflow_service.policies.target_tool_governance import (
     enforce_target_tool_governance,
 )
 from duo_workflow_service.policies.tool_call_policy import (
+    ACCEPTED_DECISIONS,
+    ACCEPTED_DECISIONS_AFTER_APPROVAL,
     NoToolCallPolicyCheck,
     ToolCallPolicyCheck,
+    ToolCallVerdict,
     other_tool_call,
 )
 from duo_workflow_service.security.secret_redaction import redact_secrets
@@ -39,6 +43,7 @@ from duo_workflow_service.tools.tool_output_manager import (
     truncate_redacted_window,
     truncate_tool_response,
 )
+from lib.context import current_tool_call_id, get_approval_source
 from lib.feature_flags import FeatureFlag, is_feature_enabled
 
 log = structlog.stdlib.get_logger("workflow")
@@ -252,9 +257,19 @@ class DuoBaseTool(BaseTool):
     def _tool_call_descriptions(self, _kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         return []
 
+    async def tool_call_policy_verdict(self, kwargs: dict[str, Any]) -> ToolCallVerdict:
+        return await self._tool_call_policy_check().strictest_verdict(
+            lambda: self._tool_calls_to_check(self._run_kwargs(kwargs))
+        )
+
     async def _enforce_tool_call_policies(self, kwargs: dict[str, Any]) -> None:
-        await self._tool_call_policy_check().enforce_all(
-            lambda: self._tool_calls_to_check(kwargs)
+        await self._tool_call_policy_check().enforce_before_run(
+            self.name, lambda: self._tool_calls_to_check(kwargs)
+        )
+
+    def _run_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        return self._apply_tool_options(
+            dict(cast(dict[str, Any], self._parse_input(kwargs, None)))
         )
 
     def _tool_calls_to_check(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
@@ -271,7 +286,17 @@ class DuoBaseTool(BaseTool):
             gitlab_client=self.gitlab_client,
             project_id=self.project["id"],
             session_id=self.workflow_id,
+            accepted_decisions=self._accepted_policy_decisions(),
         )
+
+    def _accepted_policy_decisions(self) -> tuple[str, ...]:
+        if (
+            get_approval_source(current_tool_call_id.get())
+            == ApprovalSource.USER_EXPLICIT
+        ):
+            return ACCEPTED_DECISIONS_AFTER_APPROVAL
+
+        return ACCEPTED_DECISIONS
 
     @abstractmethod
     async def _execute(self, *args: Any, **kwargs: Any) -> Any:
