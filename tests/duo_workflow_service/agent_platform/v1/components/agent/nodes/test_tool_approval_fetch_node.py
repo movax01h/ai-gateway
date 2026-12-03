@@ -32,6 +32,7 @@ from duo_workflow_service.agent_platform.v1.ui_log import (
 )
 from duo_workflow_service.entities import MessageTypeEnum, WorkflowStatusEnum
 from duo_workflow_service.errors.typing import InvalidRequestException
+from duo_workflow_service.policies.tool_call_policy import ToolCallVerdict
 from duo_workflow_service.tools.toolset import Toolset
 from lib.context.approval_sources import (
     approval_sources,
@@ -954,6 +955,64 @@ class TestToolApprovalFetchNodeTracking:
                 flow_type, flow_id, "another_tool", "approval"
             ),
             category=flow_type.value,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "requested_calls",
+        [[{"id": "call_456", "name": "another_tool"}], []],
+        ids=["mixed_batch", "no_requested_calls"],
+    )
+    async def test_approval_refuses_the_calls_a_policy_denied(
+        self,
+        make_node,
+        approval_requests_key,
+        state_with_tool_calls,
+        component_name,
+        requested_calls,
+    ):
+        decision_key = RuntimeIOKey(
+            alias="tool_approval_decision",
+            factory=lambda _: IOKey(
+                target="context", subkeys=[component_name, "tool_approval_decision"]
+            ),
+        )
+        node = make_node(
+            approval_requests_key=approval_requests_key,
+            approval_skip_sources_key=approval_skip_sources_key_for(decision_key),
+            toolset=Toolset(pre_approved=set(), all_tools={}),
+        )
+        state_with_tool_calls[FlowStateKeys.CONTEXT][component_name] = {
+            "tool_approval_requests": requested_calls,
+            "tool_approval_skip_sources": [
+                {"id": "call_123", "policy_denial": "Publishing is blocked"}
+            ],
+        }
+
+        with (
+            patch(
+                "duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_approval_fetch_node.interrupt"
+            ) as mock_interrupt,
+            patch(
+                "duo_workflow_service.agent_platform.v1.components.agent.nodes."
+                "tool_approval_fetch_node.record_tool_call_policy_verdict"
+            ) as record_verdict,
+        ):
+            mock_interrupt.return_value = FlowEvent(
+                event_type=FlowEventType.APPROVE, approval_source="user_explicit"
+            )
+
+            init_approval_sources()
+            try:
+                await node.run(state_with_tool_calls)
+
+                assert get_approval_source("call_123") is None
+                assert get_approval_source("call_456") == "user_explicit"
+            finally:
+                approval_sources.set(None)
+
+        record_verdict.assert_called_once_with(
+            "call_123", "test_tool", ToolCallVerdict("deny", "Publishing is blocked")
         )
 
 
