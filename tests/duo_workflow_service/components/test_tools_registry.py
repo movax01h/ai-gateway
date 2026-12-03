@@ -6,7 +6,7 @@ from typing import ClassVar, Optional, Type
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain.tools import BaseTool, ToolException
+from langchain.tools import BaseTool
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
@@ -921,9 +921,9 @@ async def test_registry_toolset_with_tool_options(gl_http_client, project_mock):
     "pinned, error",
     [
         pytest.param(100, None, id="pinned-100"),
-        # Tool options bypass the input schema, so the tool checks the range itself.
-        pytest.param(500, "Invalid per_page 500", id="pinned-above-max"),
-        pytest.param(0, "Invalid per_page 0", id="pinned-zero"),
+        # Out-of-range values fail at load, when the toolset is built.
+        pytest.param(500, "Tool option 'per_page'", id="pinned-above-max"),
+        pytest.param(0, "Tool option 'per_page'", id="pinned-zero"),
     ],
 )
 async def test_blob_search_page_size_tool_option_overrides_the_model(
@@ -940,10 +940,14 @@ async def test_blob_search_page_size_tool_option_overrides_the_model(
         outbox=_outbox,
         project=project_mock,
     )
-    toolset = registry.toolset(
-        ["gitlab_blob_search"],
-        tool_options={"gitlab_blob_search": {"per_page": pinned}},
-    )
+    tool_options = {"gitlab_blob_search": {"per_page": pinned}}
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            registry.toolset(["gitlab_blob_search"], tool_options=tool_options)
+        return
+
+    toolset = registry.toolset(["gitlab_blob_search"], tool_options=tool_options)
     gl_http_client.aget.return_value = GitLabHttpResponse(
         status_code=200,
         body=[{"path": f"src/f{i}.py", "data": "x"} for i in range(20)],
@@ -951,11 +955,6 @@ async def test_blob_search_page_size_tool_option_overrides_the_model(
     )
     tool = toolset["gitlab_blob_search"]
     model_args = {"id": "1", "search": "authorize", "per_page": 20}
-
-    if error:
-        with pytest.raises(ToolException, match=error):
-            await tool._arun(**toolset.resolve_tool_args(tool.name, model_args))
-        return
 
     result = json.loads(
         await tool._arun(**toolset.resolve_tool_args(tool.name, model_args))

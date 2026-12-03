@@ -370,7 +370,7 @@ class _BlobSearchBase(GitLabSearchBase):
     """Shared by both `gitlab_blob_search` tools: paging, filtering and the response."""
 
     def _page_params(self, per_page: int, page: int) -> dict[str, int]:
-        # Flow-level tool options are applied after the input schema, so check again.
+        # Defensive check: tool options are validated at load, so this should not fail.
         if not 1 <= per_page <= BLOB_SEARCH_MAX_PER_PAGE:
             raise ToolException(
                 f"Invalid per_page {per_page}: use a value from 1 to "
