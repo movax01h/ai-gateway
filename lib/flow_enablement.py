@@ -18,8 +18,12 @@ ENABLED_FLOW_INSTANCE_UIDS_ENV = "DUO_WORKFLOW_AUTH__ENABLED_FLOW_INSTANCE_UIDS"
 # refuses them; ExecuteWorkflow refuses them using their own token (see refused_while_not_enforced). Debug users
 # (Duo Workflow Service authentication disabled) are exempt from both.
 ENFORCE_FLOW_ENABLEMENT_ENV = "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT"
+# Comma-separated gated flows enabled for every caller while enforcement is on, without reading the allowlist, e.g.
+# "bl_security". Empty by default. Restricted models keep their own checks; this setting does not change them.
+OPEN_GATED_FLOWS_ENV = "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS"
 # Flows refused to callers other than GitLab.com unless enforcement is on and the caller's signed instance UID is
 # listed for the flow in ENABLED_FLOW_INSTANCE_UIDS_ENV, which GitLab sets per Dedicated or Self-Managed instance.
+# Enforcement on is required for both that allowlist and OPEN_GATED_FLOWS_ENV.
 # To gate another flow, add its id here and set the flow's `available_on` in GitLab to use
 # `:dedicated_enabled_instances`, plus `:self_managed` to offer it on Self-Managed
 # (e.g. `%i[gitlab_com self_managed dedicated_enabled_instances]`).
@@ -111,12 +115,18 @@ def flow_enablement_enforced() -> bool:
     return value.strip().lower() in ("true", "1")
 
 
+def _open_gated_flows() -> frozenset[str]:
+    # pylint: disable-next=direct-environment-variable-reference
+    raw = os.environ.get(OPEN_GATED_FLOWS_ENV, "")
+    return frozenset(f.strip() for f in raw.split(",")) & GATED_FLOWS
+
+
 def is_flow_enabled(user: Any, flow_config_id: str, *, gitlab_issuer: str) -> bool:
     """Whether the caller may run the flow.
 
-    Flows outside GATED_FLOWS are always enabled. Gated flows are enabled for GitLab.com, for instances whose signed
-    instance UUID is in the allowlist, and for debug users (authentication disabled). The allowlist is read only while
-    flow enablement is enforced.
+    Flows outside GATED_FLOWS are always enabled. Gated flows are enabled for GitLab.com, for debug users
+    (authentication disabled) and, while flow enablement is enforced, for every caller if listed in
+    OPEN_GATED_FLOWS_ENV, otherwise for instances whose signed instance UUID is in the allowlist.
     """
     if flow_config_id not in GATED_FLOWS or user.is_debug:
         return True
@@ -124,6 +134,8 @@ def is_flow_enabled(user: Any, flow_config_id: str, *, gitlab_issuer: str) -> bo
         return True
     if not flow_enablement_enforced():
         return False
+    if flow_config_id in _open_gated_flows():
+        return True
     instance_uid = _canonical_uid(trusted_instance_id(user.claims))
     # pylint: disable-next=direct-environment-variable-reference
     allowlist = _parse_allowlist(os.environ.get(ENABLED_FLOW_INSTANCE_UIDS_ENV, ""))
