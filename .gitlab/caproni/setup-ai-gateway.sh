@@ -351,7 +351,7 @@ group.namespace_settings.update!(duo_foundational_flows_enabled: true)
 ids = ::Ai::Catalog::Item.pluck(:id)
 user = User.admins.first
 [group, Project.find_by_full_path('gitlab-duo/test')].each do |c|
-  c.sync_enabled_foundational_flows!(ids)
+  ::Ai::Catalog::FoundationalFlows::SyncService.new(container: c, target_ids: ids).execute!
   ::Ai::Catalog::Flows::SyncFoundationalFlowsService.new(c, current_user: user).execute
 end
 RUBY
