@@ -1,28 +1,53 @@
+import json
+from contextlib import suppress
+from typing import Any, Optional
 from unittest.mock import Mock, patch
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from gitlab_cloud_connector import CloudConnectorUser
+from gitlab_cloud_connector import CloudConnectorUser, UserClaims
+from pydantic import ValidationError
 from starlette.middleware import Middleware
+from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette_context.middleware import RawContextMiddleware
 from structlog.testing import capture_logs
 
+from ai.apps.aigw.server import setup_custom_exception_handlers
+from ai_gateway.api.middleware import MiddlewareAuthentication
 from ai_gateway.api.middleware.access_log import AccessLogMiddleware
 from ai_gateway.api.middleware.model_config import ModelConfigMiddleware
-from ai_gateway.api.v1.prompts.invoke import check_prompt_model_metadata
+from ai_gateway.api.v1.prompts.invoke import (
+    PromptRequest,
+    _invoke,
+    check_prompt_model_metadata,
+)
+from ai_gateway.api.v2.code.completions import _build_code_generations
 from ai_gateway.config import ConfigModelLimits
-from ai_gateway.model_metadata import DEFAULT_MODEL_REF_PREFIX
+from ai_gateway.model_metadata import (
+    DEFAULT_MODEL_REF_PREFIX,
+    AmazonQModelMetadata,
+    ModelMetadata,
+)
 from ai_gateway.model_selection import (
+    ModelBoundaryRefusal,
     ModelSelectionConfig,
     ModelSelectionError,
     UnitPrimitiveConfig,
 )
+from ai_gateway.model_selection.models import ModelClassProvider
+from ai_gateway.models import KindModelProvider
 from ai_gateway.prompts.feature_roots import discover_feature_prompts
 from ai_gateway.prompts.registry import LocalPromptRegistry
 from lib.context import StarletteUser, current_model_metadata_context
+from lib.context.model import model_boundary_ctx
+from lib.jwt.model_boundary import (
+    MODEL_BOUNDARY_CLAIM,
+    MODEL_BOUNDARY_HEADER,
+    parse_model_boundary,
+)
 from tests.prompts.prompt_dirs import FEATURE_SETTINGS_THAT_RAILS_SENDS
 
 
@@ -1169,3 +1194,819 @@ class TestFeatureAllowlist:
                     )
 
                 assert _allowlist_logs(logs, "Model allowlist note") == []
+
+
+BOUNDARY_SONNET = "claude_sonnet_5_5"
+
+
+BOUNDARY_SONNET_VERTEX = "claude_sonnet_5_5_vertex"
+
+
+BOUNDARY_VERTEX = "Gemini Enterprise Agent Platform"
+
+
+BOUNDARY_AMAZON_Q = {
+    "provider": "amazon_q",
+    "name": "amazon_q",
+    "role_arn": "arn:aws:iam::123456789012:role/q-developer",
+}
+
+
+BOUNDARY_PROMPT_ID = "code_suggestions/completions"
+
+
+BOUNDARY_SELF_HOSTED = {
+    "provider": "openai",
+    "name": "mistral",
+    "identifier": "custom_openai/mistral",
+    "endpoint": "http://127.0.0.1:9/v1",
+    "api_key": "",
+    "feature_setting": "code_completions",
+}
+
+
+def _boundary_claim(*levels: dict[str, Any], **switches: bool) -> dict[str, Any]:
+    return {
+        "v": 1,
+        "gitlab_hosted_models_allowed": switches.get("gitlab_hosted", True),
+        "self_hosted_models_allowed": switches.get("self_hosted", True),
+        "levels": list(levels) or [{"set_by": "acme", "policy_version": 7}],
+    }
+
+
+def _boundary_named(identifier: Optional[str] = None) -> dict[str, Any]:
+    metadata = {"provider": "gitlab", "feature_setting": "code_completions"}
+    if identifier:
+        metadata["identifier"] = identifier
+    return metadata
+
+
+class _BoundaryResolvedBoundary:
+    """Set the boundary the way the authentication middleware does, from the test's claim."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        claim: Optional[dict[str, Any]],
+        allowed_refs: Optional[frozenset[str]] = None,
+    ):
+        self.app = app
+        self.claim = claim
+        self.allowed_refs = allowed_refs
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope["user"] = StarletteUser(
+            CloudConnectorUser(
+                True,
+                global_user_id="user-1",
+                claims=UserClaims(scopes=["complete_code"]),
+            )
+        )
+        model_boundary_ctx.set(
+            None
+            if self.claim is None
+            else parse_model_boundary(self.claim, self.allowed_refs)
+        )
+        await self.app(scope, receive, send)
+
+
+def _boundary_refusal_body(response) -> dict[str, Any]:
+    assert response.status_code == 403
+    body = response.json()
+    assert "detail" not in body
+    assert body.pop("message")
+    return body
+
+
+# The client's model metadata, as GitLab-hosted and as self-hosted, with an identifier its type doesn't expect, and the
+# whole metadata of the wrong type. A refusal echoes the requested model, so it must never carry the raw value; the
+# other fields only reach validation, a 422.
+UNEXPECTED_METADATA_BASES = {
+    "gitlab": {
+        "provider": "gitlab",
+        "identifier": "claude_sonnet_5_5",
+        "feature_setting": "code_completions",
+    },
+    "self-hosted": {
+        "provider": "openai",
+        "name": "mistral",
+        "identifier": "custom_openai/mistral",
+        "endpoint": "http://127.0.0.1:9/v1",
+        "feature_setting": "code_completions",
+    },
+}
+UNEXPECTED_METADATA_VALUES: dict[str, Any] = {
+    "list": [],
+    "object": {},
+    "null": None,
+    "nan": float("nan"),
+    "large-int": 10**40,
+}
+UNEXPECTED_METADATA_CASES = [
+    *(
+        pytest.param(base, "identifier", name, id=f"{base}:identifier={name}")
+        for base in UNEXPECTED_METADATA_BASES
+        for name in ("nan", "list", "object", "large-int")
+    ),
+    *(
+        pytest.param("gitlab", None, name, id=f"metadata={name}")
+        for name in ("list", "null")
+    ),
+]
+
+
+class TestModelBoundary:
+    """The model boundary on the HTTP gateway: resolved once after authentication, then checked before the feature
+    allowlist, by the default pick and in ``Prompt.__init__``. A refusal is HTTP 403 with its fields at the top level.
+    """
+
+    @pytest.fixture(autouse=True)
+    def catalog(self):
+        with patch.object(
+            ModelSelectionConfig,
+            "instance",
+            return_value=ModelSelectionConfig(default_models_override={}),
+        ):
+            yield
+
+    @pytest.fixture(name="claim")
+    def claim_fixture(self) -> Optional[dict[str, Any]]:
+        return None
+
+    @pytest.fixture(name="allowed_refs")
+    def allowed_refs_fixture(self) -> Optional[frozenset[str]]:
+        """The same token's ``gitlab_allowed_model_refs``; None when it has none."""
+        return None
+
+    @pytest.fixture(name="client")
+    def client_fixture(self, claim, allowed_refs):
+        current_model_metadata_context.set(None)
+        app = FastAPI(
+            middleware=[
+                Middleware(RawContextMiddleware),
+                Middleware(
+                    _BoundaryResolvedBoundary, claim=claim, allowed_refs=allowed_refs
+                ),
+                Middleware(ModelConfigMiddleware),
+            ]
+        )
+        setup_custom_exception_handlers(app)
+        registry = LocalPromptRegistry.from_local_yaml(
+            prompt_template_factories={},
+            model_factories={},
+            internal_event_client=Mock(),
+            model_limits=ConfigModelLimits(),
+        )
+
+        @app.post("/served")
+        async def served(request: Request):
+            await request.body()
+            metadata = current_model_metadata_context.get()
+            return {"name": metadata.name if metadata else None}
+
+        @app.post("/v1/prompts/{prompt_id:path}")
+        async def prompts(request: Request, prompt_id: str):
+            body = await request.json()
+            return await _invoke(
+                request=request,
+                config=Mock(),
+                prompt_request=PromptRequest(inputs=body["inputs"]),
+                prompt_id=prompt_id,
+                current_user=request.user,
+                prompt_registry=registry,
+                process_chunk=str,
+                internal_event_category=__name__,
+            )
+
+        return TestClient(app)
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    class TestBeforeTheAllowlist:
+        @pytest.mark.parametrize(
+            "feature_allowlist_mode", ["fallback", "enforce"], indirect=True
+        )
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {"set_by": "acme", "policy_version": 7, "families": ["GPT"]}
+                )
+            ],
+        )
+        def test_a_named_model_the_boundary_blocks_is_refused_not_replaced(
+            self, client
+        ):
+            # gpt_5_6_sol isn't in the code_completions allowlist, whose fallback would serve the default instead.
+            response = client.post(
+                "/served", json={"model_metadata": _boundary_named("gpt_5_6_sol")}
+            )
+
+            assert _boundary_refusal_body(response) == {
+                "error": "model_not_allowed",
+                "rule": "boundary.family",
+                "set_by": "acme",
+                "policy_version": 7,
+                "requested_model": "gpt_5_6_sol",
+            }
+
+        @pytest.mark.parametrize("feature_allowlist_mode", ["fallback"], indirect=True)
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {"set_by": "acme", "policy_version": 7, "families": ["GPT"]}
+                )
+            ],
+        )
+        def test_a_refusal_is_logged_as_fields(self, client):
+            with patch(
+                "ai_gateway.api.middleware.model_config.starlette_context"
+            ) as context:
+                response = client.post(
+                    "/served", json={"model_metadata": _boundary_named("gpt_5_6_sol")}
+                )
+
+            assert response.status_code == 403
+            context.__setitem__.assert_any_call(
+                "http_exception_details", response.json()["message"]
+            )
+            context.update.assert_called_once_with(
+                {
+                    "model_boundary_outcome": "refused",
+                    "model_boundary_rule": "boundary.family",
+                    "model_boundary_set_by": "acme",
+                    "model_boundary_policy_version": 7,
+                    "model_boundary_requested_model": "gpt_5_6_sol",
+                }
+            )
+
+        @pytest.mark.parametrize("feature_allowlist_mode", ["fallback"], indirect=True)
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {"set_by": "acme", "policy_version": 7, "providers": ["Anthropic"]}
+                )
+            ],
+        )
+        def test_a_blocked_provider_runs_another_variant(self, client):
+            response = client.post(
+                "/served", json={"model_metadata": _boundary_named(BOUNDARY_SONNET)}
+            )
+
+            assert response.status_code == 200
+            assert response.json() == {"name": BOUNDARY_SONNET_VERTEX}
+
+        @pytest.mark.parametrize(
+            "feature_allowlist_mode", ["fallback", "enforce"], indirect=True
+        )
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {"set_by": "instance", "policy_version": 5}, self_hosted=False
+                )
+            ],
+        )
+        def test_a_self_hosted_request_is_refused_by_its_switch_first(self, client):
+            # A gateway without custom models would otherwise refuse the `openai` provider with its own 403.
+            response = client.post(
+                "/served", json={"model_metadata": BOUNDARY_SELF_HOSTED}
+            )
+
+            body = _boundary_refusal_body(response)
+            assert (body["rule"], body["set_by"], body["policy_version"]) == (
+                "boundary.self_hosted",
+                "instance",
+                5,
+            )
+
+        @pytest.mark.parametrize("feature_allowlist_mode", ["fallback"], indirect=True)
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {"set_by": "instance", "policy_version": 5}, gitlab_hosted=False
+                )
+            ],
+        )
+        @pytest.mark.parametrize("identifier", [BOUNDARY_SONNET, None])
+        def test_gitlab_hosted_off_refuses_a_named_and_a_default_model(
+            self, client, identifier
+        ):
+            response = client.post(
+                "/served", json={"model_metadata": _boundary_named(identifier)}
+            )
+
+            assert _boundary_refusal_body(response)["rule"] == "boundary.gitlab_hosted"
+
+        @pytest.mark.parametrize("feature_allowlist_mode", ["fallback"], indirect=True)
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {
+                        "set_by": "acme",
+                        "policy_version": 7,
+                        "families": ["Codestral", "Claude"],
+                    }
+                )
+            ],
+        )
+        def test_a_default_with_nothing_left_is_refused(self, client):
+            body = _boundary_refusal_body(
+                client.post("/served", json={"model_metadata": _boundary_named()})
+            )
+
+            assert (body["rule"], body["requested_model"]) == (
+                "boundary.empty",
+                "__default__code_completions",
+            )
+
+        @pytest.mark.parametrize(
+            "feature_allowlist_mode", ["fallback", "enforce"], indirect=True
+        )
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {
+                        "set_by": "acme",
+                        "policy_version": 7,
+                        "providers": ["Anthropic", BOUNDARY_VERTEX],
+                    }
+                )
+            ],
+        )
+        def test_a_reroute_never_takes_a_variant_the_feature_cannot_serve(self, client):
+            # Only claude_sonnet_5_5_bedrock is left, and code_completions can't serve it: the allowlist would swap in
+            # the feature's default (fallback) or refuse with its own body (enforce).
+            response = client.post(
+                "/served", json={"model_metadata": _boundary_named(BOUNDARY_SONNET)}
+            )
+
+            assert _boundary_refusal_body(response) == {
+                "error": "model_not_allowed",
+                "rule": "boundary.provider",
+                "set_by": "acme",
+                "policy_version": 7,
+                "requested_model": BOUNDARY_SONNET,
+            }
+
+        @pytest.mark.parametrize(
+            "feature_allowlist_mode", ["fallback", "enforce"], indirect=True
+        )
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {"set_by": "acme", "policy_version": 7, "families": ["Codestral"]}
+                )
+            ],
+        )
+        @pytest.mark.parametrize("allowed_refs", [frozenset({BOUNDARY_SONNET})])
+        def test_a_default_outside_the_pool_passes_the_allowlist_claim(self, client):
+            # The whole pool is Codestral. The first selectable model, claude_sonnet_4_5_20250929, is outside the
+            # token's allowlist claim, so the pick moves on to one inside it.
+            response = client.post(
+                "/served", json={"model_metadata": _boundary_named()}
+            )
+
+            assert response.status_code == 200
+            assert response.json() == {"name": BOUNDARY_SONNET}
+
+        @pytest.mark.parametrize(
+            "feature_allowlist_mode", ["log", "off"], indirect=True
+        )
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {"set_by": "acme", "policy_version": 7, "families": ["Claude"]}
+                )
+            ],
+        )
+        def test_a_custom_provider_label_gets_no_bypass_without_custom_models(
+            self, client
+        ):
+            # `litellm` is a self-hosted provider, but this gateway serves no custom models, so the GitLab-managed
+            # model would run on GitLab's keys.
+            response = client.post(
+                "/served",
+                json={
+                    "model_metadata": {"provider": "litellm", "name": "claude_opus_5"}
+                },
+            )
+
+            body = _boundary_refusal_body(response)
+            assert (body["rule"], body["requested_model"]) == (
+                "boundary.family",
+                "claude_opus_5",
+            )
+
+        @pytest.mark.parametrize("feature_allowlist_mode", ["fallback"], indirect=True)
+        def test_no_boundary_changes_nothing(self, client):
+            response = client.post(
+                "/served", json={"model_metadata": _boundary_named("gpt_5_6_sol")}
+            )
+
+            assert response.status_code == 200
+            assert response.json()["name"] != "gpt_5_6_sol"
+
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            _boundary_claim(
+                {"set_by": "instance", "policy_version": 5, "countries": ["CN"]}
+            ),
+            _boundary_claim(
+                {"set_by": "instance", "policy_version": 5}, gitlab_hosted=False
+            ),
+        ],
+        ids=["country-block", "gitlab-hosted-off"],
+    )
+    def test_amazon_q_is_outside_the_boundary(self, client):
+        response = client.post(
+            "/served", json={"model_metadata": dict(BOUNDARY_AMAZON_Q)}
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"name": "amazon_q"}
+
+    @pytest.mark.usefixtures("custom_models_gateway")
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            _boundary_claim(
+                {"set_by": "acme", "policy_version": 7, "families": ["Claude"]}
+            )
+        ],
+    )
+    def test_a_gateway_with_custom_models_checks_only_the_self_hosted_switch(
+        self, client
+    ):
+        response = client.post(
+            "/served",
+            json={"model_metadata": {"provider": "litellm", "name": "claude_opus_5"}},
+        )
+
+        assert response.status_code == 200
+
+    class TestPromptRoute:
+        @pytest.mark.parametrize(
+            "claim",
+            [
+                _boundary_claim(
+                    {
+                        "set_by": "acme",
+                        "policy_version": 7,
+                        "families": ["Codestral", "Claude"],
+                    }
+                )
+            ],
+        )
+        def test_a_request_with_no_model_metadata_gets_the_refusal_at_the_top_level(
+            self, client
+        ):
+            response = client.post(
+                f"/v1/prompts/{BOUNDARY_PROMPT_ID}", json={"inputs": {"prefix": "def"}}
+            )
+
+            assert _boundary_refusal_body(response) == {
+                "error": "model_not_allowed",
+                "rule": "boundary.empty",
+                "set_by": "acme",
+                "policy_version": 7,
+                "requested_model": "__default__code_completions",
+            }
+
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            _boundary_claim(
+                {"set_by": "acme", "policy_version": 7, "families": ["Claude"]},
+                self_hosted=False,
+            )
+        ],
+    )
+    @pytest.mark.parametrize(("base", "field", "name"), UNEXPECTED_METADATA_CASES)
+    def test_unexpected_model_metadata_is_refused_or_not_applied(
+        self, client, base, field, name
+    ):
+        value = UNEXPECTED_METADATA_VALUES[name]
+        metadata = (
+            value
+            if field is None
+            else {**UNEXPECTED_METADATA_BASES[base], field: value}
+        )
+
+        response = client.post(
+            "/served",
+            content=json.dumps({"model_metadata": metadata}),
+            headers={"content-type": "application/json"},
+        )
+
+        assert response.status_code in (200, 403, 422), response.text
+        if response.status_code == 403:
+            body = json.loads(response.text)
+            assert body["error"] == "model_not_allowed"
+            assert body["requested_model"] is None or isinstance(
+                body["requested_model"], str
+            )
+
+    @staticmethod
+    def _prompt_parts():
+        """A registry whose Anthropic factory is a mock, and metadata built before any boundary was known."""
+        model_factory = Mock()
+        registry = LocalPromptRegistry.from_local_yaml(
+            prompt_template_factories={},
+            model_factories={ModelClassProvider.ANTHROPIC: model_factory},
+            internal_event_client=Mock(),
+            model_limits=ConfigModelLimits(),
+        )
+        definition = ModelSelectionConfig.instance().get_model(BOUNDARY_SONNET)
+        metadata = ModelMetadata(
+            llm_definition=definition, name=BOUNDARY_SONNET, provider="gitlab"
+        )
+        return registry, model_factory, metadata
+
+    def test_prompt_init_refuses_a_blocked_model_it_is_built_with(self):
+        """Metadata built before the boundary was known still can't run a blocked model."""
+        registry, model_factory, metadata = self._prompt_parts()
+        model_boundary_ctx.set(
+            parse_model_boundary(
+                _boundary_claim(
+                    {"set_by": "acme", "policy_version": 7, "models": [BOUNDARY_SONNET]}
+                )
+            )
+        )
+
+        try:
+            with pytest.raises(ModelBoundaryRefusal) as error:
+                registry.get(BOUNDARY_PROMPT_ID, None, model_metadata=metadata)
+        finally:
+            model_boundary_ctx.set(None)
+
+        assert error.value.rule == "boundary.model"
+        assert error.value.requested_model == BOUNDARY_SONNET
+        model_factory.assert_not_called()
+
+    def test_prompt_init_without_a_boundary_passes_the_model_to_the_factory(self):
+        registry, model_factory, metadata = self._prompt_parts()
+        model_boundary_ctx.set(None)
+
+        # The mock model fails the Prompt's own validation, after the check has passed it to the factory.
+        with suppress(ValidationError):
+            registry.get(BOUNDARY_PROMPT_ID, None, model_metadata=metadata)
+
+        model_factory.assert_called_once()
+
+    class TestResolvedAfterAuthentication:
+        INSTANCE = "https://gitlab.example.com"
+
+        @staticmethod
+        async def _authenticate(claims: UserClaims, headers: dict[str, str]):
+            backend = MiddlewareAuthentication.AuthBackend(
+                Mock(), False, False, Mock(skip_path=lambda _: False)
+            )
+            user = CloudConnectorUser(authenticated=True, claims=claims)
+            conn = HTTPConnection(
+                {
+                    "type": "http",
+                    "path": "/v1/prompts/x",
+                    "headers": [
+                        (b"authorization", b"Bearer token"),
+                        *((k.encode(), v.encode()) for k, v in headers.items()),
+                    ],
+                }
+            )
+            with (
+                patch.object(
+                    backend, "cloud_connector_auth", return_value=(user, None)
+                ),
+                patch("ai_gateway.api.middleware.authentication.starlette_context", {}),
+            ):
+                await backend.authenticate(conn)
+            return model_boundary_ctx.get()
+
+        @pytest.mark.asyncio
+        async def test_reads_the_claim_of_an_instance_signed_token(self, monkeypatch):
+            monkeypatch.setattr(
+                "ai_gateway.api.middleware.authentication.get_config",
+                lambda: Mock(gitlab_url=self.INSTANCE),
+            )
+            claims = UserClaims(
+                issuer=self.INSTANCE, extra={MODEL_BOUNDARY_CLAIM: _boundary_claim()}
+            )
+
+            boundary = await self._authenticate(
+                claims, {MODEL_BOUNDARY_HEADER: "not json"}
+            )
+
+            assert boundary is not None
+            assert not boundary.malformed
+            assert boundary.levels[0].set_by == "acme"
+
+        @pytest.mark.asyncio
+        async def test_reads_the_header_beside_a_customers_dot_token(self, monkeypatch):
+            monkeypatch.delenv(
+                "DUO_WORKFLOW_AUTH__OIDC_CUSTOMER_PORTAL_URL", raising=False
+            )
+            monkeypatch.delenv("AIGW_CUSTOMER_PORTAL_URL", raising=False)
+            monkeypatch.setattr(
+                "ai_gateway.api.middleware.authentication.get_config",
+                lambda: Mock(gitlab_url=self.INSTANCE),
+            )
+            claims = UserClaims(issuer="https://customers.gitlab.com")
+            header = json.dumps(
+                {
+                    MODEL_BOUNDARY_CLAIM: _boundary_claim(
+                        {"set_by": "instance", "policy_version": 4}
+                    )
+                }
+            )
+
+            boundary = await self._authenticate(claims, {MODEL_BOUNDARY_HEADER: header})
+
+            assert boundary is not None
+            assert boundary.levels[0].policy_version == 4
+
+        @pytest.mark.asyncio
+        async def test_no_claim_leaves_the_request_without_a_boundary(
+            self, monkeypatch
+        ):
+            monkeypatch.setattr(
+                "ai_gateway.api.middleware.authentication.get_config",
+                lambda: Mock(gitlab_url=self.INSTANCE),
+            )
+            model_boundary_ctx.set(parse_model_boundary(_boundary_claim()))
+
+            assert (
+                await self._authenticate(UserClaims(issuer=self.INSTANCE), {}) is None
+            )
+
+    @pytest.mark.parametrize(
+        "boundary",
+        [
+            _boundary_claim(
+                {"set_by": "instance", "policy_version": 5, "countries": ["CN"]}
+            ),
+            _boundary_claim(
+                {"set_by": "instance", "policy_version": 5}, gitlab_hosted=False
+            ),
+        ],
+        ids=["country-block", "gitlab-hosted-off"],
+    )
+    def test_prompt_init_leaves_amazon_q_outside_the_boundary(self, boundary):
+        model_factory = Mock()
+        registry = LocalPromptRegistry.from_local_yaml(
+            prompt_template_factories={},
+            model_factories={ModelClassProvider.AMAZON_Q: model_factory},
+            internal_event_client=Mock(),
+            model_limits=ConfigModelLimits(),
+        )
+        definition = ModelSelectionConfig.instance().get_model("amazon_q")
+        metadata = AmazonQModelMetadata(llm_definition=definition, **BOUNDARY_AMAZON_Q)
+        model_boundary_ctx.set(parse_model_boundary(boundary))
+
+        try:
+            # The mock model fails the Prompt's own validation, after the check has passed it to the factory.
+            with suppress(ValidationError):
+                registry.get("chat/explain_code", None, model_metadata=metadata)
+            model_factory.assert_called_once()
+        finally:
+            model_boundary_ctx.set(None)
+
+    class TestLegacyCodeGenerations:
+        """``/v2/code/generations`` without a ``prompt_id`` builds no Prompt, so each branch checks the boundary
+        itself."""
+
+        @staticmethod
+        def _build(provider: Optional[KindModelProvider], name: Optional[str]):
+            factories = {"vertex": Mock(), "anthropic": Mock(), "litellm": Mock()}
+            payload = Mock(
+                prompt_id=None,
+                model_provider=provider,
+                model_name=name,
+                model_endpoint="http://127.0.0.1:9/v1",
+                model_api_key="",
+            )
+            _build_code_generations(
+                payload,
+                Mock(),
+                Mock(),
+                factories["vertex"],
+                factories["anthropic"],
+                factories["litellm"],
+                Mock(),
+                Mock(),
+                Mock(),
+            )
+            return factories
+
+        BRANCHES = [
+            pytest.param(
+                KindModelProvider.ANTHROPIC,
+                "claude-sonnet-4-5",
+                "anthropic",
+                _boundary_claim(
+                    {"set_by": "acme", "policy_version": 7, "families": ["GPT"]}
+                ),
+                "boundary.family",
+                id="anthropic",
+            ),
+            pytest.param(
+                KindModelProvider.LITELLM,
+                "mistral",
+                "litellm",
+                _boundary_claim(
+                    {"set_by": "instance", "policy_version": 5}, self_hosted=False
+                ),
+                "boundary.self_hosted",
+                id="litellm",
+            ),
+            pytest.param(
+                None,
+                None,
+                "vertex",
+                _boundary_claim(
+                    {"set_by": "acme", "policy_version": 7}, gitlab_hosted=False
+                ),
+                "boundary.gitlab_hosted",
+                id="vertex",
+            ),
+        ]
+
+        @pytest.mark.parametrize(
+            ("provider", "name", "branch", "boundary", "rule"), BRANCHES
+        )
+        def test_each_branch_is_refused_before_its_model_is_built(
+            self, provider, name, branch, boundary, rule
+        ):
+            model_boundary_ctx.set(parse_model_boundary(boundary))
+            try:
+                with pytest.raises(ModelBoundaryRefusal) as error:
+                    self._build(provider, name)
+            finally:
+                model_boundary_ctx.set(None)
+
+            assert (error.value.rule, error.value.requested_model) == (rule, name)
+
+        @pytest.mark.parametrize(
+            ("provider", "name", "branch", "boundary", "rule"), BRANCHES
+        )
+        def test_no_boundary_changes_nothing(
+            self, provider, name, branch, boundary, rule
+        ):
+            model_boundary_ctx.set(None)
+
+            factories = self._build(provider, name)
+
+            factories[branch].assert_called_once()
+
+        @pytest.mark.usefixtures("cloud_gateway")
+        @pytest.mark.parametrize(
+            ("provider", "name", "model"),
+            [
+                pytest.param(
+                    KindModelProvider.ANTHROPIC,
+                    "claude-sonnet-4-5",
+                    "claude-sonnet-4-5",
+                    id="anthropic",
+                ),
+                pytest.param(
+                    KindModelProvider.LITELLM, "mistral", "mistral", id="litellm"
+                ),
+                pytest.param(None, None, "this model", id="vertex"),
+            ],
+        )
+        def test_any_models_block_refuses_a_model_outside_the_catalog(
+            self, provider, name, model
+        ):
+            model_boundary_ctx.set(
+                parse_model_boundary(
+                    _boundary_claim(
+                        {"set_by": "acme", "policy_version": 7},
+                        {
+                            "set_by": "acme/platform",
+                            "policy_version": 9,
+                            "models": ["claude_opus_5"],
+                        },
+                    )
+                )
+            )
+            try:
+                with pytest.raises(ModelBoundaryRefusal) as error:
+                    self._build(provider, name)
+            finally:
+                model_boundary_ctx.set(None)
+
+            assert (
+                error.value.rule,
+                error.value.set_by,
+                error.value.policy_version,
+            ) == (
+                "boundary.model",
+                "acme/platform",
+                9,
+            )

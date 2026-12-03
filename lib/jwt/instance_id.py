@@ -6,7 +6,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from gitlab_cloud_connector import CloudConnectorConfig
 
-__all__ = ["instance_uid_claim", "trusted_instance_id"]
+__all__ = ["instance_uid_claim", "is_customers_dot_issuer", "trusted_instance_id"]
 
 _DEFAULT_CUSTOMERS_DOT_URL = "https://customers.gitlab.com"
 
@@ -36,7 +36,7 @@ def _customers_dot_urls() -> set[str]:
     return {_normalise_url(url) for url in candidates if url and url.strip()}
 
 
-def _is_customers_dot_issuer(issuer: Any) -> bool:
+def is_customers_dot_issuer(issuer: Any) -> bool:
     """Whether the token's issuer matches any URL in _customers_dot_urls."""
     if not isinstance(issuer, str) or not issuer.strip():
         return False
@@ -63,9 +63,7 @@ def trusted_instance_id(claims: Optional[Any]) -> Optional[str]:
         return instance_uid
 
     issuer = getattr(claims, "issuer", None)
-    if issuer == CloudConnectorConfig().service_name or _is_customers_dot_issuer(
-        issuer
-    ):
+    if issuer == CloudConnectorConfig().service_name or is_customers_dot_issuer(issuer):
         return None
 
     return getattr(claims, "subject", None) or None
