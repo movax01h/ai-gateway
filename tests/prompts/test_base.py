@@ -66,6 +66,7 @@ from ai_gateway.model_selection.model_selection_config import (
     ChatAnthropicDefinition,
     ChatGoogleGenAIDefinition,
     ChatLiteLLMDefinition,
+    ChatOpenAIDefinition,
 )
 from ai_gateway.model_selection.models import (
     BaseModelParams,
@@ -4253,3 +4254,112 @@ class TestJinja2VariablesCache:
     def test_dynamic_include_is_a_variable_not_a_template(self, get_source, collect):
         assert collect("{% include partial_name %}") == {"partial_name"}
         get_source.assert_not_called()
+
+
+class TestEffortLevel:
+    """The user's effort level reaches the client as `reasoning_effort`, whatever the provider."""
+
+    @staticmethod
+    def _definition(definition_cls, family, **params):
+        return definition_cls(
+            name="m",
+            gitlab_identifier="m",
+            max_context_tokens=1,
+            family=family,
+            params=params,
+            effort_levels=["low", "medium", "high"],
+        )
+
+    @pytest.fixture(name="bind_kwargs")
+    def bind_kwargs_fixture(
+        self,
+        model_config: ModelConfig,
+        prompt_name: str,
+        unit_primitive: GitLabUnitPrimitive,
+        prompt_template: dict[str, str | list[str]],
+        model_factory: TypeModelFactory,
+        model: FakeModel,
+    ):
+        def _bind_kwargs(
+            model_provider: ModelClassProvider, llm_definition, effort: Optional[str]
+        ) -> dict[str, Any]:
+            prompt_config = PromptConfig(
+                name=prompt_name,
+                model=model_config,
+                unit_primitive=unit_primitive,
+                prompt_template=prompt_template,
+            )
+            with mock.patch.object(FakeModel, "bind", return_value=model) as mock_bind:
+                Prompt(
+                    model_provider=model_provider,
+                    model_factory=model_factory,
+                    config=prompt_config,
+                    model_metadata=ModelMetadata(
+                        provider="gitlab",
+                        name="m",
+                        llm_definition=llm_definition,
+                        effort=effort,
+                    ),
+                )
+            return dict(mock_bind.call_args.kwargs)
+
+        return _bind_kwargs
+
+    @pytest.mark.parametrize(
+        ("model_provider", "definition"),
+        [
+            (
+                ModelClassProvider.ANTHROPIC,
+                _definition(
+                    ChatAnthropicDefinition, ["claude"], model="claude-opus-4-6"
+                ),
+            ),
+            (
+                ModelClassProvider.LITE_LLM,
+                _definition(
+                    ChatLiteLLMDefinition,
+                    ["claude"],
+                    model="claude-opus-4-6",
+                    custom_llm_provider="vertex_ai",
+                ),
+            ),
+            (
+                ModelClassProvider.GOOGLE_GENAI,
+                _definition(
+                    ChatGoogleGenAIDefinition, ["gemini"], model="gemini-4-argon"
+                ),
+            ),
+            (
+                ModelClassProvider.OPENAI,
+                _definition(ChatOpenAIDefinition, ["gpt_5"], model="gpt-5-6-sol"),
+            ),
+        ],
+        ids=["anthropic", "litellm", "gemini", "openai"],
+    )
+    def test_binds_reasoning_effort(self, bind_kwargs, model_provider, definition):
+        assert (
+            bind_kwargs(model_provider, definition, "high")["reasoning_effort"]
+            == "high"
+        )
+
+    def test_no_level_binds_nothing(self, bind_kwargs):
+        definition = self._definition(
+            ChatAnthropicDefinition, ["claude"], model="claude-opus-4-6"
+        )
+
+        assert "reasoning_effort" not in bind_kwargs(
+            ModelClassProvider.ANTHROPIC, definition, None
+        )
+
+    def test_logs_the_level(self, bind_kwargs):
+        definition = self._definition(
+            ChatAnthropicDefinition, ["claude"], model="claude-opus-4-6"
+        )
+
+        with capture_logs() as logs:
+            bind_kwargs(ModelClassProvider.ANTHROPIC, definition, "medium")
+
+        binding = next(
+            log for log in logs if log["event"] == "Binding model kwargs to LLM"
+        )
+        assert binding["effort"] == "medium"

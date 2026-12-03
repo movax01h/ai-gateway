@@ -10,6 +10,40 @@ _UNRELATED_INCLUDE = "reasoning.encrypted_content"
 
 
 @pytest.mark.parametrize(
+    ("constructor", "expected_reasoning"),
+    [
+        # The prompt's block keeps its summary; the bound level replaces its effort.
+        (
+            {"reasoning": {"summary": "auto", "effort": "low"}},
+            {"summary": "auto", "effort": "high"},
+        ),
+        # Without a block, langchain-openai builds one itself.
+        ({}, {"effort": "high"}),
+    ],
+)
+def test_bound_reasoning_effort_wins_over_the_reasoning_block(
+    constructor, expected_reasoning
+):
+    chat = ChatOpenAI(
+        model="gpt-5-4", api_key="test", use_responses_api=True, **constructor
+    )
+
+    payload = chat._get_request_payload([HumanMessage("hi")], reasoning_effort="high")
+
+    assert payload["reasoning"] == expected_reasoning
+    assert "reasoning_effort" not in payload
+
+
+def test_reasoning_effort_stays_a_chat_completions_param():
+    chat = ChatOpenAI(model="gpt-5-4", api_key="test", use_responses_api=False)
+
+    payload = chat._get_request_payload([HumanMessage("hi")], reasoning_effort="high")
+
+    assert payload["reasoning_effort"] == "high"
+    assert "reasoning" not in payload
+
+
+@pytest.mark.parametrize(
     ("bind_tools_params", "expected_tools"),
     [
         (

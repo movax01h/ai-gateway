@@ -145,6 +145,9 @@ class FireworksModelMetadata(BaseModelMetadata):
         if self.session_id is not None:
             params["session_id"] = self.session_id
 
+        if self.effort:
+            params["reasoning_effort"] = self.effort
+
         return params
 
 
@@ -275,6 +278,11 @@ class ModelMetadata(BaseModelMetadata):
         effective_provider = params.get("custom_llm_provider") or managed_provider
         if effective_provider in BEDROCK_PROVIDERS:
             self._add_bedrock_credentials(params)
+
+        # Bound after the prompt's own params, so the user's level wins. Every
+        # client maps `reasoning_effort` to its provider's reasoning parameter.
+        if self.effort:
+            params["reasoning_effort"] = self.effort
 
         return params
 

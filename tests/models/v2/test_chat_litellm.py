@@ -28,6 +28,7 @@ from ai_gateway.models.v2.chat_litellm import (
     _TEMPERATURE_REJECTING_MODELS,
     _WEB_SEARCH_UNAVAILABLE_NOTE,
     ChatLiteLLM,
+    _drop_temperature_for_claude_reasoning_effort,
     _drop_unsupported_web_search,
     _force_gpt_5_max_completion_tokens,
     _litellm_maps_reasoning_effort,
@@ -77,6 +78,47 @@ def test_request_timeout_reaches_litellm_as_timeout_not_force_timeout():
     for params in (chat._default_params, chat._client_params):
         assert params["timeout"] == 42.0
         assert "force_timeout" not in params
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_temperature"),
+    [
+        (
+            {
+                "model": "claude-opus-4-6",
+                "temperature": 0.0,
+                "reasoning_effort": "high",
+            },
+            None,
+        ),
+        ({"model": "claude-opus-4-6", "temperature": 0.0}, 0.0),
+        ({"model": "gpt-5-4", "temperature": 0.0, "reasoning_effort": "high"}, 0.0),
+    ],
+    ids=["claude-with-effort", "claude-without-effort", "not-claude"],
+)
+def test_drop_temperature_for_claude_reasoning_effort(kwargs, expected_temperature):
+    _drop_temperature_for_claude_reasoning_effort(kwargs)
+
+    assert kwargs.get("temperature") == expected_temperature
+
+
+@pytest.mark.asyncio
+async def test_acompletion_with_retry_drops_claude_temperature_with_reasoning_effort():
+    chat = ChatLiteLLM(model="claude-opus-4-6", custom_llm_provider="vertex_ai")
+
+    with patch.object(
+        _LChatLiteLLM, "acompletion_with_retry", new=AsyncMock(return_value="ok")
+    ) as super_call:
+        await chat.acompletion_with_retry(
+            model="claude-opus-4-6",
+            custom_llm_provider="vertex_ai",
+            temperature=0.0,
+            reasoning_effort="high",
+        )
+
+    super_kwargs = super_call.call_args.kwargs
+    assert "temperature" not in super_kwargs
+    assert super_kwargs["reasoning_effort"] == "high"
 
 
 @pytest.mark.asyncio

@@ -191,6 +191,19 @@ def _remove_deprecated_temperature_parameters(kwargs: Dict[str, Any]) -> None:
     del kwargs["temperature"]
 
 
+def _drop_temperature_for_claude_reasoning_effort(kwargs: Dict[str, Any]) -> None:
+    """Drop `temperature` when a Claude request carries `reasoning_effort`.
+
+    litellm turns the level into adaptive thinking, and Anthropic then rejects any temperature other than 1, its
+    default. litellm only drops the temperature itself on its `/v1/messages` pass-through, not on this path.
+    """
+    if (
+        kwargs.get("reasoning_effort")
+        and "claude" in (kwargs.get("model") or "").lower()
+    ):
+        kwargs.pop("temperature", None)
+
+
 # Identifiers whose provider rejected `temperature` as deprecated, learned at runtime so that later requests drop it up
 # front instead of failing first. Capped because identifiers come from request metadata.
 _TEMPERATURE_REJECTING_MODELS: set[str] = set()
@@ -437,6 +450,7 @@ class ChatLiteLLM(_LChatLiteLLM):
         # are mirrored in the sync completion_with_retry.
         _force_gpt_5_max_completion_tokens(kwargs)
         _remove_deprecated_temperature_parameters(kwargs)
+        _drop_temperature_for_claude_reasoning_effort(kwargs)
         _rewrite_trailing_assistant_prefill(kwargs)
         inject_user_identity_header(kwargs, self.user_id_header)
         _drop_unsupported_web_search(kwargs)

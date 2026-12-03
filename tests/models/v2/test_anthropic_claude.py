@@ -341,6 +341,49 @@ class TestChatAnthropic:
         assert ("temperature" in payload) is expect_temperature
 
     @pytest.mark.parametrize(
+        ("model", "temperature", "expected"),
+        [
+            # 4.6 takes the level without thinking, so its temperature stays valid.
+            pytest.param(
+                "claude-opus-4-6",
+                0.0,
+                {"temperature": 0.0, "output_config": {"effort": "high"}},
+                id="4.6-opus",
+            ),
+            # 4.7 and later also get adaptive thinking; their temperature is already dropped.
+            pytest.param(
+                "claude-opus-4-8",
+                0.2,
+                {
+                    "output_config": {"effort": "high"},
+                    "thinking": {"type": "adaptive", "display": "summarized"},
+                },
+                id="4.8-opus",
+            ),
+        ],
+    )
+    def test_bound_reasoning_effort_becomes_output_config_effort(
+        self, model, temperature, expected
+    ):
+        chat = ChatAnthropic(
+            async_client=AsyncAnthropic(api_key="test-key"),
+            model=model,
+            temperature=temperature,
+        )
+
+        payload = chat._get_request_payload(
+            [HumanMessage(content="hello")], reasoning_effort="high"
+        )
+
+        sent = {
+            key: payload[key]
+            for key in ("temperature", "output_config", "thinking")
+            if key in payload
+        }
+        assert sent == expected
+        assert "reasoning_effort" not in payload
+
+    @pytest.mark.parametrize(
         ("model", "messages", "expected_system", "expected_messages"),
         [
             pytest.param(
