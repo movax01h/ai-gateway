@@ -577,6 +577,42 @@ class TestDuoWorkflowMetrics(unittest.TestCase):
         )
         self.assertEqual(value, 1.0)
 
+    def test_observe_tool_approval_classifier_against_a_real_registry(self):
+        """Exercises prometheus_client itself, not a mock.
+
+        The histogram is observed inside a best-effort `try`, so a label mismatch would be
+        swallowed and the metric would simply never appear. Only a real registry catches that.
+        """
+        registry = CollectorRegistry()
+        metrics = DuoWorkflowMetrics(registry=registry)
+
+        metrics.observe_tool_approval_classifier(
+            flow_type="developer", backend="llm", outcome="deny", seconds=1.5
+        )
+
+        labels = {
+            "flow_type": "developer",
+            "backend": "llm",
+            "outcome": "deny",
+            "lsp_version": "unknown",
+            "gitlab_version": "unknown",
+            "client_type": "unknown",
+            "gitlab_realm": "unknown",
+            "is_gitlab_team_member": "unknown",
+        }
+        self.assertEqual(
+            registry.get_sample_value(
+                "duo_workflow_tool_approval_classifier_seconds_count", labels
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            registry.get_sample_value(
+                "duo_workflow_tool_approval_classifier_seconds_sum", labels
+            ),
+            1.5,
+        )
+
     def test_count_audit_events_captured(self):
         self._assert_counter_called(
             "audit_events_captured_counter",
