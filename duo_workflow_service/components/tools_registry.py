@@ -255,6 +255,7 @@ _AGENT_PRIVILEGES: dict[str, list[Type[BaseTool]]] = {
         tools.CreateCommit,
         tools.CreateBranch,
         tools.DismissVulnerability,
+        tools.AttachSecurityScanProfile,
         tools.ConfirmVulnerability,
         tools.CreateWorkItem,
         tools.CreateWorkItemNote,
