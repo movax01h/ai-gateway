@@ -713,3 +713,144 @@ class TestSaasRootNamespaceIdFromJwtInteger:
 
         assert response.status_code == status.HTTP_200_OK
         assert _decode_token(response)["gitlab_root_namespace_id"] == 42
+
+
+class TestSaasUserIdentityClaims:
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self, request):
+        # SaaS tokens must carry a valid root namespace claim to be accepted.
+        extra = {"gitlab_root_namespace_id": "3456", **getattr(request, "param", {})}
+        claims = UserClaims(
+            scopes=["complete_code", "ai_gateway_model_provider_proxy"],
+            gitlab_realm="saas",
+            gitlab_instance_id="1234",
+            extra=extra,
+        )
+        return CloudConnectorUser(authenticated=True, claims=claims)
+
+    @pytest.mark.parametrize(
+        "auth_user,expected",
+        [
+            pytest.param(
+                {
+                    "gitlab_user_id": "42",
+                    "gitlab_global_user_id": "4242",
+                    "gitlab_subject_type": "human",
+                },
+                {
+                    "gitlab_user_id": "42",
+                    "gitlab_global_user_id": "4242",
+                    "gitlab_subject_type": "human",
+                },
+                id="string_claims_embedded",
+            ),
+            pytest.param(
+                {
+                    "gitlab_user_id": 42,
+                    "gitlab_global_user_id": "4242",
+                    "gitlab_subject_type": "service_account",
+                },
+                {
+                    "gitlab_user_id": "42",
+                    "gitlab_global_user_id": "4242",
+                    "gitlab_subject_type": "service_account",
+                },
+                id="integer_user_id_normalized_to_decimal_string",
+            ),
+            pytest.param(
+                {
+                    "gitlab_user_id": "42",
+                    "gitlab_global_user_id": "test-global-user-id",
+                    "gitlab_subject_type": "human",
+                },
+                {
+                    "gitlab_user_id": "42",
+                    "gitlab_global_user_id": "test-global-user-id",
+                    "gitlab_subject_type": "human",
+                },
+                id="opaque_global_user_id_embedded",
+            ),
+            pytest.param(
+                {
+                    "gitlab_user_id": "forged-1",
+                    "gitlab_global_user_id": "",
+                    "gitlab_subject_type": "",
+                },
+                {},
+                id="forged_claim_values_dropped",
+            ),
+            pytest.param(
+                {},
+                {},
+                id="absent_claims_not_embedded",
+            ),
+        ],
+        indirect=["auth_user"],
+    )
+    @pytest.mark.usefixtures("mock_track_internal_event")
+    def test_user_access_token_embeds_validated_identity_claims(
+        self, mock_client: TestClient, expected
+    ):
+        headers = {
+            "X-Gitlab-Global-User-Id": GLOBAL_USER_ID,
+            "Authorization": "Bearer 12345",
+            "X-Gitlab-Authentication-Type": "oidc",
+            "X-Gitlab-Instance-Id": "1234",
+            "X-Gitlab-Realm": "saas",
+            # Client-controlled headers must not leak into the minted token.
+            "x-gitlab-user-id": "999",
+            "X-Gitlab-Subject-Type": "non_human",
+        }
+
+        response = mock_client.post("/code/user_access_token", headers=headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        decoded_token = _decode_token(response)
+        assert decoded_token["gitlab_realm"] == "saas"
+        for claim_name, claim_value in expected.items():
+            assert decoded_token[claim_name] == claim_value
+        for claim_name in (
+            "gitlab_user_id",
+            "gitlab_global_user_id",
+            "gitlab_subject_type",
+        ):
+            if claim_name not in expected:
+                # The key may be carried over from the incoming token's extra
+                # claims, but a forged value must never survive into the
+                # minted token.
+                assert decoded_token.get(claim_name) is None
+
+
+class TestSelfManagedUserIdentityClaims:
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self):
+        claims = UserClaims(
+            scopes=["complete_code", "ai_gateway_model_provider_proxy"],
+            gitlab_realm="self-managed",
+            gitlab_instance_id="1234",
+        )
+        return CloudConnectorUser(authenticated=True, claims=claims)
+
+    @pytest.mark.usefixtures("mock_track_internal_event")
+    def test_user_access_token_self_managed_does_not_embed_identity_claims(
+        self, mock_client: TestClient
+    ):
+        """Self-managed tokens carry no identity claims; headers stay fallback-only."""
+        headers = {
+            "X-Gitlab-Global-User-Id": GLOBAL_USER_ID,
+            "Authorization": "Bearer 12345",
+            "X-Gitlab-Authentication-Type": "oidc",
+            "X-Gitlab-Instance-Id": "1234",
+            "X-Gitlab-Realm": "self-managed",
+            "x-gitlab-user-id": "888",
+            "X-Gitlab-Subject-Type": "human",
+        }
+
+        response = mock_client.post("/code/user_access_token", headers=headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        decoded_token = _decode_token(response)
+        assert decoded_token["gitlab_realm"] == "self-managed"
+        assert "gitlab_user_id" not in decoded_token
+        assert "gitlab_global_user_id" not in decoded_token
+        assert "gitlab_subject_type" not in decoded_token
