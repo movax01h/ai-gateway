@@ -21,6 +21,12 @@ from ai_gateway.model_selection import (
     ModelSelectionConfig,
     paid_credit_models_gate_mode,
 )
+from ai_gateway.model_selection.boundary import (
+    allows_model,
+    rerouted_effort,
+    route_named_model,
+)
+from ai_gateway.model_selection.model_selection_config import DEFAULT_MODEL_REF_PREFIX
 from ai_gateway.model_selection.models import ModelClassProvider
 from lib.aws_assume_role import (
     IAM_ROLE_ARN_MAX_LENGTH,
@@ -30,6 +36,7 @@ from lib.aws_assume_role import (
     validate_iam_role_arn,
 )
 from lib.context import StarletteUser
+from lib.context.model import model_boundary_ctx
 from lib.jwt import trusted_instance_id
 
 log = structlog.stdlib.get_logger("model_metadata")
@@ -39,10 +46,6 @@ BEDROCK_PROVIDERS = frozenset({"bedrock", "bedrock_converse"})
 
 
 IAM_ROLE_USAGE_ERROR = "iam_role_usage"
-
-# `/v1/models/definitions` lists `__default__<feature_setting>` as the default model of a feature with more than one
-# default model. It is not a model in models.yml: it stands for the feature's load-balanced default.
-DEFAULT_MODEL_REF_PREFIX = "__default__"
 
 
 def drop_default_model_ref(data: Any) -> None:
@@ -630,7 +633,10 @@ def _create_gitlab_metadata(data: dict[str, Any]) -> ModelMetadata:
         identifier = data.pop("identifier", None)
 
         if identifier:
-            llm_definition = configs.get_model(identifier)
+            named = configs.get_model(identifier)
+            llm_definition = route_named_model(named, feature_setting)
+            if llm_definition is not named:
+                data["effort"] = rerouted_effort(llm_definition, data.get("effort"))
         elif feature_setting:
             llm_definition = configs.get_model_for_feature(feature_setting)
         else:
@@ -782,10 +788,13 @@ def build_fallback_code_completions_metadata(
     completions = configs.get_resolved_unit_primitive_config_map()["code_completions"]
     identifiers = completions.default_model_identifiers
     weights = completions.default_model_weights or [1.0] * len(identifiers)
+    bounded = model_boundary_ctx.get() is not None
     candidates = {
         identifier: weight
         for identifier, weight in zip(identifiers, weights)
-        if weight > 0 and identifier != model_metadata.name
+        if weight > 0
+        and identifier != model_metadata.name
+        and (not bounded or allows_model(configs.get_model(identifier)))
     }
     if not candidates:
         return None

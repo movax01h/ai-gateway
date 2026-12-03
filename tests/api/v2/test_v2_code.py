@@ -15,6 +15,7 @@ from snowplow_tracker import Snowplow
 from starlette.datastructures import CommaSeparatedStrings
 from structlog.testing import capture_logs
 
+from ai.apps.aigw.server import setup_custom_exception_handlers
 from ai_gateway.api.client_disconnect import ClientDisconnectedError
 from ai_gateway.api.error_utils import capture_validation_errors
 from ai_gateway.api.v2 import api_router
@@ -3146,3 +3147,79 @@ def test_legacy_anthropic_completion_names_map_to_bedrock_sonnet_4_5(
     identifier = _get_gitlab_identifier(KindModelProvider.ANTHROPIC, legacy_model_name)
 
     assert identifier == "claude_sonnet_4_5_20250929_bedrock"
+
+
+class TestCodeCompletionsLegacyModelBoundary:
+    """A legacy ``model_provider`` and ``model_name`` that aren't the GitLab default resolve to a catalog entry without
+    a boundary check, and the body carries no ``model_metadata`` for ModelConfigMiddleware to check, so the check in
+    ``Prompt.__init__`` is the one that refuses."""
+
+    @pytest.fixture(name="test_client", scope="class")
+    def test_client_fixture(self, test_client):
+        setup_custom_exception_handlers(test_client.app)
+        return test_client
+
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self):
+        return CloudConnectorUser(
+            authenticated=True,
+            claims=UserClaims(
+                scopes=["complete_code"],
+                subject="1234",
+                gitlab_realm="self-managed",
+                issuer="issuer",
+                extra={
+                    "gitlab_model_boundary": {
+                        "v": 1,
+                        "gitlab_hosted_models_allowed": True,
+                        "self_hosted_models_allowed": True,
+                        "levels": [
+                            {
+                                "set_by": "acme",
+                                "policy_version": 4,
+                                "families": ["Codestral"],
+                            }
+                        ],
+                    }
+                },
+            ),
+        )
+
+    @pytest.fixture(name="config_values")
+    def config_values_fixture(self) -> Dict:
+        return {
+            "custom_models": {"enabled": False},
+            "mock_model_responses": True,
+            "google_cloud_platform": {"location": "us-central1"},
+        }
+
+    @pytest.mark.usefixtures("mock_track_internal_event")
+    def test_a_blocked_model_is_refused_when_its_prompt_is_built(self, mock_client):
+        response = mock_client.post(
+            "/code/completions",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+                "X-GitLab-Instance-Id": "1234",
+                "X-GitLab-Realm": "self-managed",
+            },
+            json={
+                "prompt_version": 1,
+                "project_path": "acme/platform/payments-api",
+                "current_file": {
+                    "file_name": "app.py",
+                    "content_above_cursor": "def add(a, b):\n    ",
+                    "content_below_cursor": "",
+                },
+                "model_provider": "fireworks_ai",
+                "model_name": "codestral-2501",
+            },
+        )
+
+        assert response.status_code == 403, response.text
+        body = response.json()
+        assert (body["rule"], body["set_by"], body["requested_model"]) == (
+            "boundary.family",
+            "acme",
+            "codestral_2501_fireworks",
+        )

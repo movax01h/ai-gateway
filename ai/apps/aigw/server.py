@@ -45,7 +45,7 @@ from ai_gateway.code_suggestions.processing.pre import PromptTooLongError
 from ai_gateway.config import Config, setup_litellm
 from ai_gateway.container import ContainerApplication
 from ai_gateway.instrumentators.threads import monitor_threads
-from ai_gateway.model_selection import RestrictedModelAccessError
+from ai_gateway.model_selection import ModelBoundaryRefusal, RestrictedModelAccessError
 from ai_gateway.models import ModelAPIError
 from ai_gateway.models.base import ModelAPICallError
 from ai_gateway.profiling import setup_profiling
@@ -320,6 +320,15 @@ async def restricted_model_access_exception_handler(
     )
 
 
+async def model_boundary_refusal_handler(
+    request: Request,  # pylint: disable=unused-argument
+    exc: ModelBoundaryRefusal,
+) -> JSONResponse:
+    context["http_exception_details"] = exc.message
+    context.update(exc.log_fields())
+    return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content=exc.body())
+
+
 async def validation_exception_handler(
     request: Request,  # pylint: disable=unused-argument
     exc: RequestValidationError,
@@ -384,6 +393,10 @@ def setup_custom_exception_handlers(app: FastAPI):
     app.add_exception_handler(
         RestrictedModelAccessError,
         cast(ExceptionHandler, restricted_model_access_exception_handler),
+    )
+    app.add_exception_handler(
+        ModelBoundaryRefusal,
+        cast(ExceptionHandler, model_boundary_refusal_handler),
     )
     app.add_exception_handler(
         ClientDisconnectedError,

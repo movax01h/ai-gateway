@@ -1,0 +1,538 @@
+"""The model boundary's decision: may this request run this model, and if not, which rule refuses it.
+
+The boundary is resolved once per request, after authentication, into ``model_boundary_ctx``
+(``lib.jwt.model_boundary``). With no boundary every function here changes nothing.
+
+Check order (prototype design choice 3): where models run, then family, model, provenance (developer country) and
+provider. The first rule that fails names the refusal, and within a rule the first level in ``levels`` that holds
+the value is the one named. A self-hosted model is checked against the self-hosted switch only, because the blocks
+cover GitLab-hosted models. Where the catalog doesn't record a model's family, developer country or provider, a
+block of that kind refuses it.
+
+A provider block refuses only when no other provider variant of the same base model passes. Otherwise the request
+runs on that variant, and ``model_boundary_reroute_ctx`` records it.
+"""
+
+import random
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import structlog
+
+from ai_gateway.config import get_config
+from ai_gateway.model_selection.errors import ModelBoundaryRefusal
+from ai_gateway.model_selection.model_selection_config import (
+    DEVELOPER_COUNTRY_NAMES,
+    LLMDefinition,
+    ModelProvenance,
+    ModelSelectionConfig,
+    RestrictedModelAccessError,
+    UnitPrimitiveConfig,
+    ensure_restricted_model_access,
+    paid_credit_models_gate_mode,
+)
+from lib.context.model import (
+    mark_model_boundary_checked,
+    model_boundary_ctx,
+    model_boundary_reroute_ctx,
+)
+from lib.jwt.model_boundary import BoundaryLevel, ModelBoundary
+
+__all__ = [
+    "RULE_EMPTY",
+    "RULE_FAMILY",
+    "RULE_GITLAB_HOSTED",
+    "RULE_MALFORMED",
+    "RULE_MODEL",
+    "RULE_PROVENANCE",
+    "RULE_PROVIDER",
+    "RULE_SELF_HOSTED",
+    "BoundaryReroute",
+    "allows_model",
+    "check_model",
+    "check_model_metadata",
+    "check_self_hosted_model",
+    "pick_default_model",
+    "rerouted_effort",
+    "route_named_model",
+]
+
+log = structlog.stdlib.get_logger("model_boundary")
+
+RULE_GITLAB_HOSTED = "boundary.gitlab_hosted"
+RULE_SELF_HOSTED = "boundary.self_hosted"
+RULE_FAMILY = "boundary.family"
+RULE_MODEL = "boundary.model"
+RULE_PROVENANCE = "boundary.provenance"
+RULE_PROVIDER = "boundary.provider"
+RULE_EMPTY = "boundary.empty"
+RULE_MALFORMED = "boundary.malformed"
+
+_REASONS = {
+    "cost": " because of its cost",
+    "no_zdr": " because it doesn't offer zero data retention",
+    "other": "",
+}
+
+
+@dataclass(frozen=True)
+class BoundaryReroute:
+    """The request named ``requested_model`` and runs on ``served_model``, because the level blocks its provider."""
+
+    requested_model: str
+    served_model: str
+    set_by: str
+    policy_version: int
+
+
+def _who(set_by: str, sentence_start: bool = True) -> str:
+    if set_by == "instance":
+        return "This instance" if sentence_start else "this instance"
+    return set_by
+
+
+def _holding(boundary: ModelBoundary, kind: str, value: str) -> Optional[BoundaryLevel]:
+    return next((lvl for lvl in boundary.levels if value in getattr(lvl, kind)), None)
+
+
+def _any_holding(boundary: ModelBoundary, kind: str) -> Optional[BoundaryLevel]:
+    return next((lvl for lvl in boundary.levels if getattr(lvl, kind)), None)
+
+
+def _refusal(
+    rule: str, level: BoundaryLevel, requested: Optional[str], message: str
+) -> ModelBoundaryRefusal:
+    return ModelBoundaryRefusal(
+        rule, level.set_by, level.policy_version, requested, message
+    )
+
+
+def _hosting_refusal(
+    boundary: ModelBoundary, rule: str, requested: Optional[str], kind: str
+) -> ModelBoundaryRefusal:
+    instance = boundary.instance_level()
+    return ModelBoundaryRefusal(
+        rule,
+        "instance",
+        instance.policy_version if instance else 0,
+        requested,
+        f"This instance has turned off {kind} models. Ask your administrator to turn them on.",
+    )
+
+
+def _malformed(requested: Optional[str]) -> ModelBoundaryRefusal:
+    return ModelBoundaryRefusal(
+        RULE_MALFORMED,
+        None,
+        0,
+        requested,
+        "The model boundary for this request can't be read, so the request was stopped.",
+    )
+
+
+def _display_name(definition: Optional[LLMDefinition], requested: Optional[str]) -> str:
+    if definition is None:
+        return requested or "this model"
+    return definition.name.split(" - ")[0]
+
+
+def _family_rule(
+    boundary: ModelBoundary,
+    provenance: Optional[ModelProvenance],
+    name: str,
+    requested: Optional[str],
+) -> Optional[ModelBoundaryRefusal]:
+    if not (level := _any_holding(boundary, "families")):
+        return None
+    if provenance is None:
+        return _refusal(
+            RULE_FAMILY,
+            level,
+            requested,
+            f"{_who(level.set_by)} limits models by family, and GitLab doesn't know which family {name} belongs to, "
+            "so it isn't allowed. Choose another model.",
+        )
+    if level := _holding(boundary, "families", provenance.family):
+        return _refusal(
+            RULE_FAMILY,
+            level,
+            requested,
+            f"{_who(level.set_by)} doesn't allow {provenance.family} models. Choose a model from another family, "
+            f"or ask whoever manages Model governance for {_who(level.set_by, sentence_start=False)} to allow them.",
+        )
+    return None
+
+
+def _model_rule(
+    boundary: ModelBoundary,
+    base: Optional[str],
+    name: str,
+    requested: Optional[str],
+    uncatalogued: bool = False,
+) -> Optional[ModelBoundaryRefusal]:
+    if not base:
+        if uncatalogued and (level := _any_holding(boundary, "models")):
+            return _refusal(
+                RULE_MODEL,
+                level,
+                requested,
+                f"{_who(level.set_by)} limits models, and {name} isn't in GitLab's model catalog, "
+                "so it isn't allowed. Choose another model.",
+            )
+        return None
+    if not (level := _holding(boundary, "models", base)):
+        return None
+    reason = _REASONS[level.reasons.get(base, "other")]
+    return _refusal(
+        RULE_MODEL,
+        level,
+        requested,
+        f"{_who(level.set_by)} doesn't allow {name}{reason}. Choose another model, "
+        f"or ask whoever manages Model governance for {_who(level.set_by, sentence_start=False)} to allow it.",
+    )
+
+
+def _provenance_rule(
+    boundary: ModelBoundary,
+    provenance: Optional[ModelProvenance],
+    name: str,
+    requested: Optional[str],
+) -> Optional[ModelBoundaryRefusal]:
+    if not (level := _any_holding(boundary, "countries")):
+        return None
+    if provenance is None or provenance.developer_country is None:
+        return _refusal(
+            RULE_PROVENANCE,
+            level,
+            requested,
+            f"{_who(level.set_by)} limits models by developer country, and GitLab doesn't know where "
+            f"the developer of {name} is based, so it isn't allowed. Choose another model.",
+        )
+    country = provenance.developer_country
+    if level := _holding(boundary, "countries", country):
+        return _refusal(
+            RULE_PROVENANCE,
+            level,
+            requested,
+            f"{_who(level.set_by)} doesn't allow models from developers based in "
+            f"{DEVELOPER_COUNTRY_NAMES.get(country, country)}, so {name} isn't available. Choose another model.",
+        )
+    return None
+
+
+def _provider_rule(
+    boundary: ModelBoundary,
+    provider: Optional[str],
+    name: str,
+    requested: Optional[str],
+) -> Optional[ModelBoundaryRefusal]:
+    if not (level := _any_holding(boundary, "providers")):
+        return None
+    if provider is None:
+        return _refusal(
+            RULE_PROVIDER,
+            level,
+            requested,
+            f"{_who(level.set_by)} limits providers, and GitLab doesn't know which provider serves {name}, "
+            "so it isn't allowed. Choose another model.",
+        )
+    if level := _holding(boundary, "providers", provider):
+        return _refusal(
+            RULE_PROVIDER,
+            level,
+            requested,
+            f"{_who(level.set_by)} blocks {provider}, and no other provider offers {name}.",
+        )
+    return None
+
+
+def _blocking_rule(
+    boundary: ModelBoundary,
+    definition: Optional[LLMDefinition],
+    requested: Optional[str],
+    uncatalogued: bool = False,
+) -> Optional[ModelBoundaryRefusal]:
+    """The first block that refuses a GitLab-hosted model, or None.
+
+    ``definition`` None is an unknown entry.
+    """
+    provenance = ModelSelectionConfig.instance().provenance_for(
+        definition.base_model if definition else None
+    )
+    name = _display_name(definition, requested)
+    base = (
+        (definition.base_model or definition.gitlab_identifier) if definition else None
+    )
+    provider = definition.provider if definition else None
+    return (
+        _family_rule(boundary, provenance, name, requested)
+        or _model_rule(boundary, base, name, requested, uncatalogued)
+        or _provenance_rule(boundary, provenance, name, requested)
+        or _provider_rule(boundary, provider, name, requested)
+    )
+
+
+def _refusal_for(
+    boundary: ModelBoundary,
+    definition: Optional[LLMDefinition],
+    requested: Optional[str],
+    self_hosted: bool = False,
+    uncatalogued: bool = False,
+) -> Optional[ModelBoundaryRefusal]:
+    if boundary.malformed:
+        return _malformed(requested)
+    if self_hosted:
+        if boundary.self_hosted_models_allowed:
+            return None
+        return _hosting_refusal(boundary, RULE_SELF_HOSTED, requested, "self-hosted")
+    if not boundary.gitlab_hosted_models_allowed:
+        return _hosting_refusal(
+            boundary, RULE_GITLAB_HOSTED, requested, "GitLab-hosted"
+        )
+    return _blocking_rule(boundary, definition, requested, uncatalogued)
+
+
+def allows_model(definition: LLMDefinition) -> bool:
+    """Whether the request's boundary lets it run this GitLab-hosted model as it is (no re-route)."""
+    boundary = model_boundary_ctx.get()
+    return (
+        boundary is None
+        or _refusal_for(boundary, definition, definition.gitlab_identifier) is None
+    )
+
+
+def check_model(
+    definition: Optional[LLMDefinition],
+    requested: Optional[str],
+    self_hosted: bool = False,
+    uncatalogued: bool = False,
+) -> None:
+    """Raise the refusal when the request's boundary doesn't let it run this model.
+
+    Args:
+        definition: The catalog entry that runs, or None when the model has no entry.
+        requested: The model reference the client sent, for the refusal body.
+        self_hosted: The request runs a self-hosted model.
+        uncatalogued: The route runs a model outside the catalog (the legacy code-generation branches), so any
+            models block refuses it: a block can't be matched against it.
+
+    Raises:
+        ModelBoundaryRefusal: The first rule that refuses the model.
+    """
+    boundary = model_boundary_ctx.get()
+    if boundary is None:
+        return
+    mark_model_boundary_checked()
+    if refusal := _refusal_for(
+        boundary, definition, requested, self_hosted, uncatalogued
+    ):
+        raise refusal
+
+
+def check_model_metadata(
+    model_metadata: Optional[Any], requested: Optional[str] = None
+) -> None:
+    """``check_model`` for resolved model metadata. ``requested`` names the model when there is no metadata.
+
+    Amazon Q is outside the boundary: it runs on the customer's own AWS role. No check runs, so its response doesn't
+    confirm the boundary.
+    """
+    # Imported here: ai_gateway.model_metadata imports this module.
+    from ai_gateway.model_metadata import AmazonQModelMetadata
+
+    if model_metadata is None:
+        check_model(None, requested)
+        return
+    if isinstance(model_metadata, AmazonQModelMetadata):
+        return
+    if getattr(model_metadata, "is_custom_model", False):
+        requested = getattr(model_metadata, "identifier", None) or getattr(
+            model_metadata, "name", None
+        )
+        check_self_hosted_model(model_metadata.llm_definition, requested)
+        return
+    definition = model_metadata.llm_definition
+    check_model(definition, definition.gitlab_identifier)
+
+
+def check_self_hosted_model(
+    definition: Optional[LLMDefinition],
+    requested: Optional[str],
+    uncatalogued: bool = False,
+) -> None:
+    """``check_model`` for a request the client labels self-hosted.
+
+    The label comes from the client. A gateway that serves no custom models runs the request on GitLab's keys, so there
+    it is a GitLab-hosted model to the boundary as well.
+    """
+    check_model(None, requested, self_hosted=True)
+    if not get_config().custom_models.enabled:
+        check_model(definition, requested, uncatalogued=uncatalogued)
+
+
+def _allowlist_permits(refs: frozenset[str], identifier: str) -> bool:
+    # Imported here: the proxy clients import this package.
+    from ai_gateway.proxy.clients.base import _PROVIDER_VARIANT_SUFFIXES
+
+    return any(
+        f"{ref}{suffix}" == identifier
+        for ref in refs
+        for suffix in _PROVIDER_VARIANT_SUFFIXES
+    )
+
+
+def _passes_named_checks(boundary: ModelBoundary, definition: LLMDefinition) -> bool:
+    """A re-route target must pass what a request naming it would: the allowlist claim and restricted access."""
+    refs = boundary.allowed_model_refs
+    if refs is not None and not _allowlist_permits(refs, definition.gitlab_identifier):
+        return False
+    try:
+        ensure_restricted_model_access(
+            identifiers=[definition.gitlab_identifier], models=[definition.params.model]
+        )
+    except RestrictedModelAccessError:
+        return False
+    return True
+
+
+def _same_base_variants(
+    definition: LLMDefinition, feature_setting: Optional[str]
+) -> list[LLMDefinition]:
+    """Other variants of the definition's base model: the feature's selectable list first, then the catalog.
+
+    For a known feature only the variants the feature may serve count, because the feature allowlist would swap any
+    other for the feature's default, which can be another base model.
+    """
+    if not definition.base_model:
+        return []
+    config = ModelSelectionConfig.instance()
+    definitions = config.get_resolved_llm_definitions()
+    feature = config.get_resolved_unit_primitive_config_map().get(feature_setting or "")
+    ordered = [*(feature.selectable_models if feature else []), *definitions]
+    variants: dict[str, LLMDefinition] = {}
+    for identifier in ordered:
+        candidate = definitions.get(identifier)
+        if (
+            candidate is not None
+            and candidate.base_model == definition.base_model
+            and identifier != definition.gitlab_identifier
+            and (feature is None or identifier in feature.allowed_model_identifiers)
+        ):
+            variants.setdefault(identifier, candidate)
+    return list(variants.values())
+
+
+def route_named_model(
+    definition: LLMDefinition, feature_setting: Optional[str]
+) -> LLMDefinition:
+    """The variant a request that names a GitLab-managed model runs on.
+
+    That is the named variant, or, when only its provider is blocked, the first other variant of the same base model
+    that passes: in the feature's selectable list in catalog order, then any other variant the feature may serve (or,
+    with no feature, anywhere in the catalog). It never switches to another base model.
+
+    Raises:
+        ModelBoundaryRefusal: The first rule that refuses the named variant, when no re-route applies.
+    """
+    boundary = model_boundary_ctx.get()
+    if boundary is None:
+        return definition
+    mark_model_boundary_checked()
+    requested = definition.gitlab_identifier
+    refusal = _refusal_for(boundary, definition, requested)
+    if refusal is None:
+        return definition
+    if refusal.rule != RULE_PROVIDER or definition.provider is None:
+        raise refusal
+
+    for target in _same_base_variants(definition, feature_setting):
+        if _refusal_for(
+            boundary, target, target.gitlab_identifier
+        ) is None and _passes_named_checks(boundary, target):
+            model_boundary_reroute_ctx.set(
+                BoundaryReroute(
+                    requested_model=requested,
+                    served_model=target.gitlab_identifier,
+                    set_by=refusal.set_by or "",
+                    policy_version=refusal.policy_version,
+                )
+            )
+            # The same fields as a refusal's, so a log search finds a re-route beside the refusals.
+            log.info(
+                "Model boundary re-routed the request to another provider",
+                model_boundary_outcome="rerouted",
+                model_boundary_rule=refusal.rule,
+                model_boundary_set_by=refusal.set_by,
+                model_boundary_policy_version=refusal.policy_version,
+                model_boundary_requested_model=requested,
+                model_boundary_served_model=target.gitlab_identifier,
+            )
+            return target
+    raise refusal
+
+
+def rerouted_effort(target: LLMDefinition, effort: Optional[str]) -> Optional[str]:
+    """The effort level a re-routed request keeps: the person's level when the variant it runs on offers it.
+
+    The provider rejects a level it doesn't support, so a level the variant doesn't list is dropped and the provider's
+    default applies.
+    """
+    return effort if effort in target.effort_levels else None
+
+
+def pick_default_model(
+    config: ModelSelectionConfig, feature: UnitPrimitiveConfig, boundary: ModelBoundary
+) -> LLMDefinition:
+    """The feature's default under the request's boundary, for a request that names no model.
+
+    1. The weighted pool without its refused members, picked by weight.
+    2. When the whole pool is refused, the first model in the feature's selectable list that is allowed and passes
+        what a request naming it would: the allowlist claim and restricted access. While the paid credits gate
+        applies to the request (mode "log" or "enforce", not "off" or an entitled request), a model that requires
+        paid credits is skipped. The replacement pick is new, so "log"'s observe-only purpose does not apply, and
+        skipping keeps the replacement consistent with the one Rails shows on the Model selection page. Default
+        models never require paid credits (validated).
+    3. When nothing is allowed, a ``boundary.empty`` refusal naming the first level.
+    """
+    mark_model_boundary_checked()
+    requested = feature.catalog_default_ref
+    if boundary.malformed:
+        raise _malformed(requested)
+    if not boundary.gitlab_hosted_models_allowed:
+        raise _hosting_refusal(boundary, RULE_GITLAB_HOSTED, requested, "GitLab-hosted")
+
+    identifiers = feature.default_model_identifiers
+    weights = feature.default_model_weights or [1.0] * len(identifiers)
+    pool = [
+        (identifier, weight)
+        for identifier, weight in zip(identifiers, weights)
+        if weight > 0 and allows_model(config.get_model(identifier))
+    ]
+    if pool:
+        chosen = random.choices(
+            [identifier for identifier, _ in pool],
+            weights=[weight for _, weight in pool],
+            k=1,
+        )[0]
+        return config.get_model(chosen)
+
+    definitions = config.get_resolved_llm_definitions()
+    exclude_paid = paid_credit_models_gate_mode() is not None
+    for identifier in feature.selectable_models:
+        if (
+            (candidate := definitions.get(identifier))
+            and not (exclude_paid and config.paid_credit_models_for([identifier]))
+            and allows_model(candidate)
+            and _passes_named_checks(boundary, candidate)
+        ):
+            return candidate
+
+    level = boundary.levels[0]
+    raise _refusal(
+        RULE_EMPTY,
+        level,
+        requested,
+        f"No model allowed in {_who(level.set_by, sentence_start=False)} can answer this request. "
+        f"Ask whoever manages Model governance for {_who(level.set_by, sentence_start=False)} "
+        "to allow more models.",
+    )

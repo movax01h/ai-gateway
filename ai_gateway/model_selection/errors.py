@@ -5,10 +5,11 @@ None of these subclass ``ValueError``: ``ModelConfigMiddleware``, the Duo Workfl
 model. A denial must reach the client instead of being replaced silently.
 """
 
-from typing import Optional
+from typing import Any, Optional
 
 __all__ = [
     "FeatureSettingRequiredError",
+    "ModelBoundaryRefusal",
     "ModelNotAllowedForFeatureError",
     "ModelSelectionError",
     "PromptNotServedOverHttpError",
@@ -66,3 +67,48 @@ class PromptNotServedOverHttpError(ModelSelectionError):
         )
         self.prompt_id = prompt_id
         self.prompt_version = prompt_version
+
+
+class ModelBoundaryRefusal(ModelSelectionError):
+    """The model boundary refuses the request (HTTP 403 with ``body()`` as the whole response body).
+
+    ``set_by`` and ``policy_version`` are those of the boundary level that holds the blocking rule.
+    """
+
+    def __init__(
+        self,
+        rule: str,
+        set_by: Optional[str],
+        policy_version: int,
+        requested_model: Optional[str],
+        message: str,
+    ) -> None:
+        super().__init__(message)
+        self.rule = rule
+        self.set_by = set_by
+        self.policy_version = policy_version
+        self.requested_model = requested_model
+        self.message = message
+
+    def body(self) -> dict[str, Any]:
+        return {
+            "error": "model_not_allowed",
+            "rule": self.rule,
+            "set_by": self.set_by,
+            "policy_version": self.policy_version,
+            "requested_model": self.requested_model,
+            "message": self.message,
+        }
+
+    def log_fields(self) -> dict[str, Any]:
+        """The refusal as structured log fields, so a log search can count refusals by rule, level and version.
+
+        The sentence is left out: it is free text for people, and the access log keeps it in ``http_exception_details``.
+        """
+        return {
+            "model_boundary_outcome": "refused",
+            "model_boundary_rule": self.rule,
+            "model_boundary_set_by": self.set_by,
+            "model_boundary_policy_version": self.policy_version,
+            "model_boundary_requested_model": self.requested_model,
+        }

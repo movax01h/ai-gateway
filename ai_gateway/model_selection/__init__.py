@@ -1,5 +1,6 @@
 from .errors import (
     FeatureSettingRequiredError,
+    ModelBoundaryRefusal,
     ModelNotAllowedForFeatureError,
     ModelSelectionError,
     PromptNotServedOverHttpError,
@@ -7,6 +8,7 @@ from .errors import (
 )
 from .model_selection_config import (
     LLMDefinition,
+    ModelProvenance,
     ModelSelectionConfig,
     ModelTagEntry,
     PaidCreditsModelAccessError,
@@ -22,7 +24,9 @@ from .model_selection_config import (
 __all__ = [
     "FeatureSettingRequiredError",
     "LLMDefinition",
+    "ModelBoundaryRefusal",
     "ModelNotAllowedForFeatureError",
+    "ModelProvenance",
     "ModelSelectionConfig",
     "ModelSelectionError",
     "ModelTagEntry",

@@ -33,6 +33,8 @@ from ai_gateway.model_selection.model_selection_config import (
 )
 from ai_gateway.model_selection.types import DefaultModelEntry
 from lib.aws_assume_role import AssumedRoleCredentials, AssumeRoleError
+from lib.context.model import model_boundary_ctx
+from lib.jwt.model_boundary import parse_model_boundary
 
 
 @pytest.fixture(name="gitlab_model1")
@@ -1817,6 +1819,77 @@ class TestBuildDefaultCodeCompletionsMetadata:
                 self._fallback_for(request.getfixturevalue(primary_fixture), mock_user)
                 is None
             )
+
+    def test_fallback_without_a_boundary_looks_up_only_the_model_it_serves(
+        self, fireworks_codestral, vertex_model, mock_user
+    ):
+        entries = [
+            DefaultModelEntry(identifier="codestral_fw", weight=60),
+            DefaultModelEntry(identifier="vertex_codestral", weight=30),
+            DefaultModelEntry(identifier="not_in_catalog", weight=10),
+        ]
+        models = {"codestral_fw": fireworks_codestral, "vertex_codestral": vertex_model}
+
+        with (
+            self._patch_default_pool(entries, models),
+            patch(
+                "ai_gateway.model_metadata.random.choices",
+                return_value=["codestral_fw"],
+            ),
+        ):
+            metadata = self._fallback_for(vertex_model, mock_user)
+            lookups = ModelSelectionConfig.get_model.call_args_list
+
+        assert metadata.name == "codestral_fw"
+        assert {call.args[0] for call in lookups} == {"codestral_fw"}
+
+    @pytest.fixture
+    def boundary_claim(self):
+        def _set(**claim):
+            return model_boundary_ctx.set(
+                parse_model_boundary(
+                    {
+                        "v": 1,
+                        "gitlab_hosted_models_allowed": True,
+                        "self_hosted_models_allowed": True,
+                        "levels": [{"set_by": "acme", "policy_version": 7}],
+                        **claim,
+                    }
+                )
+            )
+
+        tokens = []
+        yield lambda **claim: tokens.append(_set(**claim))
+        for token in reversed(tokens):
+            model_boundary_ctx.reset(token)
+
+    def test_fallback_with_a_boundary_checks_each_candidate_in_the_catalog(
+        self, fireworks_codestral, vertex_model, mock_user, boundary_claim
+    ):
+        entries = [
+            DefaultModelEntry(identifier="codestral_fw", weight=60),
+            DefaultModelEntry(identifier="vertex_codestral", weight=30),
+            DefaultModelEntry(identifier="not_in_catalog", weight=10),
+        ]
+        models = {"codestral_fw": fireworks_codestral, "vertex_codestral": vertex_model}
+        boundary_claim()
+
+        with self._patch_default_pool(entries, models):
+            with pytest.raises(KeyError, match="not_in_catalog"):
+                self._fallback_for(vertex_model, mock_user)
+
+    def test_fallback_with_a_boundary_refuses_a_blocked_candidate(
+        self, fireworks_codestral, vertex_model, mock_user, boundary_claim
+    ):
+        entries = [
+            DefaultModelEntry(identifier="codestral_fw", weight=60),
+            DefaultModelEntry(identifier="vertex_codestral", weight=30),
+        ]
+        models = {"codestral_fw": fireworks_codestral, "vertex_codestral": vertex_model}
+        boundary_claim(gitlab_hosted_models_allowed=False)
+
+        with self._patch_default_pool(entries, models):
+            assert self._fallback_for(vertex_model, mock_user) is None
 
 
 class TestMistralModelMetadata:
