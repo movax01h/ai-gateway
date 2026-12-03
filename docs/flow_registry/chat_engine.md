@@ -113,10 +113,18 @@ says nothing. A status Rails reports can be stale, so it is the last resort. In 
 1. **Anything else** is a running turn.
 
 Dispatch reads the status from the channel values a checkpoint stores, not from a snapshot: a status update that is
-still a pending write is lost on `GitLabWorkflow`, which keeps only interrupt writes. Whether a run is live is Rails's, but
-dispatch doesn't ask: Workhorse holds a lock on the session while a run is live and refuses a second one
-(`Failed to acquire lock on workflow`), so an entry that reaches dispatch has no other run beside it. Beyond these
-signals, the Rails status is a projection of the tip, reconciled toward it.
+still a pending write is lost on `GitLabWorkflow`, which keeps only interrupt writes. Beyond these signals, the Rails
+status is a projection of the tip, reconciled toward it.
+
+Dispatch doesn't ask whether a run is live. Workhorse takes a lock on the session when a run starts and releases it once
+the stream to DWS closes, so an entry while a run streams is refused before it reaches dispatch (`409`, or the
+WebSocket close `1013`, `Failed to acquire lock on workflow`). That is why a tip that holds `recovery` takes a message
+whatever Rails reports: a recovery that died with its connection, a killed pod or Workhorse going away, leaves Rails
+`running`, and following Rails would hold the session until the stuck-session cleanup fails it. The lock isn't a
+guarantee. It fails open when Redis errors, it isn't taken when locking isn't configured, and a run whose stop isn't
+acknowledged can outlive it. Then two runs can share the session, as a reconnect on a `running` session already can.
+Fencing that is tracked in
+[ai-assist#2877](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/2877).
 
 | Tip | Event | Mode | Mechanism |
 |-----|-------|------|-----------|
