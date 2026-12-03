@@ -68,6 +68,7 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     decode_gitlab_checkpoint_payload,
     uncompress_checkpoint,
 )
+from duo_workflow_service.checkpointer.mailbox_ledger import MailboxLedger
 from duo_workflow_service.checkpointer.utils.serializer import CheckpointSerializer
 from duo_workflow_service.checkpointer.write_mode import write_incremental_only
 from duo_workflow_service.entities import WorkflowStatusEnum
@@ -537,6 +538,19 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         # The ID of the newest top-level checkpoint GitLab stored for this run. The workflow config holds the tip
         # from before the run, so once the run has saved a checkpoint, this one is the latest.
         self._newest_saved_checkpoint_id: Optional[str] = None
+        # Top-level saves that named mailbox rows and got no success, oldest first. GitLab may hold one (an answer
+        # lost after the commit), and then its rows are consumed, so the latest checkpoint is the newest one it holds.
+        self._unconfirmed_carrying_saves: list[str] = []
+        self._mailbox_ledger = MailboxLedger()
+
+    def report_consumed_rows(
+        self, rows_claimed_by: Callable[[str], Sequence[str]]
+    ) -> None:
+        """Name the mailbox rows a task claimed in the save of the first checkpoint that holds what the task rendered.
+
+        The saver is made before the run has an inbox, so the run calls this when it enters.
+        """
+        self._mailbox_ledger.bind(rows_claimed_by)
 
     @override
     @not_implemented_sync_method
@@ -1039,6 +1053,24 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
 
         # If we're handling a "clean" exit (no `exc_type`), reraise any completion handling errors.
         await self._handle_completion(reraise_errors=True)
+
+    # `List`, not `list`: in the class body the bare name is the `list()` saver method.
+    def _name_consumed_messages(
+        self,
+        payload: Dict[str, Any],
+        checkpoint_ns: str,
+        parent_checkpoint_id: Optional[str],
+        metadata: CheckpointMetadata,
+    ) -> List[str]:
+        """Add the mailbox messages due for this save to `payload`, and remember a top-level save that names any."""
+        consumed_message_ids = self._mailbox_ledger.due(
+            checkpoint_ns, parent_checkpoint_id, metadata.get("source")
+        )
+        if consumed_message_ids:
+            payload["consumed_message_ids"] = consumed_message_ids
+            if checkpoint_ns == TOP_LEVEL_CHECKPOINT_NS:
+                self._unconfirmed_carrying_saves.append(payload["thread_ts"])
+        return consumed_message_ids
 
     def _defer_status(
         self,
@@ -1762,6 +1794,49 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         state.prev_checkpoint_id = decoded_checkpoint.get("id")
         state.prev_channel_values = dict(decoded_checkpoint.get("channel_values", {}))
 
+    async def _fetch_checkpoint_by_id(self, checkpoint_id: str) -> Any:
+        checkpoint: Any = None
+        # Rails only sets the column on instances that serve by_thread_ts, so
+        # it is the single gate for the blob read.
+        if self._workflow_config.get("incremental_checkpoints_enabled", False):
+            # The workflow has blobs, so Rails serves the reconstructed
+            # checkpoint or 404s when the thread_ts is absent. A 404 means the
+            # checkpoint does not exist, so return None instead of listing.
+            checkpoint = await self._fetch_checkpoint_by_thread_ts(checkpoint_id)
+        else:
+            # The Rails checkpoints endpoint is paginated (~20 per page, thread_ts DESC), so the
+            # requested checkpoint may sit outside the newest page. Page through until it is found;
+            # `_iter_checkpoint_pages` stops issuing requests as soon as we break out of the loop.
+            # Reporting a checkpoint that exists as absent makes LangGraph fall back to
+            # `empty_checkpoint()`, which silently discards all prior state (see gitlab-lsp#2775) —
+            # hence `raise_on_error`: a failed fetch must not be indistinguishable from "absent".
+            async for gl_checkpoints in self._iter_checkpoint_pages(
+                raise_on_error=True
+            ):
+                checkpoint = next(
+                    (c for c in gl_checkpoints if c["thread_ts"] == checkpoint_id),
+                    None,
+                )
+                # Pages come newest first, so a later page can't have an ID that is newer than this page's oldest.
+                if checkpoint or (
+                    gl_checkpoints and gl_checkpoints[-1]["thread_ts"] < checkpoint_id
+                ):
+                    break
+
+            if checkpoint and "compressed_checkpoint" in checkpoint:
+                checkpoint["checkpoint"] = uncompress_checkpoint(
+                    checkpoint["compressed_checkpoint"]
+                )
+            # else: checkpoint["checkpoint"] already exists from old instance, use as-is
+        return checkpoint
+
+    async def _newest_checkpoint_gitlab_holds(self) -> tuple[Optional[str], Any]:
+        """Return the ID of the newest checkpoint GitLab holds, with the checkpoint when it was read on the way."""
+        for checkpoint_id in sorted(self._unconfirmed_carrying_saves, reverse=True):
+            if checkpoint := await self._fetch_checkpoint_by_id(checkpoint_id):
+                return checkpoint_id, checkpoint
+        return self._newest_saved_checkpoint_id, None
+
     @override
     async def aget_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
         # https://blog.langchain.dev/langgraph-v0-2/
@@ -1769,17 +1844,26 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         checkpoint_id = config.get("configurable", {}).get("checkpoint_id")
         checkpoint_ns = _requested_checkpoint_ns(config)
 
+        # Three "latest" values live here. `latest_checkpoint` in the workflow config is the tip from before the run.
+        # `_newest_saved_checkpoint_id` is the newest checkpoint GitLab confirmed storing in this run.
+        # `_unconfirmed_carrying_saves` are newer saves that named rows and got no answer, so GitLab may hold them.
         reads_saved_latest = (
             not checkpoint_id
             and checkpoint_ns == TOP_LEVEL_CHECKPOINT_NS
-            and self._newest_saved_checkpoint_id is not None
+            and (
+                self._newest_saved_checkpoint_id is not None
+                or bool(self._unconfirmed_carrying_saves)
+            )
         )
+        held: Any = None
         if reads_saved_latest:
             # The latest checkpoint is the newest one this run saved, when it saved one. It is read back from GitLab
             # by its ID, like any checkpoint that is asked for by ID. So a state update after the run, such as the
             # error entry of a failed run, builds on what GitLab stored, with the writes GitLab holds for it, and
-            # not on the tip from before the run or on an object that the graph can still change.
-            checkpoint_id = self._newest_saved_checkpoint_id
+            # not on the tip from before the run or on an object that the graph can still change. A save that named
+            # mailbox rows and got no clear answer counts when GitLab holds it, because its rows are then consumed.
+            checkpoint_id, held = await self._newest_checkpoint_gitlab_holds()
+            reads_saved_latest = checkpoint_id is not None
 
         # execution path with checkpoint_id present is triggered when LangGraph needs to fetch specific checkpoint
         # (instead of a most recent one), this happens in following situations:
@@ -1788,36 +1872,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         # specific checkpoint is being requested in `aget_state`
         # in both case grahp_config looks like: {'configurable': {'thread_id': '1', 'checkpoint_id': 'xyz'}}
         if checkpoint_id:
-            checkpoint: Any = None
-            # Rails only sets the column on instances that serve by_thread_ts, so
-            # it is the single gate for the blob read.
-            if self._workflow_config.get("incremental_checkpoints_enabled", False):
-                # The workflow has blobs, so Rails serves the reconstructed
-                # checkpoint or 404s when the thread_ts is absent. A 404 means the
-                # checkpoint does not exist, so return None instead of listing.
-                checkpoint = await self._fetch_checkpoint_by_thread_ts(checkpoint_id)
-            else:
-                # The Rails checkpoints endpoint is paginated (~20 per page, thread_ts DESC), so the
-                # requested checkpoint may sit outside the newest page. Page through until it is found;
-                # `_iter_checkpoint_pages` stops issuing requests as soon as we break out of the loop.
-                # Reporting a checkpoint that exists as absent makes LangGraph fall back to
-                # `empty_checkpoint()`, which silently discards all prior state (see gitlab-lsp#2775) —
-                # hence `raise_on_error`: a failed fetch must not be indistinguishable from "absent".
-                async for gl_checkpoints in self._iter_checkpoint_pages(
-                    raise_on_error=True
-                ):
-                    checkpoint = next(
-                        (c for c in gl_checkpoints if c["thread_ts"] == checkpoint_id),
-                        None,
-                    )
-                    if checkpoint:
-                        break
-
-                if checkpoint and "compressed_checkpoint" in checkpoint:
-                    checkpoint["checkpoint"] = uncompress_checkpoint(
-                        checkpoint["compressed_checkpoint"]
-                    )
-                # else: checkpoint["checkpoint"] already exists from old instance, use as-is
+            checkpoint: Any = held or await self._fetch_checkpoint_by_id(checkpoint_id)
             if not checkpoint and reads_saved_latest:
                 # GitLab accepted this checkpoint, so "none" would be wrong: a state update would then build on an
                 # empty checkpoint and drop the whole session state.
@@ -2202,6 +2257,10 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         if flow_metadata := current_monitoring_context.get().flow_versioning_fields():
             payload["flow_metadata_json"] = json.dumps(flow_metadata)
 
+        consumed_message_ids = self._name_consumed_messages(
+            payload, checkpoint_ns, configurable.get("checkpoint_id"), metadata
+        )
+
         with duo_workflow_metrics.time_gitlab_response(
             endpoint="/api/v4/ai/duo_workflows/workflows/:id/checkpoints", method="POST"
         ):
@@ -2239,9 +2298,21 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             )
             raise error_class(f"Failed to save checkpoint: {response.body}")
 
+        # Before anything below can raise: GitLab stored the save, so the rows it named are consumed.
+        self._mailbox_ledger.settle(checkpoint_ns, consumed_message_ids)
+
         if checkpoint_ns == TOP_LEVEL_CHECKPOINT_NS:
-            # Only a checkpoint GitLab stored can be the latest one. A nested run has its own lineage.
-            self._newest_saved_checkpoint_id = checkpoint["id"]
+            # Only a checkpoint GitLab stored can be the latest one. A nested run has its own lineage. IDs sort by
+            # time (`InMemorySaver` answers "latest" with `max` too), so the order saves finish in doesn't matter.
+            self._newest_saved_checkpoint_id = max(
+                filter(None, (self._newest_saved_checkpoint_id, checkpoint["id"]))
+            )
+            # An unconfirmed save older than this one is its ancestor, so only a newer one can be the latest.
+            self._unconfirmed_carrying_saves = [
+                unconfirmed
+                for unconfirmed in self._unconfirmed_carrying_saves
+                if unconfirmed > checkpoint["id"]
+            ]
 
         if incremental_enabled:
             # Advance the delta bookkeeping only for a checkpoint the server
@@ -2299,6 +2370,12 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         configurable = config.get("configurable", {})
         checkpoint_ns = _requested_checkpoint_ns(config)
 
+        # Before the first `await`, so the rows are parked when the save built on this checkpoint starts (a guard
+        # test holds that order).
+        self._mailbox_ledger.park(
+            checkpoint_ns, configurable.get("checkpoint_id"), task_id, writes
+        )
+
         status = self._get_workflow_status_event(writes)
 
         # A nested run writes the same top-level `status` channel as the flow, so reaching
@@ -2328,7 +2405,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         if status:
             self._defer_status(status, _flush_point_for(status), checkpoint_id)
 
-        # for now only interrupts are stored
+        # Only interrupts are stored, and the mailbox ledger rests on that (see `MailboxLedger`).
         if not writes:
             return None
         step = str(checkpoint_id)
