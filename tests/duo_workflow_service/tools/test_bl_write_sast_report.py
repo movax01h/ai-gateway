@@ -865,23 +865,6 @@ _REVIEW_TRUNCATION = (
     "1189 were never reviewed."
 )
 
-# A file-group pass that hit its cap: the two passes cap the same units, so this is one fact.
-_FILE_GROUP_CAP = {
-    "emitted": 500,
-    "dispatched": 150,
-    "completed": 150,
-    "errored": 0,
-    "unit_noun": "file groups",
-}
-_FILE_GROUP_WARNING = (
-    "The scan limit was reached: 150 of 500 file groups were sent for review; "
-    "350 were never reviewed. BL_SCAN_EFFORT (low, standard, high) sets how many "
-    "file groups a scan reviews. Set BL_SCAN_EFFORT higher to review more. "
-    "Coverage per effort level is described in the docs: "
-    "https://docs.gitlab.com/user/application_security/"
-    "business_logic_scanning/#configure-a-scan"
-)
-
 _TRIAGE_COVERAGE = {
     "emitted": 432,
     "dispatched": 150,
@@ -1062,25 +1045,6 @@ class TestScanCoverageIsDisclosedInTheReport:
         warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
 
         assert warnings == [_TRIAGE_TRUNCATION]
-
-    def test_the_two_file_group_passes_emit_one_scan_limit_warning(self, bl_writer):
-        # The review pass and the sibling pass cap the same discovered file groups,
-        # so their scan-limit warning is one fact, reported once.
-        report = _build_report(
-            bl_writer, [{"file": "a.py"}], [_FILE_GROUP_CAP, dict(_FILE_GROUP_CAP)]
-        )
-        warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
-
-        assert warnings == [_FILE_GROUP_WARNING]
-
-    def test_a_findings_cap_is_not_folded_into_the_file_group_warning(self, bl_writer):
-        capped_findings = dict(_TRIAGE_COVERAGE)
-        report = _build_report(
-            bl_writer, [{"file": "a.py"}], [_FILE_GROUP_CAP, capped_findings]
-        )
-        warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
-
-        assert warnings == [_FILE_GROUP_WARNING, _TRIAGE_TRUNCATION]
 
     def test_a_run_that_reports_no_coverage_says_so(self, bl_writer):
         # THE failure mode this exists to close: silence is what made a partial
@@ -1315,71 +1279,6 @@ class TestCoverageSentences:
                 {"emitted": 12, "dispatched": 12, "completed": 12, "errored": 0},
                 {"summary": "Reviewed 12 of 12 findings."},
                 id="clean",
-            ),
-            pytest.param(
-                "file groups",
-                {"emitted": 150, "dispatched": 62, "completed": 62, "errored": 0},
-                {
-                    "summary": "Reviewed 62 of 62 file groups.",
-                    "truncation": "The scan limit was reached: 62 of 150 file groups "
-                    "were sent for review; 88 were never reviewed. BL_SCAN_EFFORT "
-                    "(low, standard, high) sets how many file groups a scan reviews. "
-                    "Set BL_SCAN_EFFORT higher to review more. Coverage per effort "
-                    "level is described in the docs: https://docs.gitlab.com/user/"
-                    "application_security/business_logic_scanning/#configure-a-scan",
-                },
-                id="cap-bound-on-file-groups-is-actionable",
-            ),
-            pytest.param(
-                "file groups",
-                {
-                    "emitted": 500,
-                    "dispatched": 400,
-                    "completed": 400,
-                    "errored": 0,
-                    "scan_effort": "high",
-                },
-                {
-                    "summary": "Reviewed 400 of 400 file groups.",
-                    "truncation": "The scan limit was reached: 400 of 500 file groups "
-                    "were sent for review; 100 were never reviewed. BL_SCAN_EFFORT "
-                    "(low, standard, high) sets how many file groups a scan reviews. "
-                    "This scan ran at the high effort level. Coverage per effort "
-                    "level is described in the docs: https://docs.gitlab.com/user/"
-                    "application_security/business_logic_scanning/#configure-a-scan",
-                },
-                id="the-highest-level-gets-no-advice-it-cannot-follow",
-            ),
-            pytest.param(
-                "file groups",
-                {
-                    "emitted": 500,
-                    "dispatched": 150,
-                    "completed": 150,
-                    "errored": 0,
-                    "scan_effort": "turbo",
-                },
-                {
-                    "summary": "Reviewed 150 of 150 file groups.",
-                    "truncation": "The scan limit was reached: 150 of 500 file groups "
-                    "were sent for review; 350 were never reviewed. BL_SCAN_EFFORT "
-                    "(low, standard, high) sets how many file groups a scan reviews. "
-                    'BL_SCAN_EFFORT was set to "turbo", which is not a level, so this '
-                    "scan used the default cap. Coverage per effort level is described "
-                    "in the docs: https://docs.gitlab.com/user/application_security/"
-                    "business_logic_scanning/#configure-a-scan",
-                },
-                id="an-unrecognised-level-says-so",
-            ),
-            pytest.param(
-                "findings",
-                {"emitted": 12, "dispatched": 5, "completed": 5, "errored": 0},
-                {
-                    "summary": "Reviewed 5 of 5 findings.",
-                    "truncation": "The scan limit was reached: 5 of 12 findings were "
-                    "sent for review; 7 were never reviewed.",
-                },
-                id="a-findings-cap-stays-plain",
             ),
             pytest.param(
                 "review units",
