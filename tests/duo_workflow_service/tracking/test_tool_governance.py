@@ -4,7 +4,10 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from duo_workflow_service.tracking.tool_governance import track_tool_governance_event
+from duo_workflow_service.tracking.tool_governance import (
+    track_tool_approval_classification,
+    track_tool_governance_event,
+)
 from lib.internal_events.event_enum import EventEnum
 
 
@@ -147,3 +150,70 @@ class TestTrackToolGovernanceEvent:
             )
 
         mock_metrics.count_tool_governance_event.assert_called_once()
+
+
+class TestTrackToolApprovalClassification:
+    """The auto mode classifier's per-review event and metric."""
+
+    KWARGS = {
+        "flow_type": "chat",
+        "flow_id": "flow-1",
+        "tool_name": "run_command",
+        "backend": "openai_decisions",
+        "model": "gpt_6_luna",
+        "outcome": "deny",
+        "latency_ms": 420,
+        "fallback": False,
+        "truncated": True,
+    }
+
+    def test_emits_the_event_without_arguments_or_reasons(self, internal_event_client):
+        track_tool_approval_classification(internal_event_client, **self.KWARGS)
+
+        call_kwargs = internal_event_client.track_event.call_args.kwargs
+        properties = call_kwargs["additional_properties"]
+        assert call_kwargs["event_name"] == "classify_duo_workflow_tool_call"
+        assert call_kwargs["category"] == "chat"
+        assert properties.label == "chat"
+        assert properties.property == "deny"
+        assert properties.value == "flow-1"
+        assert properties.extra == {
+            "tool_name": "run_command",
+            "backend": "openai_decisions",
+            "model": "gpt_6_luna",
+            "latency_ms": 420,
+            "fallback": False,
+            "truncated": True,
+        }
+
+    def test_observes_the_duration_by_backend_and_outcome(self, internal_event_client):
+        with patch(
+            "duo_workflow_service.tracking.tool_governance.duo_workflow_metrics"
+        ) as metrics:
+            track_tool_approval_classification(internal_event_client, **self.KWARGS)
+
+        metrics.observe_tool_approval_classifier.assert_called_once_with(
+            flow_type="chat", backend="openai_decisions", outcome="deny", seconds=0.42
+        )
+
+    def test_a_failing_metric_still_emits_the_event(self, internal_event_client):
+        with (
+            patch(
+                "duo_workflow_service.tracking.tool_governance.duo_workflow_metrics"
+            ) as metrics,
+            patch("duo_workflow_service.tracking.tool_governance.log_exception"),
+        ):
+            metrics.observe_tool_approval_classifier.side_effect = RuntimeError("boom")
+            track_tool_approval_classification(internal_event_client, **self.KWARGS)
+
+        internal_event_client.track_event.assert_called_once()
+
+    def test_swallows_a_failing_event(self, internal_event_client):
+        internal_event_client.track_event.side_effect = RuntimeError("boom")
+
+        with patch(
+            "duo_workflow_service.tracking.tool_governance.log_exception"
+        ) as log_exception:
+            track_tool_approval_classification(internal_event_client, **self.KWARGS)
+
+        log_exception.assert_called_once()

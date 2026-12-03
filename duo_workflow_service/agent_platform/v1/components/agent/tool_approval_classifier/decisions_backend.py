@@ -111,7 +111,7 @@ class OpenAIDecisionsBackend:
         return ToolApprovalBackendName.OPENAI_DECISIONS
 
     @property
-    def model_identifier(self) -> str:
+    def model(self) -> str:
         return self._model_identifier
 
     async def review(

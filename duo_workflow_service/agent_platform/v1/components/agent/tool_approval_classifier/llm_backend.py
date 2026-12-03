@@ -103,15 +103,27 @@ class LLMReviewerBackend:
     Args:
         reviewer_name: The reviewer component's name, which scopes its answer in the isolated state.
         compiled_graph: The reviewer component's compiled graph.
+        model: The reviewer's model, by GitLab identifier, when known. Only reported.
     """
 
-    def __init__(self, *, reviewer_name: str, compiled_graph: ReviewerGraph):
+    def __init__(
+        self,
+        *,
+        reviewer_name: str,
+        compiled_graph: ReviewerGraph,
+        model: Optional[str] = None,
+    ):
         self._reviewer_name = reviewer_name
         self._compiled_graph = compiled_graph
+        self._model = model
 
     @property
     def name(self) -> ToolApprovalBackendName:
         return ToolApprovalBackendName.LLM
+
+    @property
+    def model(self) -> Optional[str]:
+        return self._model
 
     async def review(
         self, request: ToolApprovalRequest, config: RunnableConfig

@@ -1,8 +1,10 @@
 """Run a classifier backend on one pending tool call, failing closed."""
 
 import asyncio
-from dataclasses import replace
-from typing import Mapping, Optional, Protocol
+import time
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from typing import Callable, Mapping, Optional, Protocol
 
 import structlog.stdlib
 from langchain_core.runnables import RunnableConfig
@@ -22,8 +24,11 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "REVIEW_RUN_NAME",
     "TRUNCATED_CALL_REASON",
+    "ToolApprovalAttempt",
     "ToolApprovalBackend",
     "ToolApprovalClassifier",
+    "ToolApprovalOutcome",
+    "ToolApprovalRecorder",
 ]
 
 log = structlog.stdlib.get_logger(__name__)
@@ -36,6 +41,45 @@ TRUNCATED_CALL_REASON = "The call's arguments are too long to review in full."
 
 # The review's run name in traces, so a review can be found under the calling node, with the call in its metadata.
 REVIEW_RUN_NAME = "tool_approval_review"
+
+
+class ToolApprovalOutcome(StrEnum):
+    """How one backend's review of one call ended: a verdict, or why there was none."""
+
+    ALLOW = "allow"
+    ASK = "ask"
+    DENY = "deny"
+    NO_VERDICT = "no_verdict"
+    TIMEOUT = "timeout"
+    ERROR = "error"
+    INTERRUPTED = "interrupted"
+
+
+@dataclass(frozen=True)
+class ToolApprovalAttempt:
+    """One backend's review of one call, for telemetry. Holds no arguments, messages, or reasons.
+
+    Args:
+        tool_name: The reviewed call's tool.
+        backend: The backend that reviewed it.
+        model: The backend's model, by GitLab identifier, when known.
+        outcome: How the review ended.
+        latency_ms: How long the review took.
+        fallback: Whether the backend reviewed as the fallback.
+        truncated: Whether the call's arguments were cut before the backend saw them, so an ``allow`` became ``ask``.
+    """
+
+    tool_name: str
+    backend: ToolApprovalBackendName
+    model: Optional[str]
+    outcome: ToolApprovalOutcome
+    latency_ms: int
+    fallback: bool
+    truncated: bool = False
+
+
+# Called after every backend review. It must not raise; ToolApprovalClassifier logs and drops an error anyway.
+ToolApprovalRecorder = Callable[[ToolApprovalAttempt], None]
 
 
 class ToolApprovalBackend(Protocol):
@@ -53,6 +97,10 @@ class ToolApprovalBackend(Protocol):
 
     @property
     def name(self) -> ToolApprovalBackendName: ...
+
+    @property
+    def model(self) -> Optional[str]:
+        """The model the backend reviews with, by GitLab identifier, when known."""
 
     async def review(
         self, request: ToolApprovalRequest, config: RunnableConfig
@@ -76,6 +124,7 @@ class ToolApprovalClassifier:
         backend: The backend to review with.
         timeout_seconds: Wall-clock bound on one review, fallback included.
         fallback: The backend to review with when ``backend`` reaches no verdict.
+        recorder: Called with each backend review, for telemetry.
     """
 
     def __init__(
@@ -83,6 +132,7 @@ class ToolApprovalClassifier:
         backend: ToolApprovalBackend,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         fallback: Optional[ToolApprovalBackend] = None,
+        recorder: Optional[ToolApprovalRecorder] = None,
     ):
         if timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}")
@@ -93,6 +143,7 @@ class ToolApprovalClassifier:
         self._backend = backend
         self._fallback = fallback
         self._timeout_seconds = timeout_seconds
+        self._recorder = recorder
 
     @property
     def backend_name(self) -> ToolApprovalBackendName:
@@ -126,7 +177,19 @@ class ToolApprovalClassifier:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
-            review = await self._review(backend, request, config, remaining)
+            started = time.monotonic()
+            review, outcome = await self._review(backend, request, config, remaining)
+            self._record(
+                ToolApprovalAttempt(
+                    tool_name=request.tool_name,
+                    backend=backend.name,
+                    model=backend.model,
+                    outcome=outcome,
+                    latency_ms=round((time.monotonic() - started) * 1000),
+                    fallback=backend is not self._backend,
+                    truncated=request.truncated,
+                )
+            )
             if review is not None:
                 return review
 
@@ -138,7 +201,7 @@ class ToolApprovalClassifier:
         request: ToolApprovalRequest,
         config: Optional[RunnableConfig],
         timeout: float,
-    ) -> Optional[ToolApprovalReview]:
+    ) -> tuple[Optional[ToolApprovalReview], ToolApprovalOutcome]:
         log_context = {
             "tool_name": request.tool_name,
             "calling_agent": request.calling_agent,
@@ -163,7 +226,7 @@ class ToolApprovalClassifier:
                 timeout_seconds=self._timeout_seconds,
                 **log_context,
             )
-            return None
+            return None, ToolApprovalOutcome.TIMEOUT
         except GraphBubbleUp:
             # The backend's own run paused or redirected, for example on an approval for one of its own tools. It must
             # not be resumed: on resume, LangGraph reruns a node from the top, so if ``classify`` shared a node with the
@@ -172,20 +235,20 @@ class ToolApprovalClassifier:
                 "Tool approval classifier paused or redirected inside its own run; falling back to human approval",
                 **log_context,
             )
-            return None
+            return None, ToolApprovalOutcome.INTERRUPTED
         except Exception:  # pylint: disable=broad-exception-caught
             log.exception(
                 "Tool approval classifier failed; falling back to human approval",
                 **log_context,
             )
-            return None
+            return None, ToolApprovalOutcome.ERROR
 
         if review is None:
             log.info(
                 "Tool approval classifier reached no verdict; falling back to human approval",
                 **log_context,
             )
-            return None
+            return None, ToolApprovalOutcome.NO_VERDICT
 
         if not isinstance(review, ToolApprovalReview):
             log.warning(
@@ -193,7 +256,7 @@ class ToolApprovalClassifier:
                 review_type=type(review).__name__,
                 **log_context,
             )
-            return None
+            return None, ToolApprovalOutcome.ERROR
 
         if request.truncated and review.verdict == ToolApprovalVerdict.ALLOW:
             log.info(
@@ -210,7 +273,24 @@ class ToolApprovalClassifier:
             confidence=review.confidence,
             **log_context,
         )
-        return replace(review, backend=backend.name)
+        return replace(review, backend=backend.name), _VERDICT_OUTCOMES[review.verdict]
+
+    def _record(self, attempt: ToolApprovalAttempt) -> None:
+        if self._recorder is None:
+            return
+        try:
+            self._recorder(attempt)
+        except Exception:  # pylint: disable=broad-exception-caught
+            log.warning(
+                "Failed to record a tool approval classifier review", exc_info=True
+            )
+
+
+_VERDICT_OUTCOMES = {
+    ToolApprovalVerdict.ALLOW: ToolApprovalOutcome.ALLOW,
+    ToolApprovalVerdict.ASK: ToolApprovalOutcome.ASK,
+    ToolApprovalVerdict.DENY: ToolApprovalOutcome.DENY,
+}
 
 
 def _backend_config(

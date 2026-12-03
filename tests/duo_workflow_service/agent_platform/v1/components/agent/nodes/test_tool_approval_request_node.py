@@ -1489,6 +1489,10 @@ class _FakeBackend:
     def name(self):
         return self._name
 
+    @property
+    def model(self):
+        return None
+
     async def review(self, request, config):
         self.requests.append(request)
         self.configs.append(config)
