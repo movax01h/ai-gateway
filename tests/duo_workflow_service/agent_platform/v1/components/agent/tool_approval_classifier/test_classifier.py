@@ -15,8 +15,10 @@ from duo_workflow_service.agent_platform.constants import TOOL_APPROVAL_REVIEW_T
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
     REVIEW_RUN_NAME,
     TRUNCATED_CALL_REASON,
+    ToolApprovalAttempt,
     ToolApprovalBackendName,
     ToolApprovalClassifier,
+    ToolApprovalOutcome,
     ToolApprovalRequest,
     ToolApprovalReview,
     ToolApprovalVerdict,
@@ -46,6 +48,10 @@ class FakeBackend:
     @property
     def name(self) -> ToolApprovalBackendName:
         return self._name
+
+    @property
+    def model(self) -> Optional[str]:
+        return f"{self._name}_model"
 
     async def review(self, request, config):
         self.configs.append(config)
@@ -448,3 +454,103 @@ class TestFallback:
 
         assert await classifier.classify(REQUEST) is None
         assert fallback.configs == []
+
+
+class TestRecorder:
+    """Every backend review is recorded, with how it ended, for telemetry."""
+
+    def _classify(self, backend, fallback=None, **kwargs):
+        attempts: list[ToolApprovalAttempt] = []
+        classifier = ToolApprovalClassifier(
+            backend, fallback=fallback, recorder=attempts.append, **kwargs
+        )
+        return classifier, attempts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("verdict", list(ToolApprovalVerdict))
+    async def test_records_the_verdict(self, verdict):
+        classifier, attempts = self._classify(
+            FakeBackend(result=ToolApprovalReview(verdict=verdict))
+        )
+
+        await classifier.classify(REQUEST)
+
+        [attempt] = attempts
+        assert attempt.tool_name == "run_command"
+        assert attempt.backend == ToolApprovalBackendName.OPENAI_DECISIONS
+        assert attempt.model == "openai_decisions_model"
+        assert attempt.outcome == ToolApprovalOutcome(verdict.value)
+        assert attempt.latency_ms >= 0
+        assert attempt.fallback is False
+        assert attempt.truncated is False
+
+    @pytest.mark.asyncio
+    async def test_records_a_truncated_call(self):
+        """The event tells an ``ask`` the cut forced apart from one the backend chose."""
+        classifier, attempts = self._classify(
+            FakeBackend(result=ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW))
+        )
+
+        await classifier.classify(replace(REQUEST, truncated=True))
+
+        [attempt] = attempts
+        assert attempt.truncated is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("backend", "outcome"),
+        [
+            (FakeBackend(), ToolApprovalOutcome.NO_VERDICT),
+            (FakeBackend(error=RuntimeError("boom")), ToolApprovalOutcome.ERROR),
+            (FakeBackend(error=GraphInterrupt()), ToolApprovalOutcome.INTERRUPTED),
+        ],
+    )
+    async def test_records_why_there_was_no_verdict(self, backend, outcome):
+        classifier, attempts = self._classify(backend)
+
+        await classifier.classify(REQUEST)
+
+        assert [attempt.outcome for attempt in attempts] == [outcome]
+
+    @pytest.mark.asyncio
+    async def test_records_a_timeout(self):
+        classifier, attempts = self._classify(
+            FakeBackend(delay=1), timeout_seconds=0.01
+        )
+
+        await classifier.classify(REQUEST)
+
+        assert [attempt.outcome for attempt in attempts] == [
+            ToolApprovalOutcome.TIMEOUT
+        ]
+
+    @pytest.mark.asyncio
+    async def test_records_the_fallback_separately(self):
+        classifier, attempts = self._classify(
+            FakeBackend(),
+            fallback=FakeBackend(
+                name=ToolApprovalBackendName.LLM,
+                result=ToolApprovalReview(verdict=ToolApprovalVerdict.ASK),
+            ),
+        )
+
+        await classifier.classify(REQUEST)
+
+        assert [(a.backend, a.outcome, a.fallback) for a in attempts] == [
+            (
+                ToolApprovalBackendName.OPENAI_DECISIONS,
+                ToolApprovalOutcome.NO_VERDICT,
+                False,
+            ),
+            (ToolApprovalBackendName.LLM, ToolApprovalOutcome.ASK, True),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_failing_recorder_never_changes_the_review(self):
+        def _fail(_attempt):
+            raise RuntimeError("boom")
+
+        review = ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW)
+        classifier = ToolApprovalClassifier(FakeBackend(result=review), recorder=_fail)
+
+        assert (await classifier.classify(REQUEST)).verdict == ToolApprovalVerdict.ALLOW

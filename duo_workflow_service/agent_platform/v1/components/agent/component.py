@@ -67,6 +67,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_class
     TOOL_APPROVAL_REVIEW_SCHEMA_ID,
     LLMReviewerBackend,
     OpenAIDecisionsBackend,
+    ToolApprovalAttempt,
     ToolApprovalClassifier,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
@@ -110,6 +111,9 @@ from duo_workflow_service.conversation.history_optimizer.schema import (
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.entities.state import get_model_max_context_token_limit
 from duo_workflow_service.tools.toolset import Toolset
+from duo_workflow_service.tracking.tool_governance import (
+    track_tool_approval_classification,
+)
 from lib.context import get_model_metadata
 from lib.feature_flags.context import FeatureFlag, is_feature_enabled
 from lib.internal_events import InternalEventsClient
@@ -140,6 +144,16 @@ RUNTIME_INJECTED_VARS = (
 # `default_iteration_warning_offset`, which uses this for budgets of 20 or more and
 # half the budget below that, never dropping below one cycle.
 _DEFAULT_ITERATION_WARNING_OFFSET: int = 10
+
+
+def _model_identifier(model_tags: list[str] | str | None) -> Optional[str]:
+    """The GitLab identifier of the model these tags resolve to in this request, when known.
+
+    Only reported.
+    """
+    metadata = get_model_metadata(model_tags)
+    llm_definition = getattr(metadata, "llm_definition", None)
+    return getattr(llm_definition, "gitlab_identifier", None)
 
 
 def default_iteration_warning_offset(threshold: int) -> Optional[int]:
@@ -961,8 +975,25 @@ class AgentComponentBase(PromptReference, BaseComponent):
         llm = LLMReviewerBackend(
             reviewer_name=reviewer.name,
             compiled_graph=reviewer.compile_as_tool_approval_reviewer(),
+            model=_model_identifier(reviewer.model_tags),
         )
-        return ToolApprovalClassifier(decisions, fallback=llm)
+        return ToolApprovalClassifier(
+            decisions, fallback=llm, recorder=self._track_tool_approval_attempt
+        )
+
+    def _track_tool_approval_attempt(self, attempt: ToolApprovalAttempt) -> None:
+        track_tool_approval_classification(
+            self.internal_event_client,
+            flow_type=self.flow_type.value,
+            flow_id=self.flow_id,
+            tool_name=attempt.tool_name,
+            backend=str(attempt.backend),
+            model=attempt.model,
+            outcome=attempt.outcome.value,
+            latency_ms=attempt.latency_ms,
+            fallback=attempt.fallback,
+            truncated=attempt.truncated,
+        )
 
     def _goal_input_key(self) -> BaseIOKey:
         """The key this component reads its goal from: a subagent bound to a supervisor reads its delegation prompt."""

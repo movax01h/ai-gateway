@@ -185,7 +185,7 @@ class TestReviewFromDecision:
 class TestOpenAIDecisionsBackend:
     def test_is_the_openai_decisions_backend(self, backend):
         assert backend.name == ToolApprovalBackendName.OPENAI_DECISIONS
-        assert backend.model_identifier == "gpt_6_luna"
+        assert backend.model == "gpt_6_luna"
 
     @pytest.mark.parametrize("min_probability", [-0.1, 1.1])
     def test_rejects_a_threshold_outside_0_to_1(self, registry, user, min_probability):
