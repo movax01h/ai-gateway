@@ -19,6 +19,7 @@ OTHER = "22222222-2222-4222-8222-222222222222"
 GITLAB = "https://gitlab.com"
 ENV = "DUO_WORKFLOW_AUTH__ENABLED_FLOW_INSTANCE_UIDS"
 ENFORCE_ENV = "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT"
+OPEN_ENV = "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS"
 SERVICE = "gitlab-duo-workflow-service"
 
 
@@ -205,6 +206,21 @@ def test_enabled_gated_flows():
             "bl_security"
         ]
         assert enabled_gated_flows(_user(OTHER), gitlab_issuer=GITLAB) == []
+
+
+@pytest.mark.parametrize(
+    ("open_flows", "enforce", "expected"),
+    [
+        ("bl_security", "true", ["bl_security"]),
+        (" developer , bl_security ", "true", ["bl_security"]),
+        ("bl_security_extra", "true", []),
+        ("bl_security", "", []),
+    ],
+)
+def test_open_gated_flows_enable_every_instance(open_flows, enforce, expected):
+    with patch.dict(os.environ, {OPEN_ENV: open_flows, ENFORCE_ENV: enforce, ENV: ""}):
+        for user in (_user(OTHER), _user("")):
+            assert enabled_gated_flows(user, gitlab_issuer=GITLAB) == expected
 
 
 @pytest.mark.parametrize(
