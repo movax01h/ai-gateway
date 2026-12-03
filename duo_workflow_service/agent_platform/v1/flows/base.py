@@ -19,7 +19,7 @@ from ai_gateway.response_schemas import InlineResponseSchemaRegistry
 from ai_gateway.response_schemas.base import BaseResponseSchemaRegistry
 from contract import contract_pb2
 from duo_workflow_service.agent_platform.core.inbox import RunInbox
-from duo_workflow_service.agent_platform.core.inbox.message import InboundMessage
+from duo_workflow_service.agent_platform.core.inbox.message import InboxItem
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -401,7 +401,7 @@ class Flow(AbstractWorkflow):
         return self._with_inbox(invocation)
 
     def _with_inbox(
-        self, invocation: GraphInvocation, messages: Sequence[InboundMessage] = ()
+        self, invocation: GraphInvocation, messages: Sequence[InboxItem] = ()
     ) -> GraphInvocation:
         """Hand `invocation` the run's inbox, for a run that delivers through one.
 

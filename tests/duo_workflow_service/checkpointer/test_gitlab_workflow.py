@@ -6,7 +6,7 @@ import operator
 import zlib
 from asyncio import CancelledError
 from copy import deepcopy
-from typing import Annotated, Any, Optional, Sequence, TypedDict
+from typing import Annotated, Any, Literal, Optional, Sequence, TypedDict
 from unittest.mock import ANY, AsyncMock, Mock, call, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -9609,3 +9609,77 @@ class TestAStateUpdateNamesNoMailboxMessage:
             violation.startswith("early") for violation in mailbox_rails.violations
         )
         assert mailbox_rails.lost_messages() == [_MESSAGE]
+
+
+class TestWhatTheTipOfAStoppedTurnHolds:
+    """What ``GitLabWorkflow`` keeps of a run that stopped, which the chat engine reads back as the tip.
+
+    ``ChatFlow`` recovers a stopped turn from the tip, and reads the recovery back from its stored state
+    (``ChatFlow._recover_turn``, ``classify_tip``).
+    """
+
+    _CONFIG: RunnableConfig = {"configurable": {"thread_id": "1"}}
+
+    @staticmethod
+    def _save(
+        source: Literal["input", "loop"], **channel_values: Any
+    ) -> tuple[RunnableConfig, Checkpoint, CheckpointMetadata, ChannelVersions]:
+        """A save of a new top-level checkpoint, as LangGraph hands it to the saver."""
+        return (
+            {
+                "configurable": {
+                    "thread_id": "1",
+                    "checkpoint_ns": TOP_LEVEL_CHECKPOINT_NS,
+                }
+            },
+            {**empty_checkpoint(), "channel_values": channel_values},
+            {"source": source, "step": -1 if source == "input" else 0, "parents": {}},
+            {},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class",
+        [InMemoryRails, GraphQLTipRails],
+        ids=["tip read over REST", "tip from the workflow config"],
+    )
+    async def test_an_input_checkpoint_keeps_the_input_it_queues(
+        self, rails_class: type[InMemoryRails]
+    ):
+        """A turn that stopped before its first node left this at the tip, with the turn's input still queued."""
+        rails = rails_class()
+        queued = {"status": "execution", "ui_chat_log": ["the stopped message"]}
+        await gitlab_savers(rails)().aput(
+            *self._save("input", status="idle", __start__=queued)
+        )
+
+        tip = await gitlab_savers(rails)().aget_tuple(self._CONFIG)
+
+        assert tip is not None
+        assert tip.metadata["source"] == "input"
+        assert tip.checkpoint["channel_values"]["__start__"] == queued
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class",
+        [InMemoryRails, GraphQLTipRails],
+        ids=["tip read over REST", "tip from the workflow config"],
+    )
+    async def test_a_status_write_is_not_stored_with_the_tip(
+        self, rails_class: type[InMemoryRails]
+    ):
+        """A recovery's status is a write until its first step is saved, so the tip still holds the stopped status."""
+        rails = rails_class()
+        saved = await gitlab_savers(rails)().aput(
+            *self._save("loop", status="execution")
+        )
+
+        await gitlab_savers(rails)().aput_writes(
+            saved, [("status", WorkflowStatusEnum.RECOVERY.value)], "task-1"
+        )
+
+        tip = await gitlab_savers(rails)().aget_tuple(self._CONFIG)
+        assert tip is not None
+        assert not tip.pending_writes
+        assert tip.checkpoint["channel_values"]["status"] == "execution"
+        assert rails.stored()[-1]["writes"] == []
