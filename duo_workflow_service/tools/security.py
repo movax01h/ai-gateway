@@ -7,7 +7,7 @@ from urllib.parse import quote
 import structlog
 from langchain_core.tools import ToolException
 from packaging.version import Version
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.tools.ascp.utils import parse_graphql_errors
@@ -30,6 +30,7 @@ from duo_workflow_service.tools.tier_access_checker import (
 from duo_workflow_service.tools.version_compatibility import (
     supports_project_vulnerabilities_rest_scope,
     supports_security_scan_coverage_tools,
+    supports_security_scan_profile_attach_modes,
 )
 from duo_workflow_service.tools.vulnerabilities.queries.vulnerabilities import (
     LIST_VULNERABILITIES_QUERY,
@@ -106,6 +107,7 @@ DISMISSAL_REASONS_DESCRIPTION = ", ".join(VulnerabilityDismissalReason)
 
 
 __all__ = [
+    "AttachSecurityScanProfile",
     "ConfirmVulnerability",
     "CreateVulnerabilityIssue",
     "DismissVulnerability",
@@ -509,6 +511,293 @@ mutation($vulnerabilityId: VulnerabilityID!, $comment: String, $dismissalReason:
         self, args: DismissVulnerabilityInput, _tool_response: Any = None
     ) -> str:
         return f"Dismiss vulnerability {args.vulnerability_id}"
+
+
+_SECURITY_SCAN_PROFILE_GID_PREFIX = "gid://gitlab/Security::ScanProfile/"
+_ATTACHABLE_DEFAULT_SCAN_PROFILE_KEYS = frozenset(
+    {"sast", "secret_detection", "dependency_scanning"}
+)
+_MAX_SCAN_PROFILE_ATTACH_TARGETS = 100
+_MAX_SCAN_PROFILES_PER_ATTACH = 10
+
+
+def _to_gid(value: str, prefix: str) -> str:
+    return value if value.startswith("gid://") else f"{prefix}{value}"
+
+
+def _attach_failure(profile_id: str, applied: list[str], error: str) -> str:
+    return (
+        f"Failed to attach {profile_id}: {error}. It may be partly applied. "
+        f"Profiles already attached: {', '.join(applied) or 'none'}."
+    )
+
+
+def _id_preview(ids: list[str]) -> str:
+    preview = ", ".join(ids[:3])
+    return f"{preview} and {len(ids) - 3} more" if len(ids) > 3 else preview
+
+
+_ATTACH_SECURITY_SCAN_PROFILE_MUTATION = """
+mutation($input: SecurityScanProfileAttachInput!) {
+    securityScanProfileAttach(input: $input) {
+        errors
+    }
+}
+"""
+
+_ATTACH_ATTEMPT_EVENT = "Security scan profile attach attempt"
+_ATTACH_RESULT_EVENT = "Security scan profile attach result"
+_ATTACH_PARTIAL_REASON = "attach_errors"
+_PROFILE_LIMIT_ERROR = "has reached the maximum limit of scan profiles"
+
+_DESTRUCTIVE_MODE_NOTES = {
+    "SET": " Removes other profiles of the same scan type from the targets.",
+    "REPLACE": " Replaces existing profiles of the same scan type on the targets.",
+}
+
+
+class AttachSecurityScanProfileInput(BaseModel):
+    security_scan_profile_ids: list[GitLabGlobalIdStr] = Field(
+        min_length=1,
+        max_length=_MAX_SCAN_PROFILES_PER_ATTACH,
+        description="Global IDs of the scan profiles to attach, applied in order, for example "
+        "['gid://gitlab/Security::ScanProfile/sast', 'gid://gitlab/Security::ScanProfile/12'].",
+    )
+    mode: Literal["SET", "REPLACE", "APPEND", "FILL_PROFILE_GAPS", "FILL_SCAN_GAPS"] = (
+        Field(
+            description="How the profile is attached relative to existing profiles of the same scan type. "
+            "One of FILL_SCAN_GAPS, FILL_PROFILE_GAPS, REPLACE, APPEND or SET; see the tool description."
+        )
+    )
+    project_ids: list[GitLabGlobalIdStr] = Field(
+        default_factory=list,
+        max_length=_MAX_SCAN_PROFILE_ATTACH_TARGETS,
+        description="Project global IDs ('gid://gitlab/Project/1') or numeric IDs to attach the profile to.",
+    )
+    group_ids: list[GitLabGlobalIdStr] = Field(
+        default_factory=list,
+        max_length=_MAX_SCAN_PROFILE_ATTACH_TARGETS,
+        description="Group global IDs ('gid://gitlab/Group/1') or numeric IDs. "
+        "Attaches to every project in the group, in the background.",
+    )
+
+    @field_validator(
+        "security_scan_profile_ids", "project_ids", "group_ids", mode="before"
+    )
+    @classmethod
+    def coerce_to_list(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"Invalid JSON string: {e}")
+            if not isinstance(parsed, list):
+                raise ValueError(
+                    f"Expected JSON string to deserialize to a list, got {type(parsed).__name__}"
+                )
+            return parsed
+        return v
+
+    @field_validator("security_scan_profile_ids")
+    @classmethod
+    def validate_profile_ids(cls, v: list[str]) -> list[str]:
+        for profile_id in v:
+            profile_gid = _to_gid(profile_id, _SECURITY_SCAN_PROFILE_GID_PREFIX)
+            profile_key = profile_gid.removeprefix(_SECURITY_SCAN_PROFILE_GID_PREFIX)
+            if (
+                not profile_key.isdigit()
+                and profile_key not in _ATTACHABLE_DEFAULT_SCAN_PROFILE_KEYS
+            ):
+                raise ValueError(
+                    f"Unsupported scan profile '{profile_gid}'. Default profiles must be one of: "
+                    f"{', '.join(sorted(_ATTACHABLE_DEFAULT_SCAN_PROFILE_KEYS))}."
+                )
+        return v
+
+    @model_validator(mode="after")
+    def validate_targets(self) -> "AttachSecurityScanProfileInput":
+        if not self.project_ids and not self.group_ids:
+            raise ValueError("Provide at least one project ID or group ID.")
+        if (
+            len(self.project_ids) + len(self.group_ids)
+            > _MAX_SCAN_PROFILE_ATTACH_TARGETS
+        ):
+            raise ValueError(
+                f"Provide at most {_MAX_SCAN_PROFILE_ATTACH_TARGETS} project and group IDs combined."
+            )
+        return self
+
+
+class AttachSecurityScanProfile(DuoBaseTool):
+    tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
+    name: str = "attach_security_scan_profile"
+    description: str = """Attach one or more security scan profiles to projects and groups using GraphQL.
+
+    Pass every profile to apply in one call, up to 10, so the user approves once. Each profile is applied
+    to the same targets with the same mode, in order.
+
+    Profiles are global IDs. Saved profiles have a numeric ID, for example
+    'gid://gitlab/Security::ScanProfile/12'. GitLab default profiles use the scan type key, for example
+    'gid://gitlab/Security::ScanProfile/sast'. Only the SAST, Secret Detection and Dependency Scanning default
+    profiles are allowed: 'sast', 'secret_detection' and 'dependency_scanning'.
+
+    `mode` is required:
+    - FILL_SCAN_GAPS: attach only to projects with no profile of this type and no scan coverage for it.
+    - FILL_PROFILE_GAPS: attach only to projects with no profile of this type, even if CI YAML already scans.
+    - REPLACE: replace existing profiles of this type, only on projects that already have one.
+    - APPEND: add the profile alongside existing profiles of this type.
+    - SET: attach to all target projects and remove their other profiles of this type.
+
+    Pass at least one of `project_ids` or `group_ids`, up to 100 IDs in total.
+    Group attaches run in the background: the response only confirms they were scheduled.
+
+    Profiles are attached in order. When some projects already have the maximum number of scan profiles, the
+    profile is still attached to the other targets: the tool lists those projects per profile in `profile_errors`
+    and continues. Errors for projects in `group_ids` are not reported, because groups are attached in the
+    background. On any other error the tool stops and reports the profiles already attached. The failed profile
+    may be partly applied.
+
+    For example:
+    - Fill SAST and Secret Detection gaps across a group:
+        attach_security_scan_profile(
+            security_scan_profile_ids=[
+                "gid://gitlab/Security::ScanProfile/sast",
+                "gid://gitlab/Security::ScanProfile/secret_detection",
+            ],
+            mode="FILL_SCAN_GAPS",
+            group_ids=["gid://gitlab/Group/42"]
+        )
+    """
+    args_schema: Type[BaseModel] = AttachSecurityScanProfileInput
+
+    async def _execute(self, **kwargs: Any) -> str:
+        args = AttachSecurityScanProfileInput.model_validate(kwargs)
+        if not supports_security_scan_profile_attach_modes():
+            raise ToolException(
+                "Attaching security scan profiles requires GitLab 19.6 or later."
+            )
+
+        profile_ids = [
+            _to_gid(pid, _SECURITY_SCAN_PROFILE_GID_PREFIX)
+            for pid in args.security_scan_profile_ids
+        ]
+        project_ids = [
+            _to_gid(pid, "gid://gitlab/Project/") for pid in args.project_ids
+        ]
+        group_ids = [_to_gid(gid, "gid://gitlab/Group/") for gid in args.group_ids]
+
+        applied: list[str] = []
+        profile_errors: dict[str, list[str]] = {}
+        for profile_id in profile_ids:
+            reason, errors = await self._attach(
+                {
+                    "securityScanProfileId": profile_id,
+                    "projectIds": project_ids,
+                    "groupIds": group_ids,
+                    "mode": args.mode,
+                }
+            )
+            self._log_attach(_ATTACH_ATTEMPT_EVENT, args, reason, profile_id=profile_id)
+            if reason == _ATTACH_PARTIAL_REASON:
+                profile_errors[profile_id] = errors
+            elif reason:
+                self._log_attach(
+                    _ATTACH_RESULT_EVENT, args, reason, applied_profile_ids=applied
+                )
+                raise ToolException(
+                    _attach_failure(profile_id, applied, "; ".join(errors))
+                )
+            applied.append(profile_id)
+
+        self._log_attach(
+            _ATTACH_RESULT_EVENT,
+            args,
+            _ATTACH_PARTIAL_REASON if profile_errors else None,
+            applied_profile_ids=applied,
+        )
+        result: dict[str, Any] = {
+            "attached_profile_ids": applied,
+            "scheduled_for_groups": bool(group_ids),
+        }
+        if profile_errors:
+            result["profile_errors"] = profile_errors
+        return json.dumps(result)
+
+    async def _attach(
+        self, attach_input: dict[str, Any]
+    ) -> tuple[Optional[str], list[str]]:
+        try:
+            response = self._process_http_response(
+                identifier="mutation",
+                response=await self.gitlab_client.apost(
+                    path="/api/graphql",
+                    body=json.dumps(
+                        {
+                            "query": _ATTACH_SECURITY_SCAN_PROFILE_MUTATION,
+                            "variables": {"input": attach_input},
+                        }
+                    ),
+                ),
+            )
+        except ToolException as e:
+            return "http_error", [str(e)]
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            log_exception(
+                e, extra={"context": _ATTACH_ATTEMPT_EVENT, "tool": self.name}
+            )
+            return "request_error", [str(e) or type(e).__name__]
+
+        attach = (response.get("data") or {}).get("securityScanProfileAttach") or {}
+        graphql_errors = [
+            str(error.get("message", error)) for error in response.get("errors") or []
+        ]
+        if graphql_errors:
+            return "graphql_error", graphql_errors
+        if not attach:
+            return "no_result", ["no result returned"]
+        attach_errors = attach.get("errors") or []
+        if not attach_errors:
+            return None, []
+        partial = all(_PROFILE_LIMIT_ERROR in error for error in attach_errors)
+        return (_ATTACH_PARTIAL_REASON if partial else "attach_error"), attach_errors
+
+    def _log_attach(
+        self,
+        event: str,
+        args: AttachSecurityScanProfileInput,
+        reason: Optional[str],
+        **fields: Any,
+    ) -> None:
+        if reason == _ATTACH_PARTIAL_REASON:
+            outcome = "partial"
+        else:
+            outcome = "failure" if reason else "success"
+        (log.warning if reason else log.info)(
+            event,
+            tool=self.name,
+            mode=args.mode,
+            project_count=len(args.project_ids),
+            group_count=len(args.group_ids),
+            outcome=outcome,
+            reason=reason,
+            **fields,
+        )
+
+    def format_display_message(
+        self, args: AttachSecurityScanProfileInput, _tool_response: Any = None
+    ) -> str:
+        targets = " and ".join(
+            f"{len(ids)} {noun} ({_id_preview(ids)})"
+            for noun, ids in (
+                ("projects", args.project_ids),
+                ("groups", args.group_ids),
+            )
+            if ids
+        )
+        return (
+            f"Attach scan profiles {', '.join(args.security_scan_profile_ids)} ({args.mode}) "
+            f"to {targets}.{_DESTRUCTIVE_MODE_NOTES.get(args.mode, '')}"
+        )
 
 
 class CreateVulnerabilityIssueInput(BaseModel):
