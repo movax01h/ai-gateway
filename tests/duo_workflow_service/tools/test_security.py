@@ -16,14 +16,18 @@ from duo_workflow_service.tools.security import (
     CreateVulnerabilityIssueInput,
     DismissVulnerability,
     DismissVulnerabilityInput,
+    GetSecurityScanCoverage,
     LinkVulnerabilityToIssue,
     LinkVulnerabilityToIssueInput,
     LinkVulnerabilityToMergeRequest,
     LinkVulnerabilityToMergeRequestInput,
+    ListSecurityScanProfiles,
+    ListSecurityScanProfilesInput,
     ListVulnerabilities,
     ListVulnerabilitiesInput,
     RevertToDetectedVulnerability,
     RevertToDetectedVulnerabilityInput,
+    SecurityScanFullPathInput,
     VulnerabilityDismissalReason,
     VulnerabilityReportType,
     VulnerabilitySeverity,
@@ -2788,3 +2792,537 @@ def test_vulnerability_ids_limit_exposed_in_tool_schema(input_class):
     assert field_schema["items"]["maxLength"] == MAX_GITLAB_GLOBAL_ID_LENGTH
     description = field_schema["description"]
     assert f"Up to {MAX_VULNERABILITY_IDS} can be provided" in description
+
+
+def _group_status(analyzer_type, success, failure=0, stale=0, total=20):
+    return {
+        "analyzerType": analyzer_type,
+        "success": success,
+        "failure": failure,
+        "stale": stale,
+        "totalProjectsCount": total,
+    }
+
+
+def _scan_tool_args(tool_class):
+    if tool_class is ListSecurityScanProfiles:
+        return {"full_path": "security-scans-demo", "target_type": "group"}
+    return {"full_path": "security-scans-demo"}
+
+
+def _coverage_response(group=None, project=None):
+    return {"data": {"group": group, "project": project}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+@pytest.mark.parametrize(
+    "full_path,normalized_path",
+    [
+        ("security-scans-demo", "security-scans-demo"),
+        ("/security-scans-demo/", "security-scans-demo"),
+    ],
+)
+async def test_get_security_scan_coverage_group_with_gaps(
+    gitlab_client_mock, metadata, full_path, normalized_path
+):
+    gitlab_client_mock.apost = AsyncMock(
+        return_value=_coverage_response(
+            group={
+                "id": "gid://gitlab/Group/208",
+                "fullPath": "security-scans-demo",
+                "analyzerStatuses": [
+                    _group_status("SAST", 6, failure=3, stale=1),
+                    _group_status("SECRET_DETECTION_PIPELINE_BASED", 4),
+                    _group_status("SECRET_DETECTION_SECRET_PUSH_PROTECTION", 20),
+                    _group_status("SECRET_DETECTION", 20),
+                    _group_status("CONTAINER_SCANNING", 1, stale=1),
+                    _group_status("DEPENDENCY_SCANNING_POST_PROCESSING", 5),
+                    _group_status("SOME_NEW_SCANNER", 1),
+                    _group_status("DAST", 0),
+                ],
+            }
+        )
+    )
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    response = await tool.arun({"full_path": full_path})
+
+    assert json.loads(response) == {
+        "target": {
+            "type": "group",
+            "id": "gid://gitlab/Group/208",
+            "full_path": "security-scans-demo",
+        },
+        "fully_covered": False,
+        "scanners": [
+            {
+                "scan_type": "SAST",
+                "name": "SAST",
+                "covered_projects": 10,
+                "failed_projects": 3,
+                "stale_projects": 1,
+                "total_projects": 20,
+                "projects_without_coverage": 10,
+                "percent_covered": 50,
+            },
+            {
+                "scan_type": "SECRET_DETECTION",
+                "name": "Secret Detection",
+                "covered_projects": 20,
+                "failed_projects": 0,
+                "stale_projects": 0,
+                "total_projects": 20,
+                "projects_without_coverage": 0,
+                "percent_covered": 100,
+            },
+            {
+                "scan_type": "DEPENDENCY_SCANNING",
+                "name": "Dependency Scanning",
+                "covered_projects": 0,
+                "failed_projects": 0,
+                "stale_projects": 0,
+                "total_projects": 20,
+                "projects_without_coverage": 20,
+                "percent_covered": 0,
+            },
+        ],
+        "other_scanners": [
+            {
+                "scan_type": "SECRET_DETECTION_PIPELINE_BASED",
+                "name": "Pipeline secret detection",
+                "covered_projects": 4,
+                "failed_projects": 0,
+                "stale_projects": 0,
+                "total_projects": 20,
+                "projects_without_coverage": 16,
+                "percent_covered": 20,
+            },
+            {
+                "scan_type": "SECRET_DETECTION_SECRET_PUSH_PROTECTION",
+                "name": "Secret push protection",
+                "covered_projects": 20,
+                "failed_projects": 0,
+                "stale_projects": 0,
+                "total_projects": 20,
+                "projects_without_coverage": 0,
+                "percent_covered": 100,
+            },
+            {
+                "scan_type": "CONTAINER_SCANNING",
+                "name": "Container Scanning",
+                "covered_projects": 2,
+                "failed_projects": 0,
+                "stale_projects": 1,
+                "total_projects": 20,
+                "projects_without_coverage": 18,
+                "percent_covered": 10,
+            },
+            {
+                "scan_type": "SOME_NEW_SCANNER",
+                "name": "Some New Scanner",
+                "covered_projects": 1,
+                "failed_projects": 0,
+                "stale_projects": 0,
+                "total_projects": 20,
+                "projects_without_coverage": 19,
+                "percent_covered": 5,
+            },
+        ],
+    }
+    gitlab_client_mock.apost.assert_called_once()
+    body = json.loads(gitlab_client_mock.apost.call_args.kwargs["body"])
+    assert body["variables"] == {"fullPath": normalized_path}
+    assert "analyzerStatuses" in body["query"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+@pytest.mark.parametrize(
+    "statuses,percents,fully_covered",
+    [
+        (
+            [
+                _group_status("SAST", 20),
+                _group_status("SECRET_DETECTION", 18, stale=2),
+                _group_status("DEPENDENCY_SCANNING", 19, failure=1),
+                _group_status("DAST", 0),
+            ],
+            [100, 100, 100],
+            True,
+        ),
+        (
+            [
+                _group_status("SAST", 199, total=200),
+                _group_status("SECRET_DETECTION", 200, total=200),
+                _group_status("DEPENDENCY_SCANNING", 200, total=200),
+            ],
+            [99, 100, 100],
+            False,
+        ),
+        ([], [0, 0, 0], False),
+    ],
+    ids=["fully_covered", "floors_percent", "no_projects"],
+)
+async def test_get_security_scan_coverage_group_totals(
+    gitlab_client_mock, metadata, statuses, percents, fully_covered
+):
+    gitlab_client_mock.apost = AsyncMock(
+        return_value=_coverage_response(
+            group={
+                "id": "gid://gitlab/Group/208",
+                "fullPath": "security-scans-demo",
+                "analyzerStatuses": statuses,
+            }
+        )
+    )
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    result = json.loads(await tool.arun({"full_path": "security-scans-demo"}))
+
+    assert result["fully_covered"] is fully_covered
+    assert [s["percent_covered"] for s in result["scanners"]] == percents
+    assert result["other_scanners"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+@pytest.mark.parametrize(
+    "response",
+    [
+        _coverage_response(
+            group={
+                "id": "gid://gitlab/Group/1",
+                "fullPath": "g",
+                "analyzerStatuses": None,
+            }
+        ),
+        _coverage_response(
+            project={
+                "id": "gid://gitlab/Project/1",
+                "fullPath": "g",
+                "analyzerStatuses": None,
+            }
+        ),
+    ],
+    ids=["group", "project"],
+)
+async def test_get_security_scan_coverage_unavailable(
+    gitlab_client_mock, metadata, response
+):
+    gitlab_client_mock.apost = AsyncMock(return_value=response)
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    with pytest.raises(ToolException, match="Scan coverage is unavailable for g"):
+        await tool.arun({"full_path": "g"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize(
+    "gl_version,statuses,expected,expected_other,fully_covered",
+    [
+        (
+            "19.7.0",
+            [
+                {"analyzerType": "SAST", "status": "SUCCESS"},
+                {"analyzerType": "SECRET_DETECTION", "status": "FAILED"},
+                {"analyzerType": "DEPENDENCY_SCANNING", "status": "STALE"},
+            ],
+            [(True, "SUCCESS"), (True, "FAILED"), (True, "STALE")],
+            [],
+            True,
+        ),
+        (
+            "19.7.0",
+            [
+                {"analyzerType": "SAST", "status": "SUCCESS"},
+                {
+                    "analyzerType": "SECRET_DETECTION_PIPELINE_BASED",
+                    "status": "NOT_CONFIGURED",
+                },
+                {"analyzerType": "CONTAINER_SCANNING", "status": "SUCCESS"},
+                {"analyzerType": "SECRET_DETECTION", "status": "SUCCESS"},
+                {"analyzerType": "DAST", "status": "NOT_CONFIGURED"},
+                {"analyzerType": "SAST_IAC", "status": "FAILED"},
+            ],
+            [(True, "SUCCESS"), (True, "SUCCESS"), (False, "NOT_CONFIGURED")],
+            [
+                {
+                    "scan_type": "CONTAINER_SCANNING",
+                    "name": "Container Scanning",
+                    "covered": True,
+                    "status": "SUCCESS",
+                },
+                {
+                    "scan_type": "SAST_IAC",
+                    "name": "Infrastructure as Code scanning",
+                    "covered": True,
+                    "status": "FAILED",
+                },
+            ],
+            False,
+        ),
+    ],
+)
+async def test_get_security_scan_coverage_project(
+    gitlab_client_mock, metadata, statuses, expected, expected_other, fully_covered
+):
+    gitlab_client_mock.apost = AsyncMock(
+        return_value=_coverage_response(
+            project={
+                "id": "gid://gitlab/Project/1",
+                "fullPath": "g/p",
+                "analyzerStatuses": statuses,
+            }
+        )
+    )
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    result = json.loads(await tool.arun({"full_path": "g/p"}))
+
+    assert result["target"] == {
+        "type": "project",
+        "id": "gid://gitlab/Project/1",
+        "full_path": "g/p",
+    }
+    assert result["fully_covered"] is fully_covered
+    assert [s["scan_type"] for s in result["scanners"]] == [
+        "SAST",
+        "SECRET_DETECTION",
+        "DEPENDENCY_SCANNING",
+    ]
+    assert [(s["covered"], s["status"]) for s in result["scanners"]] == expected
+    assert result["other_scanners"] == expected_other
+
+
+def _profiles_group(profiles):
+    return {
+        "fullPath": "security-scans-demo",
+        "availableSecurityScanProfiles": profiles,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+@pytest.mark.parametrize(
+    "full_path,target_type,normalized_path",
+    [
+        ("security-scans-demo/sub", "group", "security-scans-demo/sub"),
+        ("/security-scans-demo/sub/", "group", "security-scans-demo/sub"),
+        (
+            "security-scans-demo/sub/project",
+            "project",
+            "security-scans-demo/sub/project",
+        ),
+    ],
+)
+async def test_list_security_scan_profiles(
+    gitlab_client_mock, metadata, full_path, target_type, normalized_path
+):
+    group = _profiles_group(
+        [
+            {
+                "id": "gid://gitlab/Security::ScanProfile/sast",
+                "name": "SAST default",
+                "description": "Default SAST",
+                "scanType": "SAST",
+                "gitlabRecommended": True,
+            },
+            {
+                "id": "gid://gitlab/Security::ScanProfile/12",
+                "name": "Strict secrets",
+                "description": None,
+                "scanType": "SECRET_DETECTION",
+                "gitlabRecommended": False,
+            },
+            {
+                "id": "gid://gitlab/Security::ScanProfile/triage_and_remediation",
+                "name": "Triage",
+                "description": "Triage",
+                "scanType": "TRIAGE_AND_REMEDIATION",
+                "gitlabRecommended": True,
+            },
+        ]
+    )
+    data = {"group": group} if target_type == "group" else {"project": {"group": group}}
+    gitlab_client_mock.apost = AsyncMock(return_value={"data": data})
+    tool = ListSecurityScanProfiles(metadata=metadata)
+
+    response = await tool.arun({"full_path": full_path, "target_type": target_type})
+
+    assert json.loads(response) == {
+        "profiles": [
+            {
+                "id": "gid://gitlab/Security::ScanProfile/sast",
+                "name": "SAST default",
+                "scan_type": "SAST",
+                "gitlab_recommended": True,
+                "description": "Default SAST",
+            },
+            {
+                "id": "gid://gitlab/Security::ScanProfile/12",
+                "name": "Strict secrets",
+                "scan_type": "SECRET_DETECTION",
+                "gitlab_recommended": False,
+                "description": None,
+            },
+        ]
+    }
+    gitlab_client_mock.apost.assert_called_once()
+    body = json.loads(gitlab_client_mock.apost.call_args.kwargs["body"])
+    assert body["variables"] == {"fullPath": normalized_path}
+    assert body["query"].split("{", 1)[1].lstrip().startswith(f"{target_type}(")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+@pytest.mark.parametrize(
+    "target_type,data",
+    [
+        ("group", {"group": None}),
+        ("project", {"project": None}),
+        ("project", {"project": {"group": None}}),
+    ],
+    ids=["group_missing", "project_missing", "project_without_group"],
+)
+async def test_list_security_scan_profiles_not_found(
+    gitlab_client_mock, metadata, target_type, data
+):
+    gitlab_client_mock.apost = AsyncMock(return_value={"data": data})
+    tool = ListSecurityScanProfiles(metadata=metadata)
+
+    with pytest.raises(
+        ToolException,
+        match=f"No group found for {target_type} g/p, or you do not have access to it.",
+    ):
+        await tool.arun({"full_path": "g/p", "target_type": target_type})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+async def test_list_security_scan_profiles_without_profile_access(
+    gitlab_client_mock, metadata
+):
+    gitlab_client_mock.apost = AsyncMock(
+        return_value={"data": {"group": _profiles_group(None)}}
+    )
+    tool = ListSecurityScanProfiles(metadata=metadata)
+
+    with pytest.raises(
+        ToolException,
+        match="You do not have access to the security scan profiles of security-scans-demo.",
+    ):
+        await tool.arun({"full_path": "security-scans-demo", "target_type": "group"})
+
+
+@pytest.mark.parametrize("target_type", [None, "namespace"])
+def test_list_security_scan_profiles_input_rejects_invalid_target_type(target_type):
+    with pytest.raises(ValidationError):
+        ListSecurityScanProfilesInput(full_path="g", target_type=target_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+async def test_get_security_scan_coverage_not_found(gitlab_client_mock, metadata):
+    gitlab_client_mock.apost = AsyncMock(return_value=_coverage_response())
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    with pytest.raises(
+        ToolException,
+        match="No group or project found at missing/project, or you do not have access to it.",
+    ):
+        await tool.arun({"full_path": "missing/project"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+@pytest.mark.parametrize(
+    "tool_class", [GetSecurityScanCoverage, ListSecurityScanProfiles]
+)
+async def test_security_scan_tools_graphql_errors(
+    gitlab_client_mock, metadata, tool_class
+):
+    gitlab_client_mock.apost = AsyncMock(
+        return_value={
+            "data": {"group": None, "project": None},
+            "errors": [
+                {"message": "Insufficient scope"},
+                {"message": "Field is not accessible"},
+            ],
+        }
+    )
+    tool = tool_class(metadata=metadata)
+
+    with pytest.raises(
+        ToolException,
+        match="GraphQL errors: Insufficient scope; Field is not accessible",
+    ):
+        await tool.arun(_scan_tool_args(tool_class))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+@pytest.mark.parametrize(
+    "tool_class", [GetSecurityScanCoverage, ListSecurityScanProfiles]
+)
+async def test_security_scan_tools_http_error(gitlab_client_mock, metadata, tool_class):
+    gitlab_client_mock.apost = AsyncMock(
+        return_value=GitLabHttpResponse(status_code=500, body="Internal Server Error")
+    )
+    tool = tool_class(metadata=metadata)
+
+    with pytest.raises(ToolException, match="HTTP 500: Internal Server Error"):
+        await tool.arun(_scan_tool_args(tool_class))
+
+
+@pytest.mark.parametrize(
+    "full_path",
+    ["https://gitlab.com/my-group", "my-group/../other", "/", ""],
+)
+def test_security_scan_full_path_input_rejects_invalid_paths(full_path):
+    with pytest.raises(ValidationError):
+        SecurityScanFullPathInput(full_path=full_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.6.9"])
+@pytest.mark.parametrize(
+    "tool_class", [GetSecurityScanCoverage, ListSecurityScanProfiles]
+)
+async def test_security_scan_tools_version_gate(
+    gitlab_client_mock, metadata, tool_class
+):
+    gitlab_client_mock.apost = AsyncMock()
+    tool = tool_class(metadata=metadata)
+
+    with pytest.raises(ToolException, match="requires GitLab 19.7 or later"):
+        await tool.arun(_scan_tool_args(tool_class))
+
+    gitlab_client_mock.apost.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "tool_class,expected",
+    [
+        (GetSecurityScanCoverage, "Get security scan coverage for g/p"),
+        (ListSecurityScanProfiles, "List security scan profiles for g/p"),
+    ],
+)
+def test_security_scan_tools_format_display_message(tool_class, expected):
+    tool = tool_class(metadata={})
+
+    assert (
+        tool.format_display_message(SecurityScanFullPathInput(full_path="g/p"))
+        == expected
+    )

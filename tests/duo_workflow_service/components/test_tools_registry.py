@@ -200,6 +200,8 @@ _outbox = MagicMock(spec=Outbox)
                 "list_epic_notes",
                 "get_session_context",
                 "list_vulnerabilities",
+                "get_security_scan_coverage",
+                "list_security_scan_profiles",
                 "get_commit",
                 "list_commits",
                 "get_commit_diff",
@@ -287,6 +289,8 @@ _outbox = MagicMock(spec=Outbox)
                 "list_epic_notes",
                 "get_session_context",
                 "list_vulnerabilities",
+                "get_security_scan_coverage",
+                "list_security_scan_profiles",
                 "get_commit",
                 "list_commits",
                 "get_commit_diff",
@@ -635,6 +639,12 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "list_epic_notes": tools.ListEpicNotes(metadata=expected_metadata),
         "get_session_context": tools.GetSessionContext(metadata=expected_metadata),
         "list_vulnerabilities": tools.ListVulnerabilities(metadata=expected_metadata),
+        "get_security_scan_coverage": tools.GetSecurityScanCoverage(
+            metadata=expected_metadata
+        ),
+        "list_security_scan_profiles": tools.ListSecurityScanProfiles(
+            metadata=expected_metadata
+        ),
         "get_commit": tools.GetCommit(metadata=expected_metadata),
         "list_commits": tools.ListCommits(metadata=expected_metadata),
         "get_commit_diff": tools.GetCommitDiff(metadata=expected_metadata),
@@ -3639,6 +3649,8 @@ class TestNotifyMeWhenPreapproval:
     [
         ("run_command", ["run_commands"]),
         ("read_file", ["read_only_files", "read_write_files"]),
+        ("get_security_scan_coverage", ["read_write_gitlab", "read_only_gitlab"]),
+        ("list_security_scan_profiles", ["read_write_gitlab", "read_only_gitlab"]),
         ("nonexistent_tool", []),
     ],
 )
@@ -4087,6 +4099,7 @@ _EXPECTED_CEILING_EXEMPT = [
     "get_repository_file",
     "get_repository_files",
     "get_security_finding_details",
+    "get_security_scan_coverage",
     "get_session_context",
     "get_vulnerability_details",
     "get_wiki_page",
@@ -4122,6 +4135,7 @@ _EXPECTED_CEILING_EXEMPT = [
     "list_project_audit_events",
     "list_repository_tree",
     "list_security_findings",
+    "list_security_scan_profiles",
     "list_vulnerabilities",
     "list_work_items",
     "read_file",
