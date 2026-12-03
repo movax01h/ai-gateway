@@ -832,7 +832,8 @@ def _truncation_sentence(
 
     A file-group cap names `BL_SCAN_EFFORT` and where its levels are described, so the reader can act on
     it, and points at the next level up unless the scan already ran at the highest. Any other stage keeps
-    the plain sentence: a cap over findings is not wired to an effort level.
+    the plain sentence: a cap over findings is not wired to an effort level, and quoting one would
+    describe the wrong units.
     """
     sentence = (
         f"The scan limit was reached: {dispatched} of {emitted} {noun} were "
