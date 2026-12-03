@@ -4,11 +4,13 @@ from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
-from langgraph.types import StateSnapshot
+from langgraph.types import Command, StateSnapshot
 
 from duo_workflow_service.agent_platform.core.inbox.message import (
     InboundMessage,
+    InboxItem,
     InvalidInput,
+    Recovery,
     User,
     inbound_message,
 )
@@ -58,8 +60,9 @@ class ChatFlow(Flow):
     shared class ambient flows use. ``ChatFlow`` owns the conversational
     boundary and nothing else: where a turn ends (the graph builder), where it
     begins (entry classification once the graph is compiled), and how a user
-    message is delivered when it crosses. What waits inside a turn, and rolling
-    a stopped turn back, are ``Flow``'s.
+    message is delivered when it crosses. What waits inside a turn is ``Flow``'s.
+    A turn that stopped or failed is over where it ended, and the session rolls
+    forward: the next message starts a turn from the tip.
     The registry routes a chat-partial version here when its prompts declare
     the ``template`` format, and fills the flow-level fields the builder needs;
     the chat-surface defaults are ``AgentComponent``'s own under the
@@ -72,7 +75,6 @@ class ChatFlow(Flow):
         # Keyword-only: the registry binds ``config`` through ``functools.partial``
         # and the server passes every other argument by keyword.
         super().__init__(config=config, **kwargs)
-        self._rolled_back = False
 
     @override
     def _graph_builder(self, tools_registry: ToolsRegistry) -> FlowGraphBuilder:
@@ -103,10 +105,8 @@ class ChatFlow(Flow):
     async def _resolve_stop_recovery(
         self, checkpointer: BaseCheckpointSaver
     ) -> tuple[Optional[CheckpointTuple], WorkflowStatusEventEnum]:
-        """Roll a stopped turn back with ``Flow``'s walk, and remember that the entry continues where it landed."""
-        landing, status_event = await super()._resolve_stop_recovery(checkpointer)
-        self._rolled_back = landing is not None
-        return landing, status_event
+        """Leave a stopped session where it stopped: the entry continues from the tip, and classification places it."""
+        return None, WorkflowStatusEventEnum.RETRY
 
     @override
     async def _resolve_graph_invocation(
@@ -120,34 +120,39 @@ class ChatFlow(Flow):
     ) -> GraphInvocation:
         """Classify the entry, keep what belongs to the boundary, and hand ``Flow`` everything that waits in a turn.
 
-        A START status event that carries a message is a first message: a session with no checkpoints, or a first turn
-        the stop walk starts again. The parent also restarts a pinned input checkpoint as START so its input applies
-        once. That is a first message only while the checkpoint holds no earlier turn: a later turn's input checkpoint
-        takes the message as a pinned TURN. Anything else that arrives as START goes through the table, which rejects
-        it.
+        A START status event that carries a message is the first message of a session with no checkpoints. Anything
+        else goes through the table. The parent restarts a pinned input checkpoint as START so its input applies
+        once, and the table takes its message as a pinned TURN.
+
+        A turn that stopped or failed is recovered: the nodes the tip still had to run run again, with the message in
+        the run's inbox. The entry applies the message's context and transcript entry as one update, and no node is
+        named, so a flow of many components resumes at the one the turn was in.
+
+        A recovery from LangGraph's pre-run input checkpoint is a TURN: the turn stopped before its first node, and
+        plain input drops the input that checkpoint still queues. A TURN from an input checkpoint that holds no turn
+        starts the session. That is the first turn's, pinned or left at the tip by a first turn that ended before its
+        first step was saved, so the message brings the session's initial state with it.
         """
         event = EntryEvent.from_request(
             has_user_content=bool(goal),
             decision=self._decision(),
             pinned=self._resume_checkpoint_ts is not None,
         )
-        first_message = (
+        if (
             status_event == WorkflowStatusEventEnum.START
             and event.kind is EntryEventKind.MESSAGE
-        )
-        if first_message and not event.pinned:
+            and not event.pinned
+        ):
             return self._enter_with(goal, self._first_message_state, graph_config)
 
         snapshot = await compiled_graph.aget_state(graph_config)
-        if first_message and _holds_no_turn(snapshot):
-            return self._enter_with(goal, self._first_message_state, graph_config)
-
         checkpoint = await compiled_graph.checkpointer.aget_tuple(graph_config)
+        tip = _entry_tip(snapshot, checkpoint)
         dispatch = classify_entry(
-            _entry_tip(snapshot, checkpoint),
+            tip,
             event,
             waiting_on_user=status_event == WorkflowStatusEventEnum.RESUME,
-            rolled_back=self._rolled_back,
+            rails_status=self._workflow_config["workflow_status"],
         )
 
         match dispatch.mode:
@@ -164,21 +169,71 @@ class ChatFlow(Flow):
             case EntryMode.START:
                 return self._enter_with(goal, self._first_message_state, graph_config)
             case EntryMode.TURN:
-                return self._enter_with(goal, self._message_input, graph_config)
+                return self._start_turn(goal, graph_config, tip, snapshot)
+            case EntryMode.RECOVER_TURN:
+                return self._recover_turn(goal, graph_config, tip, snapshot)
+
+    def _start_turn(
+        self,
+        goal: str,
+        graph_config: RunnableConfig,
+        tip: Optional[EntryTip],
+        snapshot: StateSnapshot,
+    ) -> GraphInvocation:
+        """Start a turn with plain graph input, which drops what the checkpoint still had to run.
+
+        An input checkpoint that holds no turn starts the session instead: a new input drops the state queued there,
+        so the message brings the session's initial state with it.
+        """
+        if _starts_session(tip, snapshot):
+            return self._enter_with(goal, self._first_message_state, graph_config)
+        return self._enter_with(goal, self._message_input, graph_config)
+
+    def _recover_turn(
+        self,
+        goal: str,
+        graph_config: RunnableConfig,
+        tip: Optional[EntryTip],
+        snapshot: StateSnapshot,
+    ) -> GraphInvocation:
+        """Recover a turn that stopped or failed: continue the tip, with the engine's ``Recovery`` beside the message.
+
+        A turn that stopped before its first node left LangGraph's pre-run input checkpoint at the tip, so it ran
+        nothing and there is nothing to continue: the message starts a turn there. A ``Command`` would be wrong, because
+        that checkpoint still queues the stopped turn's input, and LangGraph applies the input after the ``Command``'s
+        update, so the stopped turn's status, context and transcript entry would win over the recovery's. Plain input
+        drops it. An input checkpoint that holds no turn starts the session, as for a first message.
+        """
+        if tip is not None and tip.pre_run_input:
+            return self._start_turn(goal, graph_config, tip, snapshot)
+        return self._enter_with(
+            goal, self._recovery_input, graph_config, recovering=True
+        )
 
     def _enter_with(
         self,
         goal: str,
-        graph_input_for: Callable[[str], dict[str, Any]],
+        graph_input_for: Callable[[str], dict[str, Any] | Command],
         graph_config: RunnableConfig,
+        *,
+        recovering: bool = False,
     ) -> GraphInvocation:
         """Enter the graph with a message, delivered through the run's inbox like any other input.
 
         The message is made first, so one it refuses is rejected before anything else reads it.
+
+        Args:
+            goal: The request's text.
+            graph_input_for: Builds the graph input from the text.
+            graph_config: The config the run streams with.
+            recovering: Whether the message recovers a turn that stopped or failed. The engine then puts a
+                ``Recovery`` beside it, for the node that can't read the status: a parallel supervisor's dispatch.
         """
-        message = self._message(goal)
+        inputs: list[InboxItem] = [self._message(goal)]
+        if recovering:
+            inputs.append(Recovery(id=f"recover-{uuid4()!s}"))
         return self._with_inbox(
-            GraphInvocation(graph_input_for(goal), graph_config), [message]
+            GraphInvocation(graph_input_for(goal), graph_config), inputs
         )
 
     def _decision(self) -> Optional[str]:
@@ -191,6 +246,9 @@ class ChatFlow(Flow):
 
         The engine delivers and never renders. The message goes into the run's inbox, and the agent renders it once
         through its prompt's ``message`` block, into its own history.
+
+        Args:
+            goal: The request's text.
 
         Raises:
             EntryRejectedException: When the message can't be delivered, such as a blank one.
@@ -212,12 +270,41 @@ class ChatFlow(Flow):
             FlowStateKeys.UI_CHAT_LOG: [_user_entry(goal)],
         }
 
-    def _message_input(self, goal: str) -> dict[str, Any]:
-        """A message entering at the boundary as plain graph input, the boundary a rollback landed on included.
+    def _recovery_input(self, goal: str) -> Command:
+        """A message recovering a turn that stopped or failed, as one update to the state the tip holds.
 
-        The envelope inputs sent with the message refresh ``context.inputs``. What a rollback discarded isn't among
-        them: nothing on the ``template`` format reads the ``cancelled_turn`` envelope, so it would stay in state with
-        nothing to clear it. The agent that claims the message starts its own cycle budget again.
+        Not graph input: input makes LangGraph drop what the tip still had to run, and a `Command` leaves it. The
+        update is written before any node runs, as a pending write on the tip, and reaches a checkpoint's stored state
+        with the checkpoint saved after the first step.
+
+        The status is ``RECOVERY``, not ``EXECUTION``. The approval's router reads the status, and ``EXECUTION`` would
+        send the flow past an approval nobody gave, as it did when this entry wrote it. ``RECOVERY`` is what the nodes
+        that would act on what the user interrupted read, and the agent that claims the message sets ``EXECUTION``
+        again. No node is named, so a flow of many components resumes at the one the turn was in.
+
+        The envelope inputs sent with the message refresh ``context.inputs``, and the message's USER entry joins the
+        transcript. The agent that claims the message starts its own cycle budget again.
+        """
+        return Command(
+            update={
+                FlowStateKeys.STATUS: WorkflowStatusEnum.RECOVERY.value,
+                FlowStateKeys.CONTEXT: {
+                    "inputs": self._process_additional_context(
+                        self._additional_context or []
+                    ),
+                },
+                FlowStateKeys.UI_CHAT_LOG: [_user_entry(goal)],
+            }
+        )
+
+    def _message_input(self, goal: str) -> dict[str, Any]:
+        """A message starting a turn as plain graph input, at the boundary or on a checkpoint a client pinned.
+
+        Plain input makes LangGraph drop what the checkpoint still had to run, a pending approval included, so the
+        turn starts at the entry point with the state the checkpoint holds.
+
+        The envelope inputs sent with the message refresh ``context.inputs``. The agent that claims the message starts
+        its own cycle budget again.
         """
         return {
             FlowStateKeys.STATUS: WorkflowStatusEnum.EXECUTION.value,
@@ -230,6 +317,11 @@ class ChatFlow(Flow):
         }
 
 
+def _starts_session(tip: Optional[EntryTip], snapshot: StateSnapshot) -> bool:
+    """Whether a message entering at the tip starts the session: the tip is an input checkpoint that holds no turn."""
+    return tip is not None and tip.pre_run_input and _holds_no_turn(snapshot)
+
+
 def _holds_no_turn(snapshot: StateSnapshot) -> bool:
     # A checkpoint from before the session's first node still reads every reducer channel at its empty default.
     return not any(snapshot.values.values())
@@ -240,11 +332,13 @@ def _entry_tip(
 ) -> Optional[EntryTip]:
     if checkpoint is None:
         return None
+    channel_values = checkpoint.checkpoint.get("channel_values", {})
     return EntryTip(
         next_nodes=snapshot.next,
-        channels=frozenset(checkpoint.checkpoint.get("channel_values", {})),
+        channels=frozenset(channel_values),
         pre_run_input=(checkpoint.metadata or {}).get("source")
         == CheckpointSourceEnum.INPUT,
+        status=channel_values.get(FlowStateKeys.STATUS),
     )
 
 

@@ -167,16 +167,12 @@ A media part carries a reference, such as an upload ID. Each kind of media is it
 The prompt registry turns a reference into bytes when it builds the model call, close to the model clients, so the
 engine never couples to them. Bytes never sit in a row or in state.
 
-### 7. The engine writes `cancelled_turn` with the row it belongs to
+### 7. A stopped turn stays in history, so the engine writes no `cancelled_turn`
 
-The engine writes `context:inputs.cancelled_turn` at the start of every run that carries input, a turn-start message
-or a resume, in the run's graph input or resume update. It writes it together with the ID of the input it belongs to:
-the oldest one pending when the run starts that a component will render. That rules out a delegation, a `directive` and
-an input with no parts. It's `None` when nothing was rolled back. When the run has no such input, as when a text-less
-approval resumes it, the transcript doesn't reach the model.
-
-No render clears it. Only the render that includes that input carries the transcript (ADR-004 §6), so a retry, or a
-second render in the same run, never repeats it. A steer arrives mid-run and leaves it alone (ADR-003).
+Rolling forward is the only recovery strategy the engine supports. A turn that stopped or failed is over where it ended,
+and the next message recovers it from the tip (see [Recovery](../chat_engine.md#recovery)). Nothing the turn did is
+discarded: its messages and its renders stay in history, and the model reads an unfinished tool call as interrupted.
+So there is no cancelled transcript to carry, and the engine writes nothing to `context:inputs.cancelled_turn`.
 
 ### 8. Fields are additive only
 
