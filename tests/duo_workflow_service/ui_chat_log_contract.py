@@ -30,6 +30,11 @@ def assert_client_valid_tool_info(tool_info: Any) -> None:
             f"tool_info.suggested_patterns must be an array, got {type(patterns).__name__}"
         )
         assert all(isinstance(p, str) for p in patterns)
+    if "policy_message" in data:
+        message = data["policy_message"]
+        assert isinstance(message, str), (
+            f"tool_info.policy_message must be a string, got {type(message).__name__}"
+        )
     if "tool_response" not in data:
         return
 

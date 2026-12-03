@@ -351,6 +351,7 @@ class ToolInfo(TypedDict):
     # don't know the key drop it, so `tool_response` stays the display text.
     sources: NotRequired[list[SourceLink]]
     suggested_patterns: NotRequired[list[str]]
+    policy_message: NotRequired[str]
     # Semantic version of the tool that produced this entry (from
     # ``DuoBaseTool.tool_version``). Lets the client version the tool→component
     # contract for generative UI. Source/server identity for MCP tools is a
