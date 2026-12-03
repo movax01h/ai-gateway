@@ -10,8 +10,9 @@ from tests.duo_workflow_service.tools.test_bl_write_sast_report import (
 )
 
 
-def test_no_anchor_state_reaches_the_report():
+def test_no_anchor_state_reaches_the_report(bl_writer):
     report = _build_report(
+        bl_writer,
         [
             {
                 "file": "a.go",
@@ -27,8 +28,9 @@ def test_no_anchor_state_reaches_the_report():
     assert "x/a.go" not in json.dumps(report)
 
 
-def test_an_unverified_line_is_stated_in_that_findings_description():
+def test_an_unverified_line_is_stated_in_that_findings_description(bl_writer):
     report = _build_report(
+        bl_writer,
         [
             {
                 "file": "a.go",
@@ -66,16 +68,17 @@ def test_an_unverified_line_is_stated_in_that_findings_description():
     assert bl._ANCHOR_UNVERIFIED not in json.dumps(report["vulnerabilities"])
 
 
-def test_a_finding_the_check_never_saw_also_carries_the_note():
-    report = _build_report([{"file": "a.go", "new_line": 3, "body": "x"}])
+def test_a_finding_the_check_never_saw_also_carries_the_note(bl_writer):
+    report = _build_report(bl_writer, [{"file": "a.go", "new_line": 3, "body": "x"}])
 
     assert report["vulnerabilities"][0]["description"].endswith(bl.UNVERIFIED_LINE_NOTE)
 
 
-def test_a_secret_in_the_triage_clause_is_redacted_in_the_audit_log():
+def test_a_secret_in_the_triage_clause_is_redacted_in_the_audit_log(bl_writer):
     token = "glpat-abcdefghijklmnopqrst12"
     (audit,) = _audit(
-        [{"file": "a.go", "new_line": 3, "verdict": "KEEP", "clause": f"KEEP {token}"}]
+        bl_writer,
+        [{"file": "a.go", "new_line": 3, "verdict": "KEEP", "clause": f"KEEP {token}"}],
     )
     clause = audit[bl._TRIAGE_CLAUSE_DETAIL_KEY]
 
