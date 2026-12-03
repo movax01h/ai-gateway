@@ -451,3 +451,45 @@ def test_validate_job_url_rejects_foreign_project_id_url(gitlab_client_mock):
             "gitlab_host 'gitlab.example.com'"
         ],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url,relative_url_root,expected_path",
+    [
+        (
+            "https://gitlab.example.com/git/acme-corp/failed-pipeline/-/jobs/2",
+            "/git",
+            "/api/v4/projects/acme-corp%2Ffailed-pipeline/jobs/2/trace",
+        ),
+        (
+            "https://gitlab.example.com/git-tools/foo/-/jobs/2",
+            "/git",
+            "/api/v4/projects/git-tools%2Ffoo/jobs/2/trace",
+        ),
+        (
+            "https://gitlab.example.com/git/acme-corp/failed-pipeline/-/jobs/2",
+            "",
+            "/api/v4/projects/git%2Facme-corp%2Ffailed-pipeline/jobs/2/trace",
+        ),
+    ],
+)
+async def test_get_job_logs_with_relative_url_root(
+    url, relative_url_root, expected_path, gitlab_client_mock
+):
+    gitlab_client_mock.aget = AsyncMock(
+        return_value=GitLabHttpResponse(status_code=200, body="Job 2 trace log")
+    )
+    tool = GetLogsFromJob(
+        metadata={
+            "gitlab_client": gitlab_client_mock,
+            "gitlab_host": "gitlab.example.com",
+            "gitlab_relative_url_root": relative_url_root,
+        }
+    )
+
+    await tool._arun(url=url)
+
+    gitlab_client_mock.aget.assert_called_once_with(
+        path=expected_path, parse_json=False
+    )

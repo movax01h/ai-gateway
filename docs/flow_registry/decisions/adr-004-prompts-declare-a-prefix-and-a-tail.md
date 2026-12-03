@@ -95,8 +95,8 @@ rules, and the run enforces the third.
     refused today, so adding one breaks no config.
 - **`system` is one system message, and its parts are content blocks, in order.** Each model gets them as it gets a
   `prompt_template.system` list today:
-  - Claude receives them as separate blocks, with the cache breakpoint on the first, so the stable instructions are
-    cached and the per-session part behind them isn't.
+  - Claude receives them as separate blocks, with the cache breakpoint on the static security block right behind
+    the first, so the stable instructions and the security block are cached and the per-session part behind them isn't.
   - Other models get the parts joined into one system prompt (`merges_system_messages`).
 
   So moving a prompt to the new format doesn't change what any model receives, and the caching from
@@ -121,11 +121,10 @@ rules, and the run enforces the third.
   ([!7709](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/merge_requests/7709)).
 - Author system content renders before anything per-session, and nothing per-turn renders before history.
   Per-session author content goes in a later part of `system`, so the first part stays the same across sessions.
-- A breakpoint on the whole system prompt would cache the per-session parts too, so the breakpoint sits on the first
-  part. As an implementation note: `Prompt` builds one LangChain system message per part, as it does for a
-  `prompt_template.system` list, and the existing breakpoint on the first of them
-  (`default_cache_control_injection_points`) is the one we want, so no new cache code is needed. A test renders two
-  sessions and compares the bytes through that part.
+- A breakpoint on the whole system prompt would cache the per-session parts too, so the breakpoint sits on the static
+  security block behind the first part. As an implementation note: `Prompt` builds one LangChain system message per
+  part, as it does for a `prompt_template.system` list, and `default_cache_control_injection_points` puts the
+  breakpoint on the security block's message. A test renders two sessions and compares the bytes through that message.
 
 The agreed shape, on a generic prompt with the default `message`. The `chat/agent` migration renders its legacy
 parity partials in `message` instead (§5):
@@ -171,7 +170,7 @@ branch on format:
   declares `template` is a code change and a deploy, exactly as adding a version to a table was. GitLab decides which
   sessions get that version, through per-session version resolution behind a feature flag.
 - A new-format prompt with no `message` gets the platform default, `{{ inbound_messages.text }}`, followed by the
-  attachments, as one user message. The cancelled-turn block is added by §6.
+  attachments, as one user message.
 - The default isn't legacy chat's `user` partial. A flow that needs legacy parity, such as the engine-owned chat
   configs, ships a `message` that renders the additional-context and slash-command partials as new-format partials
   (§7).
@@ -180,16 +179,15 @@ branch on format:
 
 ### 6. The tail renders the messages, and `goal` stays the session's purpose
 
-- The tail gets every variable the prefix gets, plus `inbound_messages` and `cancelled_turn`. `inbound_messages` holds
-  the messages claimed together, each with the same keys whatever its kind (`type`, `text`, `content` and
-  `decision`), and `inbound_messages.text` joins their text.
+- The tail gets every variable the prefix gets, plus `inbound_messages`, which holds the messages claimed together,
+  each with the same keys whatever its kind (`type`, `text`, `content` and `decision`). `inbound_messages.text` joins
+  their text.
 - Per-turn values, such as plan mode, stay out of the prefix, so it stays stable. A tail can render them as user-role
   content, frozen when the message renders, or the client can send a change once, as its own message.
 - ADR-002 defines the message, and ADR-003 delivers it. The `inputs` follow-up decides how authors reference it. The
   tail's `inbound_messages` should be whatever that input resolves to, under the same name.
-- The engine writes `cancelled_turn` with the input it belongs to (ADR-002 §7). The standard `<cancelled-turn>` block
-  goes on the render that includes that input, and no other. It's skipped when the tail places it itself, which means
-  the template references `cancelled_turn`, or when the author points the input elsewhere.
+- The tail has no `cancelled_turn` and no `<cancelled-turn>` block. A stopped turn stays in history, because the
+  session rolls forward, so there is no cancelled transcript to render (ADR-002 §7).
 - `goal` is the session's purpose, and `inbound_messages` are the messages being answered. A tail that renders `goal`
   repeats the first message every turn. That's the author's call, and the docs spell out the difference.
 - A `directive` isn't rendered: the component that claims it runs it (ADR-002 §4), so it's never in
@@ -257,8 +255,8 @@ Classifying old-format layouts lives here, as a migration aid, not in the runtim
   same goes for `workflow/*`.
 - **Authors learn a second format.** The validator's messages and the docs have to make that cheap.
 - **Caching.** The prefix stays stable across calls as long as per-turn values stay out of it, and a template change
-  never rewrites stored messages. The breakpoint sits on `system`'s first part (§3), so it covers the author's
-  instructions and nothing per-session, as today, and no new cache code is needed.
+  never rewrites stored messages. The breakpoint sits on the static security block behind `system`'s first part
+  (§3), so it covers the author's first part and the policy, and nothing per-session.
 - **One user message per claim.** Messages claimed together render into one user message, so two quick steers don't
   produce consecutive user messages.
 - **A prefix that renders `goal` repeats the first message once,** in the system prompt and in the first tail. Chat
@@ -274,7 +272,6 @@ Classifying old-format layouts lives here, as a migration aid, not in the runtim
 - How a batch orders a pending directive, such as `/compact`, against the messages around it.
 - How providers treat a user message right after tool results, which some send as a user turn. Batching makes it one
   user message per claim, and a self-hosted smoke test settles the rest before steering ships.
-- Something clearer than a non-list input for excluding the cancelled-turn transcript.
 
 ## Alternatives considered
 
@@ -289,7 +286,7 @@ Classifying old-format layouts lives here, as a migration aid, not in the runtim
    every call or once still depends on the flow.
 1. **Messages rendered one at a time,** each as its own user message, merged per model at the `Prompt` level. It hides
    the merge from the author. A batch lets the template decide how several messages read.
-1. **A closed variable set for the tail** (`inbound_messages` and `cancelled_turn` only). Per-turn values like plan
+1. **A closed variable set for the tail** (`inbound_messages` only). Per-turn values like plan
    mode would have to live in the prefix and break the cache, and declared inputs couldn't reach the tail.
 1. **Render at read time,** as legacy chat does. A template change re-renders old messages on deploy, which silently
    rewrites history and breaks the cache.

@@ -458,6 +458,43 @@ instructions:
         can now fail in a way that leaves harmful partial state, the MR must handle that failure itself or say
         why it is safe. Why: the ordering was a safety gate nobody wrote down, and removing it moves the risk
         into the downstream job.
+      1. When a MR adds rules that skip a job or an `include:` entry in some pipeline types (for example
+        `when: never` on merge trains, schedules or tags), check every other job or include that still
+        references the skipped one through `needs:`, `extends:`, `!reference` or a same-name override of a job
+        from a template. Skip them together, or make the reference optional. Why: the skipped job no longer
+        exists in that pipeline, so the config fails CI lint (`undefined need`, `config contains unknown keys`)
+        and the pipeline cannot be created. The MR's own pipeline may not exercise the affected pipeline type,
+        so the failure only shows up after merge.
+
+  - name: Lefthook pre-commit hooks
+    fileFilters:
+      - "lefthook.yml"
+    instructions: |
+      For new or changed lefthook hooks, verify:
+      1. A hook that must also run when files are deleted or moved does not rely on the `{staged_files}` or
+        `{files}` template, and does not set `files:`. Suggest that the `run` script calls
+        `git diff --cached --name-only --no-renames` and filters the paths itself, as `check-dws-dependencies`
+        does. Why: lefthook drops deleted paths and the old path of a move from both templates and from a
+        `files:` list, and skips the command when no path is left, so a delete-only or move-out commit passes
+        locally and then fails the matching CI job.
+      1. A new hook is listed in the pre-commit checklist in `AGENTS.md`, for example under "Path-scoped checks".
+        Why: agents read that list to know what the hooks run.
+
+  - name: Temporary workarounds
+    fileFilters:
+      - ".gitlab/duo/agent-config.yml"
+      - ".gitlab-ci.yml"
+      - ".gitlab/ci/**/*.yml"
+      - "**/*.py"
+      - "!tests/**/*"
+    instructions: |
+      For code or config that is described as temporary, a workaround, a shim or a backport of an upstream fix, verify:
+      1. The comment names the removal trigger (for example "remove once runner release X or later is deployed")
+        and links a tracking issue for the removal, not only the bug report that motivated the workaround.
+        Why: when the workaround turns into a silent no-op after the upstream fix ships, nothing reminds anyone to
+        delete it, and the code stays for years.
+      1. Known gaps the workaround does not cover (for example code paths that skip it) are recorded in that
+        tracking issue, not only in the MR description. Why: the MR description is hard to find once merged.
 
   - name: Multi-step provisioning and ingest scripts
     fileFilters:

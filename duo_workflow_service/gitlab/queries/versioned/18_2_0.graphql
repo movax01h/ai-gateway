@@ -13,6 +13,7 @@ query($workflowId: AiDuoWorkflowsWorkflowID!) {
                     share
                 }
                 webUrl
+                fullPath
                 statisticsDetailsPaths {
                     repository
                 }

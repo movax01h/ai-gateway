@@ -29,6 +29,7 @@ from google.protobuf import struct_pb2
 from google.protobuf.json_format import MessageToDict
 from grpc_health.v1 import health, health_pb2
 from jose import jwk, jwt
+from jose.backends.base import Key
 from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
 from litellm.exceptions import APIConnectionError as LiteLLMAPIConnectionError
 from litellm.exceptions import BadRequestError as LiteLLMBadRequestError
@@ -54,7 +55,10 @@ from ai_gateway.model_metadata import (
     ModelMetadataByTag,
     TypeModelMetadata,
 )
-from ai_gateway.model_selection import ModelSelectionConfig, RestrictedModelAccessError
+from ai_gateway.model_selection import (
+    ModelSelectionConfig,
+    RestrictedModelAccessError,
+)
 from ai_gateway.model_selection.model_selection_config import LLMDefinition
 from ai_gateway.model_selection.models import BaseModelParams, ModelClassProvider
 from ai_gateway.prompts import BasePromptRegistry, Prompt
@@ -94,7 +98,9 @@ from duo_workflow_service.flow_request import (
     RegistryFlowRequest,
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
-from duo_workflow_service.interceptors.authentication_interceptor import current_user
+from duo_workflow_service.interceptors.authentication_interceptor import (
+    current_user,
+)
 from duo_workflow_service.interceptors.metadata_context_interceptor import (
     MetadataContextInterceptor,
 )
@@ -2057,6 +2063,33 @@ async def test_execute_workflow(
 
 
 @pytest.mark.asyncio
+@patch("duo_workflow_service.server.TokenAuthority")
+@patch.dict(
+    os.environ,
+    {
+        "CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service",
+        "DUO_WORKFLOW_SELF_SIGNED_JWT__SIGNING_KEY": TEST_PRIVATE_KEY,
+    },
+)
+async def test_generate_token_reuses_the_loaded_signing_key(
+    mock_token_authority,
+    mock_context,
+    servicer,
+):
+    mock_token_authority.return_value.encode.return_value = ("token", 0)
+
+    await servicer.GenerateToken(contract_pb2.GenerateTokenRequest(), mock_context)
+    await servicer.GenerateToken(contract_pb2.GenerateTokenRequest(), mock_context)
+
+    first, second = (
+        token_authority_call.args[0]
+        for token_authority_call in mock_token_authority.call_args_list
+    )
+    assert isinstance(first, Key)
+    assert first is second
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scopes",
     [["duo_agent_platform", "duo_chat", "include_file_context", "unknown_scope"]],
@@ -2583,22 +2616,38 @@ async def test_generate_token_propagates_skip_usage_cutoff(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "claims_extra",
+    "claim,claims_extra",
     [
-        {"tool_access_policies": '{"allow": ["read_file"], "deny": []}'},
-        {"tool_access_policies": '{"allow": [], "deny": []}'},
-        {},  # no tool_access_policies
-        None,  # no extra claims
+        (
+            "tool_access_policies",
+            {"tool_access_policies": '{"allow": ["read_file"], "deny": []}'},
+        ),
+        ("tool_access_policies", {"tool_access_policies": '{"allow": [], "deny": []}'}),
+        ("gitlab_root_namespace_id", {"gitlab_root_namespace_id": "123"}),
+        ("gitlab_global_user_id", {"gitlab_global_user_id": "global-user-1"}),
+        ("gitlab_user_id", {"gitlab_user_id": "42"}),
+        ("gitlab_subject_type", {"gitlab_subject_type": "user"}),
+        ("tool_access_policies", {}),
+        ("gitlab_root_namespace_id", {}),
+        ("gitlab_global_user_id", {}),
+        ("gitlab_user_id", {}),
+        ("gitlab_subject_type", {}),
+        ("tool_access_policies", None),
+        ("gitlab_root_namespace_id", None),
+        ("gitlab_global_user_id", None),
+        ("gitlab_user_id", None),
+        ("gitlab_subject_type", None),
     ],
 )
 @patch("duo_workflow_service.server.TokenAuthority")
 @patch("contract.contract_pb2.GenerateTokenResponse")
 @patch.dict(os.environ, {"CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service"})
-async def test_generate_token_propagates_tool_access_policies(
+async def test_generate_token_propagates_extra_claim(
     _mock_generate_token_response,
     mock_token_authority,
     mock_context,
     servicer,
+    claim,
     claims_extra,
 ):
     one_hour_later = datetime.now(tz=timezone.utc) + timedelta(hours=1)
@@ -2609,13 +2658,10 @@ async def test_generate_token_propagates_tool_access_policies(
     await servicer.GenerateToken(contract_pb2.GenerateTokenRequest(), mock_context)
 
     kwargs = mock_token_authority.return_value.encode.call_args.kwargs
-    if claims_extra and "tool_access_policies" in claims_extra:
-        assert (
-            kwargs["extra_claims"].get("tool_access_policies")
-            == claims_extra["tool_access_policies"]
-        )
+    if claims_extra and claim in claims_extra:
+        assert kwargs["extra_claims"].get(claim) == claims_extra[claim]
     else:
-        assert "tool_access_policies" not in kwargs["extra_claims"]
+        assert claim not in kwargs["extra_claims"]
 
 
 @pytest.mark.asyncio
@@ -2685,23 +2731,43 @@ async def test_generate_token_omits_absent_paid_credit_models_allowed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "claims_extra",
+    "claims_extra,metadata,expected_global_user_id",
     [
-        {"gitlab_root_namespace_id": "123"},
-        {},  # no gitlab_root_namespace_id
-        None,  # no extra claims
+        # Signed claim wins over the client-supplied header
+        (
+            {"gitlab_global_user_id": "claim-user"},
+            [("x-gitlab-global-user-id", "header-user")],
+            "claim-user",
+        ),
+        ({"gitlab_global_user_id": "claim-user"}, [], "claim-user"),
+        # Header is the fallback when the token carries no usable claim
+        ({}, [("x-gitlab-global-user-id", "header-user")], "header-user"),
+        (None, [("x-gitlab-global-user-id", "header-user")], "header-user"),
+        (
+            {"gitlab_global_user_id": ""},
+            [("x-gitlab-global-user-id", "header-user")],
+            "header-user",
+        ),
+        (
+            {"gitlab_global_user_id": 123},
+            [("x-gitlab-global-user-id", "header-user")],
+            "header-user",
+        ),
+        ({}, [], None),
     ],
 )
 @patch("duo_workflow_service.server.TokenAuthority")
 @patch("contract.contract_pb2.GenerateTokenResponse")
 @patch.dict(os.environ, {"CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service"})
-async def test_generate_token_propagates_gitlab_root_namespace_id(
+async def test_generate_token_resolves_global_user_id(
     _mock_generate_token_response,
     mock_token_authority,
     mock_context,
     servicer,
-    claims_extra,
+    metadata,
+    expected_global_user_id,
 ):
+    mock_context.invocation_metadata.return_value = metadata
     one_hour_later = datetime.now(tz=timezone.utc) + timedelta(hours=1)
     mock_token_authority.return_value.encode = MagicMock(
         return_value=("token", one_hour_later)
@@ -2709,14 +2775,8 @@ async def test_generate_token_propagates_gitlab_root_namespace_id(
 
     await servicer.GenerateToken(contract_pb2.GenerateTokenRequest(), mock_context)
 
-    kwargs = mock_token_authority.return_value.encode.call_args.kwargs
-    if claims_extra and "gitlab_root_namespace_id" in claims_extra:
-        assert (
-            kwargs["extra_claims"].get("gitlab_root_namespace_id")
-            == claims_extra["gitlab_root_namespace_id"]
-        )
-    else:
-        assert "gitlab_root_namespace_id" not in kwargs["extra_claims"]
+    args = mock_token_authority.return_value.encode.call_args.args
+    assert args[0] == expected_global_user_id
 
 
 @pytest.mark.asyncio
@@ -8519,6 +8579,34 @@ async def test_execute_workflow_denies_restricted_model_for_instance_token(
     mock_resolve_flow, mock_context, user
 ):
     current_user.set(user)
+
+    with pytest.raises(grpc.RpcError):
+        await _execute_registry_flow(
+            "bl_security", mock_context, mock_resolve_flow, MagicMock()
+        )
+
+    mock_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.PERMISSION_DENIED, "Model not available for this flow"
+    )
+    mock_resolve_flow.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("restricted_model_metadata")
+@patch("duo_workflow_service.server.resolve_flow")
+@patch.dict(
+    os.environ,
+    {
+        **RESTRICTED_MODEL_ENV,
+        "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": "true",
+        "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS": "bl_security",
+    },
+)
+async def test_execute_workflow_open_gated_flow_keeps_restricted_models_denied(
+    mock_resolve_flow, mock_context
+):
+    """An open gated flow runs on any instance, but not with restricted models."""
+    current_user.set(_instance_user(realm="self-managed", extra=BL_SECURITY_CLAIM))
 
     with pytest.raises(grpc.RpcError):
         await _execute_registry_flow(

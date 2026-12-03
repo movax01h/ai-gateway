@@ -556,7 +556,7 @@ async def test_interceptor_without_instance_version(
 async def test_interceptor_propagates_subject_type_header(
     interceptor, mock_continuation, mock_user, subject_type_value, expected
 ):
-    """The x-gitlab-subject-type metadata is propagated to EventContext.user_type."""
+    """The x-gitlab-subject-type metadata is validated and propagated to EventContext.user_type."""
     metadata = {
         "x-gitlab-realm": "test-realm",
         "x-gitlab-instance-id": "test-instance-id",
@@ -1023,3 +1023,182 @@ async def test_interceptor_feature_enablement_type_from_jwt_claim(
     await interceptor.intercept_service(mock_continuation, handler_call_details)
 
     assert current_event_context.get().feature_enablement_type == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra_claims,metadata,expected",
+    [
+        # A usable JWT claim is authoritative; the client-controlled metadata
+        # is ignored entirely, even when it disagrees with the claim.
+        pytest.param(
+            {
+                "gitlab_user_id": 42,
+                "gitlab_global_user_id": "4242",
+                "gitlab_subject_type": "human",
+            },
+            {
+                "x-gitlab-user-id": "999",
+                "x-gitlab-global-user-id": "9999",
+                "x-gitlab-subject-type": "service_account",
+            },
+            {"user_id": "42", "global_user_id": "4242", "user_type": "human"},
+            id="claims_win_over_metadata",
+        ),
+        pytest.param(
+            {"gitlab_user_id": "77"},
+            {},
+            {"user_id": "77", "global_user_id": None, "user_type": None},
+            id="claim_string_coerced",
+        ),
+        pytest.param(
+            {"gitlab_user_id": 42.9},
+            {},
+            {"user_id": None, "global_user_id": None, "user_type": None},
+            id="claim_float_rejected",
+        ),
+        pytest.param(
+            {"gitlab_user_id": True},
+            {},
+            {"user_id": None, "global_user_id": None, "user_type": None},
+            id="claim_bool_rejected",
+        ),
+        # While the claims roll out, requests whose claims are absent or
+        # unusable fall back to the validated metadata.
+        pytest.param(
+            None,
+            {
+                "x-gitlab-user-id": "888",
+                "x-gitlab-global-user-id": "8888",
+                "x-gitlab-subject-type": "service_account",
+            },
+            {
+                "user_id": "888",
+                "global_user_id": "8888",
+                "user_type": "service_account",
+            },
+            id="no_claims_fall_back_to_metadata",
+        ),
+        pytest.param(
+            {"gitlab_user_id": "not-a-number"},
+            {"x-gitlab-user-id": "888"},
+            {"user_id": "888", "global_user_id": None, "user_type": None},
+            id="invalid_claim_falls_back_to_metadata",
+        ),
+        pytest.param(
+            {"gitlab_subject_type": "human"},
+            {"x-gitlab-subject-type": "forged"},
+            {"user_id": None, "global_user_id": None, "user_type": "human"},
+            id="subject_type_metadata_ignored",
+        ),
+        pytest.param(
+            None,
+            {"x-gitlab-user-id": "forged-1"},
+            {"user_id": None, "global_user_id": None, "user_type": None},
+            id="forged_user_id_metadata_dropped",
+        ),
+        pytest.param(
+            None,
+            {"x-gitlab-user-id": "null", "x-gitlab-global-user-id": "undefined"},
+            {"user_id": None, "global_user_id": None, "user_type": None},
+            id="sentinel_metadata_rejected",
+        ),
+    ],
+)
+async def test_interceptor_user_identity_jwt_authoritative(
+    interceptor,
+    mock_continuation,
+    extra_claims,
+    metadata,
+    expected,
+):
+    """user_id, global_user_id and user_type come from JWT extra claims when usable."""
+    user = CloudConnectorUser(
+        authenticated=True,
+        claims=UserClaims(
+            scopes=[],
+            subject="1234",
+            gitlab_realm="saas",
+            gitlab_instance_uid="00000000-1111-2222-3333-000000000000",
+            extra=extra_claims,
+        ),
+    )
+    full_metadata = {
+        "x-gitlab-realm": "saas",
+        "x-gitlab-instance-id": "test-instance-id",
+        "x-gitlab-host-name": "test-gitlab-host",
+        **metadata,
+    }
+    handler_call_details = create_handler_call_details(full_metadata)
+    current_user.set(user)
+
+    await interceptor.intercept_service(mock_continuation, handler_call_details)
+
+    event_context = current_event_context.get()
+    assert event_context.user_id == expected["user_id"]
+    assert event_context.global_user_id == expected["global_user_id"]
+    assert event_context.user_type == expected["user_type"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "global_user_id_metadata, expected_global_user_id",
+    [
+        pytest.param("777", "777", id="valid"),
+        pytest.param("null", None, id="null_sentinel"),
+        pytest.param("undefined", None, id="undefined_sentinel"),
+    ],
+)
+async def test_interceptor_global_user_id_filters_sentinels_from_authenticated_user(
+    interceptor, mock_continuation, global_user_id_metadata, expected_global_user_id
+):
+    """`authenticate()` copies the raw metadata into `CloudConnectorUser.global_user_id`; sentinel values are still
+    dropped."""
+    user = CloudConnectorUser(
+        authenticated=True,
+        global_user_id=global_user_id_metadata,
+        claims=UserClaims(
+            scopes=[],
+            subject="1234",
+            gitlab_realm="saas",
+            gitlab_instance_uid="00000000-1111-2222-3333-000000000000",
+            extra={},
+        ),
+    )
+    metadata = {
+        "x-gitlab-realm": "saas",
+        "x-gitlab-instance-id": "test-instance-id",
+        "x-gitlab-global-user-id": global_user_id_metadata,
+        "x-gitlab-host-name": "test-gitlab-host",
+    }
+    handler_call_details = create_handler_call_details(metadata)
+    current_user.set(user)
+
+    await interceptor.intercept_service(mock_continuation, handler_call_details)
+
+    assert current_event_context.get().global_user_id == expected_global_user_id
+
+
+@pytest.mark.asyncio
+async def test_interceptor_bypass_auth_identity_falls_back_to_metadata(
+    interceptor, mock_continuation
+):
+    """Auth-bypass paths carry no claims; validated metadata is used as before."""
+    bypass_user = CloudConnectorUser(authenticated=True, is_debug=True, claims=None)
+    metadata = {
+        "x-gitlab-realm": "saas",
+        "x-gitlab-instance-id": "test-instance-id",
+        "x-gitlab-user-id": "888",
+        "x-gitlab-global-user-id": "8888",
+        "x-gitlab-subject-type": "human",
+        "x-gitlab-host-name": "test-gitlab-host",
+    }
+    handler_call_details = create_handler_call_details(metadata)
+    current_user.set(bypass_user)
+
+    await interceptor.intercept_service(mock_continuation, handler_call_details)
+
+    event_context = current_event_context.get()
+    assert event_context.user_id == "888"
+    assert event_context.global_user_id == "8888"
+    assert event_context.user_type == "human"

@@ -3,7 +3,7 @@
 # pylint: disable=file-naming-for-tests
 """Tests for AgentComponent.compile_as_tool_approval_reviewer (the auto mode classifier's LLM reviewer)."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from langgraph.graph.state import CompiledStateGraph
@@ -13,6 +13,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
     MAX_TOOL_APPROVAL_REVIEWER_CYCLES,
     AgentComponent,
     MaxCyclesConfig,
+    ToolApprovalRequestNode,
 )
 
 
@@ -147,3 +148,24 @@ class TestCompileAsToolApprovalReviewer:
         subagent = make_reviewer(["read_file"], description="A subagent.")
 
         assert subagent.compile_as_subagent(address=Mock()).checkpointer is None
+
+    @pytest.mark.parametrize(
+        ("compile_as", "need_review"),
+        [("compile_as_tool_approval_reviewer", False), ("compile_as_subagent", True)],
+    )
+    def test_only_the_reviewer_lets_its_promoted_calls_run_unreviewed(
+        self, make_reviewer, compile_as, need_review
+    ):
+        """The reviewer cannot prompt, so sending its promoted reads to the human would end every review."""
+        component = make_reviewer(
+            ["read_file"], description="A subagent.", require_tool_approval=True
+        )
+        kwargs = {"address": Mock()} if compile_as == "compile_as_subagent" else {}
+
+        with patch(
+            f"{AgentComponent.__module__}.ToolApprovalRequestNode",
+            wraps=ToolApprovalRequestNode,
+        ) as node_cls:
+            getattr(component, compile_as)(**kwargs)
+
+        assert node_cls.call_args.kwargs["promoted_calls_need_review"] is need_review

@@ -425,6 +425,58 @@ def drop_unsupported_reasoning_content(
     ]
 
 
+# The keys Anthropic accepts on a reasoning block of a request, the same ones
+# langchain-anthropic keeps on its own request path. A block streamed through
+# langchain-anthropic is saved with more: the streaming `index`, and whatever
+# else the API puts on a thinking delta, such as `estimated_tokens`. Anthropic
+# rejects each of them with "Extra inputs are not permitted".
+_THINKING_BLOCK_KEYS = {
+    "thinking": frozenset({"type", "thinking", "signature", "cache_control"}),
+    "redacted_thinking": frozenset({"type", "data", "cache_control"}),
+}
+
+
+def strip_extra_thinking_block_keys(messages: list[dict]) -> list[dict]:
+    """Keep only the keys Anthropic accepts on the reasoning blocks of assistant messages.
+
+    LiteLLM forwards a ``thinking`` block of list-shaped assistant content as it is, so a conversation that had a turn
+    on the direct Anthropic route fails on every later turn that goes through LiteLLM (Vertex AI, Bedrock). Applies to
+    every provider: the removed keys are bookkeeping that no endpoint reads. Request-time only, never persisted.
+
+    Args:
+        messages: Message dicts from the LiteLLM converter.
+
+    Returns:
+        A new list with the reasoning blocks reduced to their accepted keys, or ``messages`` itself when no block
+        carries another key.
+    """
+    cleaned = [_without_extra_thinking_block_keys(message) for message in messages]
+    if all(new is old for new, old in zip(cleaned, messages)):
+        return messages
+    return cleaned
+
+
+def _without_extra_thinking_block_keys(message: dict) -> dict:
+    content = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(content, list):
+        return message
+
+    blocks = [_accepted_thinking_block(block) for block in content]
+    if all(new is old for new, old in zip(blocks, content)):
+        return message
+    return {**message, "content": blocks}
+
+
+def _accepted_thinking_block(block: Any) -> Any:
+    if not isinstance(block, dict):
+        return block
+
+    accepted = _THINKING_BLOCK_KEYS.get(str(block.get("type")))
+    if accepted is None or block.keys() <= accepted:
+        return block
+    return {key: value for key, value in block.items() if key in accepted}
+
+
 # No model identifier: the model repeats what it reads, and a deployment path is noise to the user.
 IMAGE_OMITTED_NOTICE = (
     "[image omitted: the selected model does not support image input]"

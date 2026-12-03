@@ -58,18 +58,18 @@
 /ai/shared/ @gitlab-org/maintainers/duo-workflow-service
 
 # Security Review response schema (Code Security)
-/ai_gateway/response_schemas/definitions/security_review/ @mbenayoun @philipcunningham @mtolpin
+/ai_gateway/response_schemas/definitions/security_review/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # Business Logic Security flows and tools (Code Security)
-/duo_workflow_service/agent_platform/experimental/flows/configs/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/agent_platform/experimental/flows/configs/business_context_security_guidelines/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/tools/bl_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_bl_security_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_business_context_security_guidelines_prompt.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/tools/test_bl_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/model_selection/test_shipped_bl_security_setting.py @mbenayoun @philipcunningham @mtolpin
+/duo_workflow_service/agent_platform/experimental/flows/configs/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/agent_platform/experimental/flows/configs/business_context_security_guidelines/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/tools/bl_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_bl_security_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_business_context_security_guidelines_prompt.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/tools/test_bl_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/model_selection/test_shipped_bl_security_setting.py @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # SAST vulnerability resolution flow and prompts
 /ai_gateway/prompts/definitions/validate_sast_fix_has_changes/ @mbenayoun @gitlab-org/govern/agentic-security-flows @gitlab-org/secure/static-analysis
@@ -85,7 +85,7 @@
 /ai/features/security/ @gitlab-org/maintainers/duo-workflow-service
 
 # Security Review flow and prompts (Code Security)
-/ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin
+/ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # SkillGuard flow and prompts (Code Security)
 /ai/features/security/skillguard_scan/ @mbenayoun @mtolpin @philipcunningham
@@ -171,18 +171,18 @@
 /ai/shared/ @gitlab-org/maintainers/duo-workflow-service
 
 # Security Review response schema (Code Security)
-/ai_gateway/response_schemas/definitions/security_review/ @mbenayoun @philipcunningham @mtolpin
+/ai_gateway/response_schemas/definitions/security_review/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # Business Logic Security flows and tools (Code Security)
-/duo_workflow_service/agent_platform/experimental/flows/configs/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/agent_platform/experimental/flows/configs/business_context_security_guidelines/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/tools/bl_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_bl_security_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_business_context_security_guidelines_prompt.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/tools/test_bl_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/model_selection/test_shipped_bl_security_setting.py @mbenayoun @philipcunningham @mtolpin
+/duo_workflow_service/agent_platform/experimental/flows/configs/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/agent_platform/experimental/flows/configs/business_context_security_guidelines/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/tools/bl_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_bl_security_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_business_context_security_guidelines_prompt.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/tools/test_bl_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/model_selection/test_shipped_bl_security_setting.py @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # SAST vulnerability resolution flow and prompts
 /ai_gateway/prompts/definitions/validate_sast_fix_has_changes/ @mbenayoun @gitlab-org/govern/agentic-security-flows @gitlab-org/secure/static-analysis
@@ -195,7 +195,7 @@
 /tests/ai_gateway/prompts/test_resolve_dep_bump_templates.py @mbenayoun @gitlab-org/govern/agentic-security-flows
 
 # Security Review flow and prompts (Code Security)
-/ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin
+/ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # SkillGuard flow and prompts (Code Security)
 /ai/features/security/skillguard_scan/ @mbenayoun @mtolpin @philipcunningham

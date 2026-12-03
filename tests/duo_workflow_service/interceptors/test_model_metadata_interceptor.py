@@ -265,6 +265,7 @@ async def test_gitlab_provider_with_feature_setting_uses_build_default(mock_user
             model_keys={"fireworks_provider_api_key": "fw"},
             fireworks_api_base_url="https://fw",
             user=mock_user,
+            effort=None,
         )
         mock_build_by_tag.assert_called_once_with(
             "duo_agent_platform_agentic_chat",
@@ -659,3 +660,47 @@ class TestFeatureAllowlist:
             grpc.StatusCode.PERMISSION_DENIED,
             "This gateway does not serve models from provider 'anthropic'",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cloud_gateway")
+@pytest.mark.parametrize("effort", ["high", "turbo"])
+async def test_effort_level_applies_only_to_the_picked_model(effort):
+    """The level reaches the picked model as sent, and never the tag models."""
+    result, seen = await _intercept(
+        {
+            "provider": "gitlab",
+            "feature_setting": AGENT_PLATFORM,
+            "identifier": "claude_sonnet_5_5",
+            "effort": effort,
+        }
+    )
+
+    assert result == "continued"
+    assert seen["default"].llm_definition.gitlab_identifier == "claude_sonnet_5_5"
+    assert seen["default"].effort == effort
+    assert all(model.effort is None for model in seen["by_tag"].by_tag.values())
+
+
+@pytest.mark.asyncio
+async def test_self_hosted_model_keeps_any_effort_level(monkeypatch, mock_user):
+    """Self-hosted entries list no levels, so the level reaches the customer's provider as sent."""
+    monkeypatch.setattr(get_config().custom_models, "enabled", True)
+    token = current_user.set(mock_user)
+    try:
+        result, seen = await _intercept(
+            {
+                "provider": "openai",
+                "name": "claude_3",
+                "endpoint": "https://example.com",
+                "api_key": "key",
+                "identifier": "anthropic/claude-sonnet-4-6",
+                "effort": "turbo",
+            }
+        )
+    finally:
+        current_user.reset(token)
+
+    assert result == "continued"
+    assert seen["default"].is_custom_model
+    assert seen["default"].effort == "turbo"

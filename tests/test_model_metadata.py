@@ -21,6 +21,7 @@ from ai_gateway.model_metadata import (
     create_model_metadata,
     create_model_metadata_by_tag,
     drop_default_model_ref,
+    resolve_provider_aware_metadata,
 )
 from ai_gateway.model_selection import ModelSelectionConfig, UnitPrimitiveConfig
 from ai_gateway.model_selection.model_selection_config import (
@@ -32,6 +33,8 @@ from ai_gateway.model_selection.model_selection_config import (
 )
 from ai_gateway.model_selection.types import DefaultModelEntry
 from lib.aws_assume_role import AssumedRoleCredentials, AssumeRoleError
+from lib.context.model import model_boundary_ctx
+from lib.jwt.model_boundary import parse_model_boundary
 
 
 @pytest.fixture(name="gitlab_model1")
@@ -129,6 +132,17 @@ def gitlab_embedding_model_fixture():
     )
 
 
+@pytest.fixture(name="claude_effort_model")
+def claude_effort_model_fixture():
+    return ChatAnthropicDefinition(
+        gitlab_identifier="claude_sonnet_5_5",
+        name="Claude Sonnet 5.5",
+        max_context_tokens=1_000_000,
+        params={"model": "claude-sonnet-5-5"},
+        effort_levels=["low", "medium", "high", "xhigh", "max"],
+    )
+
+
 @pytest.fixture(name="mock_models")
 def mock_models_fixture(
     gitlab_model1,
@@ -138,6 +152,7 @@ def mock_models_fixture(
     gitlab_vertex_model,
     gitlab_bedrock_model,
     gitlab_embedding_model,
+    claude_effort_model,
 ):
     return {
         "gitlab_model1": gitlab_model1,
@@ -147,6 +162,7 @@ def mock_models_fixture(
         "claude_sonnet_4_6_vertex": gitlab_vertex_model,
         "claude_sonnet_4_6_bedrock": gitlab_bedrock_model,
         "embedding_model": gitlab_embedding_model,
+        "claude_sonnet_5_5": claude_effort_model,
     }
 
 
@@ -1804,6 +1820,77 @@ class TestBuildDefaultCodeCompletionsMetadata:
                 is None
             )
 
+    def test_fallback_without_a_boundary_looks_up_only_the_model_it_serves(
+        self, fireworks_codestral, vertex_model, mock_user
+    ):
+        entries = [
+            DefaultModelEntry(identifier="codestral_fw", weight=60),
+            DefaultModelEntry(identifier="vertex_codestral", weight=30),
+            DefaultModelEntry(identifier="not_in_catalog", weight=10),
+        ]
+        models = {"codestral_fw": fireworks_codestral, "vertex_codestral": vertex_model}
+
+        with (
+            self._patch_default_pool(entries, models),
+            patch(
+                "ai_gateway.model_metadata.random.choices",
+                return_value=["codestral_fw"],
+            ),
+        ):
+            metadata = self._fallback_for(vertex_model, mock_user)
+            lookups = ModelSelectionConfig.get_model.call_args_list
+
+        assert metadata.name == "codestral_fw"
+        assert {call.args[0] for call in lookups} == {"codestral_fw"}
+
+    @pytest.fixture
+    def boundary_claim(self):
+        def _set(**claim):
+            return model_boundary_ctx.set(
+                parse_model_boundary(
+                    {
+                        "v": 1,
+                        "gitlab_hosted_models_allowed": True,
+                        "self_hosted_models_allowed": True,
+                        "levels": [{"set_by": "acme", "policy_version": 7}],
+                        **claim,
+                    }
+                )
+            )
+
+        tokens = []
+        yield lambda **claim: tokens.append(_set(**claim))
+        for token in reversed(tokens):
+            model_boundary_ctx.reset(token)
+
+    def test_fallback_with_a_boundary_checks_each_candidate_in_the_catalog(
+        self, fireworks_codestral, vertex_model, mock_user, boundary_claim
+    ):
+        entries = [
+            DefaultModelEntry(identifier="codestral_fw", weight=60),
+            DefaultModelEntry(identifier="vertex_codestral", weight=30),
+            DefaultModelEntry(identifier="not_in_catalog", weight=10),
+        ]
+        models = {"codestral_fw": fireworks_codestral, "vertex_codestral": vertex_model}
+        boundary_claim()
+
+        with self._patch_default_pool(entries, models):
+            with pytest.raises(KeyError, match="not_in_catalog"):
+                self._fallback_for(vertex_model, mock_user)
+
+    def test_fallback_with_a_boundary_refuses_a_blocked_candidate(
+        self, fireworks_codestral, vertex_model, mock_user, boundary_claim
+    ):
+        entries = [
+            DefaultModelEntry(identifier="codestral_fw", weight=60),
+            DefaultModelEntry(identifier="vertex_codestral", weight=30),
+        ]
+        models = {"codestral_fw": fireworks_codestral, "vertex_codestral": vertex_model}
+        boundary_claim(gitlab_hosted_models_allowed=False)
+
+        with self._patch_default_pool(entries, models):
+            assert self._fallback_for(vertex_model, mock_user) is None
+
 
 class TestMistralModelMetadata:
     """Mistral metadata creation and validation."""
@@ -2192,3 +2279,127 @@ class TestSelfHostedIdentifierMatching:
             ModelSelectionConfig.find_by_identifier.assert_not_called()
 
         assert result.llm_definition == family
+
+
+class TestEffort:
+    """The level is passed through as sent, whatever the model lists."""
+
+    @pytest.fixture
+    def sonnet(self, claude_effort_model):
+        return claude_effort_model
+
+    @pytest.mark.parametrize("effort", ["high", None, "turbo"])
+    def test_effort_on_a_model_with_levels(self, sonnet, effort):
+        metadata = ModelMetadata(
+            provider="gitlab",
+            name="claude_sonnet_5_5",
+            llm_definition=sonnet,
+            effort=effort,
+        )
+
+        assert metadata.effort == effort
+
+    def test_effort_becomes_the_reasoning_effort_param(self, sonnet):
+        metadata = ModelMetadata(
+            provider="gitlab",
+            name="claude_sonnet_5_5",
+            llm_definition=sonnet,
+            effort="high",
+        )
+
+        params = metadata.to_params()
+
+        assert params["reasoning_effort"] == "high"
+        assert "effort" not in params
+
+    def test_fireworks_model_passes_the_level_on(self):
+        kimi = ChatLiteLLMDefinition(
+            gitlab_identifier="kimi_k3_fireworks",
+            name="Kimi K3",
+            max_context_tokens=200000,
+            family=["kimi"],
+            params={"model": "kimi-k3"},
+            effort_levels=["low", "high", "max"],
+        )
+        metadata = FireworksModelMetadata(
+            provider="fireworks_ai",
+            name="kimi_k3_fireworks",
+            llm_definition=kimi,
+            model_identifier="accounts/fireworks/models/kimi-k3",
+            effort="high",
+        )
+
+        assert metadata.to_params()["reasoning_effort"] == "high"
+
+    @pytest.mark.parametrize("effort", [None, ""])
+    def test_no_level_adds_no_reasoning_param(self, sonnet, effort):
+        metadata = ModelMetadata(
+            provider="gitlab",
+            name="claude_sonnet_5_5",
+            llm_definition=sonnet,
+            effort=effort,
+        )
+
+        assert "reasoning_effort" not in metadata.to_params()
+
+    def test_resolve_provider_aware_metadata_carries_the_level(self, sonnet):
+        metadata = resolve_provider_aware_metadata(
+            sonnet, provider_keys={}, fireworks_api_base_url="", effort="max"
+        )
+
+        assert metadata.effort == "max"
+
+    @pytest.mark.parametrize(
+        ("provider", "params"),
+        [
+            (
+                "fireworks_ai",
+                {"model": "kimi-k3", "identifier": "accounts/fireworks/models/kimi-k3"},
+            ),
+            ("mistral", {"model": "mistral/devstral-2512"}),
+        ],
+    )
+    def test_server_keyed_providers_carry_the_level(
+        self, mock_models, provider, params
+    ):
+        definition = ChatLiteLLMDefinition(
+            gitlab_identifier=f"effort_{provider}",
+            name=f"Effort {provider}",
+            max_context_tokens=200_000,
+            params={**params, "custom_llm_provider": provider},
+            effort_levels=["low", "high"],
+        )
+        mock_models[definition.gitlab_identifier] = definition
+
+        metadata = resolve_provider_aware_metadata(
+            definition,
+            provider_keys={},
+            fireworks_api_base_url="https://fireworks.example.com",
+            effort="high",
+        )
+
+        assert metadata.llm_definition == definition
+        assert metadata.effort == "high"
+
+    def test_build_default_feature_setting_metadata(self):
+        metadata = build_default_feature_setting_metadata(
+            feature_setting="duo_agent_platform",
+            model_keys={"fireworks_provider_api_key": "fw-key"},
+            fireworks_api_base_url="https://fw",
+            identifier="claude_sonnet_5_5",
+            effort="low",
+        )
+
+        assert metadata.llm_definition.gitlab_identifier == "claude_sonnet_5_5"
+        assert metadata.effort == "low"
+
+    def test_create_model_metadata_reads_the_level_from_request_data(self):
+        metadata = create_model_metadata(
+            {
+                "provider": "gitlab",
+                "identifier": "claude_sonnet_5_5",
+                "effort": "medium",
+            }
+        )
+
+        assert metadata.effort == "medium"

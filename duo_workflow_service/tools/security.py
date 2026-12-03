@@ -1,7 +1,7 @@
 import json
 from collections import Counter
 from enum import StrEnum
-from typing import Any, ClassVar, Optional, Type
+from typing import Any, ClassVar, Literal, Optional, Type
 from urllib.parse import quote
 
 import structlog
@@ -10,6 +10,7 @@ from packaging.version import Version
 from pydantic import BaseModel, Field, field_validator
 
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
+from duo_workflow_service.tools.ascp.utils import parse_graphql_errors
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.security_inputs import (
     MAX_GITLAB_GLOBAL_ID_LENGTH,
@@ -28,6 +29,7 @@ from duo_workflow_service.tools.tier_access_checker import (
 )
 from duo_workflow_service.tools.version_compatibility import (
     supports_project_vulnerabilities_rest_scope,
+    supports_security_scan_coverage_tools,
 )
 from duo_workflow_service.tools.vulnerabilities.queries.vulnerabilities import (
     LIST_VULNERABILITIES_QUERY,
@@ -107,8 +109,10 @@ __all__ = [
     "ConfirmVulnerability",
     "CreateVulnerabilityIssue",
     "DismissVulnerability",
+    "GetSecurityScanCoverage",
     "LinkVulnerabilityToIssue",
     "LinkVulnerabilityToMergeRequest",
+    "ListSecurityScanProfiles",
     "ListVulnerabilities",
     "RevertToDetectedVulnerability",
 ]
@@ -367,6 +371,7 @@ class ListVulnerabilities(DuoBaseTool):
             tool_name=self.name,
             gitlab_client=self.gitlab_client,
             project=self.project,
+            relative_url_root=self.gitlab_relative_url_root,
         ).check_tier_access(
             self.tier_check_licensed_feature,
             "[]",
@@ -1016,3 +1021,326 @@ class RevertToDetectedVulnerability(DuoBaseTool):
             return f"{base_message} - Reason: {display_comment}"
 
         return base_message
+
+
+def _require_scan_coverage_tools_support(action: str) -> None:
+    if not supports_security_scan_coverage_tools():
+        raise ToolException(f"{action} requires GitLab 19.7 or later.")
+
+
+def _scan_coverage_graphql_data(response: Any) -> dict[str, Any]:
+    if errors := response.get("errors"):
+        raise ToolException(
+            f"GraphQL errors: {'; '.join(parse_graphql_errors(errors))}"
+        )
+    return response.get("data") or {}
+
+
+_SCAN_COVERAGE_SCANNERS = (
+    ("SAST", "SAST", "SAST"),
+    # SECRET_DETECTION aggregates pipeline secret detection and push protection, which a Secret Detection profile enables.
+    ("SECRET_DETECTION", "Secret Detection", "SECRET_DETECTION"),
+    ("DEPENDENCY_SCANNING", "Dependency Scanning", "DEPENDENCY_SCANNING"),
+)
+_SCAN_COVERAGE_PROJECT_COVERED_STATUSES = frozenset({"SUCCESS", "FAILED", "STALE"})
+_SCAN_COVERAGE_EXCLUDED_OTHER_TYPES = frozenset(
+    {analyzer_type for _, _, analyzer_type in _SCAN_COVERAGE_SCANNERS}
+    | {"DEPENDENCY_SCANNING_POST_PROCESSING"}
+)
+_SCAN_COVERAGE_OTHER_NAMES = {
+    "SAST_ADVANCED": "Advanced SAST",
+    "SAST_IAC": "Infrastructure as Code scanning",
+    "DAST": "DAST",
+    "CONTAINER_SCANNING": "Container Scanning",
+    "CONTAINER_SCANNING_PIPELINE_BASED": "Pipeline container scanning",
+    "CONTAINER_SCANNING_FOR_REGISTRY": "Container scanning for registry",
+    "SECRET_DETECTION_PIPELINE_BASED": "Pipeline secret detection",
+    "SECRET_DETECTION_SECRET_PUSH_PROTECTION": "Secret push protection",
+    "COVERAGE_FUZZING": "Coverage-guided fuzzing",
+    "API_FUZZING": "API fuzzing",
+    "CLUSTER_IMAGE_SCANNING": "Operational container scanning",
+    "BUSINESS_LOGIC": "Business logic scanning",
+    "SKILLGUARD": "SkillGuard",
+}
+
+_GET_SECURITY_SCAN_COVERAGE_QUERY = """
+query SecurityScanCoverage($fullPath: ID!) {
+    group(fullPath: $fullPath) {
+        id
+        fullPath
+        analyzerStatuses { analyzerType success failure stale totalProjectsCount }
+    }
+    project(fullPath: $fullPath) {
+        id
+        fullPath
+        analyzerStatuses { analyzerType status }
+    }
+}
+"""
+
+_LIST_GROUP_SECURITY_SCAN_PROFILES_QUERY = """
+query SecurityScanProfiles($fullPath: ID!) {
+    group(fullPath: $fullPath) {
+        fullPath
+        availableSecurityScanProfiles { id name description scanType gitlabRecommended }
+    }
+}
+"""
+
+_LIST_PROJECT_SECURITY_SCAN_PROFILES_QUERY = """
+query SecurityScanProfiles($fullPath: ID!) {
+    project(fullPath: $fullPath) {
+        group {
+            fullPath
+            availableSecurityScanProfiles { id name description scanType gitlabRecommended }
+        }
+    }
+}
+"""
+
+
+class SecurityScanFullPathInput(BaseModel):
+    full_path: str = Field(
+        min_length=1,
+        max_length=MAX_PROJECT_FULL_PATH_LENGTH,
+        description="Full path of the GitLab group or project, for example 'my-group' or 'my-group/my-project'. "
+        f"Maximum {MAX_PROJECT_FULL_PATH_LENGTH} characters.",
+    )
+
+    @field_validator("full_path")
+    @classmethod
+    def normalize_full_path(cls, v: str) -> str:
+        path = v.strip("/")
+        if not path or "://" in path or ".." in path:
+            raise ValueError(
+                "Pass the full path of a group or project, not a URL or relative path."
+            )
+        return path
+
+
+class ListSecurityScanProfilesInput(SecurityScanFullPathInput):
+    target_type: Literal["group", "project"] = Field(
+        description="Whether `full_path` is a group or a project. Use `target.type` from get_security_scan_coverage."
+    )
+
+
+class GetSecurityScanCoverage(DuoBaseTool):
+    tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
+    name: str = "get_security_scan_coverage"
+    description: str = """Get security scan coverage for a group or project.
+
+    `scanners` holds SAST, Secret Detection and Dependency Scanning, the scan types that scan profiles cover.
+    `other_scanners` holds the other scanners GitLab reports, such as Container Scanning, DAST and
+    Secret push protection, but only those that cover at least one project. `fully_covered` only looks
+    at `scanners`.
+
+    For a group, each entry has how many projects are covered, how many of those failed or are stale,
+    the total, and the percentage.
+    For a project, each entry has whether it is covered and its status.
+    A project counts as covered when the scanner ran, whether it succeeded, failed or is stale.
+
+    For example:
+        get_security_scan_coverage(full_path="my-group")
+    """
+    args_schema: Type[BaseModel] = SecurityScanFullPathInput
+
+    async def _execute(self, **kwargs: Any) -> str:
+        full_path = kwargs["full_path"]
+        _require_scan_coverage_tools_support("Reading security scan coverage")
+
+        response = await self.gitlab_client.apost(
+            path="/api/graphql",
+            body=json.dumps(
+                {
+                    "query": _GET_SECURITY_SCAN_COVERAGE_QUERY,
+                    "variables": {"fullPath": full_path},
+                }
+            ),
+        )
+        data = _scan_coverage_graphql_data(
+            self._process_http_response(identifier="query", response=response)
+        )
+
+        target_type = "group" if data.get("group") else "project"
+        target = data.get(target_type)
+        if not target:
+            raise ToolException(
+                f"No group or project found at {full_path}, or you do not have access to it."
+            )
+
+        statuses = target.get("analyzerStatuses")
+        if statuses is None:
+            raise ToolException(
+                f"Scan coverage is unavailable for {full_path}: it needs the Ultimate security inventory "
+                "and access to it."
+            )
+
+        if target_type == "group":
+            scanners, other_scanners = self._group_coverage(statuses)
+            fully_covered = all(
+                s["total_projects"] > 0 and s["projects_without_coverage"] == 0
+                for s in scanners
+            )
+        else:
+            scanners, other_scanners = self._project_coverage(statuses)
+            fully_covered = all(s["covered"] for s in scanners)
+
+        return json.dumps(
+            {
+                "target": {
+                    "type": target_type,
+                    "id": target["id"],
+                    "full_path": target["fullPath"],
+                },
+                "fully_covered": fully_covered,
+                "scanners": scanners,
+                "other_scanners": other_scanners,
+            }
+        )
+
+    @staticmethod
+    def _other_rows(statuses: list[dict[str, Any]]) -> list[tuple[str, str, Any]]:
+        return [
+            (
+                row["analyzerType"],
+                _SCAN_COVERAGE_OTHER_NAMES.get(
+                    row["analyzerType"], row["analyzerType"].replace("_", " ").title()
+                ),
+                row,
+            )
+            for row in statuses
+            if row["analyzerType"] not in _SCAN_COVERAGE_EXCLUDED_OTHER_TYPES
+        ]
+
+    @classmethod
+    def _group_coverage(
+        cls, statuses: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        def entry(
+            scan_type: str, name: str, row: Optional[dict[str, Any]]
+        ) -> dict[str, Any]:
+            if row:
+                failed = row.get("failure") or 0
+                stale = row.get("stale") or 0
+                covered = (row.get("success") or 0) + failed + stale
+                total = row.get("totalProjectsCount") or 0
+            else:
+                covered, failed, stale, total = 0, 0, 0, fallback_total
+            return {
+                "scan_type": scan_type,
+                "name": name,
+                "covered_projects": covered,
+                "failed_projects": failed,
+                "stale_projects": stale,
+                "total_projects": total,
+                "projects_without_coverage": max(total - covered, 0),
+                "percent_covered": 100 * covered // total if total else 0,
+            }
+
+        rows = {row["analyzerType"]: row for row in statuses}
+        # A scanner with no row still has the group's project count on the other rows.
+        fallback_total = next(
+            (row.get("totalProjectsCount") or 0 for row in statuses), 0
+        )
+        scanners = [
+            entry(scan_type, name, rows.get(analyzer_type))
+            for scan_type, name, analyzer_type in _SCAN_COVERAGE_SCANNERS
+        ]
+        others = [entry(*other) for other in cls._other_rows(statuses)]
+        return scanners, [o for o in others if o["covered_projects"] > 0]
+
+    @classmethod
+    def _project_coverage(
+        cls, statuses: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        def entry(
+            scan_type: str, name: str, row: Optional[dict[str, Any]]
+        ) -> dict[str, Any]:
+            status = row.get("status") if row else None
+            covered = status in _SCAN_COVERAGE_PROJECT_COVERED_STATUSES
+            return {
+                "scan_type": scan_type,
+                "name": name,
+                "covered": covered,
+                "status": status if covered else "NOT_CONFIGURED",
+            }
+
+        rows = {row["analyzerType"]: row for row in statuses}
+        scanners = [
+            entry(scan_type, name, rows.get(analyzer_type))
+            for scan_type, name, analyzer_type in _SCAN_COVERAGE_SCANNERS
+        ]
+        others = [entry(*other) for other in cls._other_rows(statuses)]
+        return scanners, [o for o in others if o["covered"]]
+
+    def format_display_message(
+        self, args: SecurityScanFullPathInput, _tool_response: Any = None
+    ) -> str:
+        return f"Get security scan coverage for {args.full_path}"
+
+
+class ListSecurityScanProfiles(DuoBaseTool):
+    tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
+    name: str = "list_security_scan_profiles"
+    description: str = """List the SAST, Secret Detection and Dependency Scanning profiles available to a group or project.
+
+    Each profile has a global ID, a name, a scan type, `gitlab_recommended` and a description.
+
+    For example:
+        list_security_scan_profiles(full_path="my-group", target_type="group")
+        list_security_scan_profiles(full_path="my-group/my-project", target_type="project")
+    """
+    args_schema: Type[BaseModel] = ListSecurityScanProfilesInput
+
+    async def _execute(self, **kwargs: Any) -> str:
+        full_path = kwargs["full_path"]
+        target_type = kwargs["target_type"]
+        _require_scan_coverage_tools_support("Listing security scan profiles")
+
+        query = (
+            _LIST_PROJECT_SECURITY_SCAN_PROFILES_QUERY
+            if target_type == "project"
+            else _LIST_GROUP_SECURITY_SCAN_PROFILES_QUERY
+        )
+        response = await self.gitlab_client.apost(
+            path="/api/graphql",
+            body=json.dumps({"query": query, "variables": {"fullPath": full_path}}),
+        )
+        data = _scan_coverage_graphql_data(
+            self._process_http_response(identifier="query", response=response)
+        )
+
+        if target_type == "project":
+            group = (data.get("project") or {}).get("group")
+        else:
+            group = data.get("group")
+        if not group:
+            raise ToolException(
+                f"No group found for {target_type} {full_path}, or you do not have access to it."
+            )
+
+        available_profiles = group.get("availableSecurityScanProfiles")
+        if available_profiles is None:
+            raise ToolException(
+                f"You do not have access to the security scan profiles of {group['fullPath']}."
+            )
+
+        scan_types = {scan_type for scan_type, _, _ in _SCAN_COVERAGE_SCANNERS}
+        profiles = [
+            {
+                "id": profile["id"],
+                "name": profile["name"],
+                "scan_type": profile["scanType"],
+                "gitlab_recommended": bool(profile.get("gitlabRecommended")),
+                "description": profile.get("description"),
+            }
+            for profile in available_profiles
+            if profile.get("scanType") in scan_types
+        ]
+
+        return json.dumps({"profiles": profiles})
+
+    def format_display_message(
+        self, args: ListSecurityScanProfilesInput, _tool_response: Any = None
+    ) -> str:
+        return f"List security scan profiles for {args.full_path}"

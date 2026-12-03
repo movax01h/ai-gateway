@@ -98,6 +98,11 @@ class FetchedFlow(Flow):
         return None
 
     @override
+    def _auto_mode_classifier_reviews(self) -> bool:
+        # Not a registry flow, so never in AUTO_MODE_CLASSIFIER_FLOWS. Also called before _prepare_compile sets _config.
+        return False
+
+    @override
     async def _prepare_compile(self) -> None:
         """Fetch the flow definition and its AI Catalog agents with one request, then use them.
 

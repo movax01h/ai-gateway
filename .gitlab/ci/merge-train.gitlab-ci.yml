@@ -1,0 +1,32 @@
+# Canonical merge trains into main run these jobs instead of the test suite, which
+# the MR pipeline already ran on the merged result. See docs/tests.md.
+# feature-tests also shows up as a manual job on MR and main pipelines.
+
+# DAP feature tests in core feature pages
+# See https://docs.gitlab.com/development/testing_guide/testing_ai_features/ for more information.
+feature-tests:
+  stage: test
+  needs: []
+  trigger:
+    project: gitlab-org/gitlab
+    branch: aigw/test-branch
+    strategy: depend
+  variables:
+    TRIGGERED_BY_AI_GATEWAY_PROJECT: "true"
+    TEST_AI_GATEWAY_REPO_REF: $CI_COMMIT_SHA
+    # Overriding the poetry version because the variable is conflicted with the one in gitlab-rails/gitlab-build-image
+    POETRY_VERSION: "2.2"
+  rules:
+    - if: $CI_PROJECT_PATH != "gitlab-org/modelops/applied-ml/code-suggestions/ai-assist"
+      when: never
+    - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
+    - when: manual
+      allow_failure: true
+
+pre-merge-checks:
+  stage: test
+  needs: []
+  script:
+    - python scripts/pre_merge_checks.py
+  rules:
+    - if: $CI_PROJECT_ID == $CANONICAL_PROJECT_ID && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH

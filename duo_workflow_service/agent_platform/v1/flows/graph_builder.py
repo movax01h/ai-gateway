@@ -8,6 +8,7 @@ from langgraph.graph import StateGraph
 from ai_gateway.prompts import BasePromptRegistry
 from ai_gateway.response_schemas.base import BaseResponseSchemaRegistry
 from duo_workflow_service.agent_platform.constants import (
+    AUTO_MODE_CLASSIFIER_FLOWS,
     END_NODE_STEPS,
     RECURSION_LIMIT,
 )
@@ -18,6 +19,9 @@ from duo_workflow_service.agent_platform.utils.flow import (
 from duo_workflow_service.agent_platform.v1.catalog import (
     CatalogItems,
     bind_catalog_items,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
+    tool_approval_reviewer_config,
 )
 from duo_workflow_service.agent_platform.v1.components.base import (
     AbortComponent,
@@ -39,14 +43,29 @@ from duo_workflow_service.agent_platform.v1.state import FlowState
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.tools import Toolset
 from lib.events import GLReportingEventContext
+from lib.feature_flags.context import FeatureFlag, is_feature_enabled
 from lib.internal_events.client import InternalEventsClient
 
-__all__ = ["FlowGraph", "FlowGraphBuilder", "declared_edges", "reachable"]
+__all__ = [
+    "FlowGraph",
+    "FlowGraphBuilder",
+    "auto_mode_classifier_reviews",
+    "declared_edges",
+    "reachable",
+]
 
 
 # The graph a flow compiles to. Its runtime context is the run's inbox (see `build`), but a component's `attach` takes
 # any `StateGraph`, so the context type stays open here instead of repeating `RunInbox` in every component.
 FlowGraph = StateGraph[Any, Any, Any, Any]
+
+
+def auto_mode_classifier_reviews(flow_config: FlowConfig) -> bool:
+    """Whether the auto mode classifier reviews this flow: one in ``AUTO_MODE_CLASSIFIER_FLOWS``, with the flag on."""
+    flow_identity = (flow_config.config_id, flow_config.config_version)
+    return flow_identity in AUTO_MODE_CLASSIFIER_FLOWS and is_feature_enabled(
+        FeatureFlag.DUO_AUTO_MODE_CLASSIFIER
+    )
 
 
 class FlowGraphBuilder:
@@ -161,6 +180,8 @@ class FlowGraphBuilder:
             self._tools_registry,
         )
 
+        reviewer = self._build_tool_approval_reviewer(flow_config)
+
         # Single-pass construction with deferred queue for components
         # that depend on other components (e.g. supervisors need subagents).
         deferred: list[dict] = []
@@ -172,12 +193,16 @@ class FlowGraphBuilder:
                 deferred.append(comp_config)
                 continue
 
-            self._instantiate_component(comp_config, comp_params, components)
+            self._instantiate_component(
+                comp_config, comp_params, components, reviewer=reviewer
+            )
 
         # Build deferred components — their dependencies are now available
         for comp_config in deferred:
             comp_params = self._prepare_component_params(comp_config, flow_config)
-            self._instantiate_component(comp_config, comp_params, components)
+            self._instantiate_component(
+                comp_config, comp_params, components, reviewer=reviewer
+            )
 
         return components
 
@@ -244,11 +269,33 @@ class FlowGraphBuilder:
             ) from exc
         return any(name not in components for name in subagent_names)
 
+    def _build_tool_approval_reviewer(self, flow_config: FlowConfig) -> Optional[Any]:
+        """Build the auto mode classifier's reviewer, for a flow in ``AUTO_MODE_CLASSIFIER_FLOWS`` with the flag on.
+
+        The reviewer is part of auto mode, not of the flow: it's built from ``tool_approval_reviewer_config``, is never a
+        step of the flow, and holds only its read-only tools, without the session's MCP tools. ``None`` builds no
+        classifier, so promoted calls go to the approval card while the flag is on.
+        """
+        if not auto_mode_classifier_reviews(flow_config):
+            return None
+
+        comp_config = tool_approval_reviewer_config()
+        comp_params = self._prepare_component_params(comp_config, flow_config)
+        # Replaces the toolset `_prepare_component_params` parsed, which adds MCP tools in a chat flow.
+        comp_params["toolset"] = self._tools_registry.toolset(comp_config["toolset"])
+
+        # `AgentComponent`, which `@inject` wraps, so it isn't an isinstance() target.
+        reviewer: Any = load_component_class(comp_config["type"])(**comp_params)
+        reviewer.check_tool_approval_reviewer()
+        return reviewer
+
     def _instantiate_component(
         self,
         comp_config: dict,
         comp_params: dict,
         components: dict[str, BaseComponent],
+        *,
+        reviewer: Optional[Any] = None,
     ) -> None:
         """Instantiate a single component and add it to the components dict.
 
@@ -258,6 +305,9 @@ class FlowGraphBuilder:
         :class:`SupervisorAgentComponent` when the config declares ``subagents``,
         and it needs the pool to resolve those references.  A plain
         :class:`AgentComponent` pops and discards the key.
+
+        With ``reviewer`` set, a component that requires tool approval gets its own copy of it, for the auto mode
+        classifier (see ``_build_tool_approval_reviewer``). A subagent gets it here too, before its supervisor is built.
 
         After the component is created, the builder inspects its
         ``subagent_components`` attribute (present on
@@ -281,6 +331,18 @@ class FlowGraphBuilder:
 
         component = comp_class(**comp_params)
         components[comp_name] = component
+
+        # Every agent component class has both; other components have neither.
+        use_tool_approval_reviewer = getattr(
+            component, "use_tool_approval_reviewer", None
+        )
+        if (
+            reviewer is not None
+            and callable(use_tool_approval_reviewer)
+            and getattr(component, "require_tool_approval", False)
+        ):
+            # A copy, so compiling it as one component's reviewer never touches another's.
+            use_tool_approval_reviewer(reviewer.model_copy())
 
         # If the newly created component consumed subagents (i.e. it is a
         # SupervisorAgentComponent), remove those subagents from the shared dict

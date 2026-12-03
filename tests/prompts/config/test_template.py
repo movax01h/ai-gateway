@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from ai_gateway.config import ConfigModelLimits
 from ai_gateway.prompts.base import Prompt
+from ai_gateway.prompts.caching import CACHE_CONTROL_INJECTION_POINTS_KEY
 from ai_gateway.prompts.config import ModelClassProvider
 from ai_gateway.prompts.config.base import PromptConfig, Template
 from ai_gateway.prompts.config.formats import parse_format
@@ -255,13 +256,13 @@ class TestWhatTheModelSees:
         value = prompt.prompt_tpl.invoke({"history": []})
         system = [m for m in value.to_messages() if isinstance(m, SystemMessage)]
 
-        # Inside `Prompt`, one LangChain system message per part, then the security block: the layout
-        # `merges_system_messages` and the cache breakpoint on the first part both expect.
-        assert [m.text for m in system[:2]] == [
+        # Inside `Prompt`, one LangChain system message per part, with the static security block right behind the
+        # first: the layout `merges_system_messages` and the cache breakpoint on the block both expect.
+        assert [m.text for m in system[:3:2]] == [
             "stable instructions",
             "session context",
         ]
-        assert "tool_output_policy" in system[2].text
+        assert "tool_output_policy" in system[1].text
 
     def test_no_user_message_renders_on_every_call(self):
         prompt = _prompt(
@@ -280,7 +281,7 @@ class TestCachingDoesNotRegress:
     """Moving a prompt to the new format must not change the cached prefix the model receives.
 
     `system`'s parts are built as a `prompt_template.system` list is today, so the breakpoint keeps sitting on the
-    first part and the per-session parts sit behind it.
+    static security block behind the first part and the per-session parts sit behind it.
     """
 
     @pytest.mark.parametrize(
@@ -300,7 +301,7 @@ class TestCachingDoesNotRegress:
         assert before == after
 
     @pytest.mark.asyncio
-    async def test_the_breakpoint_still_sits_on_the_first_message(self):
+    async def test_the_breakpoint_sits_on_the_static_security_message(self):
         # Parity alone would also hold if both formats lost their caching, so check the breakpoint is there.
         prompt = _prompt_for(
             ModelClassProvider.ANTHROPIC,
@@ -313,8 +314,24 @@ class TestCachingDoesNotRegress:
 
         prefix = await _prefix(prompt, {"id": "a"})
 
-        assert _is_cached(prefix[0]), prefix[0]
-        assert not _is_cached(prefix[1]), prefix[1]
+        assert "tool_output_policy" in str(prefix[1][1])
+        assert _is_cached(prefix[1]), prefix[1]
+        assert not _is_cached(prefix[0]), prefix[0]
+        assert not _is_cached(prefix[2]), prefix[2]
+
+    def test_the_breakpoint_sits_on_the_merged_system_message_for_models_that_merge(
+        self,
+    ):
+        # Models without breakpoints get one merged system message, so the breakpoint stays on the first message.
+        prompt = _prompt_for(
+            ModelClassProvider.LITE_LLM,
+            _config(template=Template(system=_parts("Stable.", "Session."))),
+        )
+
+        bound = cast(RunnableSequence, prompt.bound).steps[-1]
+        points = bound.kwargs[CACHE_CONTROL_INJECTION_POINTS_KEY]
+
+        assert points[0] == {"location": "message", "index": 0}
 
     @pytest.mark.asyncio
     async def test_the_cached_part_is_identical_across_sessions(self):
@@ -323,10 +340,10 @@ class TestCachingDoesNotRegress:
         first = await _prefix(prompt, {"id": "a"})
         second = await _prefix(prompt, {"id": "b"})
 
-        # The first message carries the breakpoint, so it has to match byte for byte for anything to be read from
-        # the cache; the per-session part sits behind it.
-        assert first[0] == second[0]
-        assert first[1] != second[1]
+        # The policy message carries the breakpoint, so everything up to it has to match byte for byte for anything
+        # to be read from the cache; the per-session part sits behind it.
+        assert first[:2] == second[:2]
+        assert first[2] != second[2]
 
     @pytest.mark.parametrize(
         ("declared", "has_prompt"),

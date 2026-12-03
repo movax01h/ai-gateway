@@ -17,6 +17,7 @@ from duo_workflow_service.agent_platform.v1.state import (
 )
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities.state import WorkflowStatusEnum
+from duo_workflow_service.policies.tool_call_policy import ALLOW
 from duo_workflow_service.tools.toolset import Toolset
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventsClient
@@ -323,6 +324,7 @@ def mock_toolset_fixture(mock_tool):
     mock_toolset.__getitem__ = Mock(return_value=mock_tool)
     mock_toolset.bindable = [mock_tool]
     mock_toolset.denied_tools = set()
+    mock_toolset.tool_call_policy_verdict = AsyncMock(return_value=ALLOW)
     return mock_toolset
 
 

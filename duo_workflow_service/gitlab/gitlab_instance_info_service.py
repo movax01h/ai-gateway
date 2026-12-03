@@ -6,6 +6,7 @@ import structlog
 from pydantic import BaseModel
 
 from duo_workflow_service.gitlab.gitlab_api import Namespace, Project
+from duo_workflow_service.gitlab.help_links import gitlab_relative_url_root
 from duo_workflow_service.tracking.errors import log_exception
 from lib.context import gitlab_version
 
@@ -87,6 +88,8 @@ class GitLabInstanceInfoService:
         """
         instance_type = self._determine_instance_type_from_url(web_url)
         instance_url = self._extract_base_url_from_web_url(web_url)
+        if instance_url != "Unknown":
+            instance_url += gitlab_relative_url_root.get()
         instance_version = self._get_gitlab_version()
 
         return GitLabInstanceInfo(

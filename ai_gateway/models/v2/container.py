@@ -5,6 +5,7 @@ import litellm
 import openai
 from dependency_injector import containers, providers
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.common_utils import BaseOpenAILLM
 
 from ai_gateway.config import ConfigDuoWorkflow
 from ai_gateway.integrations.amazon_q.chat import ChatAmazonQ
@@ -48,6 +49,12 @@ def _compute_fireworks_allowed_api_bases(
     if fireworks_api_base_url.strip():
         return frozenset([fireworks_api_base_url.rstrip("/")])
     return frozenset()
+
+
+def _init_fireworks_http_client() -> httpx.AsyncClient | None:
+    # The client that LiteLLM builds for each text completion call, built one time. It keeps the TLS, proxy and
+    # transport settings of LiteLLM, so only the reuse of the connections is new.
+    return BaseOpenAILLM.get_async_http_client()
 
 
 def _create_google_chat_gen_vertex_ai_client(
@@ -96,6 +103,9 @@ class ContainerModels(containers.DeclarativeContainer):
     google_gen_vertex_ai_http_client = providers.Singleton(
         init_google_gen_vertex_ai_http_client
     )
+
+    # Shared by every CompletionLiteLLM instance, which otherwise opens a connection for each Fireworks call.
+    http_async_client_fireworks = providers.Singleton(_init_fireworks_http_client)
 
     _fireworks_allowed_api_bases = providers.Singleton(
         _compute_fireworks_allowed_api_bases,
@@ -187,6 +197,7 @@ class ContainerModels(containers.DeclarativeContainer):
             user_id_header=config.custom_models.user_id_header,
             allowed_api_bases=_fireworks_allowed_api_bases,
             bedrock_guardrail_config=config.bedrock_guardrail_config,
+            http_async_client=http_async_client_fireworks,
             vertex_location=providers.Callable(
                 resolve_vertex_completion_location,
                 config.vertexai_location,

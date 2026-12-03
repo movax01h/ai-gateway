@@ -42,8 +42,8 @@ component.
 1. **A turn is one invocation.** A message that starts a turn enters through the run's inbox, the turn runs to `END`, and
    the session is at rest between turns.
 1. **The terminal component commits the boundary.** The seeded terminal writes `IDLE` as the last state
-   update of the turn. A turn that stops before the terminal runs leaves the tip mid-turn, and the next message
-   rolls the session back to the last boundary (see [Recovery](#recovery)).
+   update of the turn. A turn that stops or fails before the terminal runs leaves the tip mid-turn, and the next
+   message starts a turn from there (see [Recovery](#recovery)).
 1. **Mid-turn pauses are interrupts.** Tool approvals pause the turn with `interrupt()` and never end it.
    Clarifying-input gates, when they arrive, are elicitation
    ([epic &55](https://gitlab.com/groups/gitlab-org/modelops/applied-ml/code-suggestions/-/work_items/55)) under the
@@ -89,25 +89,57 @@ flowchart LR
 ## Where a turn begins
 
 `ChatFlow` classifies every entry in `_resolve_graph_invocation`, after the checkpointer has sent the entry's status
-event. From the checkpoint the entry continues from, it reads the nodes LangGraph would run next, the raw channel names
-the checkpoint stores, and whether it is LangGraph's pre-run input checkpoint. From Rails it takes one signal: whether
-the entry arrived as a RESUME, which Rails sends only from a status that waits on the user. A tip with nodes to run
-next is a turn in progress. When the entry arrived as a RESUME, the turn waits on the user at a gate or a tool
-approval, which is what the table's pending `__interrupt__` writes stand for. Otherwise it is running, and so is the
-pre-run input checkpoint at the tip. Dispatch doesn't read the writes themselves, because they aren't a reliable
-signal: the checkpoint an entry decodes from GraphQL carries none, and a crash or an out-of-band state update can
-leave none. Beyond that one signal, the Rails status is a projection of the tip, reconciled toward it.
+event. It reads the checkpoint the entry continues from first, and takes a signal from Rails only where the checkpoint
+says nothing. A status Rails reports can be stale, so it is the last resort. In order:
+
+1. **No checkpoint** starts the session.
+1. **A channel only `chat.Workflow` declares** is a legacy session.
+1. **No nodes to run next**, outside LangGraph's pre-run input checkpoint, is the boundary.
+1. **A `recovery` status** in the checkpoint's channel values is a recovery that ended before an agent claimed its
+   message (see [Recovery](#recovery)). Rails reports such a session running.
+1. **A `stopped` or `failed` status from Rails** says the turn at the tip is over. Rails is the only signal here,
+   because none of these leaves a mark on the tip:
+   - A user stops a session that is at rest with a question pending, at a gate or a tool approval. No run is live,
+     so the stop writes no checkpoint, and the tip is the one a session still waiting for the answer has.
+   - A user stops a running turn. A cancelled run writes no checkpoint and no state, so the tip still has nodes to run,
+     as a running turn's does.
+   - A turn fails. The failure handler adds an error entry to `ui_chat_log` and writes no status.
+1. **LangGraph's pre-run input checkpoint** at the tip is a running turn. Nothing in it can be waiting yet.
+1. **A question pending at a gate or a tool approval** means the turn waits. The tip's pending `__interrupt__` writes
+   are the authoritative record of it: a gate's question is stored with the paused step (ADR-003 §6). The tip an entry
+   decodes from GraphQL carries no writes yet, so until [Addressing](https://gitlab.com/groups/gitlab-org/-/work_items/24616) has the engine read the paused questions on every
+   entry, dispatch takes an entry that arrived as a RESUME, which Rails sends only from a status that waits on the
+   user, in their place.
+1. **Anything else** is a running turn.
+
+Dispatch reads the status from the channel values a checkpoint stores, not from a snapshot: a status update that is
+still a pending write is lost on `GitLabWorkflow`, which keeps only interrupt writes. Beyond these signals, the Rails
+status is a projection of the tip, reconciled toward it.
+
+Dispatch doesn't ask whether a run is live. Workhorse takes a lock on the session when a run starts and releases it once
+the stream to DWS closes, so an entry while a run streams is refused before it reaches dispatch (`409`, or the
+WebSocket close `1013`, `Failed to acquire lock on workflow`). That is why a tip that holds `recovery` takes a message
+whatever Rails reports: a recovery that died with its connection, a killed pod or Workhorse going away, leaves Rails
+`running`, and following Rails would hold the session until the stuck-session cleanup fails it. The lock isn't a
+guarantee. It fails open when Redis errors, it isn't taken when locking isn't configured, and a run whose stop isn't
+acknowledged can outlive it. Then two runs can share the session, as a reconnect on a `running` session already can.
+Fencing that is tracked in
+[ai-assist#2877](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/2877).
 
 | Tip | Event | Mode | Mechanism |
 |-----|-------|------|-----------|
 | No checkpoints | message | START | New invocation, the message through the run's inbox |
 | Boundary: `END` reached, `IDLE`, nothing pending | message | TURN | New invocation from the tip, the message through the run's inbox |
 | Pending `__interrupt__` writes | approval or rejection | RESUME | `Command(resume=)` |
-| Stopped mid-turn | message | TURN | From the last boundary, once `Flow`'s stop recovery rolls the session back. See [Recovery](#recovery) |
-| Failed mid-turn | message | TURN or REJECT | TURN from the last boundary when the walk lands on one. When it lands on an answered gate, an error that asks the user to retry first. See [Recovery](#recovery) |
+| Stopped or failed mid-turn | message | RECOVER_TURN | Continue the tip: what it still had to run runs again, with the message in the run's inbox and the engine's recovery beside it. See [Recovery](#recovery) |
+| Stopped or failed mid-turn | approval or rejection | REJECT | Stale event, structured error. A stop ends what the turn waited for, and a failure leaves nothing paused to answer |
+| Stopped mid-turn | reconnect, no message | REJECT | An error that says the session waits for the next message |
+| Recovery under way: `recovery` in the checkpoint, whatever Rails reports | message | RECOVER_TURN | Continue the tip, as after a stop. See [Recovery](#recovery) |
+| Recovery under way | approval or rejection | REJECT | Stale event, structured error. The recovery ended what the turn waited for |
+| Recovery under way | reconnect, no message | REJECT | An error that says the session waits for the next message. The message the recovery was for lived only in its run's inbox, so a replay would recover the turn without it. Becomes RECOVER_TURN once the Rails mailbox delivers, because the message is then still waiting |
 | Mid-turn, running | message, approval or rejection | REJECT | An error that asks the user to retry first. No message is dropped, and a decision has nothing paused to answer |
 | Pending `__interrupt__` writes | message | RESUME | `Command(resume=)`: the message answers the wait, see [What crosses the line inbound](#what-crosses-the-line-inbound) |
-| Mid-turn at rest | reconnect, no message | RETRY | Replay from the tip, unchanged. A client can offer it as `/retry` |
+| Mid-turn at rest, waiting, running or failed | reconnect, no message | RETRY | Replay from the tip, unchanged. A client can offer it as `/retry` |
 | Any checkpoint pinned by `resume_checkpoint_ts` | message | TURN | New invocation from the pinned checkpoint, the message through the run's inbox. LangGraph writes the fork checkpoint |
 | Any checkpoint pinned by `resume_checkpoint_ts` | approval, rejection or reconnect | REJECT | Nothing waits on a pinned checkpoint, so it takes a new message only |
 | Boundary, nothing pending | approval or rejection | REJECT | Stale event, structured error |
@@ -115,8 +147,8 @@ leave none. Beyond that one signal, the Rails status is a projection of the tip,
 | Legacy: a channel only `chat.Workflow` declares, pinned or not | any | REJECT | An error that asks the user to start a new chat. See [Sessions in flight](#sessions-in-flight) |
 
 Dispatch doesn't change the wire event. Every flow, `ChatFlow` included, keeps the checkpointer's
-`rails_status_dispatch`, which sends the event Rails accepts from its current status. TURN and RESUME project to the
-same wire event, so clients need no change. A REJECT raises an `InvalidRequestException`, so `GitLabWorkflow` skips
+`rails_status_dispatch`, which sends the event Rails accepts from its current status. TURN, RECOVER_TURN and RESUME
+project to the same wire events as before, so clients need no change. A REJECT raises an `InvalidRequestException`, so `GitLabWorkflow` skips
 the `drop` and reconciles Rails back to the status the tip declares.
 
 ## What crosses the line inbound
@@ -139,11 +171,16 @@ and of the message only its transcript entry:
   `context.inputs`, which is flow-scoped, through `Flow._process_additional_context`, so schema and version
   validation run with the refresh.
 
+**A recovery** crosses at the same site, through the inbox, but doesn't start a turn at the entry point: it continues
+the tip. The graph input is a `Command` whose update refreshes `context.inputs` the same way, adds the USER UI log
+entry, and sets the status to `recovery`, which is what the nodes that yield read (see [Recovery](#recovery)). The
+engine puts a recovery directive beside the message, so a run that can't read the status can still tell.
+
 An agent that claims a message from the user starts its cycle budget again. The reset is the agent's own, at its own
 count key, so it reaches a subagent too. A message a component wrote, such as a supervisor's delegation, doesn't
 reset it.
 
-A message after a stop or a failure is plain input too, because the session has rolled back to the last boundary first
+A message after a stop or a failure rolls forward: the turn is over where it ended, so nothing waits for an answer
 (see [Recovery](#recovery)).
 
 **A message that answers a wait**, at a gate or a tool approval, is a resume value. LangGraph hands it straight to the
@@ -157,37 +194,100 @@ renders it loses it, and a retry replays the turn without it.
 Two things don't cross yet. Attachments and the rest of the message's `additional_context` aren't rendered into the
 message. A platform directive such as `/compact` is typed as a directive, and no component runs it yet.
 
+The engine also issues directives of its own, which no client can send
+([ADR-002](decisions/adr-002-the-engine-shapes-user-input-into-typed-messages.md) §1). An internal directive goes into
+the run's inbox beside a message, a component acts on it, and no model reads it. The first is a recovery. It tells a
+parallel supervisor's dispatch node that the message beside it recovers a turn that stopped or failed, because that
+node runs on the state its `Send` carried and can't read the flow's `recovery` status. The node starts no subagent
+while one waits. The engine issues it with a recovery (see [Recovery](#recovery)).
+
 Rendering commands are templated by the client. The IDE webviews template the four flagship commands before the
 cutover. The directive invocation surface belongs to the commands track.
 
 ## Recovery
 
-A message after a stop rolls the session back. `ChatFlow` keeps `Flow`'s stop recovery unchanged: the walk finds the
-newest `INPUT_REQUIRED` or `IDLE` checkpoint and pins the run there, discarding everything the stopped turn did. On
-the engine that is the stopped turn's input checkpoint, which LangGraph writes before the turn's first node and which
-still holds the last boundary's state, so the message enters from it as a TURN. A stop in the first turn has no
-boundary, and the walk starts the session again from its first checkpoint with the new message. `chat` and ambient
-flows recover through the same walk, so every v1 flow rolls back.
+Rolling forward is the only recovery strategy the chat engine supports. A turn that stopped or failed is over where it
+ended, and the next message recovers it from the tip. Nothing walks back through the checkpoints, no checkpoint is
+pinned, and nothing leaves the transcript, so there is no cancelled turn to tell the model about, and the engine writes
+no `cancelled_turn`. Legacy `chat.Workflow` recovers the same way.
 
-The discarded turn's user and agent messages are the `cancelled_turn` envelope, the transcript delta `Flow` computes
-between the tip and the boundary. Tool entries are left out. `HumanInputComponent` prepends it to the answer on a
-resume and clears it once read, so a later message never repeats it, and no flow has to declare anything. A message
-that enters at a boundary doesn't carry it: nothing on the `template` format renders the envelope, so `ChatFlow`
-leaves it out of state, where nothing would clear it. The model starts the new turn from the boundary's history
-alone.
+`ChatFlow` overrides `Flow`'s stop recovery to leave the session at the tip. A message on a session Rails reports
+`stopped` or `failed` enters as a RECOVER_TURN. The graph input is a `Command`, so LangGraph keeps what the tip still
+had to run and runs it again, in the component the turn was in. A TURN would drop those tasks and start at the entry
+point. That is the right place only for a graph with one agent: in a flow of several agents it restarts at
+the first one, and a stop in the reviewer would run the architect again.
 
-No recovery undoes a tool call that ran before the stop. What rolling back adds is that the model never sees that
-call, because `cancelled_turn` leaves tool entries out. What the envelope should carry is tracked with cancellation.
+What runs again doesn't act on what the user interrupted. The entry sets the status to `recovery`, which is an engine
+status of its own: Rails and the client see a running session, because the checkpointer maps it to the same checkpoint
+status as `Execution`. Writing `Execution` instead would send the approval's router past an approval nobody gave.
 
-A message after a failure rolls back only to a turn boundary. `Flow` runs the walk only after a stop, so `ChatFlow`
-runs it itself when Rails reports the session failed. When the walk lands on a boundary, the message enters from
-there as a TURN. The boundary is `end`, the session's first checkpoint, or the failed turn's input checkpoint, which
-still holds the last boundary's state, as after a stop. When the walk lands on a gate the user already answered,
-rolling back would reopen the gate and read the message as its answer, so the message is rejected with an error
-that asks the user to retry first. A retry is an entry with no message, which replays the failed step through `Flow`'s
-retry. A client can offer it as `/retry`, and the engine adds no directive for it. Chat-partial has no gates, so a
-failure there always rolls back. A message while Rails still reports the turn running is rejected the same way, so no
-message is dropped silently. A stop rolls back to an answered gate as well, which is tracked with cancellation.
+The `recovery` status is part of the flow's state. The entry's `Command` writes it before any node runs, as a pending
+write on the tip: LangGraph saves no checkpoint for a `Command` input. The write reaches a checkpoint's stored state
+with the next checkpoint, the one saved after the recovering run's first step, and every checkpoint from there on
+carries `recovery` until the agent that claims the message sets `Execution` again. So the checkpoint says a recovery is
+under way, which Rails can't: it reports the session running. Entry dispatch reads it first, from the stored state and
+not from the pending write, which `GitLabWorkflow` doesn't keep because it stores only interrupt writes.
+
+When a recovering run is cut off before an agent claimed the message, after a stop, a failure or a dropped connection,
+the next entry finds `recovery` at the tip, whatever Rails reports. A message recovers the turn again. A reconnect is
+rejected and asks for a new message, because the message the recovery was for lived only in its run's inbox. A recovery
+cut off before its first step finished has `recovery` only in the pending write, so dispatch falls back on Rails, as for
+the turn it recovers.
+
+Every node of an agent component steps aside while the status is `recovery`, except the one that can end it. They share
+a base class, `BaseAgentComponentNode`, which decides when a node steps aside in one place, and each node says what
+stepping aside means for it. A message from the user that arrives any other way, such as a steer, leaves the status
+alone and these nodes running: whether a steer cancels work is a decision of its own.
+
+- **The tool node** runs none of the calls, and settles each call's card as skipped. Tool execution is all or nothing:
+  one node runs the whole batch and the checkpointer saves only interrupt writes, so a stop can't keep the result of one
+  call.
+- **The approval request node** asks for nothing, and its router sends the flow to the agent. **The approval fetch
+  node** doesn't pause for a decision. A stop ends what the turn waited for: the message is not the approval's answer,
+  and a decision that arrives later is rejected as stale. The fetch node takes the reject route to the agent, without
+  writing a rejection result, and leaves the status alone.
+- **The final response node** writes nothing, and the component's router, which wraps the outgoing one, sends a
+  top-level agent back to its agent node. A turn stopped right before its end has an agent that already answered, so
+  finishing would end the turn with the message that recovers it unread.
+- **The agent node** is the one that ends the recovery. It claims the message, as in any turn, sets `Execution`
+  again, and `AgentNode` closes each open tool call as interrupted when it renders its history. The new message follows
+  it. The result is made when the history is rendered and isn't stored. So the status lasts exactly as long as the
+  recovery.
+
+A **subagent** takes only what is addressed to its own run, so the message that recovers the turn is its supervisor's.
+The component tells the subagent's nodes that it runs for a supervisor, once, when the supervisor binds or compiles it.
+That is the one thing that differs for a subagent: its agent node doesn't end the recovery, so it steps aside like the
+rest, its router sends it to the end of its run, and `FinalResponseNode` writes no answer. The supervisor reads the
+delegation as one that ended without an answer, then claims the message. That is the path a failed subagent already
+takes, on the sequential supervisor.
+
+The parallel supervisor has a dispatch node, and a subagent there is a graph of its own that the node starts. A resumed
+supervisor runs that node again, and the nested graph starts only if the node starts it. The node doesn't: it can't read
+the status, because it receives the state its `Send` seeded before the stop, so it asks the inbox. While a message that
+recovers the turn waits there, the node records the call as an error and starts nothing. The supervisor reads the
+delegation as one that was interrupted, then claims the message. The nested run's checkpoint stays where it was and
+nothing resumes it, and a later delegation is dispatched with a new ID, so it starts clean.
+
+What the model reads depends on where the turn ended:
+
+- **With a tool call unanswered**, because the tool was running or its approval was waiting. The call reads as
+  interrupted, and the new message follows it.
+- **Before the agent rendered the turn's message.** The message lived in the run's inbox, so it never reached the
+  model's history, and the new turn doesn't replay it. Its USER entry stays in the transcript when the turn's first
+  step was saved. Delivering it again is tracked for Rails turns in GitLab
+  [issue 639606](https://gitlab.com/gitlab-org/gitlab/-/work_items/639606).
+- **In the session's first turn.** The same rules apply, and the goal stays the first message's. When the turn ended
+  before its first step was saved, the tip holds no turn, so the message starts the session as a first message does.
+
+No recovery undoes a tool call that ran before the turn ended. The model reads the call as interrupted, with its
+result unknown. That includes a tool that finished first, because the tool node saves its results once all of them
+are in. That is the design and not a gap: every call of a stopped batch is closed together, with its result in the
+model's window and a note that it was interrupted.
+
+A stopped session takes a message only. A failed session also takes a reconnect with no message, which replays the
+failed step through `Flow`'s retry. A client can offer it as `/retry`, and the engine adds no directive for it. A
+message while Rails still reports the turn running is rejected with an error that asks the user to retry first, so no
+message is dropped silently.
 
 A client-requested fork is not recovery. Manual retry pins an earlier checkpoint through `resume_checkpoint_ts`, and
 the message enters as a TURN from there. A TURN is plain graph input, so LangGraph treats the pinned checkpoint as
@@ -298,6 +398,6 @@ wrong key. Three layers prevent that, in order:
 - Pin at session creation and the read-only cutoff for old threads.
 - Per-owner acceptance of the `ui_log_events` change at version swap.
 - Cancellation, tracked in
-  [ai-assist#2998](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/2998): the
-  effects of tool calls a rollback discards, what `cancelled_turn` tells the model about them, and a stop that rolls
-  back to an answered gate. Approached for chat and chat-partial together.
+  [ai-assist#2998](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/2998): a
+  tool that finished before its turn stopped reads as interrupted, and the roll forward skips the calls the stop
+  interrupted. Approached for chat and chat-partial together.

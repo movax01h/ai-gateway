@@ -9,6 +9,10 @@ from urllib.parse import urlparse
 # sets it once it has fetched the container; empty when nothing was fetched.
 gitlab_web_url: ContextVar[str] = ContextVar("gitlab_web_url", default="")
 
+gitlab_relative_url_root: ContextVar[str] = ContextVar(
+    "gitlab_relative_url_root", default=""
+)
+
 
 def gitlab_instance_url() -> str:
     """Return the GitLab instance this service serves, as configured for OIDC."""
@@ -26,7 +30,12 @@ def help_page_url(path: str, anchor: Optional[str] = None) -> str:
     The origin of the session's ``gitlab_web_url`` wins over the configured instance URL, which the service uses to
     reach GitLab and can be an internal address a browser cannot open.
     """
-    origin = _origin(gitlab_web_url.get()) or gitlab_instance_url().rstrip("/")
+    origin = _origin(gitlab_web_url.get())
+    origin = (
+        f"{origin}{gitlab_relative_url_root.get()}"
+        if origin
+        else gitlab_instance_url().rstrip("/")
+    )
     url = f"{origin}/help/{path.strip('/')}"
     return f"{url}#{anchor}" if anchor else url
 

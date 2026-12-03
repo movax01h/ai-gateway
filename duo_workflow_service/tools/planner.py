@@ -75,6 +75,9 @@ class PlannerTool(DuoBaseTool):
     async def _execute(self, *args, **kwargs):
         """Planner tool doesn't need async execution."""
 
+    def _tool_calls_to_check(self, _kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
     def _command(self, steps: List[Task], tool_message: str, reset: bool = False):
         return LangGraphCommand(
             update={

@@ -351,6 +351,7 @@ class TestInMemoryPromptRegistry:
             model_metadata=None,
             tool_choice=None,
             tools=None,
+            metrics_prompt_name="inline",
         )
 
     def test_tool_output_security_forwarded_to_prompt_config(

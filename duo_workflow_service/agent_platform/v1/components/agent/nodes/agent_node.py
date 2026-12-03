@@ -29,7 +29,8 @@ from ai_gateway.prompts.config.template import INBOUND_MESSAGES_VARIABLE
 from ai_gateway.response_schemas.base import BaseAgentOutput
 from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
-    InboundMessage,
+    InboxItem,
+    InternalDirective,
     RunInbox,
     User,
     current_task_id,
@@ -670,7 +671,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
 
     def _claim_inbound_messages(
         self, state: FlowState, runtime: Optional[Runtime[Optional[RunInbox]]]
-    ) -> tuple[InboundMessage, ...]:
+    ) -> tuple[InboxItem, ...]:
         """Claim the messages this agent takes from the run's inbox.
 
         The inbox arrives as the graph's runtime context, and the claim is keyed by this node's task ID, so a task that
@@ -702,7 +703,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         return runtime.context.claim(current_task_id(runtime), self.claimant(state))
 
     async def _render_inbound_messages(
-        self, messages: Sequence[InboundMessage], variables: dict[str, Any]
+        self, messages: Sequence[InboxItem], variables: dict[str, Any]
     ) -> list[BaseMessage]:
         """Render the messages this agent claimed, together, into the one message its history keeps.
 
@@ -814,10 +815,15 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         )
 
         # A message from the user starts the budget again: whoever writes to the agent can break its loop. A message
-        # a component wrote can't, so agents writing to each other don't restart their own budgets.
+        # a component wrote can't, so agents writing to each other don't restart their own budgets, and neither can a
+        # directive the engine issued, which has no sender.
         cycle_count, cycle_count_state_update = self._check_and_increment_cycle_count(
             state,
-            start_again=any(isinstance(message.sender, User) for message in claimed),
+            start_again=any(
+                not isinstance(message, InternalDirective)
+                and isinstance(message.sender, User)
+                for message in claimed
+            ),
         )
         budget = self._cycle_budget
         history, wrap_up_active = await self._with_cycle_budget_message(

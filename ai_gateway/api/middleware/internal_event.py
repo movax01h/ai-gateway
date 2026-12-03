@@ -48,9 +48,15 @@ from lib.internal_events import (
     validate_event_context,
 )
 from lib.jwt import (
+    global_user_id_from_claims_extra,
+    global_user_id_from_header,
     resolve_feature_enablement_type,
     root_namespace_id_from_claims_extra,
     root_namespace_id_from_header,
+    subject_type_from_claims_extra,
+    subject_type_from_header,
+    user_id_from_claims_extra,
+    user_id_from_header,
 )
 
 
@@ -108,12 +114,33 @@ class InternalEventMiddleware:
         )
 
         root_namespace_id = None
+        user_id = None
+        global_user_id = None
+        user_type = None
         if claims and claims.gitlab_realm == "saas":
             root_namespace_id = root_namespace_id_from_claims_extra(claims.extra)
+            user_id = user_id_from_claims_extra(claims.extra)
+            global_user_id = global_user_id_from_claims_extra(claims.extra)
+            user_type = subject_type_from_claims_extra(claims.extra)
 
         if root_namespace_id is None:
             root_namespace_id = root_namespace_id_from_header(
                 request.headers.get(X_GITLAB_ROOT_NAMESPACE_ID)
+            )
+
+        if user_id is None:
+            user_id = user_id_from_header(request.headers.get(X_GITLAB_USER_ID_HEADER))
+
+        if global_user_id is None:
+            # `CloudConnectorUser.global_user_id` is a raw copy of this header, not
+            # a verified value, so read the header directly to filter sentinels.
+            global_user_id = global_user_id_from_header(
+                request.headers.get(X_GITLAB_GLOBAL_USER_ID_HEADER)
+            )
+
+        if user_type is None:
+            user_type = subject_type_from_header(
+                request.headers.get(X_GITLAB_SUBJECT_TYPE)
             )
 
         organization_id_str = request.headers.get(X_GITLAB_ORGANIZATION_ID)
@@ -149,9 +176,9 @@ class InternalEventMiddleware:
             unique_instance_id=unique_instance_id,
             host_name=request.headers.get(X_GITLAB_HOST_NAME_HEADER),
             instance_version=request.headers.get(X_GITLAB_VERSION_HEADER),
-            global_user_id=request.headers.get(X_GITLAB_GLOBAL_USER_ID_HEADER),
-            user_id=request.headers.get(X_GITLAB_USER_ID_HEADER),
-            user_type=request.headers.get(X_GITLAB_SUBJECT_TYPE),
+            global_user_id=global_user_id,
+            user_id=user_id,
+            user_type=user_type,
             is_gitlab_team_member=request.headers.get(X_GITLAB_TEAM_MEMBER_HEADER),  # type: ignore[arg-type]
             client_type=request.headers.get(X_GITLAB_CLIENT_TYPE),
             client_name=request.headers.get(X_GITLAB_CLIENT_NAME),

@@ -64,6 +64,7 @@ from ai_gateway.model_metadata import (
     create_model_metadata,
 )
 from ai_gateway.model_selection import LLMDefinition
+from ai_gateway.model_selection.boundary import check_model, check_self_hosted_model
 from ai_gateway.models import KindLiteLlmModel, KindModelProvider
 from ai_gateway.models.base import TokensConsumptionMetadata
 from ai_gateway.prompts import BasePromptRegistry
@@ -73,11 +74,7 @@ from ai_gateway.tracking.errors import log_exception
 from ai_gateway.tracking.instrumentator import SnowplowInstrumentator
 from lib.context import StarletteUser, get_current_user
 from lib.events import FeatureQualifiedNameStatic
-from lib.feature_flags.context import (
-    FeatureFlag,
-    current_feature_flag_context,
-    is_feature_enabled,
-)
+from lib.feature_flags.context import current_feature_flag_context
 from lib.internal_events import InternalEventsClient
 from lib.prompts.caching import X_GITLAB_MODEL_PROMPT_CACHE_ENABLED
 from lib.usage_quota import UsageQuotaEvent
@@ -181,9 +178,6 @@ async def completions(
             language=language_name,
             global_user_id=current_user.global_user_id,
             region=region,
-            is_context_cap_enabled=is_feature_enabled(
-                FeatureFlag.CAP_CODE_COMPLETION_CONTEXT
-            ),
         )
         snowplow_instrumentator.watch(SnowplowEvent(context=snowplow_event_context))
     except Exception as e:
@@ -320,13 +314,17 @@ async def generations(
     if payload.prompt_version == 3:
         code_generations.with_prompt_prepared(payload.prompt)
 
-    suggestion = await code_generations.execute(
-        prefix=payload.current_file.content_above_cursor,
-        file_name=payload.current_file.file_name,
-        editor_lang=payload.current_file.language_identifier,
-        model_provider=payload.model_provider,
-        stream=payload.stream or False,
-        user=current_user.cloud_connector_user,
+    suggestion = await run_unless_disconnected(
+        request,
+        code_generations.execute(
+            prefix=payload.current_file.content_above_cursor,
+            file_name=payload.current_file.file_name,
+            editor_lang=payload.current_file.language_identifier,
+            model_provider=payload.model_provider,
+            stream=payload.stream or False,
+            user=current_user.cloud_connector_user,
+        ),
+        enabled=config.feature_flags.cancel_on_client_disconnect(),
     )
 
     if isinstance(suggestion, AsyncIterator):
@@ -431,19 +429,23 @@ def _build_code_generations(
     # If we didn't use the prompt registry, we have to track the internal event manually
     _track_code_suggestions_event(tracking_event, internal_event_client)
 
+    # These branches build no Prompt, so the model boundary is checked here. Their models have no catalog entry.
     if payload.model_provider == KindModelProvider.ANTHROPIC:
+        check_model(None, payload.model_name, uncatalogued=True)
         return _resolve_code_generations_anthropic_chat(
             payload,
             generations_anthropic_chat_factory,
         )
 
     if payload.model_provider == KindModelProvider.LITELLM:
+        check_self_hosted_model(None, payload.model_name, uncatalogued=True)
         return generations_litellm_factory(
             model__name=payload.model_name,
             model__endpoint=payload.model_endpoint,
             model__api_key=payload.model_api_key,
         )
 
+    check_model(None, payload.model_name, uncatalogued=True)
     return generations_vertex_factory()
 
 

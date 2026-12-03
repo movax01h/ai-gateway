@@ -65,6 +65,7 @@ class ToolMetadata(TypedDict):
     outbox: Outbox
     gitlab_client: GitlabHttpClient
     gitlab_host: str
+    gitlab_relative_url_root: NotRequired[str]
     project: Optional[Project]
     features: NotRequired[WorkflowFeatures]
     # Signs AgentCore gateway requests for web search. None whenever web search is disabled,
@@ -181,6 +182,8 @@ _READ_ONLY_GITLAB_TOOLS: list[Type[BaseTool]] = [
     tools.GetCommitComments,
     tools.GetSessionContext,
     tools.ListVulnerabilities,
+    tools.GetSecurityScanCoverage,
+    tools.ListSecurityScanProfiles,
     tools.CiLinter,
     tools.GetWorkItem,
     tools.ListWorkItems,
@@ -500,6 +503,16 @@ def _privilege_tool_names(*privileges: str) -> set[str]:
     return names
 
 
+def pre_approved_tool_names(
+    privileges: Collection[str], mcp_tools: Iterable[McpToolConfig]
+) -> set[str]:
+    """Tools these pre-approved privilege groups cover, with the MCP tools when ``run_mcp_tools`` is one of them."""
+    names = _privilege_tool_names(*privileges)
+    if _RUN_MCP_TOOLS_PRIVILEGE in privileges:
+        names |= {tool["llm_name"] for tool in mcp_tools}
+    return names
+
+
 def ceiling_exempt_tool_names(
     ruled: Iterable[str], *, keep_read_only: bool = True
 ) -> set[str]:
@@ -682,6 +695,9 @@ class ToolsRegistry:
             outbox=outbox,
             gitlab_client=gl_http_client,
             gitlab_host=workflow_config.get("gitlab_host", ""),
+            gitlab_relative_url_root=workflow_config.get(
+                "gitlab_relative_url_root", ""
+            ),
             project=project,
             features=workflow_config.get("features", {}),
             boto_session=web_search_boto_session(),

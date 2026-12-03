@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.gitlab.url_parser import GitLabUrlParseError, GitLabUrlParser
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
+from duo_workflow_service.policies.tool_call_policy import file_tool_calls
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool, log_failed_request
 from duo_workflow_service.tools.gitlab_resource_input import ProjectResourceInput
@@ -85,7 +86,11 @@ class RepositoryFileBaseTool(DuoBaseTool):
 
         try:
             url_project_id, url_ref, url_file_path = (
-                GitLabUrlParser.parse_repository_file_url(url, self.gitlab_host)
+                GitLabUrlParser.parse_repository_file_url(
+                    url,
+                    self.gitlab_host,
+                    relative_url_root=self.gitlab_relative_url_root,
+                )
             )
 
             # If both URL and IDs are provided, check if they match
@@ -144,6 +149,16 @@ class GetRepositoryFile(RepositoryFileBaseTool):
     # instead of re-hitting the API (a failed run made 325 calls, 113 for one missing
     # path, exhausting the step budget).
     _seen_missing_paths: Set[Tuple[str, str, str]] = PrivateAttr(default_factory=set)
+
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        _, _, file_path, _ = self._validate_repository_file_url(
+            kwargs.get("url"),
+            kwargs.get("project_id"),
+            kwargs.get("ref"),
+            kwargs.get("file_path"),
+        )
+
+        return file_tool_calls(self.name, "read", [file_path])
 
     async def _execute(self, **kwargs) -> str:
         url = kwargs.get("url")
@@ -462,6 +477,15 @@ class GetRepositoryFiles(RepositoryFileBaseTool):
     args_schema: Type[BaseModel] = RepositoryFilesResourceInput
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
 
+    def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        explicit_paths = [
+            path
+            for path in kwargs.get("file_paths") or []
+            if not _is_glob_pattern(path)
+        ]
+
+        return file_tool_calls(self.name, "read", explicit_paths)
+
     async def _execute(self, **kwargs: Any) -> str:
         """Execute the bulk file read.
 
@@ -509,6 +533,14 @@ class GetRepositoryFiles(RepositoryFileBaseTool):
         total_matched = len(allowed_paths)
         truncated = total_matched > per_page
         paths_to_fetch = allowed_paths[:per_page]
+
+        await self._tool_call_policy_check().enforce_all(
+            lambda: file_tool_calls(
+                self.name,
+                "read",
+                [path for path in paths_to_fetch if path not in explicit_paths],
+            )
+        )
 
         results: Dict[str, Any] = {}
         semaphore = asyncio.Semaphore(DEFAULT_REPOSITORY_FILES_CONCURRENCY)

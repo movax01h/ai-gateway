@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, List, Optional, Type, cast
 from unittest import mock
 from unittest.mock import Mock, call
+from uuid import uuid4
 
 import httpx
 import httpx2
@@ -22,8 +23,16 @@ from anthropic import InternalServerError as AnthropicInternalServerError
 from anthropic._exceptions import OverloadedError as AnthropicOverloadedError
 from gitlab_cloud_connector import GitLabUnitPrimitive, WrongUnitPrimitives
 from jinja2.exceptions import SecurityError, TemplateRuntimeError
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.messages.ai import UsageMetadata
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.prompt_values import ChatPromptValue
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableConfig
@@ -58,6 +67,7 @@ from ai_gateway.model_selection.model_selection_config import (
     ChatAnthropicDefinition,
     ChatGoogleGenAIDefinition,
     ChatLiteLLMDefinition,
+    ChatOpenAIDefinition,
 )
 from ai_gateway.model_selection.models import (
     BaseModelParams,
@@ -88,6 +98,7 @@ from ai_gateway.prompts.base import (
     _jinja2_variables_recursive_cache,
     _log_before_backoff_sleep,
     _log_retries_exhausted,
+    _ModelChunkCallbackHandler,
     _record_attempt_start,
     jinja_env,
     parse_json,
@@ -103,13 +114,9 @@ from ai_gateway.vendor.langchain_litellm.litellm import ChatLiteLLM
 from lib.billing_events.service import LLMOperationType
 from lib.context import StarletteUser, current_model_metadata_context
 from lib.prompts.utilities import prompt_template_to_messages, render_security_block
+from lib.session_owner.context import set_session_owner_username
+from lib.session_owner.prompt import render_session_owner_block
 from tests.conftest import FakeModel
-
-
-@pytest.fixture(autouse=True)
-def mock_security_suffix():
-    with mock.patch("lib.prompts.utilities._security_suffix", return_value="test"):
-        yield
 
 
 @pytest.fixture(name="mock_watch")
@@ -326,7 +333,7 @@ configurable_unit_primitives:
 
         assert resolved.prefix == [
             ("system", "{% include 'system.jinja' %}"),
-            ("system", render_security_block().rstrip("\n")),
+            ("system", render_security_block()),
             ("user", "{{content}}"),
             MessagesPlaceholder("history", optional=True),
         ]
@@ -351,7 +358,7 @@ configurable_unit_primitives:
 
         assert resolved.prefix == [
             ("system", "{% include 'system.jinja' %}"),
-            ("system", render_security_block().rstrip("\n")),
+            ("system", render_security_block()),
             ("user", "{{content}}"),
             MessagesPlaceholder("history", optional=True),
         ]
@@ -640,7 +647,7 @@ configurable_unit_primitives:
 
         assert resolved.prefix == [
             ("system", "{% include 'system.jinja' %}"),
-            ("system", render_security_block().rstrip("\n")),
+            ("system", render_security_block()),
             ("user", "{{content}}"),
             MessagesPlaceholder("messages"),
             MessagesPlaceholder("history", optional=True),
@@ -674,7 +681,7 @@ configurable_unit_primitives:
 
         expected_call = mock.call(
             "Performing LLM request",
-            prompt=f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\nHuman: What's up?",
+            prompt=f"System: Hi, I'm Duo\n\n{render_security_block()}\nHuman: What's up?",
         )
         assert mock_logger.info.mock_calls[0] == expected_call
 
@@ -682,7 +689,21 @@ configurable_unit_primitives:
             stream=False,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
+
+    @pytest.mark.asyncio
+    async def test_ainvoke_metrics_prompt_name_overrides_name(
+        self,
+        mock_watch: mock.Mock,
+        prompt: Prompt,
+    ):
+        prompt.metrics_prompt_name = "inline"
+
+        await prompt.ainvoke({"name": "Duo", "content": "What's up?"})
+
+        assert mock_watch.call_args.kwargs["prompt_name"] == "inline"
+        assert prompt.name != "inline"
 
     @pytest.mark.asyncio
     @mock.patch("ai_gateway.prompts.base.get_request_logger")
@@ -715,7 +736,7 @@ configurable_unit_primitives:
         expected_call = mock.call(
             "Performing LLM request",
             prompt=(
-                f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\n"
+                f"System: Hi, I'm Duo\n\n{render_security_block()}\n"
                 "Human: What's up?\nAI: Fine, you?\nHuman: Good."
             ),
         )
@@ -725,6 +746,7 @@ configurable_unit_primitives:
             stream=False,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
     @pytest.mark.asyncio
@@ -754,7 +776,7 @@ configurable_unit_primitives:
 
         expected_call = mock.call(
             "Performing LLM request",
-            prompt=f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\nHuman: What's up?",
+            prompt=f"System: Hi, I'm Duo\n\n{render_security_block()}\nHuman: What's up?",
         )
         assert mock_logger.info.mock_calls[0] == expected_call
 
@@ -764,6 +786,7 @@ configurable_unit_primitives:
             stream=True,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
         mock_watcher.afinish.assert_awaited_once()
@@ -804,7 +827,7 @@ configurable_unit_primitives:
         expected_call = mock.call(
             "Performing LLM request",
             prompt=(
-                f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\n"
+                f"System: Hi, I'm Duo\n\n{render_security_block()}\n"
                 "Human: What's up?\nAI: Fine, you?\nHuman: Good."
             ),
         )
@@ -816,6 +839,7 @@ configurable_unit_primitives:
             stream=True,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
         mock_watcher.afinish.assert_awaited_once()
@@ -848,7 +872,7 @@ configurable_unit_primitives:
 
         expected_call = mock.call(
             "Performing LLM request",
-            prompt=f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\nHuman: What's up?",
+            prompt=f"System: Hi, I'm Duo\n\n{render_security_block()}\nHuman: What's up?",
         )
         assert mock_logger.info.mock_calls[0] == expected_call
 
@@ -858,6 +882,7 @@ configurable_unit_primitives:
             stream=True,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
         mock_watcher.afinish.assert_awaited_once()
@@ -899,7 +924,7 @@ configurable_unit_primitives:
         expected_call = mock.call(
             "Performing LLM request",
             prompt=(
-                f"System: Hi, I'm Duo\n\n{render_security_block().rstrip()}\n"
+                f"System: Hi, I'm Duo\n\n{render_security_block()}\n"
                 "Human: What's up?\nAI: Fine, you?\nHuman: Good."
             ),
         )
@@ -911,6 +936,7 @@ configurable_unit_primitives:
             stream=True,
             unit_primitive=prompt.unit_primitive,
             internal_event_client=prompt.internal_event_client,
+            prompt_name=prompt.name,
         )
 
         mock_watcher.afinish.assert_awaited_once()
@@ -1160,9 +1186,7 @@ configurable_unit_primitives:
         mock_ainvoke.assert_called_once()
         assert mock_ainvoke.call_args.args[0] == ChatPromptValue(
             messages=[
-                SystemMessage(
-                    content="Hi, I'm Duo\n\n" + render_security_block().rstrip("\n")
-                ),
+                SystemMessage(content="Hi, I'm Duo\n\n" + render_security_block()),
                 HumanMessage(content="What's up?"),
             ]
         )
@@ -1189,9 +1213,7 @@ configurable_unit_primitives:
         mock_astream.assert_called_once()
         assert mock_astream.call_args.args[0] == ChatPromptValue(
             messages=[
-                SystemMessage(
-                    content="Hi, I'm Duo\n\n" + render_security_block().rstrip("\n")
-                ),
+                SystemMessage(content="Hi, I'm Duo\n\n" + render_security_block()),
                 HumanMessage(content="What's up?"),
             ]
         )
@@ -2177,6 +2199,33 @@ def _requests_for(model_name: str) -> float:
     )
 
 
+class _StreamingHandler(BaseCallbackHandler):
+    """Matches the `_StreamingCallbackHandler` protocol of langchain_core, which LangGraph uses for `messages`."""
+
+    def tap_output_aiter(self, run_id, output):
+        return output
+
+    def tap_output_iter(self, run_id, output):
+        return output
+
+
+class TestModelChunkCallbackHandler:
+    @pytest.mark.parametrize(
+        "send_chunk",
+        [
+            lambda handler: handler.on_llm_new_token("Hi", run_id=uuid4()),
+            lambda handler: handler.on_stream_event({}, run_id=uuid4()),
+        ],
+        ids=["on_llm_new_token", "on_stream_event"],
+    )
+    def test_registers_the_chunk(self, send_chunk: Callable[[Any], None]):
+        watcher = Mock()
+
+        send_chunk(_ModelChunkCallbackHandler(watcher))
+
+        watcher.register_chunk.assert_called_once_with()
+
+
 class TestPromptRequestedModel:
     @pytest.fixture(name="is_custom_model")
     def is_custom_model_fixture(self):
@@ -2240,6 +2289,73 @@ class TestPromptRequestedModel:
         assert _requests_for("requested-model") == before + 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("call", ["astream", "atransform", "ainvoke"])
+    async def test_streamed_request_logs_time_to_first_chunk(
+        self, prompt: Prompt, call: str
+    ):
+        async def inputs():
+            yield {"name": "Duo", "content": "Hi"}
+
+        with capture_logs() as logs:
+            if call == "astream":
+                async for _ in prompt.astream({"name": "Duo", "content": "Hi"}):
+                    pass
+            elif call == "atransform":
+                async for _ in prompt.atransform(inputs()):
+                    pass
+            else:
+                # A streaming handler, as in a LangGraph `messages` stream, makes `ainvoke` stream the model call
+                await prompt.ainvoke(
+                    {"name": "Duo", "content": "Hi"},
+                    {"callbacks": [_StreamingHandler()]},
+                )
+
+        [entry] = [log for log in logs if log["event"] == "Request to LLM complete"]
+        assert 0 <= entry["time_to_first_chunk_s"] <= entry["duration_s"]
+        assert entry["streaming"] == "yes"
+
+    @pytest.mark.asyncio
+    async def test_retried_request_logs_first_chunk_of_the_answering_attempt(
+        self, prompt: Prompt
+    ):
+        attempts = 0
+
+        async def flaky_astream(*_args, **_kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                yield ChatGenerationChunk(message=AIMessageChunk(content=""))
+                raise httpx.ReadError("Connection reset by peer")
+            await real_sleep(0.3)
+            yield ChatGenerationChunk(message=AIMessageChunk(content="Hello"))
+
+        real_sleep = asyncio.sleep
+        with (
+            mock.patch.object(FakeModel, "_astream", flaky_astream),
+            mock.patch("ai_gateway.prompts.base.asyncio.sleep"),
+            capture_logs() as logs,
+        ):
+            await prompt.ainvoke(
+                {"name": "Duo", "content": "Hi"},
+                {"callbacks": [_StreamingHandler()]},
+            )
+
+        assert attempts == 2
+        [entry] = [log for log in logs if log["event"] == "Request to LLM complete"]
+        assert entry["time_to_first_chunk_s"] >= 0.3
+
+    @pytest.mark.asyncio
+    async def test_request_without_stream_logs_no_time_to_first_chunk(
+        self, prompt: Prompt
+    ):
+        with capture_logs() as logs:
+            await prompt.ainvoke({"name": "Duo", "content": "Hi"})
+
+        [entry] = [log for log in logs if log["event"] == "Request to LLM complete"]
+        assert "time_to_first_chunk_s" not in entry
+        assert entry["streaming"] == "no"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("model_error", [ValueError("model failed")])
     async def test_error_log_names_the_requested_model(self, prompt: Prompt):
         with capture_logs() as logs, pytest.raises(ValueError):
@@ -2299,10 +2415,10 @@ class TestPromptSystemMessageLayout:
     @pytest.mark.parametrize(
         ("uses_cache_breakpoints", "factory_built", "expected_system_messages"),
         [
-            (True, False, ["Hi, I'm Duo", "Dynamic part", "{security}"]),
-            (False, False, ["Hi, I'm Duo\n\nDynamic part\n\n{security}"]),
-            (True, True, ["Hi, I'm Duo", "Dynamic part", "{security}"]),
-            (False, True, ["Hi, I'm Duo\n\nDynamic part\n\n{security}"]),
+            (True, False, ["Hi, I'm Duo", "{security}", "Dynamic part"]),
+            (False, False, ["Hi, I'm Duo\n\n{security}\n\nDynamic part"]),
+            (True, True, ["Hi, I'm Duo", "{security}", "Dynamic part"]),
+            (False, True, ["Hi, I'm Duo\n\n{security}\n\nDynamic part"]),
         ],
     )
     async def test_model_input_system_messages(
@@ -2312,7 +2428,7 @@ class TestPromptSystemMessageLayout:
         with mock.patch.object(FakeModel, "ainvoke") as mock_ainvoke:
             await prompt.ainvoke(inputs)
 
-        security = render_security_block().rstrip("\n")
+        security = render_security_block()
         expected = [
             *(
                 ("system", t.replace("{security}", security))
@@ -4092,25 +4208,39 @@ class TestJinja2VariablesCache:
             pytest.param(BasePromptRegistry._collect_jinja2_variables, id="recursive"),
         ],
     )
-    def test_rendered_security_block_stays_out_of_the_cache(self, get_source, collect):
-        from lib.session_owner.context import set_session_owner_username
-
+    @pytest.mark.parametrize(
+        "render",
+        [
+            pytest.param(render_security_block, id="security-policy"),
+            pytest.param(render_session_owner_block, id="session-owner"),
+        ],
+    )
+    def test_rendered_security_blocks_stay_out_of_the_cache(
+        self, get_source, collect, render
+    ):
         set_session_owner_username("cache-test-user")
         try:
-            block = render_security_block()
+            block = render()
         finally:
             set_session_owner_username(None)
 
+        assert block
         assert collect(block) == set()
         assert len(_jinja2_variables_cache) == 0
         assert len(_jinja2_variables_recursive_cache) == 0
         get_source.assert_not_called()
 
     def test_prompt_messages_cache_only_the_authored_templates(self, get_source):
-        # `from_messages` also parses the inserted security block, which must not be cached.
-        messages = prompt_template_to_messages(
-            {"system": "Hi {{ name }}", "user": "{{ question }}"}
-        )
+        # `from_messages` also parses the inserted policy and session owner messages. The owner text names a user, so
+        # neither may be cached.
+        set_session_owner_username("cache-test-user")
+        try:
+            messages = prompt_template_to_messages(
+                {"system": "Hi {{ name }}", "user": "{{ question }}"}
+            )
+        finally:
+            set_session_owner_username(None)
+        assert any("@cache-test-user" in str(message) for message in messages)
 
         ChatPromptTemplate.from_messages(messages, template_format="jinja2")
 
@@ -4126,3 +4256,112 @@ class TestJinja2VariablesCache:
     def test_dynamic_include_is_a_variable_not_a_template(self, get_source, collect):
         assert collect("{% include partial_name %}") == {"partial_name"}
         get_source.assert_not_called()
+
+
+class TestEffortLevel:
+    """The user's effort level reaches the client as `reasoning_effort`, whatever the provider."""
+
+    @staticmethod
+    def _definition(definition_cls, family, **params):
+        return definition_cls(
+            name="m",
+            gitlab_identifier="m",
+            max_context_tokens=1,
+            family=family,
+            params=params,
+            effort_levels=["low", "medium", "high"],
+        )
+
+    @pytest.fixture(name="bind_kwargs")
+    def bind_kwargs_fixture(
+        self,
+        model_config: ModelConfig,
+        prompt_name: str,
+        unit_primitive: GitLabUnitPrimitive,
+        prompt_template: dict[str, str | list[str]],
+        model_factory: TypeModelFactory,
+        model: FakeModel,
+    ):
+        def _bind_kwargs(
+            model_provider: ModelClassProvider, llm_definition, effort: Optional[str]
+        ) -> dict[str, Any]:
+            prompt_config = PromptConfig(
+                name=prompt_name,
+                model=model_config,
+                unit_primitive=unit_primitive,
+                prompt_template=prompt_template,
+            )
+            with mock.patch.object(FakeModel, "bind", return_value=model) as mock_bind:
+                Prompt(
+                    model_provider=model_provider,
+                    model_factory=model_factory,
+                    config=prompt_config,
+                    model_metadata=ModelMetadata(
+                        provider="gitlab",
+                        name="m",
+                        llm_definition=llm_definition,
+                        effort=effort,
+                    ),
+                )
+            return dict(mock_bind.call_args.kwargs)
+
+        return _bind_kwargs
+
+    @pytest.mark.parametrize(
+        ("model_provider", "definition"),
+        [
+            (
+                ModelClassProvider.ANTHROPIC,
+                _definition(
+                    ChatAnthropicDefinition, ["claude"], model="claude-opus-4-6"
+                ),
+            ),
+            (
+                ModelClassProvider.LITE_LLM,
+                _definition(
+                    ChatLiteLLMDefinition,
+                    ["claude"],
+                    model="claude-opus-4-6",
+                    custom_llm_provider="vertex_ai",
+                ),
+            ),
+            (
+                ModelClassProvider.GOOGLE_GENAI,
+                _definition(
+                    ChatGoogleGenAIDefinition, ["gemini"], model="gemini-4-argon"
+                ),
+            ),
+            (
+                ModelClassProvider.OPENAI,
+                _definition(ChatOpenAIDefinition, ["gpt_5"], model="gpt-5-6-sol"),
+            ),
+        ],
+        ids=["anthropic", "litellm", "gemini", "openai"],
+    )
+    def test_binds_reasoning_effort(self, bind_kwargs, model_provider, definition):
+        assert (
+            bind_kwargs(model_provider, definition, "high")["reasoning_effort"]
+            == "high"
+        )
+
+    def test_no_level_binds_nothing(self, bind_kwargs):
+        definition = self._definition(
+            ChatAnthropicDefinition, ["claude"], model="claude-opus-4-6"
+        )
+
+        assert "reasoning_effort" not in bind_kwargs(
+            ModelClassProvider.ANTHROPIC, definition, None
+        )
+
+    def test_logs_the_level(self, bind_kwargs):
+        definition = self._definition(
+            ChatAnthropicDefinition, ["claude"], model="claude-opus-4-6"
+        )
+
+        with capture_logs() as logs:
+            bind_kwargs(ModelClassProvider.ANTHROPIC, definition, "medium")
+
+        binding = next(
+            log for log in logs if log["event"] == "Binding model kwargs to LLM"
+        )
+        assert binding["effort"] == "medium"

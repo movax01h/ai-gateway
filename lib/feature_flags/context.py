@@ -10,6 +10,7 @@ class FeatureFlag(StrEnum):
     EXPANDED_AI_LOGGING = "expanded_ai_logging"
     USE_GENERIC_GITLAB_API_TOOLS = "use_generic_gitlab_api_tools"
     AI_PROMPT_SCANNING = "ai_prompt_scanning"
+    AI_AGENT_TOOL_CALL_POLICIES = "ai_agent_tool_call_policies"
     DAP_WEB_SEARCH = "dap_web_search"
     # Gates the experimental `for_each` fan-out, which runs a component's body
     # once per item of a list, see
@@ -34,7 +35,6 @@ class FeatureFlag(StrEnum):
     DUO_CHAT_TOOL_CALL_LIMITS = "duo_chat_tool_call_limits"
     DUO_DEVELOPER_MODEL_ROUTING = "duo_developer_model_routing"
     AI_MODEL_RELEASE = "ai_model_release"
-    CAP_CODE_COMPLETION_CONTEXT = "cap_code_completion_context"
     # Gates tool-read image support, conversion and advertisement together, see
     # duo_workflow_service/tools/filesystem.py. Definition:
     # https://gitlab.com/gitlab-org/gitlab/-/blob/master/ee/config/feature_flags/beta/dap_tool_image_input.yml

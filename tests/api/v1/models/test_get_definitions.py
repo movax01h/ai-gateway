@@ -8,9 +8,15 @@ from starlette.middleware import Middleware
 from starlette_context.middleware import RawContextMiddleware
 
 from ai_gateway.api.v1.models.get_definitions import _shared_effort_levels, router
-from ai_gateway.model_selection import UnitPrimitiveConfig
-from ai_gateway.model_selection.model_selection_config import ChatLiteLLMDefinition
+from ai_gateway.model_selection import (
+    UnitPrimitiveConfig,
+)
+from ai_gateway.model_selection.model_selection_config import (
+    ChatLiteLLMDefinition,
+    ModelProvenance,
+)
 from ai_gateway.model_selection.types import DefaultModelEntry
+from lib.jwt.model_boundary import parse_model_boundary
 
 
 @pytest.fixture(name="client")
@@ -108,6 +114,7 @@ def mock_model_config_fixture():
                 ],
             ),
         ]
+        mock_configs.provenance_for.return_value = None
         mock_configs.get_unit_primitive_config.return_value = _unit_primitives
         mock_configs.get_resolved_llm_definitions.return_value = (
             mock_configs.get_llm_definitions.return_value
@@ -126,6 +133,18 @@ def test_get_models_returns_correct_data(client):
     assert response.status_code == 200
     data = response.json()
 
+    assert set(data) == {"models", "unit_primitives", "model_boundary_version"}
+    assert data["model_boundary_version"] == 1
+    # The version is the claim shape the gateway's boundary parser accepts.
+    reported = {
+        "v": data["model_boundary_version"],
+        "gitlab_hosted_models_allowed": True,
+        "self_hosted_models_allowed": True,
+        "levels": [],
+    }
+    assert not parse_model_boundary(reported).malformed
+    assert parse_model_boundary({**reported, "v": 2}).malformed
+
     # Models with a provider should have " - [provider]" appended to their name.
     assert data["models"][0] == {
         "name": "Model 1 - Anthropic",
@@ -136,6 +155,8 @@ def test_get_models_returns_correct_data(client):
         "cost_indicator": "$",
         "requires_paid_credits": True,
         "effort_levels": ["low", "medium", "high", "max"],
+        "base_model": None,
+        "family": None,
     }
     assert data["models"][1] == {
         "name": "Model 2 - Gemini Enterprise Agent Platform",
@@ -146,6 +167,8 @@ def test_get_models_returns_correct_data(client):
         "cost_indicator": "$$",
         "requires_paid_credits": True,
         "effort_levels": ["low", "medium", "high"],
+        "base_model": None,
+        "family": None,
     }
     # Models without a provider should not have a suffix appended.
     assert data["models"][2] == {
@@ -157,6 +180,8 @@ def test_get_models_returns_correct_data(client):
         "cost_indicator": None,
         "requires_paid_credits": True,
         "effort_levels": [],
+        "base_model": None,
+        "family": None,
     }
 
     # config1 has multiple default models:
@@ -265,6 +290,7 @@ class TestGetModelsEnvRelease:
             "ai_gateway.api.v1.models.get_definitions.ModelSelectionConfig",
         ) as mock_cls:
             mock_cfg = MagicMock()
+            mock_cfg.provenance_for.return_value = None
             mock_cls.instance.return_value = mock_cfg
             mock_cfg.get_resolved_llm_definitions.return_value = {
                 "yaml-model": yaml_model,
@@ -298,6 +324,7 @@ class TestGetModelsEnvRelease:
             "ai_gateway.api.v1.models.get_definitions.ModelSelectionConfig",
         ) as mock_cls:
             mock_cfg = MagicMock()
+            mock_cfg.provenance_for.return_value = None
             mock_cls.instance.return_value = mock_cfg
             mock_cfg.get_resolved_llm_definitions.return_value = {
                 "yaml-model": yaml_model,
@@ -337,6 +364,7 @@ def definitions_for_tags_fixture(client):
             "ai_gateway.api.v1.models.get_definitions.ModelSelectionConfig",
         ) as mock_cls:
             mock_cfg = MagicMock()
+            mock_cfg.provenance_for.return_value = None
             mock_cls.instance.return_value = mock_cfg
             mock_cfg.get_resolved_llm_definitions.return_value = models
             mock_cfg.get_resolved_unit_primitive_config_map.return_value = {
@@ -499,3 +527,31 @@ def test_shared_effort_levels(members, expected):
     ]
 
     assert _shared_effort_levels(definitions) == expected
+
+
+@pytest.mark.parametrize(
+    ("base_models", "expected_base_model"),
+    [
+        (("m", "m"), "m"),
+        (("m", "other"), None),
+        (("m", None), None),
+    ],
+    ids=["shared-base-model", "mixed-base-models", "one-without-base-model"],
+)
+def test_pseudo_model_has_a_family_only_when_every_default_shares_its_base_model(
+    client, mock_model_config, base_models, expected_base_model
+):
+    definitions = mock_model_config.get_llm_definitions.return_value
+    for model_id, base_model in zip(("model1", "model2"), base_models):
+        definitions[model_id].base_model = base_model
+    mock_model_config.provenance_for.side_effect = lambda base_model: (
+        ModelProvenance(family="Acme") if base_model else None
+    )
+
+    data = client.get("/definitions").json()
+    pseudo_model = next(
+        m for m in data["models"] if m["identifier"] == "__default__config1"
+    )
+
+    assert pseudo_model["base_model"] == expected_base_model
+    assert pseudo_model["family"] == ("Acme" if expected_base_model else None)

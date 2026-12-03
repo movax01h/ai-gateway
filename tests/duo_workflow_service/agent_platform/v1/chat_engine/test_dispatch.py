@@ -27,9 +27,13 @@ def _tip(
     *next_nodes: str,
     channels: frozenset[str] = _FLOW_CHANNELS | _LANGGRAPH_CHANNELS,
     pre_run_input: bool = False,
+    status: str | None = None,
 ) -> EntryTip:
     return EntryTip(
-        next_nodes=next_nodes, channels=channels, pre_run_input=pre_run_input
+        next_nodes=next_nodes,
+        channels=channels,
+        pre_run_input=pre_run_input,
+        status=status,
     )
 
 
@@ -37,6 +41,8 @@ BOUNDARY = _tip()
 IN_TURN = _tip("chat_agent#tool_approval_fetch")
 INPUT_CHECKPOINT = _tip("__start__", pre_run_input=True)
 LEGACY = _tip(channels=_FLOW_CHANNELS | {"plan", "last_human_input"})
+# A recovery that saved a step, the tool node stepping aside, and ended before its agent claimed the message.
+RECOVERING = _tip("chat_agent#agent", status="recovery")
 
 MESSAGE = EntryEvent(EntryEventKind.MESSAGE)
 DECISION = EntryEvent(EntryEventKind.DECISION)
@@ -73,42 +79,58 @@ def test_entry_event_from_request(has_user_content, decision, pinned, expected):
 
 
 @pytest.mark.parametrize(
-    "tip,waiting_on_user,rolled_back,expected",
+    "tip,waiting_on_user,rails_status,expected",
     [
-        (None, False, False, TipState.NONE),
-        (BOUNDARY, True, False, TipState.BOUNDARY),
-        (BOUNDARY, False, False, TipState.BOUNDARY),
-        (IN_TURN, True, False, TipState.WAITING),
-        (IN_TURN, False, False, TipState.RUNNING),
-        (_tip("developer", "tester"), True, False, TipState.WAITING),
-        (_tip("design_gate#fetch"), True, False, TipState.WAITING),
-        (_tip("chat_agent#tools"), False, False, TipState.RUNNING),
-        (INPUT_CHECKPOINT, True, False, TipState.RUNNING),
-        (INPUT_CHECKPOINT, True, True, TipState.BOUNDARY),
-        (_tip("design_gate#fetch"), True, True, TipState.WAITING),
-        (LEGACY, True, False, TipState.LEGACY),
+        (None, False, "stopped", TipState.NONE),
+        (BOUNDARY, True, "idle", TipState.BOUNDARY),
+        (BOUNDARY, False, "running", TipState.BOUNDARY),
+        (BOUNDARY, False, "stopped", TipState.BOUNDARY),
+        (BOUNDARY, False, "failed", TipState.BOUNDARY),
+        (IN_TURN, True, "tool_call_approval_required", TipState.WAITING),
+        (IN_TURN, False, "running", TipState.RUNNING),
+        (_tip("developer", "tester"), True, "input_required", TipState.WAITING),
+        (_tip("design_gate#fetch"), True, "input_required", TipState.WAITING),
+        (_tip("chat_agent#tools"), False, "running", TipState.RUNNING),
+        (INPUT_CHECKPOINT, True, "idle", TipState.RUNNING),
+        (_tip("chat_agent#tools"), False, "stopped", TipState.STOPPED),
+        (IN_TURN, False, "stopped", TipState.STOPPED),
+        (INPUT_CHECKPOINT, False, "stopped", TipState.STOPPED),
+        (_tip("chat_agent#tools"), False, "failed", TipState.FAILED),
+        (INPUT_CHECKPOINT, False, "failed", TipState.FAILED),
+        (
+            _tip("chat_agent#tools", status="execution"),
+            False,
+            "stopped",
+            TipState.STOPPED,
+        ),
+        (RECOVERING, False, "running", TipState.RECOVERING),
+        (RECOVERING, False, "stopped", TipState.RECOVERING),
+        (RECOVERING, False, "failed", TipState.RECOVERING),
+        (RECOVERING, True, "tool_call_approval_required", TipState.RECOVERING),
+        (_tip(status="recovery"), False, "running", TipState.BOUNDARY),
+        (LEGACY, True, "idle", TipState.LEGACY),
         (
             _tip(channels=_FLOW_CHANNELS | {"plan"}, pre_run_input=True),
             False,
-            True,
+            "stopped",
             TipState.LEGACY,
         ),
         (
             _tip(channels=frozenset({"__start__"}), pre_run_input=True),
             False,
-            True,
-            TipState.BOUNDARY,
+            "running",
+            TipState.RUNNING,
         ),
         (
             _tip(channels=_FLOW_CHANNELS - {"agent_context_limits"}),
             False,
-            False,
+            "running",
             TipState.BOUNDARY,
         ),
         (
             _tip(channels=_FLOW_CHANNELS | {"pregel_tasks"}),
             False,
-            False,
+            "running",
             TipState.BOUNDARY,
         ),
     ],
@@ -116,24 +138,35 @@ def test_entry_event_from_request(has_user_content, decision, pinned, expected):
         "no_checkpoint",
         "nothing_next_is_the_boundary_whatever_rails_says",
         "nothing_next_is_the_boundary",
+        "a_stop_at_the_boundary_is_the_boundary",
+        "a_failure_at_the_boundary_is_the_boundary",
         "a_turn_rails_says_waits_on_the_user",
         "a_turn_rails_says_is_running",
         "subagents_wait_without_the_engine_knowing_them",
         "a_gate_waits_without_the_engine_knowing_it",
         "a_running_node",
         "the_input_checkpoint_at_the_tip_is_a_run_in_progress",
-        "a_rollback_onto_an_input_checkpoint_is_the_boundary_it_holds",
-        "a_rollback_onto_a_gate_waits_there",
+        "a_turn_rails_says_stopped",
+        "a_stop_ends_what_the_turn_waited_for",
+        "a_turn_stopped_before_its_first_node",
+        "a_turn_rails_says_failed",
+        "a_turn_that_failed_before_its_first_node",
+        "a_status_the_checkpoint_does_not_say_leaves_it_to_rails",
+        "a_recovery_rails_says_is_running",
+        "a_recovery_the_user_stopped",
+        "a_recovery_that_failed",
+        "a_recovery_rails_says_waits_on_the_user",
+        "nothing_next_is_the_boundary_whatever_the_status",
         "a_channel_only_legacy_chat_declares_is_legacy",
-        "legacy_outranks_the_input_checkpoint",
+        "legacy_outranks_a_stop",
         "the_first_turn_input_checkpoint_stores_only_langgraph_channels",
         "a_session_from_before_flow_state_gained_a_channel",
         "a_channel_legacy_chat_does_not_declare_is_not_legacy",
     ],
 )
-def test_classify_tip(tip, waiting_on_user, rolled_back, expected):
+def test_classify_tip(tip, waiting_on_user, rails_status, expected):
     assert (
-        classify_tip(tip, waiting_on_user=waiting_on_user, rolled_back=rolled_back)
+        classify_tip(tip, waiting_on_user=waiting_on_user, rails_status=rails_status)
         == expected
     )
 
@@ -143,27 +176,73 @@ def test_every_tip_state_and_event_has_a_row():
 
 
 @pytest.mark.parametrize(
-    "tip,event,waiting_on_user,rolled_back,mode,tip_state",
+    "tip,event,waiting_on_user,rails_status,mode,tip_state",
     [
-        (None, MESSAGE, False, False, EntryMode.START, TipState.NONE),
-        (BOUNDARY, MESSAGE, True, False, EntryMode.TURN, TipState.BOUNDARY),
-        (IN_TURN, MESSAGE, True, False, EntryMode.RESUME, TipState.WAITING),
-        (IN_TURN, DECISION, True, False, EntryMode.RESUME, TipState.WAITING),
-        (IN_TURN, RECONNECT, True, False, EntryMode.RETRY, TipState.WAITING),
-        (IN_TURN, RECONNECT, False, False, EntryMode.RETRY, TipState.RUNNING),
-        (BOUNDARY, PINNED_MESSAGE, False, False, EntryMode.TURN, TipState.BOUNDARY),
-        (IN_TURN, PINNED_MESSAGE, True, False, EntryMode.TURN, TipState.RUNNING),
+        (None, MESSAGE, False, "created", EntryMode.START, TipState.NONE),
+        (BOUNDARY, MESSAGE, True, "idle", EntryMode.TURN, TipState.BOUNDARY),
+        (
+            IN_TURN,
+            MESSAGE,
+            True,
+            "tool_call_approval_required",
+            EntryMode.RESUME,
+            TipState.WAITING,
+        ),
+        (
+            IN_TURN,
+            DECISION,
+            True,
+            "tool_call_approval_required",
+            EntryMode.RESUME,
+            TipState.WAITING,
+        ),
+        (
+            IN_TURN,
+            RECONNECT,
+            True,
+            "tool_call_approval_required",
+            EntryMode.RETRY,
+            TipState.WAITING,
+        ),
+        (IN_TURN, RECONNECT, False, "running", EntryMode.RETRY, TipState.RUNNING),
+        (BOUNDARY, PINNED_MESSAGE, False, "idle", EntryMode.TURN, TipState.BOUNDARY),
+        (
+            IN_TURN,
+            PINNED_MESSAGE,
+            True,
+            "tool_call_approval_required",
+            EntryMode.TURN,
+            TipState.RUNNING,
+        ),
         (
             INPUT_CHECKPOINT,
             PINNED_MESSAGE,
             False,
-            False,
+            "idle",
             EntryMode.TURN,
             TipState.RUNNING,
         ),
-        (INPUT_CHECKPOINT, MESSAGE, True, True, EntryMode.TURN, TipState.BOUNDARY),
-        (BOUNDARY, MESSAGE, True, True, EntryMode.TURN, TipState.BOUNDARY),
-        (IN_TURN, MESSAGE, True, True, EntryMode.RESUME, TipState.WAITING),
+        (IN_TURN, MESSAGE, False, "stopped", EntryMode.RECOVER_TURN, TipState.STOPPED),
+        (
+            INPUT_CHECKPOINT,
+            MESSAGE,
+            False,
+            "stopped",
+            EntryMode.RECOVER_TURN,
+            TipState.STOPPED,
+        ),
+        (BOUNDARY, MESSAGE, False, "stopped", EntryMode.TURN, TipState.BOUNDARY),
+        (IN_TURN, MESSAGE, False, "failed", EntryMode.RECOVER_TURN, TipState.FAILED),
+        (
+            INPUT_CHECKPOINT,
+            MESSAGE,
+            False,
+            "failed",
+            EntryMode.RECOVER_TURN,
+            TipState.FAILED,
+        ),
+        (IN_TURN, RECONNECT, False, "failed", EntryMode.RETRY, TipState.FAILED),
+        (IN_TURN, PINNED_MESSAGE, False, "stopped", EntryMode.TURN, TipState.RUNNING),
     ],
     ids=[
         "first_message_starts",
@@ -175,16 +254,20 @@ def test_every_tip_state_and_event_has_a_row():
         "pinned_boundary_takes_a_message_as_a_turn",
         "a_pinned_checkpoint_is_never_waiting",
         "a_pinned_input_checkpoint_takes_a_message_as_a_turn",
-        "a_message_after_a_rollback_is_a_turn",
-        "a_rollback_onto_the_boundary_is_a_turn",
-        "a_rollback_onto_a_gate_answers_it",
+        "a_message_after_a_stop_is_a_turn_from_where_it_stopped",
+        "a_message_after_a_stop_before_the_first_node_is_a_turn",
+        "a_message_after_a_stop_at_the_boundary_is_a_turn",
+        "a_message_after_a_failure_is_a_turn_from_where_it_failed",
+        "a_message_after_a_failure_before_the_first_node_is_a_turn",
+        "a_reconnect_after_a_failure_replays",
+        "a_pin_on_a_stopped_session_is_not_where_it_stopped",
     ],
 )
 def test_classify_entry_accepts(
-    tip, event, waiting_on_user, rolled_back, mode, tip_state
+    tip, event, waiting_on_user, rails_status, mode, tip_state
 ):
     dispatch = classify_entry(
-        tip, event, waiting_on_user=waiting_on_user, rolled_back=rolled_back
+        tip, event, waiting_on_user=waiting_on_user, rails_status=rails_status
     )
 
     assert dispatch == EntryDispatch(mode, tip_state)
@@ -257,7 +340,7 @@ def test_a_running_turn_asks_for_a_retry_first(tip, event):
 
     A retry is an entry with no message, which replays the turn through ``Flow``'s retry.
     """
-    dispatch = classify_entry(tip, event, waiting_on_user=False)
+    dispatch = classify_entry(tip, event, waiting_on_user=False, rails_status="running")
 
     assert dispatch == EntryDispatch(
         EntryMode.REJECT, TipState.RUNNING, dispatch.reason
@@ -266,19 +349,74 @@ def test_a_running_turn_asks_for_a_retry_first(tip, event):
 
 
 @pytest.mark.parametrize(
+    "rails_status,event,reason",
+    [
+        ("stopped", DECISION, "decision is stale"),
+        ("stopped", RECONNECT, "waiting for your next message"),
+        ("failed", DECISION, "decision is stale"),
+    ],
+    ids=[
+        "decision_after_a_stop",
+        "reconnect_after_a_stop",
+        "decision_after_a_failure",
+    ],
+)
+@pytest.mark.parametrize(
+    "tip",
+    [IN_TURN, INPUT_CHECKPOINT],
+    ids=["mid_turn", "before_the_first_node"],
+)
+def test_a_turn_that_ended_early_takes_a_message_only(tip, rails_status, event, reason):
+    """A stop ends what the turn waited for, and a failure left nothing paused to answer."""
+    dispatch = classify_entry(
+        tip, event, waiting_on_user=False, rails_status=rails_status
+    )
+
+    assert dispatch.mode is EntryMode.REJECT
+    assert reason in dispatch.reason
+
+
+_ANY_RAILS_STATUS = pytest.mark.parametrize(
+    "rails_status",
+    ["running", "stopped", "failed", "tool_call_approval_required", None],
+)
+
+
+@_ANY_RAILS_STATUS
+def test_a_message_recovers_a_recovery_that_ended_whatever_rails_says(rails_status):
+    """The checkpoint says a recovery is under way, and a status Rails reports can be stale."""
+    dispatch = classify_entry(
+        RECOVERING,
+        MESSAGE,
+        waiting_on_user=rails_status == "tool_call_approval_required",
+        rails_status=rails_status,
+    )
+
+    assert dispatch == EntryDispatch(EntryMode.RECOVER_TURN, TipState.RECOVERING)
+
+
+@_ANY_RAILS_STATUS
+@pytest.mark.parametrize(
     "event,reason",
     [
         (DECISION, "decision is stale"),
         (RECONNECT, "waiting for your next message"),
     ],
-    ids=["decision_after_a_rollback", "reconnect_after_a_rollback"],
+    ids=["a_decision_is_stale", "a_reconnect_asks_for_a_message"],
 )
-def test_a_rollback_onto_an_input_checkpoint_rejects_like_the_boundary(event, reason):
+def test_a_recovery_that_ended_rejects_anything_but_a_message(
+    rails_status, event, reason
+):
+    """A reconnect would replay the recovery without the message it was for, which only its run's inbox held."""
     dispatch = classify_entry(
-        INPUT_CHECKPOINT, event, waiting_on_user=True, rolled_back=True
+        RECOVERING,
+        event,
+        waiting_on_user=rails_status == "tool_call_approval_required",
+        rails_status=rails_status,
     )
 
     assert dispatch.mode is EntryMode.REJECT
+    assert dispatch.tip_state is TipState.RECOVERING
     assert reason in dispatch.reason
 
 

@@ -7,6 +7,7 @@ from typing import (
     NamedTuple,
     Optional,
     Type,
+    cast,
     final,
     overload,
     override,
@@ -18,12 +19,20 @@ from langchain_core.tools import BaseTool, ToolException
 from packaging.version import Version
 from pydantic import BaseModel, Field
 
-from duo_workflow_service.entities.state import SourceLink
+from duo_workflow_service.entities.state import ApprovalSource, SourceLink
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient, GitLabHttpResponse
 from duo_workflow_service.gitlab.url_parser import GitLabUrlParseError, GitLabUrlParser
 from duo_workflow_service.policies.target_tool_governance import (
     enforce_target_tool_governance,
+)
+from duo_workflow_service.policies.tool_call_policy import (
+    ACCEPTED_DECISIONS,
+    ACCEPTED_DECISIONS_AFTER_APPROVAL,
+    NoToolCallPolicyCheck,
+    ToolCallPolicyCheck,
+    ToolCallVerdict,
+    other_tool_call,
 )
 from duo_workflow_service.security.secret_redaction import redact_secrets
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
@@ -34,6 +43,8 @@ from duo_workflow_service.tools.tool_output_manager import (
     truncate_redacted_window,
     truncate_tool_response,
 )
+from lib.context import current_tool_call_id, get_approval_source
+from lib.feature_flags import FeatureFlag, is_feature_enabled
 
 log = structlog.stdlib.get_logger("workflow")
 
@@ -143,6 +154,11 @@ class DuoBaseTool(BaseTool):
         return host
 
     @property
+    def gitlab_relative_url_root(self) -> str:
+        """Relative URL root of the instance (e.g. ``/gitlab``), or ``""`` when it is served from the host root."""
+        return (self.metadata and self.metadata.get("gitlab_relative_url_root")) or ""
+
+    @property
     def workflow_id(self) -> str:
         return (self.metadata and self.metadata.get("workflow_id")) or ""
 
@@ -201,6 +217,7 @@ class DuoBaseTool(BaseTool):
         """
         saved_kwargs = dict(kwargs)
         kwargs = self._apply_tool_options(kwargs)
+        await self._enforce_tool_call_policies(kwargs)
         await enforce_target_tool_governance(self, kwargs)
         tool_result = await self._execute(*args, **kwargs)
 
@@ -211,6 +228,7 @@ class DuoBaseTool(BaseTool):
                 tool_name=self.name,
                 gitlab_client=self.gitlab_client,
                 project=self.project,
+                relative_url_root=self.gitlab_relative_url_root,
             )
             await checker.check_tier_access(feature, tool_result, saved_kwargs)
 
@@ -235,6 +253,50 @@ class DuoBaseTool(BaseTool):
         )
 
         return tool_response
+
+    def _tool_call_descriptions(self, _kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
+    async def tool_call_policy_verdict(self, kwargs: dict[str, Any]) -> ToolCallVerdict:
+        return await self._tool_call_policy_check().strictest_verdict(
+            lambda: self._tool_calls_to_check(self._run_kwargs(kwargs))
+        )
+
+    async def _enforce_tool_call_policies(self, kwargs: dict[str, Any]) -> None:
+        await self._tool_call_policy_check().enforce_before_run(
+            self.name, lambda: self._tool_calls_to_check(kwargs)
+        )
+
+    def _run_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        return self._apply_tool_options(
+            dict(cast(dict[str, Any], self._parse_input(kwargs, None)))
+        )
+
+    def _tool_calls_to_check(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._tool_call_descriptions(kwargs) or [other_tool_call(self.name)]
+
+    def _tool_call_policy_check(self) -> ToolCallPolicyCheck | NoToolCallPolicyCheck:
+        if not is_feature_enabled(FeatureFlag.AI_AGENT_TOOL_CALL_POLICIES):
+            return NoToolCallPolicyCheck()
+
+        if not self.project:
+            return NoToolCallPolicyCheck()
+
+        return ToolCallPolicyCheck(
+            gitlab_client=self.gitlab_client,
+            project_id=self.project["id"],
+            session_id=self.workflow_id,
+            accepted_decisions=self._accepted_policy_decisions(),
+        )
+
+    def _accepted_policy_decisions(self) -> tuple[str, ...]:
+        if (
+            get_approval_source(current_tool_call_id.get())
+            == ApprovalSource.USER_EXPLICIT
+        ):
+            return ACCEPTED_DECISIONS_AFTER_APPROVAL
+
+        return ACCEPTED_DECISIONS
 
     @abstractmethod
     async def _execute(self, *args: Any, **kwargs: Any) -> Any:
@@ -275,7 +337,11 @@ class DuoBaseTool(BaseTool):
 
         parsed = urlparse(project_id.strip())
         if parsed.scheme and parsed.netloc:
-            return GitLabUrlParser.parse_project_url(parsed.geturl(), self.gitlab_host)
+            return GitLabUrlParser.parse_project_url(
+                parsed.geturl(),
+                self.gitlab_host,
+                relative_url_root=self.gitlab_relative_url_root,
+            )
 
         return quote(unquote(project_id).strip().strip("/"), safe="")
 
@@ -290,7 +356,11 @@ class DuoBaseTool(BaseTool):
         """
         parsed = urlparse(group_id.strip())
         if parsed.scheme and parsed.netloc:
-            return GitLabUrlParser.parse_group_url(parsed.geturl(), self.gitlab_host)
+            return GitLabUrlParser.parse_group_url(
+                parsed.geturl(),
+                self.gitlab_host,
+                relative_url_root=self.gitlab_relative_url_root,
+            )
 
         return quote(unquote(group_id).strip().strip("/"), safe="")
 
@@ -323,7 +393,9 @@ class DuoBaseTool(BaseTool):
 
         try:
             # Parse URL and validate netloc against gitlab_host
-            url_project_id = GitLabUrlParser.parse_project_url(url, self.gitlab_host)
+            url_project_id = GitLabUrlParser.parse_project_url(
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
+            )
 
             # If both URL and project_id are provided, check if they match
             if project_id is not None and str(project_id) != url_project_id:
@@ -378,7 +450,11 @@ class DuoBaseTool(BaseTool):
         try:
             # Parse URL and validate netloc against gitlab_host
             url_project_id, url_merge_request_iid = (
-                GitLabUrlParser.parse_merge_request_url(url, self.gitlab_host)
+                GitLabUrlParser.parse_merge_request_url(
+                    url,
+                    self.gitlab_host,
+                    relative_url_root=self.gitlab_relative_url_root,
+                )
             )
 
             # If both URL and IDs are provided, check if they match
@@ -427,7 +503,7 @@ class DuoBaseTool(BaseTool):
         try:
             # Parse URL and validate netloc against gitlab_host
             url_project_id, url_pipeline_iid = GitLabUrlParser.parse_pipeline_url(
-                url, self.gitlab_host
+                url, self.gitlab_host, relative_url_root=self.gitlab_relative_url_root
             )
 
             # Use the IDs from the URL

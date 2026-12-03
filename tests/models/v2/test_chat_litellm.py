@@ -1,6 +1,7 @@
 import json
 import time
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -27,6 +28,7 @@ from ai_gateway.models.v2.chat_litellm import (
     _TEMPERATURE_REJECTING_MODELS,
     _WEB_SEARCH_UNAVAILABLE_NOTE,
     ChatLiteLLM,
+    _drop_temperature_for_claude_reasoning_effort,
     _drop_unsupported_web_search,
     _force_gpt_5_max_completion_tokens,
     _litellm_maps_reasoning_effort,
@@ -76,6 +78,47 @@ def test_request_timeout_reaches_litellm_as_timeout_not_force_timeout():
     for params in (chat._default_params, chat._client_params):
         assert params["timeout"] == 42.0
         assert "force_timeout" not in params
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_temperature"),
+    [
+        (
+            {
+                "model": "claude-opus-4-6",
+                "temperature": 0.0,
+                "reasoning_effort": "high",
+            },
+            None,
+        ),
+        ({"model": "claude-opus-4-6", "temperature": 0.0}, 0.0),
+        ({"model": "gpt-5-4", "temperature": 0.0, "reasoning_effort": "high"}, 0.0),
+    ],
+    ids=["claude-with-effort", "claude-without-effort", "not-claude"],
+)
+def test_drop_temperature_for_claude_reasoning_effort(kwargs, expected_temperature):
+    _drop_temperature_for_claude_reasoning_effort(kwargs)
+
+    assert kwargs.get("temperature") == expected_temperature
+
+
+@pytest.mark.asyncio
+async def test_acompletion_with_retry_drops_claude_temperature_with_reasoning_effort():
+    chat = ChatLiteLLM(model="claude-opus-4-6", custom_llm_provider="vertex_ai")
+
+    with patch.object(
+        _LChatLiteLLM, "acompletion_with_retry", new=AsyncMock(return_value="ok")
+    ) as super_call:
+        await chat.acompletion_with_retry(
+            model="claude-opus-4-6",
+            custom_llm_provider="vertex_ai",
+            temperature=0.0,
+            reasoning_effort="high",
+        )
+
+    super_kwargs = super_call.call_args.kwargs
+    assert "temperature" not in super_kwargs
+    assert super_kwargs["reasoning_effort"] == "high"
 
 
 @pytest.mark.asyncio
@@ -337,6 +380,68 @@ async def test_fireworks_prompt_caching_disabled(mock_acompletion_with_retry):
                 "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             },
             UsageMetadata(input_tokens=1, output_tokens=2, total_tokens=3),
+        ),
+        # Anthropic and Bedrock via LiteLLM: the 5m/1h split sits in
+        # prompt_tokens_details.cache_creation_token_details. cache_creation stays the total.
+        (
+            {
+                "prompt_tokens": 20,
+                "completion_tokens": 2,
+                "cache_creation_input_tokens": 8,
+                "cache_read_input_tokens": 5,
+                "prompt_tokens_details": {
+                    "cached_tokens": 5,
+                    "cache_creation_tokens": 8,
+                    "cache_creation_token_details": {
+                        "ephemeral_5m_input_tokens": 3,
+                        "ephemeral_1h_input_tokens": 5,
+                    },
+                },
+            },
+            UsageMetadata(
+                input_tokens=20,
+                output_tokens=2,
+                total_tokens=22,
+                input_token_details=cast(
+                    InputTokenDetails,
+                    {
+                        "cache_read": 5,
+                        "cache_creation": 8,
+                        "ephemeral_5m_input_tokens": 3,
+                        "ephemeral_1h_input_tokens": 5,
+                    },
+                ),
+            ),
+        ),
+        # Same, with prompt_tokens_details as the pydantic wrapper (non-streaming) and one TTL only.
+        (
+            {
+                "prompt_tokens": 20,
+                "completion_tokens": 2,
+                "cache_creation_input_tokens": 8,
+                "cache_read_input_tokens": 0,
+                "prompt_tokens_details": PromptTokensDetailsWrapper(
+                    cached_tokens=0,
+                    cache_creation_tokens=8,
+                    cache_creation_token_details={
+                        "ephemeral_5m_input_tokens": 8,
+                        "ephemeral_1h_input_tokens": 0,
+                    },
+                ),
+            },
+            UsageMetadata(
+                input_tokens=20,
+                output_tokens=2,
+                total_tokens=22,
+                input_token_details=cast(
+                    InputTokenDetails,
+                    {
+                        "cache_read": 0,
+                        "cache_creation": 8,
+                        "ephemeral_5m_input_tokens": 8,
+                    },
+                ),
+            ),
         ),
     ],
 )

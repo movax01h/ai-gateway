@@ -26,7 +26,7 @@ class ToolApprovalVerdict(StrEnum):
 
 
 class ToolApprovalBackendName(StrEnum):
-    """The backends a flow config can pick for the classifier."""
+    """The classifier's backends: auto mode asks ``openai_decisions`` first, then ``llm``."""
 
     # A single call to a decision model through the OpenAI Decisions API.
     OPENAI_DECISIONS = "openai_decisions"
@@ -48,11 +48,13 @@ class ToolApprovalReview:
             ``deny``. Stripped, cut to ``MAX_REASON_CHARS``, and ``None`` when empty. Decision models don't return one.
         confidence: The Decisions API's ``confidence``, from 0 to 1: how concentrated the decision model's distribution
             is, not the probability of its choice. ``None`` for generic LLMs. Only logged: no threshold acts on it.
+        backend: The backend that reached the verdict. ``ToolApprovalClassifier`` sets it.
     """
 
     verdict: ToolApprovalVerdict
     reason: Optional[str] = None
     confidence: Optional[float] = None
+    backend: Optional[ToolApprovalBackendName] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "verdict", ToolApprovalVerdict(self.verdict))

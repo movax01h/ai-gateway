@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated, Any, Callable, Iterable, Literal, Optional, TypeVar, cast
 
 import structlog
+import yaml
 from gitlab_cloud_connector import GitLabUnitPrimitive
 from pydantic import (
     BaseModel,
@@ -54,7 +55,11 @@ from ai_gateway.model_selection.types import (
     EffortLevel,
     FeatureDeprecatedModel,
 )
-from lib.context.model import paid_credit_models_allowed_ctx, restricted_access_ctx
+from lib.context.model import (
+    model_boundary_ctx,
+    paid_credit_models_allowed_ctx,
+    restricted_access_ctx,
+)
 from lib.feature_flags import FeatureFlag, is_feature_enabled
 
 log = structlog.stdlib.get_logger(__name__)
@@ -106,6 +111,17 @@ BASE_PATH = Path(__file__).parent
 MODELS_CONFIG_PATH = BASE_PATH / "models.yml"
 UNIT_PRIMITIVE_CONFIG_PATH = BASE_PATH / "unit_primitives.yml"
 MODEL_RESTRICTIONS_CONFIG_PATH = BASE_PATH / "model_restrictions.yml"
+MODEL_PROVENANCE_CONFIG_PATH = BASE_PATH / "model_provenance.yml"
+
+# These `family` tags pick the completion prompt format, which depends on the provider's endpoint
+# (text on Vertex, FIM on Fireworks), not on the model, so variants of one base model may differ on them.
+_PROVIDER_FORMAT_FAMILY_TAGS = frozenset({"completion_text", "completion_fim"})
+
+# These entries' `family` lists differ from their siblings' in models.yml, and fixing that changes which prompt folder
+# they resolve, so it is left to a models.yml change. Remove an entry once its list matches: a test fails when it does.
+_FAMILY_CHECK_EXEMPT_IDENTIFIERS = frozenset(
+    {"claude_opus_4_6_bedrock", "gpt_5_1_alias"}
+)
 
 # The `flows` map of unit_primitives.yml: the name of each flow, without its version, and its features.
 _FLOW_FEATURES_ADAPTER = TypeAdapter(dict[str, list[str]])
@@ -133,11 +149,33 @@ class PromptParams(BaseModel):
     output_config: dict[str, Any] | None = None
 
 
+class ModelProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    developer: Optional[str] = Field(default=None, min_length=1)
+    developer_country: Optional[str] = Field(default=None, pattern=r"^[A-Z]{2}$")
+    family: str = Field(min_length=1)
+
+
+# A display name for every developer country in model_provenance.yml, for the model boundary's refusals.
+# validate() fails on a country with no name here.
+DEVELOPER_COUNTRY_NAMES: dict[str, str] = {
+    "CN": "China",
+    "FR": "France",
+    "US": "United States",
+}
+
+# `/v1/models/definitions` lists `__default__<feature_setting>` as the default model of a feature with more than one
+# default model. It is not a model in models.yml: it stands for the feature's load-balanced default.
+DEFAULT_MODEL_REF_PREFIX = "__default__"
+
+
 class BaseLLMDefinition(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
     gitlab_identifier: str
+    base_model: Optional[str] = None
     prompt_params: PromptParams = PromptParams()
     max_context_tokens: int
     provider: Optional[str] = None
@@ -160,8 +198,8 @@ class BaseLLMDefinition(BaseModel):
     # Whether this deployment accepts image input; absent means ask litellm's registry.
     # Set per deployment, with a dated comment naming the evidence.
     supports_vision: Optional[bool] = None
-    # Claude caches the prompt up to explicit breakpoints placed on messages, so it keeps the per-session security
-    # block in its own system message behind them. All other models get one merged system message.
+    # Claude caches the prompt up to explicit breakpoints placed on messages, so it gets the static security policy as
+    # its own system message, where the breakpoint goes. All other models get one merged system message.
     uses_cache_breakpoints: bool = False
     # Default deny: a model requires purchased GitLab credits unless it sets this to
     # false. Clients show a "Requires paid credits" indicator and block chat input.
@@ -394,6 +432,14 @@ class UnitPrimitiveConfig(BaseModel):
         return None
 
     @property
+    def catalog_default_ref(self) -> str:
+        """The default as ``/v1/models/definitions`` reports it: the model, or the pseudo-model of a pool."""
+        identifiers = self.default_model_identifiers
+        if len(identifiers) > 1:
+            return f"{DEFAULT_MODEL_REF_PREFIX}{self.feature_setting}"
+        return identifiers[0]
+
+    @property
     def allowed_model_identifiers(self) -> frozenset[str]:
         """Return every model identifier the feature may serve: its default, selectable, beta, dev and tag models."""
         return frozenset(
@@ -484,6 +530,7 @@ class ModelSelectionConfig:
         self._snapshot_lock = threading.Lock()
         # True on a view from _pinned_to, which always reads the same snapshot.
         self._pinned = False
+        self._model_provenance: Optional[dict[str, ModelProvenance]] = None
         self._default_models_override: dict[str, list[str]] = default_models_override
         self._models_for_tags_override: dict[str, dict[str, str]] = (
             models_for_tags_override or {}
@@ -691,6 +738,32 @@ class ModelSelectionConfig:
 
     def get_model_restrictions(self) -> list[ModelRestriction]:
         return self._current().model_restrictions
+
+    def get_model_provenance(self) -> dict[str, ModelProvenance]:
+        if self._model_provenance is None:
+            try:
+                with open(MODEL_PROVENANCE_CONFIG_PATH, "r") as f:
+                    config_data = yaml.safe_load(f) or {}
+            except FileNotFoundError:
+                log.error("model_provenance.yml not found; no model has provenance")
+                config_data = {}
+
+            self._model_provenance = {
+                base_model: ModelProvenance(**data)
+                for base_model, data in config_data.items()
+            }
+
+        return self._model_provenance
+
+    def provenance_for(self, base_model: Optional[str]) -> Optional[ModelProvenance]:
+        """Return who developed a base model, or None when it can't be read.
+
+        None covers a missing ``base_model`` and one with no entry in model_provenance.yml.
+        Callers that exclude by developer country must treat None as excluded.
+        """
+        if not base_model:
+            return None
+        return self.get_model_provenance().get(base_model)
 
     def _restricted_flows_by_identifier(self) -> dict[str, frozenset[str]]:
         # validate() rejects duplicate identifiers; should one slip through, only the
@@ -1037,6 +1110,53 @@ class ModelSelectionConfig:
         )
         return errors
 
+    def _validate_model_provenance(self, models: dict[str, LLMDefinition]) -> list[str]:
+        hosted = [d for d in models.values() if d.provider]
+        provenance = self.get_model_provenance()
+        errors = [
+            f"Model '{d.gitlab_identifier}' has a provider but no base_model: "
+            "add base_model to its models.yml entry"
+            for d in hosted
+            if not d.base_model
+        ]
+
+        variants: dict[str, list[LLMDefinition]] = {}
+        for d in hosted:
+            if d.base_model:
+                variants.setdefault(d.base_model, []).append(d)
+
+        errors.extend(
+            f"base_model '{base_model}' has no entry in model_provenance.yml"
+            for base_model in sorted(variants.keys() - provenance.keys())
+        )
+        errors.extend(
+            f"model_provenance.yml entry '{base_model}' matches no base_model in models.yml"
+            for base_model in sorted(provenance.keys() - variants.keys())
+        )
+
+        for base_model, definitions in sorted(variants.items()):
+            families = {
+                d.gitlab_identifier: frozenset(d.family) - _PROVIDER_FORMAT_FAMILY_TAGS
+                for d in definitions
+                if d.gitlab_identifier not in _FAMILY_CHECK_EXEMPT_IDENTIFIERS
+            }
+            if len(set(families.values())) > 1:
+                detail = ", ".join(
+                    f"{identifier}: {sorted(tags)}"
+                    for identifier, tags in sorted(families.items())
+                )
+                errors.append(
+                    f"Variants of base_model '{base_model}' disagree on family ({detail})"
+                )
+        errors.extend(
+            f"model_provenance.yml entry '{base_model}' has developer_country "
+            f"'{entry.developer_country}' with no name in DEVELOPER_COUNTRY_NAMES"
+            for base_model, entry in sorted(provenance.items())
+            if entry.developer_country is not None
+            and entry.developer_country not in DEVELOPER_COUNTRY_NAMES
+        )
+        return errors
+
     @_one_snapshot
     def validate(self) -> None:
         unit_primitive_configs = list(self.get_unit_primitive_config())
@@ -1056,6 +1176,7 @@ class ModelSelectionConfig:
             *self._validate_restricted_models(unit_primitive_configs, models),
             *self._validate_paid_credit_models(unit_primitive_configs, models),
             *self._validate_flow_features(unit_primitive_configs),
+            *self._validate_model_provenance(models),
         ]
 
         if error_messages:
@@ -1076,6 +1197,7 @@ class ModelSelectionConfig:
             self._pinned_to(snapshot).validate()
         with self._snapshot_lock:
             self._snapshot = snapshot
+            self._model_provenance = None
         log.info(
             "Model catalog loaded",
             catalog_storage=self.catalog_storage,
@@ -1233,6 +1355,11 @@ class ModelSelectionConfig:
         if feature_setting := self.get_resolved_unit_primitive_config_map().get(
             feature_setting_name, None
         ):
+            if (boundary := model_boundary_ctx.get()) is not None:
+                # Imported here: the boundary module reads this config.
+                from ai_gateway.model_selection.boundary import pick_default_model
+
+                return pick_default_model(self, feature_setting, boundary)
             identifiers = feature_setting.default_model_identifiers
             weights = feature_setting.default_model_weights
             chosen = random.choices(identifiers, weights=weights, k=1)[0]

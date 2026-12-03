@@ -340,6 +340,8 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
         data: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
         object_hook: Union[Callable, None] = None,
+        timeout: Optional[float] = None,
+        retry_transient_errors: bool = True,
     ) -> Any:
         # Logged without the query string, which can carry user-supplied values.
         log_path = path.split("?", 1)[0]
@@ -347,8 +349,8 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
             query_string = urlencode(params)
             path = f"{path}?{query_string}"
 
-        @_retry_on_transient_error
-        async def _call_with_retry() -> Any:
+        async def _call_once() -> Any:
+            attempt_timeout = timeout if timeout is not None else self._rest_timeout
             # The executor is the client: one that never answers must not stall DWS,
             # e.g. before it reaches completion billing.
             try:
@@ -358,7 +360,7 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
                             path=path, method=method, body=data
                         )
                     ),
-                    timeout=self._rest_timeout,
+                    timeout=attempt_timeout,
                 )
             except asyncio.TimeoutError:
                 _structured_log.warning(
@@ -366,9 +368,9 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
                     workflow_id=get_workflow_id(),
                     method=method,
                     path=log_path,
-                    timeout_s=self._rest_timeout,
+                    timeout_s=attempt_timeout,
                 )
-                raise ExecutorRequestTimeoutError(method, log_path, self._rest_timeout)
+                raise ExecutorRequestTimeoutError(method, log_path, attempt_timeout)
             status_code = action_response.httpResponse.statusCode
             if _is_retryable_status(status_code):
                 raise _RetryableStatusError(
@@ -387,8 +389,14 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
                 headers=action_response.httpResponse.headers,
             )
 
+        request = (
+            _retry_on_transient_error(_call_once)
+            if retry_transient_errors
+            else _call_once
+        )
+
         try:
-            return await _call_with_retry()
+            return await request()
         except _RetryableStatusError as exc:
             # All retry attempts exhausted.  Return the last response as a
             # regular response so callers can inspect the status code, matching

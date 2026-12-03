@@ -1,18 +1,21 @@
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Optional, cast
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage
-from langgraph.checkpoint.base import CheckpointTuple
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 from ai_gateway.prompts.config.base import InMemoryPromptConfig
 from ai_gateway.prompts.config.template import Template
 from contract import contract_pb2
-from duo_workflow_service.agent_platform.core.inbox import Claimant, TaskId
+from duo_workflow_service.agent_platform.core.inbox import (
+    Claimant,
+    InternalDirective,
+    TaskId,
+)
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
 from duo_workflow_service.agent_platform.v1.chat_engine.dispatch import (
     LEGACY_SESSION_MESSAGE,
@@ -35,11 +38,20 @@ from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.state import MessageTypeEnum, WorkflowStatusEnum
 from duo_workflow_service.workflows.abstract_workflow import GraphInvocation
 from lib.events import GLReportingEventContext
+from tests.duo_workflow_service.agent_platform.v1.chat_engine.chat_session import (
+    ChatSession,
+    tool_after_each_user_message,
+    tool_then_done,
+)
 from tests.duo_workflow_service.agent_platform.v1.chat_engine.template_chat import (
     AGENT,
     RecordingModel,
     chat_graph,
     template_chat_flow,
+)
+from tests.duo_workflow_service.checkpointer.in_memory_rails import (
+    GraphQLTipRails,
+    InMemoryRails,
 )
 
 _SESSION = "chat-session-1"
@@ -51,6 +63,16 @@ _FLOW_CHANNELS = {
     "context": None,
 }
 _APPROVED = contract_pb2.Approval(approval=contract_pb2.Approval.Approved())
+# What LangGraph reads from a session's first input checkpoint: every reducer channel at its default.
+_NO_TURN: dict[str, Any] = {
+    "conversation_history": {},
+    "ui_chat_log": [],
+    "context": {},
+    "agent_context_limits": {},
+}
+_EARLIER_TURN = {
+    "conversation_history": {"chat_agent": [AIMessage("hello"), AIMessage("answer")]}
+}
 
 
 def _config(template: bool = True) -> FlowConfig:
@@ -99,19 +121,6 @@ def _chat_flow(user, config: Optional[FlowConfig] = None, **kwargs: Any) -> Chat
     return flow
 
 
-def _checkpoint(checkpoint_id: str, status: WorkflowStatusEnum) -> CheckpointTuple:
-    """A checkpoint as the stop walk reads it: its ID and the status it holds."""
-    return CheckpointTuple(
-        config={
-            "configurable": {"thread_id": _SESSION, "checkpoint_id": checkpoint_id}
-        },
-        checkpoint=cast(
-            Any, {"id": checkpoint_id, "channel_values": {"status": status.value}}
-        ),
-        metadata={},
-    )
-
-
 def _stand_in_graph(
     *next_nodes: str,
     values: Optional[dict[str, Any]] = None,
@@ -135,6 +144,14 @@ def _stand_in_graph(
         )
     )
     return graph
+
+
+# A recovery that saved a step and ended before its agent claimed the message.
+_RECOVERING_TIP = _stand_in_graph(
+    "chat_agent#agent",
+    values=_EARLIER_TURN,
+    channels={**_FLOW_CHANNELS, "status": WorkflowStatusEnum.RECOVERY.value},
+)
 
 
 @pytest.fixture(name="enter")
@@ -192,11 +209,20 @@ def _rejection(flow: ChatFlow) -> str:
 
 
 def _delivered(invocation: GraphInvocation) -> list[str]:
-    """The text of each message the entry put in the run's inbox."""
+    """The text of each message the entry put in the run's inbox, as the agent that claims them renders them."""
     claimed = invocation.context.claim(
         TaskId("the-agent"), Claimant(accepts_unaddressed=True)
     )
-    return [message.text for message in claimed]
+    return [
+        message.text
+        for message in claimed
+        if not isinstance(message, InternalDirective)
+    ]
+
+
+def _in_the_inbox(invocation: GraphInvocation) -> list[str]:
+    """The kind of each item the entry put in the run's inbox, in order, without claiming it."""
+    return [item.type for item in invocation.context.peek()]
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
@@ -274,24 +300,8 @@ class TestEntryClassification:
     @pytest.mark.parametrize(
         "values,starts",
         [
-            # What LangGraph reads from a session's first input checkpoint: every reducer channel at its default.
-            (
-                {
-                    "conversation_history": {},
-                    "ui_chat_log": [],
-                    "context": {},
-                    "agent_context_limits": {},
-                },
-                True,
-            ),
-            (
-                {
-                    "conversation_history": {
-                        "chat_agent": [AIMessage("hello"), AIMessage("answer")]
-                    }
-                },
-                False,
-            ),
+            (_NO_TURN, True),
+            (_EARLIER_TURN, False),
         ],
         ids=[
             "the_first_turns_starts_the_session",
@@ -347,6 +357,8 @@ class TestEntryClassification:
         graph_input = invocation.graph_input
 
         assert graph_input["status"] == WorkflowStatusEnum.EXECUTION.value
+        # Nothing was interrupted, so the engine puts no recovery beside the message.
+        assert _in_the_inbox(invocation) == ["message"]
         assert _delivered(invocation) == ["next"]
         # The run continues from the tip: nothing pins it elsewhere.
         assert "checkpoint_id" not in invocation.graph_config["configurable"]
@@ -389,16 +401,21 @@ class TestEntryClassification:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "status_event",
-        [WorkflowStatusEventEnum.RESUME, WorkflowStatusEventEnum.RETRY],
-        ids=["while_waiting", "while_running"],
+        "status_event,rails_status",
+        [
+            (WorkflowStatusEventEnum.RESUME, "tool_call_approval_required"),
+            (WorkflowStatusEventEnum.RETRY, "running"),
+            (WorkflowStatusEventEnum.RETRY, "failed"),
+        ],
+        ids=["while_waiting", "while_running", "after_a_failure"],
     )
     async def test_a_reconnect_in_a_turn_replays_through_flows_retry(
-        self, user, enter, workflow_config, status_event
+        self, user, enter, workflow_config, status_event, rails_status
     ):
         """Resuming with no answer would fail the approval; ``Flow``'s retry path replays the tip instead."""
         # Rails reports the session's checkpoints, which is what tells a retry to replay and not to start over.
         workflow_config["first_checkpoint"] = {"checkpoint": "{}"}
+        workflow_config["workflow_status"] = rails_status
         graph = _stand_in_graph("chat_agent#tool_approval_fetch")
 
         invocation = await enter(_chat_flow(user), graph, status_event, goal="")
@@ -412,9 +429,10 @@ class TestEntryClassification:
         ids=["a_message", "a_decision"],
     )
     async def test_a_running_turn_asks_for_a_retry_first(
-        self, user, enter, approval, goal
+        self, user, enter, workflow_config, approval, goal
     ):
         """A message isn't dropped, and a decision has nothing paused to answer."""
+        workflow_config["workflow_status"] = "running"
         graph = _stand_in_graph("chat_agent#tool_approval_fetch")
         flow = _chat_flow(user, approval=approval)
 
@@ -504,45 +522,146 @@ class TestEntryClassification:
         assert reason in _rejection(flow)
 
     @pytest.mark.asyncio
-    async def test_a_message_after_a_stop_is_a_turn_from_where_the_walk_landed(
-        self, user, enter, mock_checkpointer
+    @pytest.mark.parametrize(
+        "status_event,rails_status",
+        [
+            (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
+            (WorkflowStatusEventEnum.RETRY, "failed"),
+        ],
+        ids=["after_a_stop", "after_a_failure"],
+    )
+    @pytest.mark.parametrize(
+        "graph",
+        [
+            _stand_in_graph("chat_agent#tools", values=_EARLIER_TURN),
+            _stand_in_graph("chat_agent#tool_approval_fetch", values=_EARLIER_TURN),
+        ],
+        ids=["while_a_tool_ran", "while_an_approval_waited"],
+    )
+    async def test_a_message_after_a_turn_ended_early_rolls_the_tip_forward(
+        self,
+        user,
+        enter,
+        workflow_config,
+        mock_checkpointer,
+        status_event,
+        rails_status,
+        graph,
     ):
-        """The walk lands on the stopped turn's input checkpoint, which holds the boundary its run started from."""
+        """The turn is over where it ended: what the tip still had to run runs again, with the message in the inbox."""
+        workflow_config["workflow_status"] = rails_status
 
-        async def newest_first(**_kwargs):
-            for checkpoint_id, status in (
-                ("cp-2", WorkflowStatusEnum.EXECUTION),
-                ("cp-1", WorkflowStatusEnum.IDLE),
-                ("cp-0", WorkflowStatusEnum.NOT_STARTED),
-            ):
-                yield _checkpoint(checkpoint_id, status)
+        invocation = await enter(_chat_flow(user), graph, status_event, goal="next")
 
-        mock_checkpointer.checkpoints_reversed = newest_first
-        graph = _stand_in_graph(
-            "__start__",
-            source="input",
-            values={"conversation_history": {"chat_agent": [AIMessage("answer")]}},
-        )
-        stopped = [
-            {"message_type": MessageTypeEnum.USER, "content": "the stopped message"}
-        ]
-
-        with patch(
-            "duo_workflow_service.agent_platform.v1.flows.base.cancelled_turn_context",
-            return_value=stopped,
-        ):
-            invocation = await enter(
-                _chat_flow(user),
-                graph,
-                WorkflowStatusEventEnum.STOP_RECOVERY,
-                goal="next",
-            )
-
-        assert invocation.graph_config["configurable"]["checkpoint_id"] == "cp-1"
+        # Nothing walks back through the checkpoints, and nothing pins the run away from the tip.
+        mock_checkpointer.checkpoints_reversed.assert_not_called()
+        assert "checkpoint_id" not in invocation.graph_config["configurable"]
+        # A `Command` leaves what the tip still had to run, so an approval that waited is not dropped by input.
+        assert isinstance(invocation.graph_input, Command)
+        update = invocation.graph_input.update
+        assert update["context"] == {"inputs": {}}
+        assert [
+            entry["content"]
+            for entry in update["ui_chat_log"]
+            if entry["message_type"] == MessageTypeEnum.USER
+        ] == ["next"]
+        # The status is RECOVERY, not EXECUTION: EXECUTION would send the approval's router past an approval nobody gave,
+        # and RECOVERY is what the nodes that would act on what the user interrupted read.
+        assert update["status"] == WorkflowStatusEnum.RECOVERY.value
+        assert "conversation_history" not in update
+        # No node is named, so a flow of several components resumes in the one the turn was in.
+        assert invocation.graph_input.goto == ()
+        # The engine's recovery goes beside the message, for the node that can't read the status.
+        assert _in_the_inbox(invocation) == ["message", "recovery"]
         assert _delivered(invocation) == ["next"]
-        assert "conversation_history" not in invocation.graph_input
-        # Nothing on the `template` format reads the cancelled turn, so it isn't stored where nothing would clear it.
-        assert "cancelled_turn" not in invocation.graph_input["context"]["inputs"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_event,rails_status",
+        [
+            (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
+            (WorkflowStatusEventEnum.RETRY, "failed"),
+        ],
+        ids=["after_a_stop", "after_a_failure"],
+    )
+    async def test_a_message_after_a_turn_ended_before_its_first_node_starts_a_turn(
+        self, user, enter, workflow_config, status_event, rails_status
+    ):
+        """The tip is the turn's pre-run input checkpoint: the turn ran nothing, and that checkpoint queues its input.
+
+        A ``Command`` would have LangGraph apply the queued input after the update, so plain input, which drops it.
+        """
+        workflow_config["workflow_status"] = rails_status
+        graph = _stand_in_graph("__start__", source="input", values=_EARLIER_TURN)
+
+        invocation = await enter(_chat_flow(user), graph, status_event, goal="next")
+
+        assert "checkpoint_id" not in invocation.graph_config["configurable"]
+        assert not isinstance(invocation.graph_input, Command)
+        assert invocation.graph_input["status"] == WorkflowStatusEnum.EXECUTION.value
+        assert [
+            entry["content"] for entry in invocation.graph_input["ui_chat_log"]
+        ] == ["next"]
+        # The turn has an earlier one, so the session isn't started again.
+        assert "goal" not in invocation.graph_input["context"]
+        # Nothing ran, so nothing has to step aside, and no node needs the engine's recovery.
+        assert _in_the_inbox(invocation) == ["message"]
+        assert _delivered(invocation) == ["next"]
+
+    @pytest.mark.asyncio
+    async def test_a_message_on_a_recovery_that_ended_early_recovers_the_turn(
+        self, user, enter, workflow_config
+    ):
+        """The tip holds ``recovery``, though Rails reports the session running."""
+        workflow_config["workflow_status"] = "running"
+
+        invocation = await enter(
+            _chat_flow(user), _RECOVERING_TIP, WorkflowStatusEventEnum.RETRY, "go on"
+        )
+
+        assert isinstance(invocation.graph_input, Command)
+        assert (
+            invocation.graph_input.update["status"] == WorkflowStatusEnum.RECOVERY.value
+        )
+        assert _in_the_inbox(invocation) == ["message", "recovery"]
+        assert _delivered(invocation) == ["go on"]
+
+    @pytest.mark.asyncio
+    async def test_a_reconnect_on_a_recovery_that_ended_early_asks_for_a_message(
+        self, user, enter, workflow_config
+    ):
+        """The message the recovery was for lived only in its run's inbox, so a replay would recover without it."""
+        workflow_config["first_checkpoint"] = {"checkpoint": "{}"}
+        workflow_config["workflow_status"] = "running"
+        flow = _chat_flow(user)
+
+        assert (
+            await enter(flow, _RECOVERING_TIP, WorkflowStatusEventEnum.RETRY, "")
+            is None
+        )
+        assert "waiting for your next message" in _rejection(flow)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_event,rails_status",
+        [
+            (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
+            (WorkflowStatusEventEnum.RETRY, "failed"),
+        ],
+        ids=["after_a_stop", "after_a_failure"],
+    )
+    async def test_a_message_after_the_first_turn_never_ran_starts_the_session(
+        self, user, enter, workflow_config, status_event, rails_status
+    ):
+        """The tip is the session's first input checkpoint, whose queued state a new input drops."""
+        workflow_config["workflow_status"] = rails_status
+        graph = _stand_in_graph("__start__", source="input", values=_NO_TURN)
+
+        invocation = await enter(_chat_flow(user), graph, status_event, goal="next")
+
+        assert "checkpoint_id" not in invocation.graph_config["configurable"]
+        assert _delivered(invocation) == ["next"]
+        assert invocation.graph_input["context"]["goal"] == "next"
 
     @pytest.mark.asyncio
     async def test_a_message_is_refused_where_no_inbox_would_hold_it(self, user, enter):
@@ -646,6 +765,61 @@ class TestAMessageIsDeliveredOnce:
             await _turn(flow, compiled, WorkflowStatusEventEnum.RESUME, "   ")
 
         assert len(model.calls) == 1
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+@pytest.mark.parametrize(
+    "rails_class",
+    [InMemoryRails, GraphQLTipRails],
+    ids=["tip read over REST", "tip from the workflow config"],
+)
+class TestAReconnectAfterAFailedRun:
+    """A failed run stores its error entry on top of what the run saved, so a reconnect goes on from there."""
+
+    @pytest.mark.asyncio
+    async def test_after_a_failed_first_run_it_runs_the_turn_again(self, rails_class):
+        rails = rails_class()
+        session = ChatSession(rails)
+        failed = await session.request("created", "hello", fail_on_call=1)
+        assert isinstance(failed.last_error, RuntimeError)
+        last_of_the_run, error_entry = rails.stored()[-2:]
+        assert error_entry["metadata"]["source"] == "update"
+        assert error_entry["parent_ts"] == last_of_the_run["thread_ts"]
+
+        retry = await session.request("failed")
+
+        assert retry.last_error is None
+        assert retry.client_events[-1][FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+        assert len(retry.conversations()) == 1
+        assert rails.status_events == ["start", "drop", "retry", "require_input"]
+
+    @pytest.mark.asyncio
+    async def test_after_a_failed_later_run_it_goes_on_from_the_step_that_failed(
+        self, rails_class
+    ):
+        rails = rails_class()
+        session = ChatSession(rails, tools=True)
+        await session.request("created", "hello", respond=tool_then_done)
+        # The second turn: the agent asks for a tool, the tool runs, and the next model call fails.
+        failed = await session.request(
+            "input_required",
+            "next",
+            respond=tool_after_each_user_message,
+            fail_on_call=2,
+        )
+        assert isinstance(failed.last_error, RuntimeError)
+        last_of_the_run, error_entry = rails.stored()[-2:]
+        assert error_entry["metadata"]["source"] == "update"
+        assert error_entry["parent_ts"] == last_of_the_run["thread_ts"]
+
+        retry = await session.request("failed", respond=tool_after_each_user_message)
+
+        assert retry.last_error is None
+        # The turn's message and its tool result are still in the history the model reads.
+        assert retry.conversations() == [
+            ["hello", "", "ran ls", "done", "next", "", "ran ls"]
+        ]
+        assert retry.client_events[-1][FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")

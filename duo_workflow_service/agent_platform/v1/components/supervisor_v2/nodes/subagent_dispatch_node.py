@@ -1,15 +1,20 @@
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 import structlog
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphBubbleUp, GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime
 
+from duo_workflow_service.agent_platform.core.inbox import RunInbox
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.component import (
     SUBSESSION_ID_CONTEXT_KEY,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    recovery_pending,
 )
 from duo_workflow_service.agent_platform.v1.components.supervisor_v2.nodes.delegation_shared import (
     DELEGATION_CALL_ID_CONTEXT_KEY,
@@ -174,10 +179,18 @@ class SubagentDispatchNode:
             target="context", subkeys=[subagent_name, "final_answer"], optional=True
         )
 
-    async def run(self, state: FlowState, config: RunnableConfig) -> dict[str, Any]:
+    async def run(
+        self,
+        state: FlowState,
+        config: RunnableConfig,
+        runtime: Optional[Runtime[Optional[RunInbox]]] = None,
+    ) -> dict[str, Any]:
         subsession_id = self._require_seeded(state, _SUBSESSION_ID_KEY)
         call_id = self._require_seeded(state, _CALL_ID_KEY)
         run_key = self._subsession_run_key_factory(call_id)
+
+        if recovery_pending(runtime):
+            return self._skip_for_recovery(run_key, subsession_id)
 
         try:
             # The compiled subagent graph's own state schema is `FlowState`, so
@@ -254,6 +267,41 @@ class SubagentDispatchNode:
         )
         return merge_nested_dict(
             state_update, _UI_CHAT_LOG_KEY.to_nested_dict(ui_chat_log)
+        )
+
+    def _skip_for_recovery(self, run_key: IOKey, subsession_id: int) -> dict[str, Any]:
+        """Don't run the subagent, because the turn is being recovered and the engine's ``Recovery`` is waiting.
+
+        The subagent runs as a graph of its own, called from this node, so a resumed supervisor reruns this node and the
+        nested graph starts again only if this node starts it. It doesn't: the message is the supervisor's, because the
+        supervisor runs before its subagents, and the user interrupted this delegation. The nested run's own checkpoint
+        is left as it was, and nothing resumes it. A later delegation is dispatched with a new task ID, so it has a
+        checkpoint of its own.
+
+        The state this node receives is the one its ``Send`` carried, saved before the stop, so it never holds the
+        status the engine wrote. The ``Recovery`` in the inbox is how this node knows. It records the call as an error,
+        like any other run that ended without an answer, because ``DelegationCollectNode`` answers every dispatched call
+        from a record and treats a missing one as a broken run.
+
+        The error says only what is known: there is no result. A saver that stores only interrupt writes keeps nothing
+        of a dispatch that finished before the stop, so this node runs again for it too, and the subagent may have done
+        the work already.
+        """
+        self._logger.info(
+            "Not running the subagent: the turn is being recovered",
+            subagent_name=self.name,
+            subsession_id=subsession_id,
+        )
+        return run_key.to_nested_dict(
+            SubsessionRun(
+                subsession_id=subsession_id,
+                status=DelegationStatus.ERROR,
+                error=(
+                    "The turn was stopped. There is no result for this task. "
+                    "The subagent may have done some or all of the work."
+                ),
+                final_answer=None,
+            )
         )
 
     def _require_seeded(self, state: FlowState, key: IOKey) -> Any:

@@ -60,14 +60,14 @@ class TestAddress:
     def test_an_address_is_its_escaped_segments(self, address: Address, expected: str):
         assert str(address) == expected
 
-    @pytest.mark.parametrize(
-        ("component_name", "instance"), [("", "call-7"), ("reviewer", "")]
-    )
-    def test_a_dispatched_run_needs_a_name_and_an_id(
-        self, component_name: str, instance: str
-    ):
+    def test_a_dispatched_run_needs_a_name(self):
         with pytest.raises(ValueError, match="needs a component name"):
-            Address.of("supervisor").child(component_name, instance)
+            Address.of("supervisor").child("", "call-7")
+
+    @pytest.mark.parametrize("instance", ["", None], ids=["an empty ID", "no ID"])
+    def test_a_dispatched_run_needs_an_id(self, instance: Optional[str]):
+        with pytest.raises(ValueError, match="needs the ID of its run"):
+            Address.of("supervisor").child("reviewer", instance)  # type: ignore[arg-type]
 
     def test_a_top_level_component_needs_a_name(self):
         with pytest.raises(ValueError, match="needs a component name"):

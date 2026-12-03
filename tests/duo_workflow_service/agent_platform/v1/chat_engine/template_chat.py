@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, Optional, Sequence, cast
 from unittest.mock import Mock
 
 from gitlab_cloud_connector import CloudConnectorUser, UserClaims
@@ -59,13 +59,23 @@ class RecordingModel(FakeMessagesListChatModel):
 
 
 def template_chat_flow(
-    model: RecordingModel, workflow_id: str, **kwargs: Any
+    model: RecordingModel,
+    workflow_id: str,
+    toolset: Sequence[str] = (),
+    **kwargs: Any,
 ) -> ChatFlow:
-    """``ChatFlow`` as the registry builds it for a version on the ``template`` format, answering with ``model``."""
+    """``ChatFlow`` as the registry builds it for a version on the ``template`` format, answering with ``model``.
+
+    Args:
+        model: The model every prompt of the flow answers with.
+        workflow_id: The session's ID.
+        toolset: The tools the agent may call. With none, a turn is one step of the agent.
+        **kwargs: Passed on to ``ChatFlow``.
+    """
     discover_feature_prompts()
-    config = PartialFlowConfig.from_registry_file(
-        _CONFIG, "developer", "4.0.0"
-    ).to_config()
+    partial_config = PartialFlowConfig.from_registry_file(_CONFIG, "developer", "4.0.0")
+    partial_config.components[0]["toolset"] = list(toolset)
+    config = partial_config.to_config()
     flow = ChatFlow(
         config=config,
         workflow_id=workflow_id,

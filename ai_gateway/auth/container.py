@@ -2,6 +2,7 @@ from dependency_injector import containers, providers
 from gitlab_cloud_connector import TokenAuthority
 
 from ai_gateway.auth.glgo import GlgoAuthority
+from lib.jwt import load_signing_key
 
 __all__ = ["ContainerSelfSignedJwt"]
 
@@ -11,7 +12,9 @@ class ContainerSelfSignedJwt(containers.DeclarativeContainer):
 
     token_authority: TokenAuthority = providers.Factory(
         TokenAuthority,
-        signing_key=config.self_signed_jwt.signing_key,
+        signing_key=providers.Callable(
+            load_signing_key, config.self_signed_jwt.signing_key
+        ),
     )
 
     glgo_authority = providers.Singleton(

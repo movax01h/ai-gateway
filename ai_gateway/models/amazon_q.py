@@ -2,6 +2,7 @@ from enum import StrEnum
 from typing import AsyncIterator, Optional, override
 
 import structlog
+from starlette.concurrency import run_in_threadpool
 
 from ai_gateway.integrations.amazon_q.client import AmazonQClientFactory
 from ai_gateway.integrations.amazon_q.errors import AWSException
@@ -76,11 +77,9 @@ class AmazonQModel(TextGenModelBase):
             "maxResults": 1,
         }
         try:
-            q_client = self._client_factory.get_client(
-                current_user=self._current_user,
-                role_arn=self._role_arn,
+            response = await run_in_threadpool(
+                self._generate_code_recommendations, request_payload
             )
-            response = q_client.generate_code_recommendations(request_payload)
         except AWSException as e:
             raise e.to_http_exception()
 
@@ -101,3 +100,14 @@ class AmazonQModel(TextGenModelBase):
             score=10**5,
             safety_attributes=SafetyAttributes(),
         )
+
+    def _generate_code_recommendations(self, request_payload: dict) -> dict:
+        """Get a client and call Amazon Q.
+
+        Both steps make blocking HTTP calls, so run this method in a worker thread.
+        """
+        q_client = self._client_factory.get_client(
+            current_user=self._current_user,
+            role_arn=self._role_arn,
+        )
+        return q_client.generate_code_recommendations(request_payload)

@@ -15,6 +15,7 @@ from snowplow_tracker import Snowplow
 from starlette.datastructures import CommaSeparatedStrings
 from structlog.testing import capture_logs
 
+from ai.apps.aigw.server import setup_custom_exception_handlers
 from ai_gateway.api.client_disconnect import ClientDisconnectedError
 from ai_gateway.api.error_utils import capture_validation_errors
 from ai_gateway.api.v2 import api_router
@@ -22,17 +23,22 @@ from ai_gateway.api.v2.code.completions import (
     _get_gitlab_identifier,
     _track_code_suggestions_event,
 )
+from ai_gateway.code_suggestions.base import CodeSuggestionsOutput
+from ai_gateway.code_suggestions.processing.typing import LanguageId
 from ai_gateway.model_metadata import create_model_metadata
 from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.model_selection.model_selection_config import ChatLiteLLMDefinition
 from ai_gateway.model_selection.models import ChatLiteLLMParams
 from ai_gateway.models import KindModelProvider
+from ai_gateway.models.base import ModelMetadata
 from ai_gateway.models.base_chat import Message, Role
+from ai_gateway.models.base_text import TextGenModelChunk
 from ai_gateway.tracking.container import ContainerTracking
 from ai_gateway.tracking.instrumentator import SnowplowInstrumentator
 from ai_gateway.tracking.snowplow import SnowplowEvent, SnowplowEventContext
 from lib.billing_events import BillingEvent, ExecutionEnvironment
-from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
+from lib.context.llm_operations import llm_operations
+from lib.feature_flags.context import current_feature_flag_context
 from lib.usage_quota import InsufficientCredits
 
 
@@ -1045,7 +1051,6 @@ class TestCodeCompletions:
                 language=expected_language,
                 gitlab_realm=request_headers.get("X-Gitlab-Realm", ""),
                 is_direct_connection=True,
-                is_context_cap_enabled=False,
                 suggestion_source="network",
                 region="us-central1",
                 gitlab_instance_id=request_headers.get("X-Gitlab-Instance-Id", ""),
@@ -1099,68 +1104,6 @@ class TestCodeCompletions:
         args = snowplow_instrumentator_mock.watch.call_args[0]
         assert len(args) == 1
         assert args[0] == expected_event
-
-    @pytest.mark.parametrize(
-        "auth_user",
-        [
-            CloudConnectorUser(
-                authenticated=True,
-                claims=UserClaims(
-                    scopes=["complete_code"],
-                    subject="1234",
-                    gitlab_realm="self-managed",
-                    issuer="gitlab-ai-gateway",
-                ),
-            )
-        ],
-    )
-    @pytest.mark.usefixtures("mock_completions", "auth_user")
-    def test_snowplow_tracking_is_context_cap_enabled(
-        self,
-        mock_client: TestClient,
-        mock_ai_gateway_container: containers.Container,
-    ):
-        snowplow_instrumentator_mock = Mock(spec=SnowplowInstrumentator)
-        snowplow_container_mock = Mock(spec=ContainerTracking)
-        snowplow_container_mock.instrumentator = Mock(
-            return_value=snowplow_instrumentator_mock
-        )
-
-        with (
-            patch.object(
-                mock_ai_gateway_container, "snowplow", snowplow_container_mock
-            ),
-            patch(
-                "ai_gateway.api.v2.code.completions.is_feature_enabled",
-                return_value=True,
-            ) as mock_is_feature_enabled,
-        ):
-            mock_client.post(
-                "/completions",
-                headers={
-                    "Authorization": "Bearer 12345",
-                    "X-Gitlab-Authentication-Type": "oidc",
-                    "X-GitLab-Instance-Id": "1234",
-                    "X-Gitlab-Global-User-Id": "1234",
-                    "X-GitLab-Realm": "self-managed",
-                },
-                json={
-                    "prompt_version": 1,
-                    "project_path": "gitlab-org/gitlab",
-                    "project_id": 278964,
-                    "current_file": {
-                        "file_name": "main.py",
-                        "content_above_cursor": "# Create a fast binary search\n",
-                        "content_below_cursor": "\n",
-                    },
-                },
-            )
-
-        mock_is_feature_enabled.assert_called_with(
-            FeatureFlag.CAP_CODE_COMPLETION_CONTEXT
-        )
-        (event,), _ = snowplow_instrumentator_mock.watch.call_args
-        assert event.context.is_context_cap_enabled is True
 
     @pytest.mark.parametrize(
         ("auth_user", "extra_headers", "expected_status_code"),
@@ -2671,6 +2614,185 @@ class TestCodeGenerations:
             },
         )
 
+    @pytest.mark.parametrize("mock_model_responses", [True])
+    def test_raises_client_disconnected_when_the_client_leaves(self, mock_client: Mock):
+        async def hanging_execute(*_args, **_kwargs):
+            await asyncio.sleep(10)
+
+        with (
+            patch(
+                "ai_gateway.code_suggestions.CodeGenerations.execute",
+                side_effect=hanging_execute,
+            ) as execute_mock,
+            patch.object(Request, "is_disconnected", AsyncMock(return_value=True)),
+            patch(
+                "ai_gateway.api.client_disconnect._DISCONNECT_POLL_INTERVAL_SECONDS",
+                0.01,
+            ),
+        ):
+            with pytest.raises(ClientDisconnectedError):
+                self._send_code_generations_request(mock_client)
+
+        execute_mock.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "config_values",
+        [
+            {
+                "mock_model_responses": True,
+                "feature_flags": {"cancel_on_client_disconnect": False},
+            }
+        ],
+    )
+    def test_waits_for_the_model_when_cancel_on_client_disconnect_is_off(
+        self, mock_client: Mock
+    ):
+        async def slower_than_the_poll(*_args, **_kwargs):
+            await asyncio.sleep(0.05)
+            return self._generations_output()
+
+        disconnected = AsyncMock(return_value=True)
+
+        with (
+            patch(
+                "ai_gateway.code_suggestions.CodeGenerations.execute",
+                side_effect=slower_than_the_poll,
+            ),
+            patch.object(Request, "is_disconnected", disconnected),
+            patch(
+                "ai_gateway.api.client_disconnect._DISCONNECT_POLL_INTERVAL_SECONDS",
+                0.01,
+            ),
+        ):
+            response = self._send_code_generations_request(mock_client)
+
+        assert response.status_code == 200
+        disconnected.assert_not_awaited()
+
+    @pytest.mark.parametrize("mock_model_responses", [True])
+    def test_serves_the_request_when_the_client_stays(self, mock_client: Mock):
+        with (
+            patch(
+                "ai_gateway.code_suggestions.CodeGenerations.execute",
+                new_callable=AsyncMock,
+                return_value=self._generations_output(),
+            ) as execute_mock,
+            patch.object(Request, "is_disconnected", AsyncMock(return_value=False)),
+        ):
+            response = self._send_code_generations_request(mock_client)
+
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["text"] == "def hello():"
+        execute_mock.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "config_values",
+        [
+            {
+                "mock_model_responses": False,
+                "feature_flags": {"cancel_on_client_disconnect": True},
+            }
+        ],
+    )
+    def test_bills_streamed_generations_when_the_client_stays(
+        self,
+        mock_client: Mock,
+        mock_send_billing_event,
+    ):
+        registered_operation = {
+            "model_id": "mistral",
+            "model_engine": "anthropic",
+            "model_provider": "litellm",
+            "model_vendor": "fireworks_ai",
+            "token_count": 10,
+            "prompt_tokens": 6,
+            "completion_tokens": 4,
+        }
+
+        async def stream_registering_usage(*_args, **_kwargs):
+            yield TextGenModelChunk(text="def hello():")
+            if (registered := llm_operations.get()) is not None:
+                registered.append(registered_operation)
+
+        with (
+            patch(
+                "ai_gateway.models.litellm.LiteLlmChatModel.generate",
+                side_effect=stream_registering_usage,
+            ),
+            patch.object(Request, "is_disconnected", AsyncMock(return_value=False)),
+        ):
+            response = mock_client.post(
+                "/code/generations",
+                headers={
+                    "Authorization": "Bearer 12345",
+                    "X-Gitlab-Authentication-Type": "oidc",
+                    "X-GitLab-Instance-Id": "1234",
+                    "X-GitLab-Realm": "self-managed",
+                },
+                json={
+                    "prompt_version": 1,
+                    "project_path": "gitlab-org/gitlab",
+                    "project_id": 278964,
+                    "current_file": {
+                        "file_name": "main.py",
+                        "content_above_cursor": "foo",
+                        "content_below_cursor": "\n",
+                    },
+                    "model_provider": "litellm",
+                    "model_vendor": "fireworks_ai",
+                    "model_name": "mistral",
+                    "stream": True,
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.text == "def hello():"
+        mock_send_billing_event.assert_called_once()
+        assert mock_send_billing_event.call_args.kwargs["metadata"][
+            "llm_operations"
+        ] == [
+            {
+                **registered_operation,
+                "agent_name": None,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "operation_type": "standard",
+            }
+        ]
+
+    @staticmethod
+    def _generations_output():
+        return CodeSuggestionsOutput(
+            text="def hello():",
+            score=0.1,
+            model_metadata=ModelMetadata(name="mock", engine="mock"),
+            lang_id=LanguageId.PYTHON,
+        )
+
+    @staticmethod
+    def _send_code_generations_request(mock_client):
+        return mock_client.post(
+            "/code/generations",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+                "X-GitLab-Instance-Id": "1234",
+                "X-GitLab-Realm": "self-managed",
+            },
+            json={
+                "prompt_version": 1,
+                "project_path": "gitlab-org/gitlab",
+                "project_id": 278964,
+                "current_file": {
+                    "file_name": "main.py",
+                    "content_above_cursor": "foo",
+                    "content_below_cursor": "\n",
+                },
+                "model_provider": "vertex-ai",
+                "model_name": "code-bison@002",
+            },
+        )
+
 
 class TestUnauthorizedScopes:
     @pytest.fixture(name="auth_user")
@@ -3025,3 +3147,79 @@ def test_legacy_anthropic_completion_names_map_to_bedrock_sonnet_4_5(
     identifier = _get_gitlab_identifier(KindModelProvider.ANTHROPIC, legacy_model_name)
 
     assert identifier == "claude_sonnet_4_5_20250929_bedrock"
+
+
+class TestCodeCompletionsLegacyModelBoundary:
+    """A legacy ``model_provider`` and ``model_name`` that aren't the GitLab default resolve to a catalog entry without
+    a boundary check, and the body carries no ``model_metadata`` for ModelConfigMiddleware to check, so the check in
+    ``Prompt.__init__`` is the one that refuses."""
+
+    @pytest.fixture(name="test_client", scope="class")
+    def test_client_fixture(self, test_client):
+        setup_custom_exception_handlers(test_client.app)
+        return test_client
+
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self):
+        return CloudConnectorUser(
+            authenticated=True,
+            claims=UserClaims(
+                scopes=["complete_code"],
+                subject="1234",
+                gitlab_realm="self-managed",
+                issuer="issuer",
+                extra={
+                    "gitlab_model_boundary": {
+                        "v": 1,
+                        "gitlab_hosted_models_allowed": True,
+                        "self_hosted_models_allowed": True,
+                        "levels": [
+                            {
+                                "set_by": "acme",
+                                "policy_version": 4,
+                                "families": ["Codestral"],
+                            }
+                        ],
+                    }
+                },
+            ),
+        )
+
+    @pytest.fixture(name="config_values")
+    def config_values_fixture(self) -> Dict:
+        return {
+            "custom_models": {"enabled": False},
+            "mock_model_responses": True,
+            "google_cloud_platform": {"location": "us-central1"},
+        }
+
+    @pytest.mark.usefixtures("mock_track_internal_event")
+    def test_a_blocked_model_is_refused_when_its_prompt_is_built(self, mock_client):
+        response = mock_client.post(
+            "/code/completions",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+                "X-GitLab-Instance-Id": "1234",
+                "X-GitLab-Realm": "self-managed",
+            },
+            json={
+                "prompt_version": 1,
+                "project_path": "acme/platform/payments-api",
+                "current_file": {
+                    "file_name": "app.py",
+                    "content_above_cursor": "def add(a, b):\n    ",
+                    "content_below_cursor": "",
+                },
+                "model_provider": "fireworks_ai",
+                "model_name": "codestral-2501",
+            },
+        )
+
+        assert response.status_code == 403, response.text
+        body = response.json()
+        assert (body["rule"], body["set_by"], body["requested_model"]) == (
+            "boundary.family",
+            "acme",
+            "codestral_2501_fireworks",
+        )

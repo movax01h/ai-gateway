@@ -6,7 +6,7 @@ import operator
 import zlib
 from asyncio import CancelledError
 from copy import deepcopy
-from typing import Annotated, Any, Optional, Sequence, TypedDict
+from typing import Annotated, Any, Literal, Optional, Sequence, TypedDict
 from unittest.mock import ANY, AsyncMock, Mock, call, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -19,13 +19,26 @@ from langgraph.checkpoint.base import (
     Checkpoint,
     CheckpointMetadata,
     CheckpointTuple,
+    empty_checkpoint,
 )
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
 from langgraph.types import Command, Send, interrupt
 from structlog.testing import capture_logs
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Claimant,
+    RunInbox,
+    current_task_id,
+)
+from duo_workflow_service.agent_platform.core.inbox.message import (
+    InternalDirective,
+    InvalidInput,
+    User,
+    inbound_message,
+)
 from duo_workflow_service.audit_events.event_types import SessionEndedEvent
 from duo_workflow_service.checkpointer.gitlab_workflow import (
     MAX_NESTED_INCREMENTAL_BASELINES,
@@ -44,6 +57,7 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     compress_checkpoint,
     uncompress_checkpoint,
 )
+from duo_workflow_service.checkpointer.mailbox_ledger import MailboxLedger
 from duo_workflow_service.entities.state import WorkflowStatusEnum
 from duo_workflow_service.errors.typing import (
     CheckpointAccessDeniedError,
@@ -98,6 +112,13 @@ from tests.duo_workflow_service.checkpointer.in_memory_rails import (
     SaverFactory,
     gitlab_savers,
     memory_savers,
+)
+from tests.duo_workflow_service.checkpointer.mailbox_rails import (
+    FAIL,
+    LOSE_REPLY,
+    SEND_TWICE,
+    GraphQLTipMailboxRails,
+    MailboxRails,
 )
 
 
@@ -6516,6 +6537,64 @@ async def test_aput_after_failed_post_reanchors_via_stale_cache_guard(
 
 @pytest.mark.asyncio
 @patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_aput_after_a_failed_post_writes_every_channel_and_not_only_the_changed_ones(
+    _mock_duo_workflow_metrics,
+    incremental_enabled,
+    gitlab_workflow,
+    http_client,
+    checkpoint_data,
+    checkpoint_metadata,
+):
+    """A delta lost with a failed save is in the next save, even when that save changes another channel only.
+
+    ADR-003 section 4 lets a due mailbox message ride the next ``loop`` save after a failed one. That is safe only
+    because this save holds the state the failed one carried, so this guards the ack as well as the delta chain.
+    """
+    checkpoint = checkpoint_data[0]["checkpoint"]
+    values = checkpoint["channel_values"]
+
+    http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+    checkpoint["id"] = "ch0"
+    values["conversation_history"] = {"agent": ["the user's message"]}
+    values["ui_chat_log"] = [{"id": "user"}]
+    await gitlab_workflow.aput(
+        {"configurable": {"checkpoint_id": None}},
+        checkpoint,
+        checkpoint_metadata,
+        ChannelVersions({"conversation_history": "1", "ui_chat_log": "1"}),
+    )
+
+    http_client.apost.return_value = GitLabHttpResponse(status_code=500, body={})
+    checkpoint["id"] = "ch1"
+    values["conversation_history"] = {"agent": ["the user's message", "the answer"]}
+    with pytest.raises(CheckpointSaveError):
+        await gitlab_workflow.aput(
+            {"configurable": {"checkpoint_id": "ch0"}},
+            checkpoint,
+            checkpoint_metadata,
+            ChannelVersions({"conversation_history": "2"}),
+        )
+
+    http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+    checkpoint["id"] = "ch2"
+    values["ui_chat_log"] = [{"id": "user"}, {"id": "answer"}]
+    await gitlab_workflow.aput(
+        {"configurable": {"checkpoint_id": "ch1"}},
+        checkpoint,
+        checkpoint_metadata,
+        ChannelVersions({"ui_chat_log": "2"}),
+    )
+
+    body = json.loads(http_client.apost.call_args[1]["body"])
+    history = next(
+        b for b in body["channel_blobs"] if b["channel"] == "conversation_history"
+    )
+    assert history["step_action"] == "compaction"
+    assert _decode_blob(history) == {"agent": ["the user's message", "the answer"]}
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
 async def test_aput_omits_channel_blobs_when_incremental_disabled(
     _mock_duo_workflow_metrics,
     gitlab_workflow,
@@ -7066,11 +7145,29 @@ async def test_aget_tuple_returns_none_when_checkpoint_id_is_absent_from_all_pag
     http_client.aget = mock_aget
 
     config: CustomRunnableConfig = {
-        "configurable": {"thread_id": "1234", "checkpoint_id": "cp-does-not-exist"}
+        "configurable": {"thread_id": "1234", "checkpoint_id": "cp-0-does-not-exist"}
     }
 
     assert await gitlab_workflow.aget_tuple(config) is None
     assert [params["page"] for params in requested_params] == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_aget_tuple_stops_paginating_once_a_page_is_older_than_the_checkpoint_id(
+    gitlab_workflow, http_client, paginated_checkpoint_pages
+):
+    """Pages come newest first, so an ID newer than a page's oldest checkpoint is on no later page."""
+    mock_aget, requested_params = _paginated_checkpoints_aget(
+        paginated_checkpoint_pages
+    )
+    http_client.aget = mock_aget
+
+    config: CustomRunnableConfig = {
+        "configurable": {"thread_id": "1234", "checkpoint_id": "cp-35-does-not-exist"}
+    }
+
+    assert await gitlab_workflow.aget_tuple(config) is None
+    assert [params["page"] for params in requested_params] == ["1"]
 
 
 @pytest.mark.asyncio
@@ -8588,3 +8685,1001 @@ class TestAPausedStepOverSeveralRequests:
 
         # A row for each pause, at the nested run and at its dispatch, and none for a task that finished.
         assert [has_one for _task, has_one in rails.stored_interrupts()] == [True] * 4
+
+
+class _TwoStepState(TypedDict, total=False):
+    trail: Annotated[list[str], operator.add]
+    fail: bool
+    ask: bool
+
+
+def _two_steps() -> StateGraph:
+    """A graph of two steps, whose second step fails or asks when the state says so."""
+
+    async def first(state: _TwoStepState) -> _TwoStepState:
+        return {"trail": ["first"]}
+
+    async def second(state: _TwoStepState) -> _TwoStepState:
+        if state.get("fail"):
+            raise RuntimeError("The second step failed")
+        if state.get("ask"):
+            interrupt("a question")
+        return {"trail": ["second"]}
+
+    graph = StateGraph(_TwoStepState)
+    graph.add_node("first", first)
+    graph.add_node("second", second)
+    graph.add_edge(START, "first")
+    graph.add_edge("first", "second")
+    graph.add_edge("second", END)
+    return graph
+
+
+class TestTheLatestCheckpointOfARunThatSaved:
+    """Once a run saved a checkpoint, that one is the latest, and not the tip the run started from."""
+
+    _CONFIG: RunnableConfig = {"configurable": {"thread_id": "1"}}
+
+    @staticmethod
+    def _save(
+        checkpoint_ns: str = TOP_LEVEL_CHECKPOINT_NS, **channel_values: Any
+    ) -> tuple[RunnableConfig, Checkpoint, CheckpointMetadata, ChannelVersions]:
+        """A save of a new checkpoint, as LangGraph hands it to the saver."""
+        return (
+            {"configurable": {"thread_id": "1", "checkpoint_ns": checkpoint_ns}},
+            {**empty_checkpoint(), "channel_values": channel_values},
+            {"source": "loop", "step": 0, "parents": {}},
+            {},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class",
+        [InMemoryRails, GraphQLTipRails],
+        ids=["tip read over REST", "tip from the workflow config"],
+    )
+    @pytest.mark.parametrize(
+        "runs_before", [0, 1], ids=["the first run", "a later run"]
+    )
+    async def test_a_state_update_after_a_failed_run_builds_on_the_runs_last_checkpoint(
+        self, rails_class: type[InMemoryRails], runs_before: int
+    ):
+        rails = rails_class()
+        graph = _two_steps()
+        for _ in range(runs_before):
+            await graph.compile(checkpointer=gitlab_savers(rails)()).ainvoke(
+                {"trail": []}, self._CONFIG
+            )
+        failed = graph.compile(checkpointer=gitlab_savers(rails)())
+        with pytest.raises(RuntimeError, match="The second step failed"):
+            await failed.ainvoke({"fail": True}, self._CONFIG)
+        last_of_the_run = rails.stored()[-1]
+
+        # What a failed run does to store its error entry.
+        await failed.aupdate_state(self._CONFIG, {"trail": ["error entry"]})
+
+        update = rails.stored()[-1]
+        assert update["metadata"]["source"] == "update"
+        assert update["parent_ts"] == last_of_the_run["thread_ts"]
+        assert update["checkpoint"]["channel_values"]["trail"] == [
+            *["first", "second"] * runs_before,
+            "first",
+            "error entry",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_latest_is_the_newest_checkpoint_whichever_save_finishes_last(
+        self,
+    ):
+        saver = gitlab_savers(InMemoryRails())()
+        older, newer = self._save(trail=["older"]), self._save(trail=["newer"])
+        await saver.aput(*newer)
+        await saver.aput(*older)
+
+        latest = await saver.aget_tuple(self._CONFIG)
+
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == newer[1]["id"]
+
+    @pytest.mark.asyncio
+    async def test_a_save_that_gitlab_refused_is_not_the_latest(self):
+        rails = InMemoryRails()
+        saver = gitlab_savers(rails)()
+        stored = self._save(trail=["stored"])
+        await saver.aput(*stored)
+        with (
+            patch.object(
+                rails,
+                "apost",
+                AsyncMock(return_value=GitLabHttpResponse(status_code=500, body={})),
+            ),
+            pytest.raises(CheckpointSaveError),
+        ):
+            await saver.aput(*self._save(trail=["refused"]))
+
+        latest = await saver.aget_tuple(self._CONFIG)
+
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == stored[1]["id"]
+
+    @pytest.mark.asyncio
+    async def test_a_checkpoint_of_a_nested_run_is_not_the_latest_of_the_flow(self):
+        saver = gitlab_savers(InMemoryRails())()
+        of_the_flow = self._save(trail=["flow"])
+        await saver.aput(*of_the_flow)
+
+        await saver.aput(*self._save(_NESTED_CHECKPOINT_NS, trail=["nested"]))
+
+        latest = await saver.aget_tuple(self._CONFIG)
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == of_the_flow[1]["id"]
+        assert latest.checkpoint["channel_values"] == {"trail": ["flow"]}
+
+    @pytest.mark.asyncio
+    async def test_a_nested_run_that_saved_first_leaves_the_flow_with_no_latest_checkpoint(
+        self,
+    ):
+        saver = gitlab_savers()()
+
+        await saver.aput(*self._save(_NESTED_CHECKPOINT_NS, trail=["nested"]))
+
+        assert await saver.aget_tuple(self._CONFIG) is None
+
+    @pytest.mark.asyncio
+    async def test_a_nested_run_is_not_answered_with_the_checkpoint_the_flow_saved(
+        self,
+    ):
+        saver = gitlab_savers()()
+        await saver.aput(*self._save(trail=["flow"]))
+
+        latest_of_the_nested_run = await saver.aget_tuple(
+            {"configurable": {"thread_id": "1", "checkpoint_ns": _NESTED_CHECKPOINT_NS}}
+        )
+
+        assert latest_of_the_nested_run is None
+
+    @pytest.mark.asyncio
+    async def test_the_latest_checkpoint_comes_with_the_interrupt_the_run_stored_for_it(
+        self,
+    ):
+        paused = _two_steps().compile(checkpointer=gitlab_savers(InMemoryRails())())
+        await paused.ainvoke({"ask": True}, self._CONFIG)
+
+        snapshot = await paused.aget_state(self._CONFIG)
+
+        assert [pending.value for pending in snapshot.interrupts] == ["a question"]
+
+    @pytest.mark.asyncio
+    async def test_the_latest_checkpoint_is_the_one_gitlab_stored_and_not_the_object_that_was_saved(
+        self,
+    ):
+        saver = gitlab_savers(InMemoryRails())()
+        save = self._save(trail=["stored"])
+        await saver.aput(*save)
+
+        # A graph goes on with the values it handed to the saver.
+        save[1]["channel_values"]["trail"].append("changed after the save")
+
+        latest = await saver.aget_tuple(self._CONFIG)
+        assert latest is not None
+        assert latest.checkpoint["channel_values"] == {"trail": ["stored"]}
+
+    @pytest.mark.asyncio
+    async def test_with_incremental_checkpoints_the_latest_is_read_by_thread_ts(
+        self,
+        incremental_enabled,
+        gitlab_workflow,
+        http_client,
+        checkpoint_data,
+        checkpoint_metadata,
+        compressed_checkpoint_data,
+    ):
+        """Every new session has incremental checkpoints, so this is the read that GitLab.com serves."""
+        checkpoint = checkpoint_data[0]["checkpoint"]
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
+        http_client.aget.return_value = GitLabHttpResponse(
+            status_code=200, body=compressed_checkpoint_data[0]
+        )
+
+        latest = await gitlab_workflow.aget_tuple(self._CONFIG)
+
+        http_client.aget.assert_called_once()
+        assert (
+            f"by_thread_ts?thread_ts={checkpoint['id']}"
+            in http_client.aget.call_args[1]["path"]
+        )
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == checkpoint["id"]
+
+    @pytest.mark.asyncio
+    async def test_with_incremental_checkpoints_a_saved_latest_that_is_not_found_raises(
+        self,
+        incremental_enabled,
+        gitlab_workflow,
+        http_client,
+        checkpoint_data,
+        checkpoint_metadata,
+    ):
+        checkpoint = checkpoint_data[0]["checkpoint"]
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
+        http_client.aget.return_value = GitLabHttpResponse(status_code=404, body={})
+
+        with pytest.raises(CheckpointFetchError, match="saved last was not found"):
+            await gitlab_workflow.aget_tuple(self._CONFIG)
+
+    async def _a_save_that_names_a_row_and_gets_no_answer(
+        self, gitlab_workflow: GitLabWorkflow, http_client: Mock, checkpoint: Checkpoint
+    ) -> None:
+        """A loop save that names a row, whose POST fails, so GitLab may or may not hold it."""
+        parent_id = empty_checkpoint()["id"]
+        parent: RunnableConfig = {
+            "configurable": {
+                "thread_id": "1",
+                "checkpoint_ns": TOP_LEVEL_CHECKPOINT_NS,
+                "checkpoint_id": parent_id,
+            }
+        }
+        gitlab_workflow.report_consumed_rows(
+            lambda task_id: ["row-a"] if task_id == "task-1" else []
+        )
+        await gitlab_workflow.aput_writes(parent, [("trail", ["first"])], "task-1")
+        http_client.apost.return_value = GitLabHttpResponse(status_code=500, body={})
+        with pytest.raises(CheckpointSaveError):
+            await gitlab_workflow.aput(
+                parent, checkpoint, {"source": "loop", "step": 1, "parents": {}}, {}
+            )
+
+    @pytest.mark.asyncio
+    async def test_with_incremental_checkpoints_a_save_with_no_answer_that_gitlab_holds_is_the_latest(
+        self,
+        incremental_enabled,
+        gitlab_workflow,
+        http_client,
+        checkpoint_data,
+        compressed_checkpoint_data,
+    ):
+        unconfirmed = checkpoint_data[0]["checkpoint"]
+        await self._a_save_that_names_a_row_and_gets_no_answer(
+            gitlab_workflow, http_client, unconfirmed
+        )
+        http_client.aget.return_value = GitLabHttpResponse(
+            status_code=200, body=compressed_checkpoint_data[0]
+        )
+
+        latest = await gitlab_workflow.aget_tuple(self._CONFIG)
+
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == unconfirmed["id"]
+        # The checkpoint that was looked up is the one returned, it is not read a second time.
+        http_client.aget.assert_called_once()
+        assert (
+            f"by_thread_ts?thread_ts={unconfirmed['id']}"
+            in http_client.aget.call_args[1]["path"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_with_incremental_checkpoints_a_save_with_no_answer_that_gitlab_lacks_falls_back_to_the_saved_one(
+        self,
+        incremental_enabled,
+        gitlab_workflow,
+        http_client,
+        checkpoint_data,
+        checkpoint_metadata,
+        compressed_checkpoint_data,
+    ):
+        saved = checkpoint_data[0]["checkpoint"]
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        await gitlab_workflow.aput(self._CONFIG, saved, checkpoint_metadata, {})
+        unconfirmed = empty_checkpoint()
+        await self._a_save_that_names_a_row_and_gets_no_answer(
+            gitlab_workflow, http_client, unconfirmed
+        )
+        http_client.aget.side_effect = [
+            GitLabHttpResponse(status_code=404, body={}),
+            GitLabHttpResponse(status_code=200, body=compressed_checkpoint_data[0]),
+        ]
+
+        latest = await gitlab_workflow.aget_tuple(self._CONFIG)
+
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == saved["id"]
+        assert [
+            parse_qs(urlparse(call[1]["path"]).query)["thread_ts"][0]
+            for call in http_client.aget.call_args_list
+        ] == [
+            unconfirmed["id"],
+            saved["id"],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_save_with_no_answer_that_gitlab_lacks_is_looked_for_on_the_newest_page_only(
+        self, gitlab_workflow, http_client, checkpoint_metadata
+    ):
+        saved = empty_checkpoint()
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        await gitlab_workflow.aput(self._CONFIG, saved, checkpoint_metadata, {})
+        await self._a_save_that_names_a_row_and_gets_no_answer(
+            gitlab_workflow, http_client, empty_checkpoint()
+        )
+        # GitLab refused the save with no answer, so the newest page starts with the saved one.
+        older = [f"0000000{n}-0000-0000-0000-000000000000" for n in range(4, 0, -1)]
+        mock_aget, requested_params = _paginated_checkpoints_aget(
+            [
+                [
+                    _make_gl_checkpoint(saved["id"], WorkflowStatusEnum.EXECUTION),
+                    _make_gl_checkpoint(older[0], WorkflowStatusEnum.EXECUTION),
+                ],
+                [
+                    _make_gl_checkpoint(ts, WorkflowStatusEnum.EXECUTION)
+                    for ts in older[1:]
+                ],
+            ]
+        )
+        http_client.aget = mock_aget
+
+        latest = await gitlab_workflow.aget_tuple(self._CONFIG)
+
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == saved["id"]
+        # One page for the save with no answer, one for the saved one.
+        assert [params["page"] for params in requested_params] == ["1", "1"]
+
+    @pytest.mark.asyncio
+    async def test_with_incremental_checkpoints_a_newer_stored_save_replaces_an_older_save_with_no_answer(
+        self, incremental_enabled, gitlab_workflow, http_client, checkpoint_data
+    ):
+        older = empty_checkpoint()
+        await self._a_save_that_names_a_row_and_gets_no_answer(
+            gitlab_workflow, http_client, older
+        )
+        newer = empty_checkpoint()
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        # A save that names no row, such as a state update, stored after the one that got no answer.
+        await gitlab_workflow.aput(
+            self._CONFIG, newer, {"source": "update", "step": 2, "parents": {}}, {}
+        )
+        stored = {checkpoint["id"]: checkpoint for checkpoint in (older, newer)}
+
+        async def by_thread_ts(path: str, **_: Any) -> GitLabHttpResponse:
+            thread_ts = parse_qs(urlparse(path).query)["thread_ts"][0]
+            body = {
+                **{k: v for k, v in checkpoint_data[0].items() if k != "checkpoint"},
+                "thread_ts": thread_ts,
+                "compressed_checkpoint": compress_checkpoint(stored[thread_ts]),
+            }
+            return GitLabHttpResponse(status_code=200, body=body)
+
+        http_client.aget.side_effect = by_thread_ts
+
+        latest = await gitlab_workflow.aget_tuple(self._CONFIG)
+
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == newer["id"]
+
+    @pytest.mark.asyncio
+    async def test_with_incremental_checkpoints_a_failed_read_of_a_save_with_no_answer_raises(
+        self, incremental_enabled, gitlab_workflow, http_client, checkpoint_data
+    ):
+        await self._a_save_that_names_a_row_and_gets_no_answer(
+            gitlab_workflow, http_client, checkpoint_data[0]["checkpoint"]
+        )
+        http_client.aget.return_value = GitLabHttpResponse(status_code=500, body={})
+
+        with pytest.raises(CheckpointFetchError):
+            await gitlab_workflow.aget_tuple(self._CONFIG)
+
+    @pytest.mark.asyncio
+    async def test_a_saved_latest_that_the_listing_does_not_have_raises(
+        self, gitlab_workflow, http_client, checkpoint_data, checkpoint_metadata
+    ):
+        checkpoint = checkpoint_data[0]["checkpoint"]
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+        await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
+        http_client.aget.return_value = GitLabHttpResponse(status_code=200, body=[])
+
+        with pytest.raises(CheckpointFetchError, match="saved last was not found"):
+            await gitlab_workflow.aget_tuple(self._CONFIG)
+
+
+_MESSAGE = "MARKER-a-message-from-the-mailbox"
+# The saves of one run of `_claims_and_renders`: 1 the input, 2 the step that starts the claimer, 3 the first
+# checkpoint that holds what the claimer rendered, then one for each step after it.
+_CARRYING_SAVE = 3
+
+
+class _MailboxState(TypedDict, total=False):
+    conversation_history: Annotated[list[str], operator.add]
+    notes: Annotated[list[str], operator.add]
+
+
+async def _claimer(_state: _MailboxState, runtime: Runtime[RunInbox]) -> _MailboxState:
+    """What an agent does with the run's inbox: it claims, and writes what it claimed into its history."""
+    claimed = runtime.context.claim(
+        current_task_id(runtime), Claimant(accepts_unaddressed=True)
+    )
+    return {
+        "conversation_history": [
+            message.text
+            for message in claimed
+            if not isinstance(message, InternalDirective)
+        ],
+        "notes": ["claimer ran"],
+    }
+
+
+async def _finishes(_state: _MailboxState) -> _MailboxState:
+    return {"notes": ["sibling"]}
+
+
+async def _fails(_state: _MailboxState) -> _MailboxState:
+    raise ValueError("The sibling failed")
+
+
+async def _pauses(_state: _MailboxState) -> _MailboxState:
+    return {"notes": [f"sibling {interrupt('May I?')}"]}
+
+
+def _claims_and_renders(sibling: Any = None, *, fan_out: bool = False) -> Any:
+    """The claimer, with a sibling in the same step when one is given, then two more steps."""
+
+    async def step(_state: _MailboxState) -> _MailboxState:
+        return {"notes": ["step"]}
+
+    graph: Any = StateGraph(_MailboxState, context_schema=RunInbox)
+    graph.add_node("claimer", _claimer)
+    graph.add_node("after", step)
+    graph.add_node("last", step)
+    if sibling is not None:
+        graph.add_node("sibling", sibling)
+        # A plain edge and no join: the saver's encoder can't store the set a join keeps.
+        graph.add_edge("sibling", "after")
+    if fan_out:
+        graph.add_conditional_edges(
+            START, lambda _state: [Send("claimer", {}), Send("sibling", {})]
+        )
+    else:
+        graph.add_edge(START, "claimer")
+        if sibling is not None:
+            graph.add_edge(START, "sibling")
+    graph.add_edge("claimer", "after")
+    graph.add_edge("after", "last")
+    graph.add_edge("last", END)
+    return graph
+
+
+def _claims_in_a_nested_run() -> Any:
+    """One step that runs a nested graph, whose only node is the claimer."""
+    nested: Any = StateGraph(_MailboxState, context_schema=RunInbox)
+    nested.add_node("claimer", _claimer)
+    nested.add_edge(START, "claimer")
+    nested.add_edge("claimer", END)
+    subagent = nested.compile()
+
+    async def dispatch(_state: _MailboxState, config: RunnableConfig) -> _MailboxState:
+        result = await subagent.ainvoke({"notes": []}, config=config)
+        return {"notes": [f"nested run rendered {result['conversation_history']}"]}
+
+    graph: Any = StateGraph(_MailboxState, context_schema=RunInbox)
+    graph.add_node("dispatch", dispatch)
+    graph.add_edge(START, "dispatch")
+    graph.add_edge("dispatch", END)
+    return graph
+
+
+class _RequestsWithAMailbox:
+    """One graph on one in-memory GitLab with a mailbox.
+
+    Each request gets a fresh saver and a fresh inbox with the queued messages in it, as each request to DWS does.
+    """
+
+    _CONFIG: RunnableConfig = {"configurable": {"thread_id": "1"}}
+
+    def __init__(self, graph: Any, rails: MailboxRails) -> None:
+        self._graph = graph
+        self.rails = rails
+        self.saver: Any = None
+        self.compiled: Any = None
+
+    def prepare(self, *, report_rows: bool = True) -> RunInbox:
+        """Make the saver and the inbox of the next request, and tell the saver which rows each task claimed."""
+        self.rails.begin_request()
+        self.saver = gitlab_savers(self.rails)()
+        self.compiled = self._graph.compile(checkpointer=self.saver)
+        inbox = RunInbox()
+        for row in self.rails.queued():
+            message = inbound_message(
+                id=row["correlation_id"],
+                content=[{"type": "text", "text": row["message"]}],
+                sender=User(),
+            )
+            assert not isinstance(message, InvalidInput)
+            inbox.put(message, row=True)
+        if report_rows:
+            self.saver.report_consumed_rows(inbox.rows_claimed_by)
+        return inbox
+
+    async def request(
+        self,
+        graph_input: Any,
+        *,
+        inbox: Optional[RunInbox] = None,
+        faults: Optional[dict[int, str]] = None,
+        holds: Optional[dict[int, asyncio.Event]] = None,
+        **run: Any,
+    ) -> dict[str, Any]:
+        if inbox is None:
+            inbox = self.prepare()
+        self.rails.begin_request(faults, holds)
+        return await self.compiled.ainvoke(
+            graph_input, self._CONFIG, context=inbox, **run
+        )
+
+
+@pytest.fixture(
+    name="mailbox_rails",
+    params=[MailboxRails, GraphQLTipMailboxRails],
+    ids=["tip read over REST", "tip from the workflow config"],
+)
+def mailbox_rails_fixture(request: pytest.FixtureRequest) -> MailboxRails:
+    return request.param()
+
+
+class TestASaveNamesTheMailboxMessagesItsCheckpointHolds:
+    """The save of the first checkpoint that holds a message names it, and GitLab consumes it with the checkpoint."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "graph",
+        [
+            _claims_and_renders(),
+            _claims_and_renders(_finishes),
+            _claims_and_renders(_finishes, fan_out=True),
+        ],
+        ids=["one task", "a sibling in the same step", "a fan-out"],
+    )
+    async def test_only_the_first_checkpoint_that_holds_the_message_names_it(
+        self, mailbox_rails: MailboxRails, graph: Any
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(graph, mailbox_rails)
+
+        await flow.request({"notes": []})
+
+        assert [save.consumed_message_ids for save in mailbox_rails.saves] == [
+            (),
+            (),
+            (message,),
+            (),
+            (),
+        ]
+        assert mailbox_rails.status_of(message) == "consumed"
+        assert mailbox_rails.violations == []
+        assert mailbox_rails.lost_messages() == []
+
+    @pytest.mark.asyncio
+    async def test_two_messages_that_one_task_claimed_go_with_one_save(
+        self, mailbox_rails: MailboxRails
+    ):
+        first, second = mailbox_rails.queue(_MESSAGE), mailbox_rails.queue("another")
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+
+        await flow.request({"notes": []})
+
+        assert mailbox_rails.consumed_message_ids_sent() == [(200, (first, second))]
+        assert mailbox_rails.violations == []
+
+    @pytest.mark.asyncio
+    async def test_a_saver_that_was_told_of_no_rows_saves_as_it_always_did(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+
+        await flow.request({"notes": []}, inbox=flow.prepare(report_rows=False))
+
+        save_bodies = [
+            body
+            for method, path, body in mailbox_rails.requests
+            if method == "POST" and "/checkpoints" in path
+        ]
+        assert len(save_bodies) == 5
+        assert not any("consumed_message_ids" in body for body in save_bodies)
+        assert mailbox_rails.status_of(message) == "queued"
+
+    @pytest.mark.asyncio
+    async def test_a_message_stays_due_until_gitlab_stores_a_save_that_names_it(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+
+        with pytest.raises(CheckpointSaveError):
+            await flow.request(
+                {"notes": []}, faults={_CARRYING_SAVE: FAIL, _CARRYING_SAVE + 1: FAIL}
+            )
+
+        assert mailbox_rails.consumed_message_ids_sent() == [
+            (500, (message,)),
+            (500, (message,)),
+            (200, (message,)),
+        ]
+        assert mailbox_rails.status_of(message) == "consumed"
+        assert mailbox_rails.violations == []
+        assert mailbox_rails.lost_messages() == []
+
+    @pytest.mark.asyncio
+    async def test_a_save_that_gitlab_stored_and_whose_reply_was_lost_is_accepted_again(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+
+        with pytest.raises(CheckpointSaveError):
+            await flow.request({"notes": []}, faults={_CARRYING_SAVE: LOSE_REPLY})
+
+        # GitLab consumed the message with the first save, and takes the consumed message again from the next one.
+        assert mailbox_rails.consumed_message_ids_sent() == [
+            (200, (message,)),
+            (200, (message,)),
+        ]
+        assert mailbox_rails.status_of(message) == "consumed"
+        assert mailbox_rails.violations == []
+        assert mailbox_rails.lost_messages() == []
+
+    @pytest.mark.asyncio
+    async def test_a_save_that_the_http_client_sends_twice_is_accepted_twice(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+
+        await flow.request({"notes": []}, faults={_CARRYING_SAVE: SEND_TWICE})
+
+        assert mailbox_rails.consumed_message_ids_sent() == [
+            (200, (message,)),
+            (200, (message,)),
+        ]
+        assert mailbox_rails.status_of(message) == "consumed"
+        assert mailbox_rails.violations == []
+        assert mailbox_rails.lost_messages() == []
+
+    @pytest.mark.asyncio
+    async def test_a_client_that_raises_keeps_the_message_due(
+        self, mailbox_rails: MailboxRails, monkeypatch: pytest.MonkeyPatch
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+        inbox = flow.prepare()
+        post = mailbox_rails.apost
+        calls = 0
+
+        async def times_out_once(path: str, body: Optional[str] = None, **_: Any):
+            nonlocal calls
+            calls += 1
+            if calls == _CARRYING_SAVE:
+                raise ExecutorRequestTimeoutError("POST", path, 1.0)
+            return await post(path, body)
+
+        monkeypatch.setattr(mailbox_rails, "apost", times_out_once)
+
+        with pytest.raises(ExecutorRequestTimeoutError):
+            await flow.request({"notes": []}, inbox=inbox)
+
+        assert mailbox_rails.consumed_message_ids_sent() == [(200, (message,))]
+        assert mailbox_rails.status_of(message) == "consumed"
+
+    @pytest.mark.asyncio
+    async def test_a_status_update_that_fails_after_the_save_does_not_name_the_message_again(
+        self, mailbox_rails: MailboxRails, monkeypatch: pytest.MonkeyPatch
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+        inbox = flow.prepare()
+        monkeypatch.setattr(
+            flow.saver,
+            "_flush_deferred_statuses",
+            AsyncMock(side_effect=RuntimeError("The status PATCH failed.")),
+        )
+
+        with pytest.raises(RuntimeError, match="The status PATCH failed"):
+            await flow.request({"notes": []}, inbox=inbox)
+
+        assert mailbox_rails.consumed_message_ids_sent() == [(200, (message,))]
+
+    @pytest.mark.asyncio
+    async def test_a_claim_in_a_nested_run_goes_with_the_nested_runs_save(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_in_a_nested_run(), mailbox_rails)
+
+        await flow.request({"notes": []})
+
+        [save] = [save for save in mailbox_rails.saves if save.consumed_message_ids]
+        assert save.consumed_message_ids == (message,)
+        assert save.checkpoint_ns is not None
+        assert mailbox_rails.status_of(message) == "consumed"
+        assert mailbox_rails.violations == []
+        assert mailbox_rails.lost_messages() == []
+
+    @pytest.mark.asyncio
+    async def test_sync_durability_names_the_message_with_the_same_save(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+
+        await flow.request({"notes": []}, durability="sync")
+
+        assert [save.consumed_message_ids for save in mailbox_rails.saves][
+            _CARRYING_SAVE - 1
+        ] == (message,)
+        assert mailbox_rails.violations == []
+
+
+class TestAStepThatDidNotFinishNamesNoMessage:
+    """No loop save is built on a step in which a sibling failed or paused, so the message stays queued.
+
+    The saver keeps no writes of the claimer, which finished, so it runs again in the next request and claims the
+    message again. Whether the claimer itself finished is the ledger's rule, tested in `test_mailbox_ledger.py`.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_sibling_that_fails_leaves_the_message_queued_for_the_next_request(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        failed = _RequestsWithAMailbox(_claims_and_renders(_fails), mailbox_rails)
+
+        with pytest.raises(ValueError, match="The sibling failed"):
+            await failed.request({"notes": []})
+
+        # The claimer finished, and no checkpoint was built on its step.
+        assert mailbox_rails.consumed_message_ids_sent() == []
+        assert mailbox_rails.status_of(message) == "queued"
+
+        state = await _RequestsWithAMailbox(
+            _claims_and_renders(_finishes), mailbox_rails
+        ).request(None)
+
+        assert state["conversation_history"] == [_MESSAGE]
+        assert mailbox_rails.consumed_message_ids_sent() == [(200, (message,))]
+        assert mailbox_rails.violations == []
+        assert mailbox_rails.lost_messages() == []
+
+    @pytest.mark.asyncio
+    async def test_a_sibling_that_pauses_leaves_the_message_queued_until_the_step_finishes(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(_pauses), mailbox_rails)
+
+        await flow.request({"notes": []})
+
+        assert mailbox_rails.consumed_message_ids_sent() == []
+        assert mailbox_rails.status_of(message) == "queued"
+
+        state = await flow.request(Command(resume="yes"))
+
+        # The claimer ran again on the resume, and its render is in the state once.
+        assert state["conversation_history"] == [_MESSAGE]
+        assert mailbox_rails.consumed_message_ids_sent() == [(200, (message,))]
+        assert mailbox_rails.violations == []
+        assert mailbox_rails.lost_messages() == []
+
+
+class TestWhatTheMailboxLedgerRestsOn:
+    """Controls: each one breaks a rule the ledger rests on, and the in-memory GitLab notices."""
+
+    @pytest.mark.asyncio
+    async def test_parking_after_an_await_would_miss_the_save(
+        self, mailbox_rails: MailboxRails, monkeypatch: pytest.MonkeyPatch
+    ):
+        mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+        inbox = flow.prepare()
+        put_writes = flow.saver.aput_writes
+
+        async def yields_first(*args: Any, **kwargs: Any) -> None:
+            await asyncio.sleep(0)
+            await put_writes(*args, **kwargs)
+
+        monkeypatch.setattr(flow.saver, "aput_writes", yields_first)
+
+        await flow.request({"notes": []}, inbox=inbox)
+
+        # The save of the checkpoint with the render built its body before the message was parked.
+        assert [save.consumed_message_ids for save in mailbox_rails.saves][
+            _CARRYING_SAVE - 1
+        ] == ()
+        assert any(
+            violation.startswith("late") for violation in mailbox_rails.violations
+        )
+
+    @pytest.mark.asyncio
+    async def test_exit_durability_would_never_name_the_message(
+        self, mailbox_rails: MailboxRails
+    ):
+        """No flow runs with `durability="exit"` (`AbstractWorkflow._checkpoint_durability`).
+
+        In that mode LangGraph saves one checkpoint when the run ends, before it hands the saver the tasks' writes, so
+        the stored checkpoint holds the render and its save names nothing.
+        """
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+
+        await flow.request({"notes": []}, durability="exit")
+
+        assert mailbox_rails.renders(_MESSAGE) == 1
+        assert mailbox_rails.consumed_message_ids_sent() == []
+        assert mailbox_rails.status_of(message) == "queued"
+        assert any(
+            violation.startswith("late") for violation in mailbox_rails.violations
+        )
+
+
+class TestAStateUpdateNamesNoMailboxMessage:
+    """A failed run stores its error entry with a state update, which is built on a checkpoint GitLab already has."""
+
+    _RENDER_IS_NEVER_STORED = {
+        _CARRYING_SAVE: FAIL,
+        _CARRYING_SAVE + 1: FAIL,
+        _CARRYING_SAVE + 2: FAIL,
+    }
+
+    async def _a_run_whose_render_gitlab_never_stored(
+        self, rails: MailboxRails
+    ) -> _RequestsWithAMailbox:
+        flow = _RequestsWithAMailbox(_claims_and_renders(), rails)
+        with pytest.raises(CheckpointSaveError):
+            await flow.request({"notes": []}, faults=self._RENDER_IS_NEVER_STORED)
+        rails.begin_request()
+        return flow
+
+    @pytest.mark.asyncio
+    async def test_the_error_entry_of_a_failed_run_leaves_the_message_queued(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = await self._a_run_whose_render_gitlab_never_stored(mailbox_rails)
+
+        await flow.compiled.aupdate_state(flow._CONFIG, {"notes": ["error entry"]})
+
+        update = mailbox_rails.saves[-1]
+        assert mailbox_rails.stored()[-1]["metadata"]["source"] == "update"
+        assert (update.status_code, update.consumed_message_ids) == (200, ())
+        assert mailbox_rails.status_of(message) == "queued"
+        assert mailbox_rails.violations == []
+
+        # The message is still queued, so the next request delivers it.
+        await _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails).request(None)
+        assert mailbox_rails.status_of(message) == "consumed"
+        assert mailbox_rails.renders(_MESSAGE) == 1
+        assert mailbox_rails.lost_messages() == []
+
+    @pytest.mark.asyncio
+    async def test_the_error_entry_builds_on_a_stored_save_whose_answer_was_lost(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+        with pytest.raises(CheckpointSaveError):
+            await flow.request(
+                {"notes": []},
+                faults={
+                    _CARRYING_SAVE: LOSE_REPLY,
+                    _CARRYING_SAVE + 1: FAIL,
+                    _CARRYING_SAVE + 2: FAIL,
+                },
+            )
+        mailbox_rails.begin_request()
+
+        await flow.compiled.aupdate_state(flow._CONFIG, {"notes": ["error entry"]})
+
+        # GitLab stored the save that consumed the message, so the error entry goes on top of it.
+        assert mailbox_rails.status_of(message) == "consumed"
+        assert mailbox_rails.stored()[-1]["metadata"]["source"] == "update"
+        assert mailbox_rails.lost_messages() == []
+        assert mailbox_rails.violations == []
+
+    @pytest.mark.asyncio
+    async def test_a_rule_that_names_due_messages_on_every_later_save_would_lose_the_message(
+        self, mailbox_rails: MailboxRails, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A control for "a row stays due on every later save in its namespace", read without the loop condition."""
+        due = MailboxLedger.due
+        monkeypatch.setattr(
+            MailboxLedger,
+            "due",
+            lambda ledger, checkpoint_ns, parent, _source: due(
+                ledger, checkpoint_ns, parent, "loop"
+            ),
+        )
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = await self._a_run_whose_render_gitlab_never_stored(mailbox_rails)
+
+        await flow.compiled.aupdate_state(flow._CONFIG, {"notes": ["error entry"]})
+
+        # GitLab consumed the message with a checkpoint that doesn't hold it, so no later request delivers it.
+        assert mailbox_rails.status_of(message) == "consumed"
+        assert mailbox_rails.renders(_MESSAGE) == 0
+        assert any(
+            violation.startswith("early") for violation in mailbox_rails.violations
+        )
+        assert mailbox_rails.lost_messages() == [_MESSAGE]
+
+
+class TestWhatTheTipOfAStoppedTurnHolds:
+    """What ``GitLabWorkflow`` keeps of a run that stopped, which the chat engine reads back as the tip.
+
+    ``ChatFlow`` recovers a stopped turn from the tip, and reads the recovery back from its stored state
+    (``ChatFlow._recover_turn``, ``classify_tip``).
+    """
+
+    _CONFIG: RunnableConfig = {"configurable": {"thread_id": "1"}}
+
+    @staticmethod
+    def _save(
+        source: Literal["input", "loop"], **channel_values: Any
+    ) -> tuple[RunnableConfig, Checkpoint, CheckpointMetadata, ChannelVersions]:
+        """A save of a new top-level checkpoint, as LangGraph hands it to the saver."""
+        return (
+            {
+                "configurable": {
+                    "thread_id": "1",
+                    "checkpoint_ns": TOP_LEVEL_CHECKPOINT_NS,
+                }
+            },
+            {**empty_checkpoint(), "channel_values": channel_values},
+            {"source": source, "step": -1 if source == "input" else 0, "parents": {}},
+            {},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class",
+        [InMemoryRails, GraphQLTipRails],
+        ids=["tip read over REST", "tip from the workflow config"],
+    )
+    async def test_an_input_checkpoint_keeps_the_input_it_queues(
+        self, rails_class: type[InMemoryRails]
+    ):
+        """A turn that stopped before its first node left this at the tip, with the turn's input still queued."""
+        rails = rails_class()
+        queued = {"status": "execution", "ui_chat_log": ["the stopped message"]}
+        await gitlab_savers(rails)().aput(
+            *self._save("input", status="idle", __start__=queued)
+        )
+
+        tip = await gitlab_savers(rails)().aget_tuple(self._CONFIG)
+
+        assert tip is not None
+        assert tip.metadata["source"] == "input"
+        assert tip.checkpoint["channel_values"]["__start__"] == queued
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class",
+        [InMemoryRails, GraphQLTipRails],
+        ids=["tip read over REST", "tip from the workflow config"],
+    )
+    async def test_a_status_write_is_not_stored_with_the_tip(
+        self, rails_class: type[InMemoryRails]
+    ):
+        """A recovery's status is a write until its first step is saved, so the tip still holds the stopped status."""
+        rails = rails_class()
+        saved = await gitlab_savers(rails)().aput(
+            *self._save("loop", status="execution")
+        )
+
+        await gitlab_savers(rails)().aput_writes(
+            saved, [("status", WorkflowStatusEnum.RECOVERY.value)], "task-1"
+        )
+
+        tip = await gitlab_savers(rails)().aget_tuple(self._CONFIG)
+        assert tip is not None
+        assert not tip.pending_writes
+        assert tip.checkpoint["channel_values"]["status"] == "execution"
+        assert rails.stored()[-1]["writes"] == []

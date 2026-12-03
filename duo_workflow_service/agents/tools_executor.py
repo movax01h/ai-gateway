@@ -46,7 +46,12 @@ from duo_workflow_service.tools import (
 from duo_workflow_service.tools.planner import PlannerTool
 from duo_workflow_service.tracking.errors import log_exception
 from duo_workflow_service.tracking.tool_governance import track_tool_governance_event
-from lib.context import client_capabilities, extract_finish_reason, tool_executions
+from lib.context import (
+    client_capabilities,
+    extract_finish_reason,
+    running_tool_call,
+    tool_executions,
+)
 from lib.events import GLReportingEventContext
 from lib.hidden_layer_log import set_hidden_layer_log_context
 from lib.internal_events import InternalEventAdditionalProperties, InternalEventsClient
@@ -438,8 +443,11 @@ class ToolsExecutor:
             tool.tool_call_id = tool_call["id"]
 
         try:
-            with duo_workflow_metrics.time_tool_call(
-                tool_name=tool_name, flow_type=self._workflow_type.value
+            with (
+                duo_workflow_metrics.time_tool_call(
+                    tool_name=tool_name, flow_type=self._workflow_type.value
+                ),
+                running_tool_call(tool_call.get("id")),
             ):
                 if finish_reason == "length":
                     raise IncompleteToolCallDueToMaxTokens(

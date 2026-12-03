@@ -23,6 +23,10 @@ Client code must treat `null` the same as an absent field, and keep prior behavi
 The last row covers GitLab.com `-pre` builds and stale CI branches; it requires GitLab 19.4
 ([gitlab!251821](https://gitlab.com/gitlab-org/gitlab/-/merge_requests/251821)).
 
+`fullPath` on `project` and `namespace` is the exception: it carries no `@gl_introduced` tag and must be in
+**every** versioned file. DWS derives the instance's relative URL root from it, and a 19.4 instance is served
+`19_3_0.graphql`, so a field only in the newest file would never reach it.
+
 ## When to add a new versioned file
 
 Only for a non-additive change: removing a field, renaming a field, or restructuring the

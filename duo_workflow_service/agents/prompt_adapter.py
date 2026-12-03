@@ -39,6 +39,7 @@ from duo_workflow_service.tools.web_search import WebSearchState
 from lib.context import get_model_metadata
 from lib.feature_flags.context import FeatureFlag, is_feature_enabled
 from lib.prompts.utilities import render_security_block
+from lib.session_owner.prompt import render_session_owner_block
 
 VALID_SLASH_COMMANDS = ["explain", "refactor", "tests", "fix"]
 
@@ -219,10 +220,10 @@ class ChatAgentPromptTemplate(Runnable[ChatWorkflowState, PromptValue]):
         system_template_override: Any,
         denied_tools: list[str],
     ) -> list[SystemMessage]:
-        """Build separate SystemMessages for static, security, denied tools, and dynamic content.
+        """Build separate SystemMessages for static, security, denied tools, dynamic content, and session owner.
 
         This is the default path for models that support multiple system messages, enabling prompt caching of the static
-        system message.
+        system message and the static security policy behind it. The session owner differs per user, so it comes last.
         """
         messages: list[SystemMessage] = []
 
@@ -268,6 +269,9 @@ class ChatAgentPromptTemplate(Runnable[ChatWorkflowState, PromptValue]):
                 **dynamic_template_context,
             )
             messages.append(SystemMessage(content=dynamic_content))
+
+        if session_owner_block := render_session_owner_block():
+            messages.append(SystemMessage(content=session_owner_block))
 
         return messages
 

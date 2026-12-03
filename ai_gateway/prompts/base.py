@@ -95,6 +95,7 @@ from ai_gateway.model_selection import (
     ensure_paid_credits_model_access,
     ensure_restricted_model_access,
 )
+from ai_gateway.model_selection.boundary import check_model_metadata
 from ai_gateway.model_selection.model_selection_config import fallback_models
 from ai_gateway.model_selection.models import (
     BaseModelParams,
@@ -733,7 +734,7 @@ _JINJA2_VARIABLES_CACHE_MAX_ENTRY_BYTES = 512 * 1024
 
 
 def _has_jinja2_syntax(template: str) -> bool:
-    """Rendered text without ``{``, such as the per-session security block, has no variables and skips the cache."""
+    """Rendered text without ``{``, like the security and session owner blocks, has no variables and skips the cache."""
     return "{" in template
 
 
@@ -805,6 +806,26 @@ def jinja2_formatter(template: str, /, **kwargs: Any) -> str:
 DEFAULT_FORMATTER_MAPPING["jinja2"] = jinja2_formatter
 
 
+class _ModelChunkCallbackHandler(BaseCallbackHandler):
+    """Register each streamed model chunk with the watcher of the request."""
+
+    run_inline = True
+
+    def __init__(self, watcher: ModelRequestInstrumentator.WatchContainer):
+        self.watcher = watcher
+
+    def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+        # A retry starts a new model run, so the time of a failed attempt must not count.
+        self.watcher.first_chunk_time = None
+
+    def on_llm_new_token(self, *args: Any, **kwargs: Any) -> None:
+        self.watcher.register_chunk()
+
+    def on_stream_event(self, *args: Any, **kwargs: Any) -> None:
+        # When a handler inherits `_V2StreamingCallbackHandler`, the model sends protocol events instead of tokens.
+        self.watcher.register_chunk()
+
+
 class PromptLoggingHandler(BaseCallbackHandler):
     """Logs the full prompt that is sent to the LLM."""
 
@@ -869,6 +890,11 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
     internal_event_extra: dict[str, Any] = {}
     internal_callbacks: list[BasePromptCallbackHandler] = []
     requested_model: Optional[str] = None
+    metrics_prompt_name: Optional[str] = None
+    """Overrides ``name`` as the ``prompt_name`` metric label.
+
+    Set it for prompts whose name is client-supplied (inline flow prompts), to keep the label's cardinality bounded.
+    """
     binds_web_search: bool = False
     """Whether binding gave the model a web search route (native or the fallback tool)."""
 
@@ -888,14 +914,50 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
         max_tokens_override: Optional[int] = None,
         **kwargs: Any,
     ):
+        llm_definition = model_metadata.llm_definition if model_metadata else None
+
+        prompt_tpl: Runnable[Any, PromptValue]
+        # The tail. `None` means the prompt is in the old format; a `template` prompt always has one.
+        message_tpl: Optional[Runnable[Any, PromptValue]] = None
+        # The default cache breakpoint goes on the last message every session shares. That is the static security
+        # policy when it is a separate message. Merged system prompts and factory-built templates, which lay out
+        # their own messages, keep it on the first message.
+        system_prefix_index = 0
+        if prompt_template_factory:
+            prompt_tpl = prompt_template_factory(model_provider, config)
+        else:
+            # One resolution for both blocks, so a model variable renders the same in either.
+            resolved = self._resolve(config, tools)
+            prompt_tpl = bind_model_variables(
+                ChatPromptTemplate.from_messages(
+                    resolved.prefix, template_format="jinja2"
+                ),
+                model_provider,
+                model_metadata,
+            )
+            if resolved.tail is not None:
+                message_tpl = bind_model_variables(
+                    ChatPromptTemplate.from_messages(
+                        [resolved.tail], template_format="jinja2"
+                    ),
+                    model_provider,
+                    model_metadata,
+                )
+            security_block_index = resolved.security_block_index
+            if security_block_index is not None and not merges_system_messages(
+                model_provider, llm_definition
+            ):
+                system_prefix_index = security_block_index
+
         model_kwargs = self._build_model_kwargs(
             config.params,
             model_metadata,
             config.prompt_format.renders_prompt,
             model_provider,
+            system_prefix_index,
         )
 
-        llm_definition = model_metadata.llm_definition if model_metadata else None
+        check_model_metadata(model_metadata, requested=config.model.params.model)
         # Default-deny for restricted models, on every name the model can be reached
         # by: the resolved definition, a custom-provider identifier, a raw model string, or a fallback.
         model_names = {
@@ -982,29 +1044,6 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
                     **(bind_tools_params or {}),
                 )
 
-        prompt_tpl: Runnable[Any, PromptValue]
-        # The tail. `None` means the prompt is in the old format; a `template` prompt always has one.
-        message_tpl: Optional[Runnable[Any, PromptValue]] = None
-        if prompt_template_factory:
-            prompt_tpl = prompt_template_factory(model_provider, config)
-        else:
-            # One resolution for both blocks, so a model variable renders the same in either.
-            resolved = self._resolve(config, tools)
-            prompt_tpl = bind_model_variables(
-                ChatPromptTemplate.from_messages(
-                    resolved.prefix, template_format="jinja2"
-                ),
-                model_provider,
-                model_metadata,
-            )
-            if resolved.tail is not None:
-                message_tpl = bind_model_variables(
-                    ChatPromptTemplate.from_messages(
-                        [resolved.tail], template_format="jinja2"
-                    ),
-                    model_provider,
-                    model_metadata,
-                )
         # A decision template returns the `{"input", "questions"}` request, not chat messages, so it has none to merge.
         if (
             config.operation_type != LLMOperationType.DECISION
@@ -1034,6 +1073,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             bound_timeout=bound_timeout,
             model_factory_request_timeout=factory_timeout.value,
             model_factory_timeout_attr=factory_timeout.attr_name,
+            effort=model_kwargs.get("reasoning_effort"),
         )
 
         validate_endpoint_kwargs = getattr(base_model, "validate_endpoint_kwargs", None)
@@ -1118,6 +1158,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
         model_metadata: Optional[TypeModelMetadata],
         has_prompt: bool = False,
         model_class_provider: str | None = None,
+        system_prefix_index: int = 0,
     ) -> MutableMapping[str, Any]:
         model_kwargs = {
             **(params.model_dump(exclude_none=True) if params else {}),
@@ -1130,7 +1171,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             and should_inject_default_cache_control(model_class_provider, model_kwargs)
         ):
             model_kwargs[CACHE_CONTROL_INJECTION_POINTS_KEY] = (
-                default_cache_control_injection_points()
+                default_cache_control_injection_points(system_prefix_index)
             )
 
         filter_cache_control_injection_points(model_kwargs)
@@ -1254,6 +1295,19 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
         )
 
     @staticmethod
+    def _with_chunk_callback(
+        config: RunnableConfig,
+        watcher: ModelRequestInstrumentator.WatchContainer,
+    ) -> RunnableConfig:
+        """Add a callback that gives the watcher the time of the first model chunk.
+
+        The callback goes in the config so that it also sees the chunks of a call through ``ainvoke`` that streams.
+        """
+        return merge_configs(
+            config, {"callbacks": [_ModelChunkCallbackHandler(watcher)]}
+        )
+
+    @staticmethod
     def _make_usage_callback(
         config: Optional[RunnableConfig],
     ) -> tuple[UsageMetadataCallbackHandler, RunnableConfig]:
@@ -1293,7 +1347,9 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             stream=False,
             unit_primitive=self.unit_primitive,
             internal_event_client=self.internal_event_client,
+            prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
+            config = self._with_chunk_callback(config, watcher)
             await asyncio.gather(
                 *[
                     cb.on_before_llm_call(operation_type)
@@ -1333,7 +1389,9 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             stream=True,
             unit_primitive=self.unit_primitive,
             internal_event_client=self.internal_event_client,
+            prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
+            config = self._with_chunk_callback(config, watcher)
             # The usage metadata callback only totals the usage at the `on_llm_end` event, so we need to be able to
             # yield the last stream item _after_ that event. Otherwise we'd need to yield an extra event just for the
             # usage metadata. To do this, we yield with a 1-item offset.
@@ -1380,7 +1438,9 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             stream=True,
             unit_primitive=self.unit_primitive,
             internal_event_client=self.internal_event_client,
+            prompt_name=self.metrics_prompt_name or self.name,
         ) as watcher:
+            config = self._with_chunk_callback(config, watcher)
             # See `astream` comments for why we yield off by one
             previous_item: BaseMessage | None = None
 

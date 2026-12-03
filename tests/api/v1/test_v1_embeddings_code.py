@@ -12,6 +12,7 @@ from gitlab_cloud_connector import GitLabUnitPrimitive
 from ai_gateway.api.v1 import api_router
 from ai_gateway.config import get_config
 from ai_gateway.prompts.base import Prompt
+from lib.jwt.model_boundary import MODEL_BOUNDARY_APPLIED_HEADER, MODEL_BOUNDARY_CLAIM
 
 
 @pytest.fixture(name="fast_api_router", scope="class")
@@ -97,6 +98,31 @@ class BaseTestCodeEmbeddings:
 
     def _route(self):
         raise NotImplementedError("Implement in child class.")
+
+    # The route checks the boundary on its model (ModelConfigMiddleware, then Prompt.__init__), so it confirms it.
+    @pytest.mark.parametrize(
+        "claims_extra",
+        [
+            {
+                MODEL_BOUNDARY_CLAIM: {
+                    "v": 1,
+                    "gitlab_hosted_models_allowed": True,
+                    "self_hosted_models_allowed": True,
+                    "levels": [{"set_by": "instance", "policy_version": 3}],
+                }
+            }
+        ],
+    )
+    @pytest.mark.usefixtures("mock_litellm_aembedding")
+    def test_a_boundary_is_confirmed(self, mock_client: TestClient):
+        params = self._build_params(
+            model_provider="gitlab", model_identifier="text_embedding_005_vertex"
+        )
+
+        response = self._post_request(mock_client=mock_client, params=params)
+
+        assert response.status_code == 200
+        assert response.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == ["v1:3"]
 
     def _expected_embeddings_operation(self):
         raise NotImplementedError("Implement in child class.")

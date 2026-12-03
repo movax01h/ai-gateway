@@ -8,6 +8,7 @@ from fastapi import status
 from gitlab_cloud_connector import CloudConnectorUser, GitLabUnitPrimitive, UserClaims
 
 from ai_gateway.api.v1 import api_router
+from tests.running_loop import record_running_loop
 
 
 def create_access_denied_error():
@@ -113,6 +114,23 @@ def perform_delete_request(mock_client):
         },
         json={
             "role_arn": "arn:aws:iam::123456789012:role/q-dev-role",
+        },
+    )
+
+
+def perform_verify_request(mock_client):
+    return mock_client.post(
+        "/amazon_q/oauth/application/verify",
+        headers={
+            "Authorization": "Bearer 12345",
+            "X-Gitlab-Authentication-Type": "oidc",
+            "X-GitLab-Instance-Id": "47474",
+            "X-GitLab-Realm": "self-managed",
+            "X-Gitlab-Global-User-Id": "1",
+        },
+        json={
+            "role_arn": "arn:aws:iam::123456789012:role/q-dev-role",
+            "code": "some.code",
         },
     )
 
@@ -502,3 +520,48 @@ class TestApplication:
         mock_q_boto3.client.assert_called_once_with("q", **credentials)
 
         mock_verify_o_auth_app_connection.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        ("perform", "q_operation", "expected_status"),
+        [
+            (
+                perform_request,
+                "create_o_auth_app_connection",
+                status.HTTP_204_NO_CONTENT,
+            ),
+            (
+                perform_delete_request,
+                "delete_o_auth_app_connection",
+                status.HTTP_204_NO_CONTENT,
+            ),
+            (
+                perform_verify_request,
+                "verify_o_auth_app_connection",
+                status.HTTP_200_OK,
+            ),
+        ],
+    )
+    def test_application_calls_keep_event_loop_free(
+        self,
+        mock_client,
+        mock_glgo,
+        mock_sts_client,
+        mock_q_boto3,
+        perform,
+        q_operation,
+        expected_status,
+    ):
+        loops: list = []
+        mock_glgo.side_effect = record_running_loop(loops)
+        mock_sts_client.assume_role_with_web_identity.side_effect = record_running_loop(
+            loops
+        )
+        mock_q_operation = getattr(mock_q_boto3.client.return_value, q_operation)
+        mock_q_operation.return_value = {"response": {}}
+        mock_q_operation.side_effect = record_running_loop(loops)
+
+        response = perform(mock_client)
+
+        assert response.status_code == expected_status
+        # One entry for each of the glgo, STS and Amazon Q calls.
+        assert loops == [None, None, None]

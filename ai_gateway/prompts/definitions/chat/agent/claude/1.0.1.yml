@@ -18,9 +18,7 @@ prompt_template:
 params:
   timeout: 60
   cache_control_injection_points:
-    - location: "message"  # Cache the first static system message.
-      index: 0
-    - location: "message"  # Cache security block (stable per workflow session).
+    - location: "message"  # Cache the static system message and the static security block behind it.
       index: 1
     - location: "message"  # Cache full conversation.
       index: -1

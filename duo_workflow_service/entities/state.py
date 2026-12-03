@@ -1,3 +1,4 @@
+import json
 from enum import StrEnum
 from typing import Annotated, Any, Dict, List, NotRequired, Optional, TypedDict, Union
 
@@ -178,15 +179,97 @@ TOOL_RESPONSE_MAX_DISPLAY_MSG = 4 * 1024
 # A longer text is cut to this before redaction as redacting megabytes stalls the event loop and only the head is shown
 _DISPLAY_REDACTION_WINDOW = 3 * TOOL_RESPONSE_MAX_DISPLAY_MSG
 
+# In JSON over the display cap, a value longer than this (roughly, in characters) moves after the shorter ones
+_DISPLAY_LONG_VALUE = 256
+
+# A longer JSON text is not reordered, as parsing it would stall the event loop
+_DISPLAY_REORDER_MAX = 256 * 1024
+
+# These tools return file or command content, which the card shows as it is, even when it is JSON
+_DISPLAY_VERBATIM_TOOLS = frozenset(
+    {
+        "read_file",
+        "read_files",
+        "get_repository_files",
+        "run_command",
+        "run_git_command",
+        "run_tests",
+    }
+)
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _order_by_size(value: Any) -> tuple[Any, int]:
+    """Return *value* with each object's keys ordered by size tier, and its rough serialised length.
+
+    Tiers, each kept in its original order: short values, then long arrays and objects, then long strings. Lists keep
+    their order. Only keys move.
+    """
+    if isinstance(value, dict):
+        items = [(key, *_order_by_size(item)) for key, item in value.items()]
+        items.sort(key=lambda item: _size_tier(item[1], item[2]))
+        return (
+            {key: item for key, item, _ in items},
+            sum(len(key) + size + 4 for key, _, size in items),
+        )
+    if isinstance(value, list):
+        elements = [_order_by_size(item) for item in value]
+        return [item for item, _ in elements], sum(size + 2 for _, size in elements)
+    if isinstance(value, str):
+        return value, len(value)
+    return value, len(str(value))
+
+
+def _size_tier(value: Any, size: int) -> int:
+    if size <= _DISPLAY_LONG_VALUE:
+        return 0
+    return 2 if isinstance(value, str) else 1
+
+
+def _short_values_first(text: str) -> str:
+    """Reorder the keys of a JSON text over the cap so short values come first and survive the cut.
+
+    Clients render a tool call from the short metadata fields of its response, like an ID, a state or a URL, so these
+    should come before the truncation point. Tools often put long values (a description, a list of results) first,
+    so the truncation would drop the metadata. Moving long values last at every level keeps it.
+
+    Parsing the result gives the same data as parsing *text*: only key order, whitespace, escapes and number formatting
+    differ. Short values from anywhere in *text* can end up in the displayed text, so they rely on the redaction that
+    follows.
+
+    Returns *text* unchanged if it is under the cap or over `_DISPLAY_REORDER_MAX`, is not a JSON object or array, or
+    can't be re-serialised to the same data (duplicate keys, lone surrogates). ASCII text stays ASCII.
+    """
+    if len(text) <= TOOL_RESPONSE_MAX_DISPLAY_MSG or len(text) > _DISPLAY_REORDER_MAX:
+        return text
+    if not text.lstrip().startswith(("{", "[")):
+        return text
+    try:
+        parsed = json.loads(text, object_pairs_hook=_unique_keys)
+        reordered, _ = _order_by_size(parsed)
+        result = json.dumps(reordered, ensure_ascii=text.isascii())
+        # Raises UnicodeEncodeError (a ValueError) on a lone surrogate left raw by ensure_ascii=False
+        result.encode("utf-8")
+        return result
+    except (ValueError, RecursionError):
+        return text
+
 
 def render_for_display(content: Any, tool_name: str) -> str:
     """Render *content* for a tool card: one string, redacted, then capped.
 
     Rendering comes first because the CLI and the IDE accept `tool_response` only as a string (or a message whose
-    `content` is one). Redaction then sees the text the client will. The cap runs last and says when it cuts: the CLI
-    and the IDE show `tool_response` as the tool's output, so a silent cut would read as the whole output. The marker
-    sits after the cap, so the first `TOOL_RESPONSE_MAX_DISPLAY_MSG` characters are always the original text. Every
-    card builder calls this once.
+    `content` is one). JSON over the cap is then reordered (see `_short_values_first`), unless the tool returns file or
+    command content (`_DISPLAY_VERBATIM_TOOLS`). Redaction then sees the text the client will. The cap runs last and
+    says when it cuts: the CLI and the IDE show `tool_response` as the tool's output, so a silent cut would read as
+    the whole output. The marker sits after the cap, so the first `TOOL_RESPONSE_MAX_DISPLAY_MSG` characters are
+    always the rendered text. Every card builder calls this once.
 
     A text longer than `_DISPLAY_REDACTION_WINDOW` is cut to it before redaction, and the head drops the last
     `TOOL_RESPONSE_MAX_DISPLAY_MSG` characters of the window, where the cut may have split a secret.
@@ -197,6 +280,8 @@ def render_for_display(content: Any, tool_name: str) -> str:
     8 KiB.
     """
     text = content_as_text(content)
+    if tool_name not in _DISPLAY_VERBATIM_TOOLS:
+        text = _short_values_first(text)
     cap = TOOL_RESPONSE_MAX_DISPLAY_MSG
     if len(text) <= _DISPLAY_REDACTION_WINDOW:
         redacted = redact_secrets_for_ui(text, tool_name=tool_name)
@@ -236,6 +321,16 @@ class ToolError(TypedDict):
     details: NotRequired[str]
 
 
+class AutoModeReviewInfo(TypedDict):
+    """The auto mode classifier's review of a tool call, on its approval card or its denied card."""
+
+    verdict: str
+    # The classifier backend that reached the verdict, such as `openai_decisions` or `llm`.
+    backend: str
+    # Decision models give no reason.
+    reason: NotRequired[str]
+
+
 class ToolInfo(TypedDict):
     name: str
     args: dict[str, Any]
@@ -256,12 +351,15 @@ class ToolInfo(TypedDict):
     # don't know the key drop it, so `tool_response` stays the display text.
     sources: NotRequired[list[SourceLink]]
     suggested_patterns: NotRequired[list[str]]
+    policy_message: NotRequired[str]
     # Semantic version of the tool that produced this entry (from
     # ``DuoBaseTool.tool_version``). Lets the client version the tool→component
     # contract for generative UI. Source/server identity for MCP tools is a
     # separate follow-up (needs a `server` field on the McpTool proto).
     tool_version: NotRequired[str]
     error: NotRequired[ToolError]
+    # Set when the auto mode classifier sent the call to the user (`ask`) or denied it.
+    auto_mode_review: NotRequired[AutoModeReviewInfo]
 
 
 class UiChatLog(TypedDict):
@@ -475,6 +573,7 @@ class ChatWorkflowState(TypedDict):
     # Approval source of each call in that AIMessage that skipped approval, keyed by tool-call
     # id; replayed on approval resume since the per-invocation registry doesn't survive it.
     tool_call_skip_sources: NotRequired[dict[str, str] | None]
+    tool_call_policy_denials: NotRequired[dict[str, str] | None]
     # Reset only by a new user message, so approving tools cannot restart the count.
     tool_call_budget: NotRequired[ToolCallBudget]
 

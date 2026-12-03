@@ -8,6 +8,7 @@ from gitlab_cloud_connector import (
     TokenAuthority,
     UserClaims,
 )
+from starlette_context import context as starlette_context
 
 from ai_gateway.api.feature_category import feature_category
 from ai_gateway.api.middleware.route import has_sufficient_usage_quota
@@ -16,10 +17,24 @@ from ai_gateway.async_dependency_resolver import (
     get_internal_event_client,
     get_token_authority,
 )
+from ai_gateway.config import get_config
+from ai_gateway.model_selection.boundary import RULE_MALFORMED
 from lib.context import StarletteUser, get_current_user
 from lib.events import FeatureQualifiedNameStatic
 from lib.internal_events import InternalEventsClient
-from lib.jwt import instance_uid_claim, root_namespace_id_from_claims_extra
+from lib.jwt import (
+    GITLAB_GLOBAL_USER_ID_CLAIM,
+    GITLAB_SUBJECT_TYPE_CLAIM,
+    GITLAB_USER_ID_CLAIM,
+    MODEL_BOUNDARY_CLAIM,
+    boundary_in_header,
+    global_user_id_from_claims_extra,
+    instance_uid_claim,
+    model_boundary_claim_from_header,
+    root_namespace_id_from_claims_extra,
+    subject_type_from_claims_extra,
+    user_id_from_claims_extra,
+)
 from lib.usage_quota import UsageQuotaEvent
 
 __all__ = [
@@ -51,6 +66,9 @@ async def user_access_token(
     x_gitlab_namespace_id: Annotated[
         Optional[str], Header()
     ] = None,  # This is the value of X_GITLAB_NAMESPACE_ID_HEADER
+    x_gitlab_model_boundary: Annotated[
+        Optional[str], Header()
+    ] = None,  # This is the value of MODEL_BOUNDARY_HEADER
 ):
     unit_primitives = [
         GitLabUnitPrimitive.COMPLETE_CODE,
@@ -92,11 +110,36 @@ async def user_access_token(
                 "gitlab_root_namespace_id": root_namespace_id_from_claims_extra(
                     extra_claims
                 ),
+                GITLAB_USER_ID_CLAIM: user_id_from_claims_extra(extra_claims),
+                GITLAB_GLOBAL_USER_ID_CLAIM: global_user_id_from_claims_extra(
+                    extra_claims
+                ),
+                GITLAB_SUBJECT_TYPE_CLAIM: subject_type_from_claims_extra(extra_claims),
             }
         )
 
     elif user_claims.gitlab_realm == "self-managed":
         extra_claims.update(instance_uid_claim(user_claims))
+
+    # A CustomersDot token can't carry the model boundary, so Rails sends it in a header beside it. Sign it in, so
+    # that the client's token carries it. A header that can't be read stops the mint: a token without it would
+    # run with no boundary at all.
+    if boundary_in_header(user_claims, get_config().gitlab_url):
+        extra_claims.pop(MODEL_BOUNDARY_CLAIM, None)
+        if x_gitlab_model_boundary is not None:
+            boundary = model_boundary_claim_from_header(x_gitlab_model_boundary)
+            if boundary is None:
+                starlette_context.update(
+                    {
+                        "model_boundary_outcome": "refused",
+                        "model_boundary_rule": RULE_MALFORMED,
+                    }
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="The model boundary for this request can't be read, so no token was created",
+                )
+            extra_claims[MODEL_BOUNDARY_CLAIM] = boundary
 
     try:
         token, expires_at = token_authority.encode(

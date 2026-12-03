@@ -19,7 +19,7 @@ from ai_gateway.response_schemas import InlineResponseSchemaRegistry
 from ai_gateway.response_schemas.base import BaseResponseSchemaRegistry
 from contract import contract_pb2
 from duo_workflow_service.agent_platform.core.inbox import RunInbox
-from duo_workflow_service.agent_platform.core.inbox.message import InboundMessage
+from duo_workflow_service.agent_platform.core.inbox.message import InboxItem
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -35,7 +35,10 @@ from duo_workflow_service.agent_platform.v1.catalog.errors import (
 )
 from duo_workflow_service.agent_platform.v1.catalog.fetch import fetch_catalog_agents
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
-from duo_workflow_service.agent_platform.v1.flows.graph_builder import FlowGraphBuilder
+from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
+    FlowGraphBuilder,
+    auto_mode_classifier_reviews,
+)
 from duo_workflow_service.agent_platform.v1.flows.inputs import (
     CANCELLED_TURN_CATEGORY,
     cancelled_turn_context,
@@ -298,6 +301,10 @@ class Flow(AbstractWorkflow):
         return self._config.config_id
 
     @override
+    def _auto_mode_classifier_reviews(self) -> bool:
+        return auto_mode_classifier_reviews(self._config)
+
+    @override
     def get_workflow_state(  # type: ignore[override]
         self,
         goal: str,
@@ -394,7 +401,7 @@ class Flow(AbstractWorkflow):
         return self._with_inbox(invocation)
 
     def _with_inbox(
-        self, invocation: GraphInvocation, messages: Sequence[InboundMessage] = ()
+        self, invocation: GraphInvocation, messages: Sequence[InboxItem] = ()
     ) -> GraphInvocation:
         """Hand `invocation` the run's inbox, for a run that delivers through one.
 

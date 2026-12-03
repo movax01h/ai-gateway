@@ -65,6 +65,7 @@ class ModelMetadataInterceptor(grpc.aio.ServerInterceptor):
                     model_keys=model_keys,
                     fireworks_api_base_url=config.fireworks_api_base_url,
                     user=current_user_context_var.get(),
+                    effort=data.get("effort"),
                 )
 
                 # Populate the tag -> model map from the feature setting's

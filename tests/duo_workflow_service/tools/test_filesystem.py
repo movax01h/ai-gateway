@@ -43,6 +43,8 @@ from duo_workflow_service.tools.filesystem import (  # Mkdir,
     WriteFileInput,
     _is_trusted_absolute_path,
     _is_within_allowed_directories,
+    _log_write_denied_outside_allowlist,
+    _resolve_upload_reference,
     validate_duo_context_exclusions,
 )
 from lib.context import (
@@ -685,6 +687,89 @@ class TestReadFile:
         assert fields["entity_path"] == entity_path
         assert fields["target_details"] == "shot.png"
         assert self.UPLOAD_SECRET not in str(security_log.info.call_args)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("image_support_enabled")
+    @pytest.mark.parametrize(
+        ("reference", "api_path"),
+        [
+            (
+                "https://example.com/git/acme/x/uploads/{s}/a.png",
+                "/api/v4/projects/acme%2Fx/uploads/{s}/a.png",
+            ),
+            (
+                "https://example.com/git/-/project/1/uploads/{s}/a.png",
+                "/api/v4/projects/1/uploads/{s}/a.png",
+            ),
+            (
+                "https://example.com/git/groups/acme/-/uploads/{s}/a.png",
+                "/api/v4/groups/acme/uploads/{s}/a.png",
+            ),
+            # A look-alike prefix is part of the project path, not the root.
+            (
+                "https://example.com/git-tools/x/uploads/{s}/a.png",
+                "/api/v4/projects/git-tools%2Fx/uploads/{s}/a.png",
+            ),
+        ],
+    )
+    async def test_upload_urls_under_a_relative_url_root(
+        self, metadata_with_project, reference, api_path
+    ):
+        metadata_with_project["gitlab_relative_url_root"] = "/git"
+        tool = ReadFile(description="Read file content")
+        tool.metadata = metadata_with_project
+
+        await tool._arun(reference.format(s=self.UPLOAD_SECRET))
+
+        action = metadata_with_project[
+            "outbox"
+        ].put_action_and_wait_for_response.call_args[0][0]
+        assert action.runReadFile.filepath == api_path.format(s=self.UPLOAD_SECRET)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("image_support_enabled")
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            "https://example.com/git/acme/x/uploads/{s}/a.png/",
+            "https://example.com/git//acme/x/uploads/{s}/a.png",
+        ],
+    )
+    async def test_malformed_upload_urls_under_a_relative_url_root_are_not_downloads(
+        self, metadata_with_project, reference
+    ):
+        metadata_with_project["gitlab_relative_url_root"] = "/git"
+        tool = ReadFile(description="Read file content")
+        tool.metadata = metadata_with_project
+
+        with pytest.raises(ToolException, match="Access denied"):
+            await tool._arun(reference.format(s=self.UPLOAD_SECRET))
+
+        metadata_with_project[
+            "outbox"
+        ].put_action_and_wait_for_response.assert_not_called()
+
+    @pytest.mark.usefixtures("image_support_enabled")
+    def test_bare_upload_reference_logs_the_project_path_without_the_root(self):
+        project = Project(
+            id=1,
+            name="x",
+            description="",
+            http_url_to_repo="https://gitlab.example.com/git/acme/x.git",
+            web_url="https://gitlab.example.com/git/acme/x",
+            languages=[],
+            exclusion_rules=None,
+        )
+
+        target = _resolve_upload_reference(
+            f"/uploads/{self.UPLOAD_SECRET}/a.png",
+            project,
+            "gitlab.example.com",
+            "/git",
+        )
+
+        assert target is not None
+        assert target.entity_path == "acme/x"
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("image_support_enabled")
@@ -1642,6 +1727,25 @@ class TestWriteFile:
         # The configured allowlist must not be echoed back to the model.
         assert "docs" not in response
         mock_outbox.put_action_and_wait_for_response.assert_not_called()
+
+    def test_write_denied_log_names_the_project_path_without_the_root(self):
+        project = Project(
+            id=1,
+            name="x",
+            description="",
+            http_url_to_repo="https://gitlab.example.com/git/acme/x.git",
+            web_url="https://gitlab.example.com/git/acme/x",
+            languages=[],
+            exclusion_rules=None,
+        )
+
+        with patch(
+            "duo_workflow_service.tools.filesystem._security_log"
+        ) as security_log:
+            _log_write_denied_outside_allowlist(project, "scripts/deploy.sh", "/git")
+
+        _, fields = security_log.info.call_args
+        assert fields["entity_path"] == "acme/x"
 
     @pytest.mark.asyncio
     async def test_write_file_allows_path_inside_allowed_directories(

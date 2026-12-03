@@ -54,6 +54,11 @@ from duo_workflow_service.errors.typing import (
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.gitlab.gitlab_instance_info_service import GitLabInstanceInfo
 from duo_workflow_service.gitlab.gitlab_service_context import GitLabServiceContext
+from duo_workflow_service.policies.tool_call_policy import (
+    ALLOW,
+    ToolCallPolicyUnavailable,
+    ToolCallVerdict,
+)
 from duo_workflow_service.slash_commands.error_handler import (
     SlashCommandValidationError,
 )
@@ -114,6 +119,7 @@ def workflow_type_fixture() -> str:
 def mock_toolset_fixture():
     mock = Mock(spec=Toolset)
     mock.validate_tool_call.return_value = None
+    mock.tool_call_policy_verdict = AsyncMock(return_value=ALLOW)
     return mock
 
 
@@ -1420,6 +1426,227 @@ async def test_resolution_failure_requires_approval_instead_of_skipping(
         approval_sources.set(None)
 
 
+def _publishing_chat_agent(toolset, allow_agent_to_request_user=True):
+    mock_model = Mock()
+    mock_model._is_auto_approved_by_agentic_mock_model = False
+    mock_prompt_adapter = Mock()
+    mock_prompt_adapter.get_model.return_value = mock_model
+    mock_prompt_adapter.get_response = AsyncMock(
+        return_value=AIMessage(
+            content="Publishing the package",
+            tool_calls=[
+                {
+                    "name": "run_command",
+                    "args": {"command": "npm publish"},
+                    "id": "call_publish",
+                    "type": "tool_call",
+                }
+            ],
+        )
+    )
+
+    return ChatAgent(
+        name="Chat Agent",
+        prompt_adapter=mock_prompt_adapter,
+        tools_registry=Mock(spec=ToolsRegistry),
+        system_template_override=None,
+        toolset=toolset,
+        optimizer_pipeline=_make_passthrough_pipeline(),
+        allow_agent_to_request_user=allow_agent_to_request_user,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "preapproved_tools",
+    [["run_command"], []],
+    ids=["preapproved_tool", "tool_that_needs_approval"],
+)
+async def test_policy_ask_requests_approval_with_the_policy_message(
+    input, mock_toolset, preapproved_tools
+):
+    mock_toolset.resolve_approval_source = AsyncMock(return_value=None)
+    mock_toolset.tool_call_policy_verdict = AsyncMock(
+        return_value=ToolCallVerdict("ask", "Publishing needs a yes")
+    )
+    chat_agent = _publishing_chat_agent(mock_toolset)
+
+    with patch(
+        "duo_workflow_service.agents.chat_agent.log_applied_verdict"
+    ) as log_verdict:
+        result = await chat_agent.run({**input, "preapproved_tools": preapproved_tools})
+
+    log_verdict.assert_called_once_with("run_command", "call_publish", "ask", "ask")
+    assert result["status"] == WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED
+    assert result["tool_call_approval_requested"] == ["call_publish"]
+    policy_line, approval_card = result["ui_chat_log"][-2:]
+    assert policy_line["message_type"] == MessageTypeEnum.AGENT
+    assert policy_line["content"] == "Publishing needs a yes"
+    assert approval_card["message_type"] == MessageTypeEnum.REQUEST
+    assert approval_card["tool_info"]["name"] == "run_command"
+    mock_toolset.tool_call_policy_verdict.assert_awaited_once_with(
+        "run_command", {"command": "npm publish"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_policy_ask_is_a_deny_in_a_session_that_cannot_prompt(
+    input, mock_toolset
+):
+    mock_toolset.resolve_approval_source = AsyncMock(return_value=None)
+    mock_toolset.tool_call_policy_verdict = AsyncMock(
+        return_value=ToolCallVerdict("ask", "Publishing needs a yes")
+    )
+    chat_agent = _publishing_chat_agent(mock_toolset, allow_agent_to_request_user=False)
+
+    with patch(
+        "duo_workflow_service.agents.chat_agent.log_applied_verdict"
+    ) as log_verdict:
+        result = await chat_agent.run(input)
+
+    log_verdict.assert_called_once_with("run_command", "call_publish", "ask", "deny")
+    assert result["status"] == WorkflowStatusEnum.EXECUTION
+    assert "tool_call_approval_requested" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "allow_agent_to_request_user", [True, False], ids=["can_prompt", "cannot_prompt"]
+)
+async def test_policy_deny_beats_a_tool_that_needs_approval(
+    input, mock_toolset, allow_agent_to_request_user
+):
+    mock_toolset.resolve_approval_source = AsyncMock(return_value=None)
+    mock_toolset.tool_call_policy_verdict = AsyncMock(
+        return_value=ToolCallVerdict("deny", "Publishing is blocked")
+    )
+    chat_agent = _publishing_chat_agent(
+        mock_toolset, allow_agent_to_request_user=allow_agent_to_request_user
+    )
+
+    init_approval_sources()
+    try:
+        with patch(
+            "duo_workflow_service.agents.chat_agent.log_applied_verdict"
+        ) as log_verdict:
+            result = await chat_agent.run(input)
+
+        assert get_approval_source("call_publish") is None
+    finally:
+        approval_sources.set(None)
+
+    log_verdict.assert_called_once_with("run_command", "call_publish", "deny", "deny")
+    assert result["status"] == WorkflowStatusEnum.EXECUTION
+    assert "tool_call_approval_requested" not in result
+    assert all(
+        entry["message_type"] != MessageTypeEnum.REQUEST
+        for entry in result["ui_chat_log"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        ToolCallPolicyUnavailable("GitLab could not check"),
+        ValueError("Invalid IPv6 URL"),
+    ],
+    ids=["policy_check_unavailable", "tool_call_not_describable"],
+)
+async def test_failed_policy_verdict_does_not_request_approval(
+    input, mock_toolset, error
+):
+    mock_toolset.tool_call_policy_verdict = AsyncMock(side_effect=error)
+    chat_agent = _publishing_chat_agent(mock_toolset)
+
+    with (
+        patch(
+            "duo_workflow_service.agents.chat_agent.log_applied_verdict"
+        ) as log_verdict,
+        patch(
+            "duo_workflow_service.agents.chat_agent.record_tool_call_policy_verdict"
+        ) as record_verdict,
+    ):
+        result = await chat_agent.run({**input, "preapproved_tools": ["run_command"]})
+
+    log_verdict.assert_not_called()
+    record_verdict.assert_not_called()
+    assert result["status"] == WorkflowStatusEnum.EXECUTION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allow_agent_to_request_user", "policy_verdict", "recorded"),
+    [
+        (True, ALLOW, ALLOW),
+        (
+            True,
+            ToolCallVerdict("deny", "Publishing is blocked"),
+            ToolCallVerdict("deny", "Publishing is blocked"),
+        ),
+        (
+            False,
+            ToolCallVerdict("ask", "Publishing needs a yes"),
+            ToolCallVerdict("deny", "Publishing needs a yes"),
+        ),
+    ],
+    ids=["allow", "deny", "ask_in_a_session_that_cannot_prompt"],
+)
+async def test_policy_verdict_is_recorded_for_the_check_before_the_tool_runs(
+    input, mock_toolset, allow_agent_to_request_user, policy_verdict, recorded
+):
+    mock_toolset.tool_call_policy_verdict = AsyncMock(return_value=policy_verdict)
+    chat_agent = _publishing_chat_agent(
+        mock_toolset, allow_agent_to_request_user=allow_agent_to_request_user
+    )
+
+    with patch(
+        "duo_workflow_service.agents.chat_agent.record_tool_call_policy_verdict"
+    ) as record_verdict:
+        await chat_agent.run({**input, "preapproved_tools": ["run_command"]})
+
+    record_verdict.assert_called_once_with("call_publish", "run_command", recorded)
+
+
+@pytest.mark.asyncio
+async def test_policy_denials_are_kept_for_the_approval_resume(input, mock_toolset):
+    async def verdict(tool_name, _tool_args):
+        if tool_name == "run_command":
+            return ToolCallVerdict("deny", "Publishing is blocked")
+        return ALLOW
+
+    mock_toolset.resolve_approval_source = AsyncMock(return_value=None)
+    mock_toolset.tool_call_policy_verdict = AsyncMock(side_effect=verdict)
+    chat_agent = _publishing_chat_agent(mock_toolset)
+    chat_agent.prompt_adapter.get_response = AsyncMock(
+        return_value=AIMessage(
+            content="Publishing the package",
+            tool_calls=[
+                {
+                    "name": "run_command",
+                    "args": {"command": "npm publish"},
+                    "id": "call_publish",
+                    "type": "tool_call",
+                },
+                {
+                    "name": "read_file",
+                    "args": {"file_path": "package.json"},
+                    "id": "call_read",
+                    "type": "tool_call",
+                },
+            ],
+        )
+    )
+
+    result = await chat_agent.run(input)
+
+    assert result["status"] == WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED
+    assert result["tool_call_approval_requested"] == ["call_read"]
+    assert result["tool_call_policy_denials"] == {
+        "call_publish": "Publishing is blocked"
+    }
+
+
 @pytest.mark.asyncio
 async def test_approval_enriches_tool_info_with_project_name(input):
     """Test that approval messages use resolve_project_name_for_tool to enrich tool_info args."""
@@ -1431,6 +1658,7 @@ async def test_approval_enriches_tool_info_with_project_name(input):
 
     mock_tools_registry = Mock(spec=ToolsRegistry)
     approval_toolset = Mock(spec=Toolset)
+    approval_toolset.tool_call_policy_verdict = AsyncMock(return_value=ALLOW)
     # None => a fresh human decision is required.
     approval_toolset.resolve_approval_source = AsyncMock(return_value=None)
 
