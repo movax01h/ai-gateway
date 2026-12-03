@@ -20,9 +20,11 @@ from duo_workflow_service.tools import (
 )
 from duo_workflow_service.tools.filesystem import WriteFile, WriteFileInput
 from duo_workflow_service.tools.job import GetLogsFromJob
+from duo_workflow_service.tools.merge_request import CreateMergeRequest
 from duo_workflow_service.tools.merge_request_notes import CreateMergeRequestNote
 from duo_workflow_service.tools.pipeline import GetPipelineFailingJobs
 from duo_workflow_service.tools.repository_files import GetRepositoryFile
+from duo_workflow_service.tools.search import BlobSearch
 from duo_workflow_service.tools.toolset import (
     WORKFLOW_PROJECT_ID_OPTION,
     _field_expects_sequence,
@@ -321,6 +323,27 @@ class TestToolset:
             tool_options={tool.name: {"body": "a note"}},
         )
         assert toolset._tool_options[tool.name] == {"body": "a note"}
+
+    def test_tool_option_runs_the_schema_field_validators(self):
+        """A JSON-list string for assignee_ids is parsed by the schema's field validator, so it builds."""
+        tool = CreateMergeRequest(metadata={"gitlab_host": "gitlab.com"})
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"assignee_ids": "[1, 2]"}},
+        )
+        assert toolset._tool_options[tool.name] == {"assignee_ids": "[1, 2]"}
+
+    def test_tool_option_enforces_the_schema_field_limits(self):
+        """Page has ge=1 on the schema, so 0 fails once at build, not on every tool call."""
+        tool = BlobSearch(metadata={"gitlab_host": "gitlab.com"})
+        with pytest.raises(ValueError, match="Tool option 'page'") as exc_info:
+            Toolset(
+                pre_approved=set(),
+                all_tools={tool.name: tool},
+                tool_options={tool.name: {"page": 0}},
+            )
+        assert "greater than or equal to 1" in str(exc_info.value)
 
     def test_tool_option_workflow_project_id_skips_the_type_check(self):
         """The reference is a string that only becomes the project id at run time, so an int field accepts it."""

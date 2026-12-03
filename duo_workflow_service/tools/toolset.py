@@ -18,7 +18,7 @@ import structlog
 from langchain.tools import BaseTool
 from langchain_core.messages import ToolCall
 from langchain_core.tools import ToolException
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.gitlab.gitlab_api import Project
@@ -409,28 +409,37 @@ class Toolset(collections.abc.Mapping):
         Toolset._validate_tool_option_values(tool_name, options)
         for key, value in options.items():
             annotation = model_fields[key].annotation
-            # tool_options are injected into _execute without pydantic coercion, so a string given for a sequence
-            # field is iterated character by character at runtime rather than rejected. Check that one footgun first
-            # (a str/bytes where the field expects a list/tuple/set) so it keeps its dedicated, more helpful message.
-            if isinstance(value, (str, bytes)) and _field_expects_sequence(annotation):
+            # Every option is checked once at load, rather than failing on every tool call. It goes through the
+            # tool's own input schema (field validators and Field limits included) in lax mode, matching the
+            # validation the tool gets when it runs, so values it would coerce, such as "123" for an int or
+            # "[1, 2]" for a list of ids, still pass. The project id reference is skipped: it only becomes the
+            # project id at run time.
+            is_project_id_reference = value == WORKFLOW_PROJECT_ID_OPTION
+            validation_error: Optional[ValidationError] = None
+            if not is_project_id_reference and annotation is not None:
+                try:
+                    schema_cls.__pydantic_validator__.validate_assignment(
+                        schema_cls.model_construct(), key, value
+                    )
+                except ValidationError as error:
+                    validation_error = error
+            # Options go through the tool's input validation before it runs, so a string given for a sequence field
+            # is rejected either way. This check (a str/bytes where the field expects a list/tuple/set) only gives
+            # that one footgun a clearer, more helpful message. It applies only where the schema check fails (or is
+            # skipped), so a string the schema parses, such as "[1, 2]", is not refused.
+            if (validation_error is not None or is_project_id_reference) and (
+                isinstance(value, (str, bytes)) and _field_expects_sequence(annotation)
+            ):
                 raise ValueError(
                     f"Tool option '{key}' for tool '{tool_name}' expects a list, but got a "
                     f"string: {value!r}. A string would be iterated character by character; "
                     "wrap it in a list."
-                )
-            # Every other option is checked against its field type here, once at load, rather than failing on every
-            # tool call. Lax mode (the default) matches the args_schema validation the tool gets when it runs, so
-            # values it would coerce, such as "123" for an int, still pass. The project id reference is skipped:
-            # it only becomes the project id at run time.
-            if value == WORKFLOW_PROJECT_ID_OPTION or annotation is None:
-                continue
-            try:
-                TypeAdapter(annotation).validate_python(value)
-            except ValidationError as error:
+                ) from validation_error
+            if validation_error is not None:
                 raise ValueError(
                     f"Tool option '{key}' for tool '{tool_name}' expects {annotation}, "
-                    f"but got {value!r}: {error}"
-                ) from error
+                    f"but got {value!r}: {validation_error}"
+                ) from validation_error
 
     @staticmethod
     def _validate_tool_option_values(tool_name: str, options: dict[str, Any]) -> None:
