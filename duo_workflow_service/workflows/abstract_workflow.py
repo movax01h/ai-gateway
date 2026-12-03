@@ -5,7 +5,7 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, NoReturn, Optional, get_args
+from typing import Any, Dict, Literal, NoReturn, Optional, get_args
 from uuid import uuid4
 
 import structlog
@@ -27,7 +27,7 @@ from langgraph.checkpoint.base import (  # pylint: disable=no-langgraph-langchai
 from langgraph.errors import (  # pylint: disable=no-langgraph-langchain-imports
     GraphRecursionError,
 )
-from langgraph.types import Command, Durability
+from langgraph.types import Command
 from langsmith import traceable, tracing_context
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -617,11 +617,15 @@ class AbstractWorkflow(ABC):
         """Whether the session exposes only run metadata: no model or user text in the live stream or audit events."""
         return self._registry_flow_id() in METADATA_ONLY_FLOWS
 
-    def _checkpoint_durability(self) -> Optional[Durability]:
+    def _checkpoint_durability(self) -> Optional[Literal["sync"]]:
         """When LangGraph saves each step's checkpoint; ``None`` keeps its default asynchronous saves.
 
         ``"sync"`` waits for each save before the next step starts, so a checkpoint GitLab refuses stops the run at the
         next step instead of when the graph exits. Subgraphs inherit the mode.
+
+        No flow may use ``"exit"``, and the return type makes mypy refuse it: LangGraph then saves one checkpoint when
+        the run ends, before it hands the saver the tasks' writes, so the save names no mailbox message and the
+        message of a turn that finished stays queued (see ``MailboxLedger``).
         """
         return "sync" if self._registry_flow_id() in SYNC_CHECKPOINT_FLOWS else None
 
