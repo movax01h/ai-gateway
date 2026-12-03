@@ -72,7 +72,10 @@ from duo_workflow_service.client_capabilities import (
     is_client_capable,
 )
 from duo_workflow_service.components import ToolsRegistry
-from duo_workflow_service.components.tools_registry import ceiling_exempt_tool_names
+from duo_workflow_service.components.tools_registry import (
+    ceiling_exempt_tool_names,
+    pre_approved_tool_names,
+)
 from duo_workflow_service.entities import DuoWorkflowStateType, WorkflowStatusEnum
 from duo_workflow_service.entities.server_tool_blocks import web_search_denied_domains
 from duo_workflow_service.entities.state import (
@@ -494,6 +497,8 @@ class AbstractWorkflow(ABC):
         # What promotion would cover whatever this turn's mode, to check a replayed auto_mode receipt.
         self._promotable_tools: list[str] = []
         self._ceiling_claim_unparsable = False
+        # Whether Rails' policy governs this session, a claim that failed closed included.
+        self._governance_applied = False
         self._session_url: Optional[str] = None
         self._last_gitlab_status: WorkflowStatusEventEnum | None = None
         self._first_response_metric_recorded = False
@@ -612,6 +617,10 @@ class AbstractWorkflow(ABC):
         ``None`` unless the workflow runs a config loaded from the registry, so an inline config cannot claim one.
         """
         return None
+
+    def _auto_mode_classifier_reviews(self) -> bool:
+        """Whether the auto mode classifier reviews the calls auto mode promotes in this workflow."""
+        return False
 
     def _is_metadata_only(self) -> bool:
         """Whether the session exposes only run metadata: no model or user text in the live stream or audit events."""
@@ -785,6 +794,7 @@ class AbstractWorkflow(ABC):
                 exc_info=policies.error,
             )
             self._preapproved_tools = []
+            self._governance_applied = True
             if policies.requests_ceiling:
                 self._admin_allowed_preapprovals = set()
                 self._ceiling_claim_unparsable = True
@@ -805,6 +815,11 @@ class AbstractWorkflow(ABC):
         )
 
     async def _merge_governance_policies(self) -> None:
+        """Merge the policy Rails resolved, then the default policy for the classifier when none governs."""
+        await self._merge_rails_policies()
+        self._apply_default_policy_for_classifier()
+
+    async def _merge_rails_policies(self) -> None:
         """Merge the policy claim, or the policy Rails returned when the token has none."""
         if (
             self._merge_jwt_governance_claims()
@@ -859,6 +874,7 @@ class AbstractWorkflow(ABC):
             or bool(deny)
             or bool(self._ask_tools)
         )
+        self._governance_applied = governance_active
         if governance_active:
             # deny > ask > allow, matching Rails' resolution order, so a tool
             # named in both allow and ask still reaches the user.
@@ -933,6 +949,35 @@ class AbstractWorkflow(ABC):
             promoted_count=len(self._promoted_tools),
         )
         self.log.debug("Promoted default-ask tools", tool_names=self._promoted_tools)
+
+    def _apply_default_policy_for_classifier(self) -> None:
+        """Apply Rails' no-rules policy to an ungoverned auto mode turn, so the classifier reviews it.
+
+        In auto mode the client pre-approves every privilege group, so without a policy no call would reach the
+        classifier. This policy keeps the read-only tools and start_flows pre-approved and promotes the rest of the
+        client's pre-approvals. A policy Rails resolved, or a claim that failed closed, is left as it is.
+        """
+        can_ask_user = self._workflow_config.get("allow_agent_to_request_user", False)
+        if self._governance_applied or not (
+            can_ask_user
+            and self._auto_mode_classifier_reviews()
+            and self._auto_mode_engaged()
+        ):
+            return
+
+        allow = ceiling_exempt_tool_names(())
+        pre_approved = pre_approved_tool_names(
+            self._workflow_config.get("pre_approved_agent_privileges_names", []),
+            self._permitted_mcp_tools(),
+        ) | set(self._preapproved_tools or ())
+        self.log.info(
+            "No tool governance: applying the default policy for the classifier"
+        )
+        self._apply_tool_access_policies(
+            ToolAccessPolicies(
+                allow=sorted(allow), ceiling=True, promote=sorted(pre_approved - allow)
+            )
+        )
 
     def _auto_mode_engaged(self) -> bool:
         """Whether this turn runs in auto mode.

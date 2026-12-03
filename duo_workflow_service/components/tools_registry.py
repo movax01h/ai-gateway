@@ -501,6 +501,16 @@ def _privilege_tool_names(*privileges: str) -> set[str]:
     return names
 
 
+def pre_approved_tool_names(
+    privileges: Collection[str], mcp_tools: Iterable[McpToolConfig]
+) -> set[str]:
+    """Tools these pre-approved privilege groups cover, with the MCP tools when ``run_mcp_tools`` is one of them."""
+    names = _privilege_tool_names(*privileges)
+    if _RUN_MCP_TOOLS_PRIVILEGE in privileges:
+        names |= {tool["llm_name"] for tool in mcp_tools}
+    return names
+
+
 def ceiling_exempt_tool_names(
     ruled: Iterable[str], *, keep_read_only: bool = True
 ) -> set[str]:
