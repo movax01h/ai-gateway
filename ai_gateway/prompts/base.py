@@ -1066,6 +1066,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             bound_timeout=bound_timeout,
             model_factory_request_timeout=factory_timeout.value,
             model_factory_timeout_attr=factory_timeout.attr_name,
+            effort=model_kwargs.get("reasoning_effort"),
         )
 
         validate_endpoint_kwargs = getattr(base_model, "validate_endpoint_kwargs", None)

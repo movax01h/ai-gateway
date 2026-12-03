@@ -2226,7 +2226,7 @@ class TestEffort:
 
         assert metadata.effort == effort
 
-    def test_effort_is_not_a_model_param(self, sonnet):
+    def test_effort_becomes_the_reasoning_effort_param(self, sonnet):
         metadata = ModelMetadata(
             provider="gitlab",
             name="claude_sonnet_5_5",
@@ -2234,7 +2234,40 @@ class TestEffort:
             effort="high",
         )
 
-        assert "effort" not in metadata.to_params()
+        params = metadata.to_params()
+
+        assert params["reasoning_effort"] == "high"
+        assert "effort" not in params
+
+    def test_fireworks_model_passes_the_level_on(self):
+        kimi = ChatLiteLLMDefinition(
+            gitlab_identifier="kimi_k3_fireworks",
+            name="Kimi K3",
+            max_context_tokens=200000,
+            family=["kimi"],
+            params={"model": "kimi-k3"},
+            effort_levels=["low", "high", "max"],
+        )
+        metadata = FireworksModelMetadata(
+            provider="fireworks_ai",
+            name="kimi_k3_fireworks",
+            llm_definition=kimi,
+            model_identifier="accounts/fireworks/models/kimi-k3",
+            effort="high",
+        )
+
+        assert metadata.to_params()["reasoning_effort"] == "high"
+
+    @pytest.mark.parametrize("effort", [None, ""])
+    def test_no_level_adds_no_reasoning_param(self, sonnet, effort):
+        metadata = ModelMetadata(
+            provider="gitlab",
+            name="claude_sonnet_5_5",
+            llm_definition=sonnet,
+            effort=effort,
+        )
+
+        assert "reasoning_effort" not in metadata.to_params()
 
     def test_resolve_provider_aware_metadata_carries_the_level(self, sonnet):
         metadata = resolve_provider_aware_metadata(
