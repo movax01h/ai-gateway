@@ -4283,7 +4283,7 @@ async def _chat_prompts_for(
     )
     # _get_approvals reads only the project from the state.
     state: Any = {"project": None}
-    approval_required, _, _, _ = await agent._get_approvals(
+    approval_required, _, _, _, _ = await agent._get_approvals(
         message, workflow._preapproved_tools or [], state
     )
     return approval_required

@@ -62,7 +62,7 @@ from duo_workflow_service.tools.start_flow import (
     StartFlowError,
 )
 from duo_workflow_service.tools.toolset import ToolType
-from lib.context import client_capabilities
+from lib.context import client_capabilities, current_tool_call_id
 from lib.context.tool_executions import init_tool_executions, tool_executions
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventAdditionalProperties
@@ -2827,3 +2827,42 @@ async def test_a_failed_target_rules_check_is_reported_as_an_exception(
         for call in internal_event_client.track_event.call_args_list
     ]
     assert EventEnum.WORKFLOW_TOOL_BLOCKED.value not in tracked
+
+
+@pytest.mark.asyncio
+async def test_run_runs_each_tool_as_the_current_tool_call(
+    workflow_state, flow_type: GLReportingEventContext
+):
+    current_calls = []
+
+    async def record_current_call(tool_call):
+        current_calls.append(current_tool_call_id.get())
+        return ToolMessage(
+            content="done", name="test_tool", tool_call_id=tool_call["id"]
+        )
+
+    mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.__contains__ = MagicMock(return_value=True)
+    mock_toolset.__getitem__ = MagicMock(
+        return_value=mock_tool(side_effect=record_current_call)
+    )
+    tools_executor = ToolsExecutor(
+        tools_agent_name="planner",
+        toolset=mock_toolset,
+        workflow_id="123",
+        workflow_type=flow_type,
+    )
+    workflow_state["conversation_history"]["planner"] = [
+        AIMessage(
+            content="test",
+            tool_calls=[
+                {"id": "call-1", "name": "test_tool", "args": {}},
+                {"id": "call-2", "name": "test_tool", "args": {}},
+            ],
+        ),
+    ]
+
+    await tools_executor.run(workflow_state)
+
+    assert current_calls == ["call-1", "call-2"]
+    assert current_tool_call_id.get() is None

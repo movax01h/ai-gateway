@@ -90,6 +90,9 @@ from duo_workflow_service.gitlab.http_client import (
 from duo_workflow_service.interceptors.authentication_interceptor import current_user
 from duo_workflow_service.json_encoder.encoder import dumps_checkpoint
 from duo_workflow_service.monitoring import duo_workflow_metrics
+from duo_workflow_service.policies.tool_call_policy import (
+    init_tool_call_policy_verdicts,
+)
 from duo_workflow_service.status_projection import rails_status_event
 from duo_workflow_service.status_updater.gitlab_status_updater import (
     ForbiddenStatusEvent,
@@ -673,6 +676,8 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             init_tool_executions()
 
             init_approval_sources()
+
+            init_tool_call_policy_verdicts()
 
             init_orbit_counters()
 
