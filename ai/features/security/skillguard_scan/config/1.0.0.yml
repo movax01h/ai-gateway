@@ -9,9 +9,7 @@ components:
     inputs:
       - from: |
           # POSIX sh compatible: `set -eu` only (no bashism like `pipefail`),
-          # so this runs under dash/busybox sh as well as bash. Pipe failures
-          # are handled explicitly below (download to a file, then extract)
-          # rather than relying on `pipefail`.
+          # so this runs under dash/busybox sh as well as bash.
           set -eu
 
           # Default to the major-version alias (e.g. "1"), which skillguard CI
@@ -19,7 +17,6 @@ components:
           # (breaking) release requires an explicit bump here. Override with the
           # SKILLGUARD_VERSION env var to pin an exact version (e.g. "1.2.0").
           SKILLGUARD_VERSION="${SKILLGUARD_VERSION:-1}"
-          ORAS_VERSION="1.2.2"
 
           # Detect architecture.
           ARCH=$(uname -m)
@@ -27,12 +24,10 @@ components:
             x86_64)
               SG_BINARY="skillguard-linux-amd64"
               AST_BINARY="ast-grep-linux-amd64"
-              ORAS_ARCH="linux_amd64"
               ;;
             aarch64)
               SG_BINARY="skillguard-linux-arm64"
               AST_BINARY="ast-grep-linux-arm64"
-              ORAS_ARCH="linux_arm64"
               ;;
             *)
               echo "Unsupported architecture: $ARCH" >&2; exit 1
@@ -43,24 +38,10 @@ components:
           mkdir -p /tmp/bin
           export PATH="/tmp/bin:$PATH"
 
-          # Install oras CLI. Download to a file first, then extract — this
-          # avoids `curl | tar`, whose failure (a dead mirror, a 404) would be
-          # masked by tar's exit status without `set -o pipefail` (a bashism).
-          ORAS_TGZ=$(mktemp)
-          curl -fsSL \
-            "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_${ORAS_ARCH}.tar.gz" \
-            -o "$ORAS_TGZ"
-          # --no-same-owner: the sandbox runs as root in a user namespace where the
-          # tarball's build uid/gid (1001/118) is unmapped, so tar's default
-          # ownership restore fails with EINVAL and exits 2, aborting the script
-          # under set -eu. oras keeps the tarball's 0755 mode, and its owner
-          # doesn't matter for running it.
-          tar xz --no-same-owner -C /tmp/bin -f "$ORAS_TGZ" oras
-          rm -f "$ORAS_TGZ"
-
-          # Pull skillguard + ast-grep from public registry.
+          # oras ships pre-installed on the DAP executor image (/usr/local/bin/oras);
+          # pull skillguard + ast-grep from the public registry with it directly.
           DIST=$(mktemp -d)
-          /tmp/bin/oras pull -o "$DIST" \
+          oras pull -o "$DIST" \
             "registry.gitlab.com/security-products/skillguard:${SKILLGUARD_VERSION}"
 
           install -m 755 "$DIST/$SG_BINARY"  /tmp/bin/skillguard
@@ -74,9 +55,9 @@ components:
           echo "Tools installed (skillguard ${SKILLGUARD_VERSION}, arch ${ARCH})"
         as: "command"
         literal: true
-      # Pulls ~70 MB of binaries (ORAS CLI from GitHub + skillguard/ast-grep
-      # from the container registry) over the network; override the default
-      # 120 s timeout to tolerate slow registries / GitHub rate limiting.
+      # Pulls ~70 MB of skillguard/ast-grep binaries from the container registry
+      # over the network; override the default 120 s timeout to tolerate slow
+      # registries.
       - from: "300"
         as: "timeout"
         literal: true

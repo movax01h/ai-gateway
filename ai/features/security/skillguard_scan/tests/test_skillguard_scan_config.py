@@ -165,29 +165,12 @@ class TestSkillguardScanSetupScriptIsPosixSafe:
 
     def test_no_curl_piped_into_tar(self):
         # A curl|tar pipe masks a failed download under set -e without pipefail;
-        # the script downloads to a file then extracts instead.
+        # the setup script must never reintroduce that pattern.
         code = self._setup_code()
         assert "| tar" not in code and "|tar" not in code, (
             "curl | tar hides download failures without pipefail; download to a "
             "file first, then extract"
         )
-
-    def test_tar_extraction_disables_ownership_restore(self):
-        # The sandbox runs as root in a user namespace where the ORAS tarball's
-        # build uid/gid is unmapped; tar's default ownership restore then fails
-        # with EINVAL and exits 2, aborting the install under set -eu. Every tar
-        # extraction must pass --no-same-owner to skip the chown.
-        tar_lines = [
-            line.strip()
-            for line in self._setup_code().splitlines()
-            if re.match(r"\s*tar\s", line) and re.search(r"\sx|\s-\w*x|--extract", line)
-        ]
-        assert tar_lines, "expected at least one tar extraction in the setup script"
-        for stripped in tar_lines:
-            assert "--no-same-owner" in stripped, (
-                f"tar extraction must use --no-same-owner to survive the "
-                f"sandbox user namespace: {stripped!r}"
-            )
 
 
 class TestSkillguardScanSupervisorsAreWired:
