@@ -182,6 +182,8 @@ _READ_ONLY_GITLAB_TOOLS: list[Type[BaseTool]] = [
     tools.GetCommitComments,
     tools.GetSessionContext,
     tools.ListVulnerabilities,
+    tools.GetSecurityScanCoverage,
+    tools.ListSecurityScanProfiles,
     tools.CiLinter,
     tools.GetWorkItem,
     tools.ListWorkItems,
