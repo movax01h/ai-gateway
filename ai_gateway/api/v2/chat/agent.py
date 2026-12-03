@@ -117,6 +117,7 @@ def get_agent(
     prompt_registry: BasePromptRegistry,
     agent_request: AgentRequest,
     unified_event_service: UnifiedEventService,
+    internal_event_client: InternalEventsClient,
 ) -> ReActAgent:
     try:
         prompt = prompt_registry.get_on_behalf(
@@ -151,9 +152,12 @@ def get_agent(
         )
         authorized_unit_primitive = GitLabUnitPrimitive.DUO_CHAT
 
-    unified_event_service.track(
-        f"sidecar_test_request_{authorized_unit_primitive}", category=__name__
-    )
+    if not internal_event_client.routes_to_proxy(
+        f"request_{authorized_unit_primitive}"
+    ):
+        unified_event_service.track(
+            f"sidecar_test_request_{authorized_unit_primitive}", category=__name__
+        )
 
     strip_reasoning = _should_strip_reasoning(current_model_metadata_context.get())
     parser_config = ReActParserConfig(strip_reasoning=strip_reasoning)
@@ -240,7 +244,11 @@ async def chat(
     ],
 ):
     agent = get_agent(
-        current_user, prompt_registry, agent_request, unified_event_service
+        current_user,
+        prompt_registry,
+        agent_request,
+        unified_event_service,
+        internal_event_client,
     )
 
     authorize_additional_context(current_user, agent_request, internal_event_client)

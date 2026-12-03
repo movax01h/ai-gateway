@@ -16,6 +16,7 @@ from lib.internal_events.context import (
     pipeline_source_context,
     tracked_internal_events,
 )
+from lib.unified_events.metrics import ProxyRoutedFallbackReason
 from lib.unified_events.service import UnifiedEventService
 
 
@@ -284,6 +285,15 @@ class TestUnifiedEventServiceTrack:
         ai_context = _find_context(body, UnifiedEventService.AI_CONTEXT_SCHEMA)
         assert ai_context["input_tokens"] == 10
 
+    def test_routed_flag_is_not_sent_as_an_event_property(
+        self, service, posted_body, event_context, tracked_events
+    ):
+        service.track("request_duo_chat", routed=True, model_name="claude-sonnet-5")
+
+        body = posted_body()
+        assert body["metadata"] == {"model_name": "claude-sonnet-5"}
+        assert "routed" not in body
+
     def test_callers_extra_is_not_mutated(self, service, event_context, tracked_events):
         additional_properties = InternalEventAdditionalProperties(workflow_id="wf-1")
         mr_token = merge_request_url_context.set("https://gitlab.com/mr/1")
@@ -515,3 +525,69 @@ class TestUnifiedEventServiceTrack:
 
         mock_session.post.assert_not_called()
         assert service._pending.acquire(blocking=False)
+
+
+class TestUnifiedEventServiceTrackResult:
+    def test_enabled_property(self):
+        assert UnifiedEventService(enabled=True).enabled is True
+        assert UnifiedEventService().enabled is False
+
+    def test_returns_none_when_submitted(self, service, event_context, tracked_events):
+        assert service.track("request_duo_chat") is None
+
+    def test_returns_not_queued_when_disabled(self, mock_session, event_context):
+        svc = UnifiedEventService()
+        svc._session = mock_session
+        svc._executor = InlineExecutor()
+
+        assert svc.track("request_duo_chat") == ProxyRoutedFallbackReason.NOT_QUEUED
+
+    def test_returns_invalid_on_validation_failure(
+        self, service, mock_session, event_context, tracked_events
+    ):
+        service._build_event_construct = Mock(return_value=None)
+
+        assert service.track("request_duo_chat") == ProxyRoutedFallbackReason.INVALID
+        mock_session.post.assert_not_called()
+
+    def test_returns_queue_full_when_too_many_are_pending(
+        self, service, event_context, tracked_events
+    ):
+        service._executor = DeferredExecutor()
+        service._pending = threading.BoundedSemaphore(1)
+
+        assert service.track("first_event") is None
+        assert service.track("dropped_event") == ProxyRoutedFallbackReason.QUEUE_FULL
+
+    def test_returns_not_queued_on_error_before_submit(
+        self, service, event_context, tracked_events
+    ):
+        service._build_event_construct = Mock(side_effect=RuntimeError("boom"))
+
+        assert service.track("request_duo_chat") == ProxyRoutedFallbackReason.NOT_QUEUED
+
+    def test_returns_not_queued_when_submit_raises(
+        self, service, event_context, tracked_events
+    ):
+        service._executor = ShutDownExecutor()
+
+        assert service.track("request_duo_chat") == ProxyRoutedFallbackReason.NOT_QUEUED
+
+    def test_returns_none_when_a_step_after_submit_raises(
+        self, service, mock_session, event_context, monkeypatch
+    ):
+        broken = Mock()
+        broken.get.side_effect = RuntimeError("no context")
+        monkeypatch.setattr(
+            "lib.unified_events.service.tracked_internal_events", broken
+        )
+
+        assert service.track("request_duo_chat") is None
+        assert mock_session.post.call_count == 1
+
+    def test_returns_none_when_the_send_fails(
+        self, service, mock_session, event_context, tracked_events
+    ):
+        mock_session.post.side_effect = requests.ConnectionError("down")
+
+        assert service.track("request_duo_chat") is None
