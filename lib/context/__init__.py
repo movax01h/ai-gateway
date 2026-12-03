@@ -49,6 +49,7 @@ from lib.context.request_metadata import (
     is_gitlab_team_member,
     language_server_version,
 )
+from lib.context.tool_call import current_tool_call_id, running_tool_call
 from lib.context.tool_executions import (
     ToolExecutions,
     get_tool_executions,
@@ -101,6 +102,8 @@ __all__ = [  # noqa: RUF022  # grouped by category, not alphabetical
     "record_approval_policy_ref",
     "get_approval_source",
     "get_approval_policy_ref",
+    "current_tool_call_id",
+    "running_tool_call",
     # auth
     "cloud_connector_token_context_var",
     "StarletteUser",

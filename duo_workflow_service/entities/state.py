@@ -572,6 +572,7 @@ class ChatWorkflowState(TypedDict):
     # Approval source of each call in that AIMessage that skipped approval, keyed by tool-call
     # id; replayed on approval resume since the per-invocation registry doesn't survive it.
     tool_call_skip_sources: NotRequired[dict[str, str] | None]
+    tool_call_policy_denials: NotRequired[dict[str, str] | None]
     # Reset only by a new user message, so approving tools cannot restart the count.
     tool_call_budget: NotRequired[ToolCallBudget]
 
