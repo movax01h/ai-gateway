@@ -18,7 +18,7 @@ import structlog
 from langchain.tools import BaseTool
 from langchain_core.messages import ToolCall
 from langchain_core.tools import ToolException
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.gitlab.gitlab_api import Project
@@ -396,6 +396,7 @@ class Toolset(collections.abc.Mapping):
         Raises:
             ValueError: If an option key is not a valid parameter for the tool, its value does not match the field's
                 declared type, or an option value contains nested structures.
+                The ``context:project_id`` reference is exempt from the type check.
         """
         schema_cls = cast(Type[BaseModel], tool.get_input_schema())
         model_fields = schema_cls.model_fields
@@ -407,19 +408,29 @@ class Toolset(collections.abc.Mapping):
                 )
         Toolset._validate_tool_option_values(tool_name, options)
         for key, value in options.items():
+            annotation = model_fields[key].annotation
             # tool_options are injected into _execute without pydantic coercion, so a string given for a sequence
-            # field is iterated character by character at runtime rather than rejected. Catch that one footgun here
-            # (a str/bytes where the field expects a list/tuple/set) so it fails loud at toolset build. This is
-            # deliberately narrow: other type mismatches (e.g. an int for an Optional[str] field) already reach
-            # _execute uncoerced today, so rejecting them would break backward compatibility for stable v1 flows.
-            if isinstance(value, (str, bytes)) and _field_expects_sequence(
-                model_fields[key].annotation
-            ):
+            # field is iterated character by character at runtime rather than rejected. Check that one footgun first
+            # (a str/bytes where the field expects a list/tuple/set) so it keeps its dedicated, more helpful message.
+            if isinstance(value, (str, bytes)) and _field_expects_sequence(annotation):
                 raise ValueError(
                     f"Tool option '{key}' for tool '{tool_name}' expects a list, but got a "
                     f"string: {value!r}. A string would be iterated character by character; "
                     "wrap it in a list."
                 )
+            # Every other option is checked against its field type here, once at load, rather than failing on every
+            # tool call. Lax mode (the default) matches the args_schema validation the tool gets when it runs, so
+            # values it would coerce, such as "123" for an int, still pass. The project id reference is skipped:
+            # it only becomes the project id at run time.
+            if value == WORKFLOW_PROJECT_ID_OPTION or annotation is None:
+                continue
+            try:
+                TypeAdapter(annotation).validate_python(value)
+            except ValidationError as error:
+                raise ValueError(
+                    f"Tool option '{key}' for tool '{tool_name}' expects {annotation}, "
+                    f"but got {value!r}: {error}"
+                ) from error
 
     @staticmethod
     def _validate_tool_option_values(tool_name: str, options: dict[str, Any]) -> None:

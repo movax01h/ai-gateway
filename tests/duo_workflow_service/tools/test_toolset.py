@@ -297,12 +297,47 @@ class TestToolset:
                 },
             )
 
-    def test_scalar_tool_option_type_mismatch_stays_accepted(self):
-        """A non-sequence type mismatch (a string for an Optional[int] field) is left alone: it reaches _execute
-        uncoerced today, so rejecting it would break backward compatibility for stable v1 flows.
+    def test_tool_option_with_wrong_type_is_rejected_at_build(self):
+        """An int for an Optional[str] field fails once at Toolset build, naming the tool, option and type."""
+        tool = GetRepositoryFile(metadata={"gitlab_host": "gitlab.com"})
+        with pytest.raises(ValueError) as exc_info:
+            Toolset(
+                pre_approved=set(),
+                all_tools={tool.name: tool},
+                tool_options={tool.name: {"ref": 123}},
+            )
 
-        Only a string for a sequence field is rejected, because that one is silently iterated.
-        """
+        message = str(exc_info.value)
+        assert f"Tool option 'ref' for tool '{tool.name}'" in message
+        assert "typing.Optional[str]" in message
+        assert "123" in message
+        assert "Input should be a valid string" in message
+
+    def test_tool_option_with_compatible_value_builds(self):
+        tool = CreateMergeRequestNote(metadata={"gitlab_host": "gitlab.com"})
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"body": "a note"}},
+        )
+        assert toolset._tool_options[tool.name] == {"body": "a note"}
+
+    def test_tool_option_workflow_project_id_skips_the_type_check(self):
+        """The reference is a string that only becomes the project id at run time, so an int field accepts it."""
+        tool = CreateMergeRequestNote(metadata={"gitlab_host": "gitlab.com"})
+        assert "merge_request_iid" in tool.get_input_schema().model_fields
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"merge_request_iid": WORKFLOW_PROJECT_ID_OPTION}},
+        )
+        assert toolset._tool_options[tool.name] == {
+            "merge_request_iid": WORKFLOW_PROJECT_ID_OPTION
+        }
+
+    def test_scalar_tool_option_coercible_value_stays_accepted(self):
+        """A value pydantic's lax mode coerces (a string for an Optional[int] field) still builds, matching the
+        args_schema validation the tool gets when it runs."""
         tool = CreateMergeRequestNote(
             metadata={
                 "gitlab_client": None,
