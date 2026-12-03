@@ -50,6 +50,9 @@ components:
       - "create_work_item_note"
       - "create_merge_request"
       - "update_merge_request"
+      - "list_mr_discussions"
+      - "reply_to_discussion"
+      - "set_discussion_resolved"
 
     ui_log_events:
       - "on_agent_reasoning"
@@ -157,7 +160,7 @@ prompts:
           {%- endblock %}
           {% block tool_instructions %}
           - Available CLI tools: git
-          - Use the dedicated GitLab tools (create_merge_request, update_merge_request, note tools, gitlab_api_get) for GitLab operations — do not assume `glab` is installed.
+          - Use the dedicated GitLab tools (create_merge_request, update_merge_request, note tools, MR discussion tools, gitlab_api_get) for GitLab operations — do not assume `glab` is installed.
           - When you must wait for an external event (e.g. a CI pipeline finishing), schedule a reminder with `notify_me_when` and end your turn instead of polling.
           {%- endblock %}
         - |
