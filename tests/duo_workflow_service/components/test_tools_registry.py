@@ -53,6 +53,7 @@ from duo_workflow_service.components.tools_registry import (
     _reject_unchecked_allowed_flows,
     ceiling_exempt_tool_names,
     discover_feature_tools,
+    pre_approved_tool_names,
 )
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.executor.outbox import Outbox
@@ -74,7 +75,11 @@ from duo_workflow_service.tools.findings.list_security_findings import (
     ListSecurityFindings,
 )
 from duo_workflow_service.tools.gitlab_api_generic import GitLabApiGet, GitLabGraphQL
-from duo_workflow_service.tools.mcp_tools import McpTool, convert_mcp_tools_to_configs
+from duo_workflow_service.tools.mcp_tools import (
+    McpTool,
+    McpToolConfig,
+    convert_mcp_tools_to_configs,
+)
 from duo_workflow_service.tools.mr_discussions import (
     ListMrDiscussions,
     ReplyToDiscussion,
@@ -4125,6 +4130,29 @@ _EXPECTED_CEILING_EXEMPT = [
     "run_glql_query",
     "start_flow",
 ]
+
+
+@pytest.mark.parametrize(
+    ("privileges", "includes_mcp"),
+    [(["run_commands"], False), (["run_commands", "run_mcp_tools"], True)],
+)
+def test_pre_approved_tool_names_adds_mcp_tools_only_with_their_privilege(
+    privileges, includes_mcp
+):
+    mcp_tool = McpToolConfig(
+        original_name="search",
+        llm_name="mcp_search",
+        description="Search",
+        args_schema={},
+        client_injected=False,
+        trusted=True,
+        first_party=False,
+    )
+
+    names = pre_approved_tool_names(privileges, [mcp_tool])
+
+    assert "run_command" in names
+    assert ("mcp_search" in names) is includes_mcp
 
 
 def test_ceiling_exempt_tool_names_snapshot():

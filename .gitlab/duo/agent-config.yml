@@ -5,6 +5,19 @@
 image: python:3.12.15-slim
 
 setup_script:
+  # GitLab starts the agent session with `env -i` and an allowlist (see
+  # ee/lib/gitlab/duo_workflow/sandbox.rb in gitlab-org/gitlab). The session
+  # starts in the same shell as these steps and copies the current value of
+  # each allowlisted name. Thus an `export` of an allowlisted name reaches the
+  # session, and an `export` of any other name affects only these steps.
+  # The allowlist is PATH, HOME, the flow, git and token variables that GitLab
+  # sets (for example DUO_WORKFLOW_GOAL and GIT_AUTHOR_NAME), the sandbox
+  # variables (for example TMPDIR and NPM_CONFIG_CACHE), and the TLS, proxy
+  # and locale variables.
+  # CI_* variables (for example CI_PROJECT_DIR) and the BUNDLE_USER_HOME export
+  # below do not reach the session. To configure a tool for the session, write
+  # its config file here (as the Ruby gem step below does).
+
   # Install system dependencies
   # Note: These cannot be cached in a Docker executor (container is fresh each
   # run). To eliminate this step, consider switching to a custom image.
@@ -41,8 +54,8 @@ setup_script:
   - export MISE_CACHE_DIR="$CI_PROJECT_DIR/.cache/mise/cache"
   - export NPM_CONFIG_CACHE="$CI_PROJECT_DIR/.cache/npm"
   - export BUF_CACHE_DIR="$CI_PROJECT_DIR/.cache/buf"
-  - export BUNDLE_PATH="$CI_PROJECT_DIR/.cache/bundle"
-  # $HOME is read-only in the session sandbox.
+  # The bundle install below writes to BUNDLE_USER_HOME. This export applies to
+  # that setup step only: the session does not get it (see the note at the top).
   - export BUNDLE_USER_HOME="$CI_PROJECT_DIR/.cache/bundle-home"
 
   # Install Poetry
@@ -71,7 +84,9 @@ setup_script:
   - poetry run python -c 'import tiktoken; tiktoken.encoding_for_model("gpt-4o")'
 
   # Pre-install the Ruby client gems so gen-proto-ruby works offline in the session.
-  - (cd clients/ruby && bundle install)
+  # The session does not get BUNDLE_PATH, so set the gem path in
+  # clients/ruby/.bundle/config (gitignored). The session reads that file.
+  - (cd clients/ruby && bundle config set --local path "$CI_PROJECT_DIR/.cache/bundle" && bundle install)
 
   # Install commitlint (required by lefthook pre-push lint-commit hook)
   - npm ci

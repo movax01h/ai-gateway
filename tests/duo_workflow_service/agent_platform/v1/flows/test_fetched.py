@@ -118,6 +118,20 @@ def test_the_flow_is_created_without_a_config(user):
 
     assert not hasattr(flow, "_config")
     assert flow._registry_flow_id() is None
+    assert flow._auto_mode_classifier_reviews() is False
+
+
+def test_an_ungoverned_session_that_can_ask_applies_no_default_policy_before_the_config(
+    user,
+):
+    flow = _flow(user)
+    flow._workflow_config = {"allow_agent_to_request_user": True}
+
+    # Governance is merged before _prepare_compile sets _config, so this must not read it.
+    flow._apply_default_policy_for_classifier()
+
+    assert flow._promotable_tools == []
+    assert flow._promoted_tools == []
 
 
 @pytest.mark.asyncio
