@@ -121,8 +121,8 @@ async def lifespan(app: FastAPI):
 
     setup_litellm(config)
 
-    # A catalog not shipped in the image (storage env or repo) is loaded and checked before the first request, and
-    # an invalid one stops startup. Off the event loop, because storage repo reads the catalog repository.
+    # A catalog not shipped in the image (storage env) is loaded and checked before the first request, and an
+    # invalid one stops startup. Off the event loop, because decoding and checking the catalog takes a while.
     await asyncio.to_thread(load_model_catalog)
 
     yield
