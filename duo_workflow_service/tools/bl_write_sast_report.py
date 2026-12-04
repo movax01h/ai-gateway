@@ -1209,6 +1209,7 @@ class BlWriteSastReport(DuoBaseTool):
         sources: Optional[dict] = None,
         reviewed_files: Optional[List[str]] = None,
         discovery: str = "",
+        scan_effort: Optional[str] = None,
     ) -> dict:
         """Build the report; `partial` sets `scan.partial_scan` to `{"mode": "differential"}`.
 
@@ -1331,7 +1332,7 @@ class BlWriteSastReport(DuoBaseTool):
             # whether a cap discarded findings (see SCAN COVERAGE DISCLOSURE),
             # then how much of what it DID report is anchored at a located line
             # rather than a claimed one (see ANCHOR VERIFICATION).
-            "messages": _coverage_messages(coverage or [])
+            "messages": _coverage_messages(coverage or [], scan_effort)
             + ([{"level": "info", "value": discovery}] if discovery else [])
             + [_anchor_message(findings)],
         }
@@ -1443,6 +1444,7 @@ class BlWriteSastReport(DuoBaseTool):
             sources=sources,
             reviewed_files=reviewed,
             discovery=discovery,
+            scan_effort=scan_effort,
         )
         contents = json.dumps(report, ensure_ascii=False, indent=2)
 
