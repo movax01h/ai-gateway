@@ -6,6 +6,7 @@ import pytest
 from langchain_core.tools import ToolException
 
 from ai_gateway.model_selection.models import ModelClassProvider
+from ai_gateway.models.v2.web_search_support import blocked_sites_note
 from duo_workflow_service.audit_events.collector import AuditEventCollector
 from duo_workflow_service.audit_events.context import audit_collector_context
 from duo_workflow_service.audit_events.event_types import AuditEventType
@@ -243,6 +244,31 @@ class TestExecute:
 
         body = json.loads(client.post.await_args_list[-1].kwargs["content"])
         assert "filters" not in body["params"]["arguments"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("blocked_domains", "expected_note"),
+        [
+            pytest.param(
+                ["python.org", "evil.example"],
+                blocked_sites_note(["python.org", "evil.example"]),
+                id="denylist",
+            ),
+            pytest.param([], None, id="no_denylist"),
+        ],
+    )
+    async def test_tells_the_model_which_sites_are_blocked(
+        self, tool, mock_post, blocked_domains, expected_note
+    ):
+        tool.metadata["web_search_blocked_domains"] = blocked_domains
+        patcher, _ = mock_post(_tool_result([{"text": "hit", "url": "https://a.com"}]))
+
+        with patcher:
+            result = json.loads(await tool._execute(query="python 3.13 what's new"))
+
+        assert result["results"] == [{"text": "hit", "url": "https://a.com"}]
+        assert result.get("note") == expected_note
+        assert next(iter(result)) == ("note" if expected_note else "results")
 
     @pytest.mark.asyncio
     async def test_forwards_max_results(self, tool, mock_post):
