@@ -121,9 +121,7 @@ _PROVIDER_FORMAT_FAMILY_TAGS = frozenset({"completion_text", "completion_fim"})
 
 # These entries' `family` lists differ from their siblings' in models.yml, and fixing that changes which prompt folder
 # they resolve, so it is left to a models.yml change. Remove an entry once its list matches: a test fails when it does.
-_FAMILY_CHECK_EXEMPT_IDENTIFIERS = frozenset(
-    {"claude_opus_4_6_bedrock", "gpt_5_1_alias"}
-)
+_FAMILY_CHECK_EXEMPT_IDENTIFIERS = frozenset({"gpt_5_1_alias"})
 
 # The `flows` map of unit_primitives.yml: the name of each flow, without its version, and its features.
 _FLOW_FEATURES_ADAPTER = TypeAdapter(dict[str, list[str]])
