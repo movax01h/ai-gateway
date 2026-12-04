@@ -4,6 +4,9 @@
 # family: the lab's model line as shown to users, for example Claude, GPT or Gemini. Unrelated to the
 # prompt-routing `family` list in models.yml.
 
+amazon_ergo_1_0:
+  family: "Ergo"
+
 claude_fable_5:
   family: "Claude"
 

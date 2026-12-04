@@ -160,6 +160,23 @@ _FABLE_5_2_BEDROCK_METADATA: Dict[str, Any] = {
     "supports_computer_use": True,
 }
 
+# From the Bedrock model card: text in and out, tool use, structured outputs,
+# prompt caching and summarized reasoning.
+# https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
+_ERGO_1_0_BEDROCK_METADATA: Dict[str, Any] = {
+    "litellm_provider": "bedrock_converse",
+    "mode": "chat",
+    "max_input_tokens": 1_000_000,
+    "max_output_tokens": 131_072,
+    "max_tokens": 131_072,
+    "supports_function_calling": True,
+    "supports_tool_choice": True,
+    "supports_response_schema": True,
+    "supports_prompt_caching": True,
+    "supports_vision": False,
+    "supports_reasoning": True,
+}
+
 BUILTIN_MODEL_METADATA: Dict[str, Dict[str, Any]] = {
     # Bedrock cross-region inference profiles for Claude Opus 4.8.
     "global.anthropic.claude-opus-4-8-v1:0": _OPUS_4_8_BEDROCK_METADATA,
@@ -188,7 +205,17 @@ BUILTIN_MODEL_METADATA: Dict[str, Dict[str, Any]] = {
     # Bedrock cross-region inference profiles for Claude Fable 5.2.
     "global.anthropic.claude-fable-5-2": _FABLE_5_2_BEDROCK_METADATA,
     "bedrock/global.anthropic.claude-fable-5-2": _FABLE_5_2_BEDROCK_METADATA,
+    # Bedrock cross-region inference profiles for Amazon Ergo 1.0 (no in-Region profile).
+    "global.amazon.ergo-1.0": _ERGO_1_0_BEDROCK_METADATA,
+    "us.amazon.ergo-1.0": _ERGO_1_0_BEDROCK_METADATA,
+    "bedrock/global.amazon.ergo-1.0": _ERGO_1_0_BEDROCK_METADATA,
 }
+
+
+# Without an entry in its bundled `bedrock_converse_models`, LiteLLM sends a Bedrock
+# model to InvokeModel, which only fits the Anthropic entries above. Ergo answers on
+# Converse, so it is added to that set until a LiteLLM release ships it there.
+BUILTIN_CONVERSE_BASE_MODELS = ("amazon.ergo-1.0",)
 
 
 def register_builtin_models() -> None:
@@ -198,6 +225,8 @@ def register_builtin_models() -> None:
     Safe to call multiple
     times; LiteLLM's `register_model` is idempotent for identical metadata.
     """
+    litellm.bedrock_converse_models.update(BUILTIN_CONVERSE_BASE_MODELS)
+
     try:
         register_model(BUILTIN_MODEL_METADATA)
     except Exception as exc:  # pylint: disable=broad-except
