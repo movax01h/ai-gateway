@@ -9,6 +9,7 @@ from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI as _LChatOpenAI
 
 from ai_gateway.models.base import validate_custom_endpoint
+from ai_gateway.models.v2.web_search_support import blocked_sites_note
 
 __all__ = ["ChatOpenAI"]
 
@@ -59,6 +60,20 @@ class ChatOpenAI(_LChatOpenAI):
                 **(payload["reasoning"] or {}),
                 "effort": payload.pop("reasoning_effort"),
             }
+        # OpenAI reports a blocked site only when the model tries to open it, so tell the model up front.
+        blocked = next(
+            (
+                tool["filters"]["blocked_domains"]
+                for tool in payload.get("tools") or []
+                if tool.get("type") == "web_search"
+                and (tool.get("filters") or {}).get("blocked_domains")
+            ),
+            None,
+        )
+        if blocked and isinstance(payload.get("input"), list):
+            payload["input"].append(
+                {"role": "developer", "content": blocked_sites_note(blocked)}
+            )
         return payload
 
     @override
