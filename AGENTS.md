@@ -17,6 +17,8 @@ This repository contains two main services:
 
 **Dependency Injection**: Uses [Dependency Injector](https://python-dependency-injector.ets-labs.org/) framework extensively. Container definitions are in `**/container.py` files. `ai/platform/container.py` holds the providers that both apps use, and `ai/apps/{aigw,dws}/container.py` add the providers of one app. `ai_gateway/container.py` is the union of both app containers, and the entrypoints still use it.
 
+**Module boundaries**: `lib/` is the lowest layer, so new code in it must not import from `ai/`, `ai_gateway/` or `duo_workflow_service/` (see [`docs/module_boundaries.md`](docs/module_boundaries.md)). Such an import can work in an isolated `python -c "import ..."` and still fail CI with a circular import; the container wiring tests (`tests/lib/test_container_wiring.py`, `tests/ai/**/test_container.py`) catch it.
+
 **LangGraph Abstraction Layers** (Duo Workflow Service):
 
 - **LangGraph APIs Layer**: Low-level LangGraph package interactions
@@ -552,6 +554,9 @@ Lefthook automatically runs on commit (skipped on `main`), scoped to staged file
    `check-duo-workflow-flow-schema` when flow config or schema sources change, and
    `check-dws-dependencies` when Duo Workflow Service or `ai_gateway` files change. If
    `check-dws-dependencies` fails, stage `.gitlab/ci/dws-dependencies.yml` and commit again.
+   `check-dws-dependencies` is a lefthook hook only, with no `make` target of the same name.
+   To regenerate `.gitlab/ci/dws-dependencies.yml` before committing, run
+   `make duo-workflow-service-dependencies`.
 1. **Pre-push**: `lint-commit` validates commit messages with `commitlint` against `main`
 
 `lint-commit` checks every commit since the merge base, not only the ones you
