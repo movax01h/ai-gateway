@@ -62,8 +62,8 @@ class TestModelDetail:
     @pytest.mark.parametrize(
         ("name", "scan_effort", "expected"),
         [
-            ("Claude Sonnet 5.5", "low", "Claude Sonnet 5.5 (low effort)"),
-            ("Claude Sonnet 5.5", "  HIGH ", "Claude Sonnet 5.5 (high effort)"),
+            ("Claude Sonnet 5.5", "low", "Claude Sonnet 5.5 (low scan effort)"),
+            ("Claude Sonnet 5.5", "  HIGH ", "Claude Sonnet 5.5 (high scan effort)"),
             ("Claude Sonnet 5.5", None, "Claude Sonnet 5.5"),
             ("Claude Sonnet 5.5", "turbo", "Claude Sonnet 5.5"),
             ("Claude Sonnet 5.5", 7, "Claude Sonnet 5.5"),
@@ -142,23 +142,21 @@ class TestModelDetail:
                 written["contents"] = action.runWriteFile.contents
             return "ok"
 
-        token = current_model_metadata_with_size_context.set(
+        # `reset_context` resets the context var after each test.
+        current_model_metadata_with_size_context.set(
             self._by_tag("claude_sonnet_5_5_vertex")
         )
-        try:
-            with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
-                execute.side_effect = _fake
-                await bl_writer._execute(
-                    [{"file": "a.rb", "body": "x"}], scan_effort="standard"
-                )
-        finally:
-            current_model_metadata_with_size_context.reset(token)
+        with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+            execute.side_effect = _fake
+            await bl_writer._execute(
+                [{"file": "a.rb", "body": "x"}], scan_effort="standard"
+            )
 
         report = json.loads(written["contents"])
         assert report["vulnerabilities"][0]["details"]["Model"]["value"] == (
-            "Claude Sonnet 5.5 (standard effort)"
+            "Claude Sonnet 5.5 (standard scan effort)"
         )
-        assert "Model: Claude Sonnet 5.5 (standard effort)" in [
+        assert "Model: Claude Sonnet 5.5 (standard scan effort)" in [
             m["value"] for m in report["scan"]["messages"]
         ]
 
@@ -174,15 +172,11 @@ class TestModelDetail:
                 written["contents"] = action.runWriteFile.contents
             return "ok"
 
-        token = current_model_metadata_with_size_context.set(None)
-        try:
-            with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
-                execute.side_effect = _fake
-                await bl_writer._execute(
-                    [{"file": "a.rb", "body": "x"}], scan_effort="low"
-                )
-        finally:
-            current_model_metadata_with_size_context.reset(token)
+        # The explicit set says what this test is about; `reset_context` clears it after.
+        current_model_metadata_with_size_context.set(None)
+        with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+            execute.side_effect = _fake
+            await bl_writer._execute([{"file": "a.rb", "body": "x"}], scan_effort="low")
 
         assert written["contents"]
         report = json.loads(written["contents"])
@@ -309,24 +303,24 @@ class TestBuildReport:
 
     def test_the_model_row_names_the_model_and_effort(self, bl_writer):
         report = bl_writer._build_report(
-            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low effort)"
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low scan effort)"
         )
 
         assert report["vulnerabilities"][0]["details"] == {
             "Model": {
                 "type": "text",
                 "name": "Model",
-                "value": "Claude Sonnet 5.5 (low effort)",
+                "value": "Claude Sonnet 5.5 (low scan effort)",
             }
         }
 
     def test_the_model_message_sits_with_the_scan_disclosure(self, bl_writer):
         scan = bl_writer._build_report(
-            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low effort)"
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low scan effort)"
         )["scan"]
         values = [m["value"] for m in scan["messages"]]
 
-        assert "Model: Claude Sonnet 5.5 (low effort)" in values
+        assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
         assert values[-1].startswith(bl._ANCHOR_MESSAGE_PREFIX)
 
     def test_empty_body_defaults_to_finding_name(self, bl_writer):

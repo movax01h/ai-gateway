@@ -821,7 +821,7 @@ def _model_name() -> str:
 
 
 def _model_detail(model: str, scan_effort: Optional[str]) -> str:
-    """The `Model` value: ``Claude Sonnet 5.5 (low effort)``, or the bare name when no effort is known.
+    """The `Model` value: ``Claude Sonnet 5.5 (low scan effort)``, or the bare name when no effort is known.
 
     The effort is the scan setting that capped the review, checked against `SCAN_EFFORT_TIERS`, the
     table the flow's caps come from, so an unrecognised value is left out rather than echoed back to
@@ -831,7 +831,7 @@ def _model_detail(model: str, scan_effort: Optional[str]) -> str:
         return ""
     effort = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
     if effort in SCAN_EFFORT_TIERS:
-        return f"{model} ({effort} effort)"
+        return f"{model} ({effort} scan effort)"
     return model
 
 
