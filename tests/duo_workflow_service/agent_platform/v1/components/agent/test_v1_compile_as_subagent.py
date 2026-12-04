@@ -17,6 +17,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
 from duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node import (
     AgentNode,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_approval_fetch_node import (
+    ToolApprovalFetchNode,
+)
 from duo_workflow_service.agent_platform.v1.state.base import RuntimeIOKey
 from duo_workflow_service.entities import WorkflowStatusEnum
 
@@ -264,3 +267,40 @@ class TestCompileAsSubagentClaimant:
 
         assert agent_node_cls.return_value.is_subagent is True
         assert final_response_node_cls.return_value.is_subagent is True
+
+
+class TestCompileAsSubagentAddress:
+    """A subagent's approval gate asks under the address of the run it's in, which only its dispatcher knows."""
+
+    @staticmethod
+    def _gate_address(component, state, **compile_kwargs) -> Address:
+        with patch(
+            "duo_workflow_service.agent_platform.v1.components.agent.component.ToolApprovalFetchNode",
+            wraps=ToolApprovalFetchNode,
+        ) as fetch_node_cls:
+            component.compile_as_subagent(**compile_kwargs)
+        return fetch_node_cls.call_args.kwargs["address"](state)
+
+    def test_the_gate_asks_under_the_address_the_resolver_returns(
+        self, make_agent_component, component_name
+    ):
+        component = make_agent_component(
+            description="A test subagent.", require_tool_approval=True
+        )
+
+        def run_address(state):
+            return Address.of("supervisor").child(
+                component_name, state["context"]["call_id"]
+            )
+
+        asked_under = [
+            self._gate_address(
+                component, {"context": {"call_id": call_id}}, address=run_address
+            )
+            for call_id in ("call-1", "call-2")
+        ]
+
+        assert [str(address) for address in asked_under] == [
+            f"supervisor/{component_name}#call-1",
+            f"supervisor/{component_name}#call-2",
+        ]
