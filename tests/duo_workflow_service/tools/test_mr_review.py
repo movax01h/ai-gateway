@@ -513,6 +513,9 @@ class TestSubmitMrReview:
         assert parsed["status"] == "success"
         assert "reviewed" in parsed["message"]
         assert "summary note posted" in parsed["message"]
+        # No drafts were created, so none are published.
+        body = json.loads(gitlab_client_mock.apost.call_args.kwargs["body"])
+        assert body["ids"] == []
 
     @pytest.mark.asyncio
     async def test_execute_with_inline_comments(
@@ -536,7 +539,10 @@ class TestSubmitMrReview:
         ]
         gitlab_client_mock.aget = AsyncMock(side_effect=aget_responses)
         gitlab_client_mock.apost = AsyncMock(
-            return_value=GitLabHttpResponse(status_code=200, body="{}")
+            side_effect=[
+                GitLabHttpResponse(status_code=201, body={"id": 101}),
+                GitLabHttpResponse(status_code=204, body=""),
+            ]
         )
 
         tool = SubmitMrReview(metadata=metadata)
@@ -554,6 +560,10 @@ class TestSubmitMrReview:
         assert parsed["status"] == "success"
         assert "1 inline comment(s) posted" in parsed["message"]
         assert "requested_changes" in parsed["message"]
+        # Only the draft this review created is published.
+        bulk_call = gitlab_client_mock.apost.call_args_list[-1]
+        assert "bulk_publish" in bulk_call.kwargs["path"]
+        assert json.loads(bulk_call.kwargs["body"])["ids"] == [101]
 
     @pytest.mark.asyncio
     async def test_execute_draft_note_failure_is_counted_not_fatal(
@@ -599,6 +609,48 @@ class TestSubmitMrReview:
         assert "Done" in body["note"]
         assert "Security issue here" in body["note"]
         assert "could not be anchored" in body["note"]
+        assert body["ids"] == []
+
+    @pytest.mark.asyncio
+    async def test_execute_publishes_created_drafts_in_order_skipping_failures(
+        self, metadata, gitlab_client_mock, mr_data, diffs_api_response
+    ):
+        """Only the drafts this review created are published, in comment order."""
+        gitlab_client_mock.aget = AsyncMock(
+            side_effect=[
+                GitLabHttpResponse(status_code=200, body=json.dumps(mr_data)),
+                GitLabHttpResponse(
+                    status_code=200, body=json.dumps(diffs_api_response)
+                ),
+            ]
+        )
+        gitlab_client_mock.apost = AsyncMock(
+            side_effect=[
+                GitLabHttpResponse(status_code=201, body={"id": 101}),
+                GitLabHttpResponse(status_code=403, body="Forbidden"),
+                GitLabHttpResponse(status_code=201, body={"id": 103}),
+                GitLabHttpResponse(status_code=204, body=""),
+            ]
+        )
+
+        tool = SubmitMrReview(metadata=metadata)
+        result = await tool._execute(
+            project_id=123,
+            merge_request_iid=45,
+            comments=[
+                {"file": "app.py", "new_line": 12, "body": "First"},
+                {"file": "app.py", "new_line": 13, "body": "Second"},
+                {"file": "app.py", "new_line": 14, "body": "Third"},
+            ],
+            verdict="requested_changes",
+        )
+
+        parsed = json.loads(result)
+        assert "2 inline comment(s) posted" in parsed["message"]
+        assert "1 inline comment(s) could not be posted" in parsed["message"]
+        bulk_call = gitlab_client_mock.apost.call_args_list[-1]
+        assert "bulk_publish" in bulk_call.kwargs["path"]
+        assert json.loads(bulk_call.kwargs["body"])["ids"] == [101, 103]
 
     @pytest.mark.asyncio
     async def test_execute_public_project_folds_comments_into_summary(
@@ -644,6 +696,7 @@ class TestSubmitMrReview:
         assert len(bulk_publish_call) == 1
         body = json.loads(bulk_publish_call[0].kwargs["body"])
         assert body["internal"] is True
+        assert body["ids"] == []
         # Neutral default heading — the tool carries no security-specific wording
         assert "Inline findings" in body["note"]
         assert "Security Findings" not in body["note"]
@@ -699,7 +752,7 @@ class TestSubmitMrReview:
         ]
         gitlab_client_mock.aget = AsyncMock(side_effect=aget_responses)
         gitlab_client_mock.apost = AsyncMock(
-            return_value=GitLabHttpResponse(status_code=200, body="{}")
+            return_value=GitLabHttpResponse(status_code=200, body={"id": 101})
         )
 
         tool = SubmitMrReview(metadata=metadata)
@@ -799,7 +852,7 @@ class TestSubmitMrReview:
             ]
         )
         gitlab_client_mock.apost = AsyncMock(
-            return_value=GitLabHttpResponse(status_code=200, body="{}")
+            return_value=GitLabHttpResponse(status_code=200, body={"id": 101})
         )
 
         tool = SubmitMrReview(metadata=metadata)
@@ -1137,15 +1190,16 @@ class TestSubmitMrReviewCreateDraftNote:
         self, metadata, gitlab_client_mock, diff_refs
     ):
         gitlab_client_mock.apost = AsyncMock(
-            return_value=GitLabHttpResponse(status_code=201, body="{}")
+            return_value=GitLabHttpResponse(status_code=201, body={"id": 7})
         )
 
         tool = SubmitMrReview(metadata=metadata)
         comment = MrReviewComment(
             file="app.py", new_line=10, old_line=5, body="Security issue"
         )
-        await tool._create_draft_note(123, 45, diff_refs, comment)
+        draft_note_id = await tool._create_draft_note(123, 45, diff_refs, comment)
 
+        assert draft_note_id == 7
         gitlab_client_mock.apost.assert_called_once()
         call_args = gitlab_client_mock.apost.call_args
         assert call_args.kwargs["path"] == (
@@ -1163,7 +1217,7 @@ class TestSubmitMrReviewCreateDraftNote:
         self, metadata, gitlab_client_mock, diff_refs
     ):
         gitlab_client_mock.apost = AsyncMock(
-            return_value=GitLabHttpResponse(status_code=201, body="{}")
+            return_value=GitLabHttpResponse(status_code=201, body={"id": 7})
         )
 
         tool = SubmitMrReview(metadata=metadata)
@@ -1186,7 +1240,7 @@ class TestSubmitMrReviewCreateDraftNote:
     ):
         """When only new_line is set, old_line should not be in the position."""
         gitlab_client_mock.apost = AsyncMock(
-            return_value=GitLabHttpResponse(status_code=201, body="{}")
+            return_value=GitLabHttpResponse(status_code=201, body={"id": 7})
         )
 
         tool = SubmitMrReview(metadata=metadata)
@@ -1203,7 +1257,7 @@ class TestSubmitMrReviewCreateDraftNote:
         self, metadata, gitlab_client_mock, diff_refs
     ):
         gitlab_client_mock.apost = AsyncMock(
-            return_value=GitLabHttpResponse(status_code=201, body="{}")
+            return_value=GitLabHttpResponse(status_code=201, body={"id": 7})
         )
 
         tool = SubmitMrReview(metadata=metadata)
@@ -1239,12 +1293,15 @@ class TestSubmitMrReviewBulkPublish:
         )
 
         tool = SubmitMrReview(metadata=metadata)
-        await tool._bulk_publish(123, 45, "requested_changes", "Found issues", True)
+        await tool._bulk_publish(
+            123, 45, [7, 8], "requested_changes", "Found issues", True
+        )
 
         gitlab_client_mock.apost.assert_called_once()
         call_args = gitlab_client_mock.apost.call_args
         assert "bulk_publish" in call_args.kwargs["path"]
         payload = json.loads(call_args.kwargs["body"])
+        assert payload["ids"] == [7, 8]
         assert payload["reviewer_state"] == "requested_changes"
         # Summary is posted exactly as the caller supplied it — no appended disclaimer.
         assert payload["note"] == "Found issues"
@@ -1259,7 +1316,7 @@ class TestSubmitMrReviewBulkPublish:
 
         tool = SubmitMrReview(metadata=metadata)
         with pytest.raises(ToolException):
-            await tool._bulk_publish(123, 45, "reviewed", None, False)
+            await tool._bulk_publish(123, 45, [], "reviewed", None, False)
 
 
 class TestSubmitMrReviewTrustLevel:
@@ -1278,10 +1335,12 @@ class TestSubmitMrReviewTrustLevel:
         )
 
         tool = SubmitMrReview(metadata=metadata)
-        await tool._bulk_publish(123, 45, None, None, False)
+        await tool._bulk_publish(123, 45, [], None, None, False)
 
         call_args = gitlab_client_mock.apost.call_args
         payload = json.loads(call_args.kwargs["body"])
+        # An explicit empty list, so the requesting user's own pending drafts stay unpublished.
+        assert payload["ids"] == []
         assert "reviewer_state" not in payload
         assert "note" not in payload
 
@@ -1295,7 +1354,7 @@ class TestSubmitMrReviewTrustLevel:
         )
 
         tool = SubmitMrReview(metadata=metadata)
-        await tool._bulk_publish(123, 45, None, "Summary text", False)
+        await tool._bulk_publish(123, 45, [], None, "Summary text", False)
 
         call_args = gitlab_client_mock.apost.call_args
         payload = json.loads(call_args.kwargs["body"])
