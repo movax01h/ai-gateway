@@ -242,7 +242,13 @@ class InternalEventsClient:
         context: EventContext = current_event_context.get()
         self._logger.info("Tracking internal event", event_name=event_name)
         new_context = {
-            **context.model_dump(exclude={"user_id"}),
+            **context.model_dump(
+                exclude={
+                    "user_id",
+                    "billing_subject_id",
+                    "billing_subject_global_user_id",
+                }
+            ),
             **kwargs,
         }
         # Merge the request-scoped context extra (e.g. the client-supplied
