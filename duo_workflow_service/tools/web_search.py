@@ -40,6 +40,7 @@ from packaging.version import Version
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from ai_gateway.models.v2.web_search_support import blocked_sites_note
 from duo_workflow_service.audit_events.context import get_audit_collector
 from duo_workflow_service.audit_events.event_types import WebSearchInvokedEvent
 from duo_workflow_service.audit_events.web_tools import (
@@ -558,9 +559,14 @@ class AgentCoreWebSearch(DuoBaseTool):
             duration_s=round(time.monotonic() - started_at, 3),
         )
 
-        return json.dumps(
-            {"results": [result.model_dump(exclude_none=True) for result in results]}
-        )
+        response: dict[str, Any] = {}
+        if blocked_domains := metadata.get("web_search_blocked_domains"):
+            response["note"] = blocked_sites_note(blocked_domains)
+        response["results"] = [
+            result.model_dump(exclude_none=True) for result in results
+        ]
+
+        return json.dumps(response)
 
     @staticmethod
     def _track_web_search(succeeded: bool) -> None:

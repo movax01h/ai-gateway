@@ -99,6 +99,11 @@ gcloud auth application-default login
   process substitution (`<(...)`) and other bashisms fail with
   `Syntax error: "(" unexpected`. Write to temp files and `diff`/`comm` them
   instead.
+  `${PIPESTATUS[0]}` also fails (`Bad substitution`) and `${PIPESTATUS}` expands
+  empty. Not every `/bin/sh` supports `set -o pipefail` (older dash rejects it), so don't
+  rely on it. To keep a command's exit status past a pipe (`tail`, `grep`, `head`), redirect
+  its output to a file, save `$?` before reading the file, and report the saved value, for
+  example `make test > /tmp/out.log 2>&1; status=$?; tail -n 50 /tmp/out.log; echo "exit=$status"`.
 
 ### Running Services
 
@@ -199,8 +204,9 @@ though `make markdownlint` works. Exception: `make test` always runs the full
 suite and takes no path argument, so to run specific tests use
 `poetry run pytest <path>`. When piping output from any command whose exit
 status matters through tools such as `tail` or `grep`, enable `set -o pipefail`
-(or otherwise preserve the producer's exit status) so a failing command cannot
-appear successful because the final pipeline command succeeded. `make test`,
+in bash, or otherwise preserve the producer's exit status (under `/bin/sh`, see the
+dash note in Development Setup) so a failing command cannot appear successful
+because the final pipeline command succeeded. `make test`,
 `check-mypy`, `check-ruff`, and `check-pylint` install required dependencies
 first via `install-test-deps`/`install-lint-deps`, and `check-mypy` also passes an
 `--exclude` flag for `scripts/vendor/*` that a bare `mypy` invocation would
@@ -426,7 +432,10 @@ from contract.contract_pb2 import Action
 
 ### Testing Conventions
 
-- Test files mirror source structure: `tests/path/to/test_module.py` for `path/to/module.py`
+- Test files mirror source structure: `tests/path/to/test_module.py` for `path/to/module.py`.
+  `check-pylint` (W5003, `file-naming-for-tests`) fails a test file with no matching source module. For a
+  cross-cutting test, add `# pylint: disable=file-naming-for-tests` on the first line, as
+  `tests/prompts/test_shipped_model_families.py` does.
 - Prefer `@pytest.mark.parametrize` over multiple near-identical test functions that only vary
   in input/expected values. This convention is used extensively already, but it requires actively
   noticing and restructuring duplicated tests — no linter flags the alternative, so don't default
