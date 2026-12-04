@@ -3,6 +3,7 @@
 # to support assistant prefill.
 # https://platform.claude.com/docs/en/about-claude/models/migration-guide#breaking-changes
 
+import json
 from typing import Any, Optional
 
 import litellm
@@ -425,56 +426,77 @@ def drop_unsupported_reasoning_content(
     ]
 
 
-# The keys Anthropic accepts on a reasoning block of a request, the same ones
+# The keys Anthropic accepts on a reasoning or server tool block of a request, the same ones
 # langchain-anthropic keeps on its own request path. A block streamed through
-# langchain-anthropic is saved with more: the streaming `index`, and whatever
+# langchain-anthropic is saved with more: the streaming `index`, `partial_json`, and whatever
 # else the API puts on a thinking delta, such as `estimated_tokens`. Anthropic
 # rejects each of them with "Extra inputs are not permitted".
-_THINKING_BLOCK_KEYS = {
+_WEB_TOOL_RESULT_KEYS = frozenset({"type", "tool_use_id", "content", "cache_control"})
+_ANTHROPIC_BLOCK_KEYS = {
     "thinking": frozenset({"type", "thinking", "signature", "cache_control"}),
     "redacted_thinking": frozenset({"type", "data", "cache_control"}),
+    "server_tool_use": frozenset({"type", "id", "name", "input", "cache_control"}),
+    "web_search_tool_result": _WEB_TOOL_RESULT_KEYS,
+    "web_fetch_tool_result": _WEB_TOOL_RESULT_KEYS,
 }
 
 
-def strip_extra_thinking_block_keys(messages: list[dict]) -> list[dict]:
-    """Keep only the keys Anthropic accepts on the reasoning blocks of assistant messages.
+def strip_extra_anthropic_block_keys(messages: list[dict]) -> list[dict]:
+    """Keep only the keys Anthropic accepts on the reasoning and server tool blocks of assistant messages.
 
-    LiteLLM forwards a ``thinking`` block of list-shaped assistant content as it is, so a conversation that had a turn
-    on the direct Anthropic route fails on every later turn that goes through LiteLLM (Vertex AI, Bedrock). Applies to
-    every provider: the removed keys are bookkeeping that no endpoint reads. Request-time only, never persisted.
+    LiteLLM forwards a ``thinking`` or server tool block of list-shaped assistant content as it is, so a conversation
+    that had a turn on the direct Anthropic route fails on every later turn that goes through LiteLLM (Vertex AI,
+    Bedrock). Applies to every provider: the removed keys are streaming bookkeeping, plus ``caller``, which only
+    programmatic tool calling uses and we do not. Request-time only, never persisted.
 
     Args:
         messages: Message dicts from the LiteLLM converter.
 
     Returns:
-        A new list with the reasoning blocks reduced to their accepted keys, or ``messages`` itself when no block
+        A new list with those blocks reduced to their accepted keys, or ``messages`` itself when no block
         carries another key.
     """
-    cleaned = [_without_extra_thinking_block_keys(message) for message in messages]
+    cleaned = [_without_extra_anthropic_block_keys(message) for message in messages]
     if all(new is old for new, old in zip(cleaned, messages)):
         return messages
     return cleaned
 
 
-def _without_extra_thinking_block_keys(message: dict) -> dict:
+def _without_extra_anthropic_block_keys(message: dict) -> dict:
     content = message.get("content")
     if message.get("role") != "assistant" or not isinstance(content, list):
         return message
 
-    blocks = [_accepted_thinking_block(block) for block in content]
+    blocks = [_accepted_anthropic_block(block) for block in content]
     if all(new is old for new, old in zip(blocks, content)):
         return message
     return {**message, "content": blocks}
 
 
-def _accepted_thinking_block(block: Any) -> Any:
+def _accepted_anthropic_block(block: Any) -> Any:
     if not isinstance(block, dict):
         return block
 
-    accepted = _THINKING_BLOCK_KEYS.get(str(block.get("type")))
+    accepted = _ANTHROPIC_BLOCK_KEYS.get(str(block.get("type")))
     if accepted is None or block.keys() <= accepted:
         return block
-    return {key: value for key, value in block.items() if key in accepted}
+    cleaned = {key: value for key, value in block.items() if key in accepted}
+    if block["type"] == "server_tool_use" and not block.get("input"):
+        cleaned["input"] = streamed_tool_input(block)
+    return cleaned
+
+
+def streamed_tool_input(block: dict) -> dict:
+    """Read a streamed tool call's arguments, which arrive in ``partial_json`` while ``input`` stays empty.
+
+    Returns:
+        The parsed arguments, or ``{}`` when ``partial_json`` is missing, invalid or not a JSON object.
+    """
+    try:
+        parsed = json.loads(block.get("partial_json") or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 # No model identifier: the model repeats what it reads, and a deployment path is noise to the user.

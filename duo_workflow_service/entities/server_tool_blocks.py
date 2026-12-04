@@ -1,6 +1,5 @@
 """Project server-side tool content blocks (e.g. web search) to UiChatLog."""
 
-import json
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from urllib.parse import urlsplit
 
 import structlog
 
+from ai_gateway.models.v2._model_compat import streamed_tool_input
 from duo_workflow_service.entities import _openai_web_search as openai_web_search
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
@@ -80,7 +80,7 @@ def fetched_urls(call_block: dict) -> list[str]:
     """Every page a fetch call read; one OpenAI ``open_page`` can read several."""
     if openai_web_search.is_call_block(call_block):
         return openai_web_search.read_urls(call_block)
-    tool_input = call_block.get("input") or _streamed_input(call_block)
+    tool_input = call_block.get("input") or streamed_tool_input(call_block)
     url = tool_input.get("url") if isinstance(tool_input, dict) else None
     return [url] if isinstance(url, str) and url else []
 
@@ -88,15 +88,6 @@ def fetched_urls(call_block: dict) -> list[str]:
 def _is_anthropic_server_tool_use_block(block: Any) -> TypeGuard[dict]:
     """Matches any ``*_tool_use`` type; bare ``tool_use`` excluded by the ``_`` prefix."""
     return isinstance(block, dict) and str(block.get("type", "")).endswith("_tool_use")
-
-
-def _streamed_input(call_block: dict) -> dict:
-    """Extract tool arguments from streamed input when `input` is unavailable."""
-    try:
-        parsed = json.loads(call_block.get("partial_json") or "{}")
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
 def _is_anthropic_server_tool_result_block(block: Any) -> TypeGuard[dict]:
@@ -246,7 +237,7 @@ class ServerToolResults:
         else:
             result = self._anthropic.get(call_block.get("id", ""))
             name = call_block.get("name") or "server_tool"
-            args = call_block.get("input") or _streamed_input(call_block)
+            args = call_block.get("input") or streamed_tool_input(call_block)
             status = ToolStatus.SUCCESS if result else ToolStatus.PENDING
             tool_response = (result or {}).get("content")
             if _is_result_error(tool_response):
