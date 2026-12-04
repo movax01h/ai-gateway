@@ -331,7 +331,6 @@ def mock_duo_workflow_service_container_fixture() -> Generator[
     from ai_gateway.config import Config  # pylint: disable=import-outside-toplevel
 
     with (
-        patch("ai_gateway.models.base.PredictionServiceAsyncClient"),
         patch("ai_gateway.searches.container.discoveryengine.SearchServiceAsyncClient"),
         patch(
             "ai_gateway.models.v2.container.connect_google_gen_vertex_ai",
