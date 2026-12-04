@@ -1883,7 +1883,7 @@ class TestModelBoundary:
 
         @staticmethod
         def _build(provider: Optional[KindModelProvider], name: Optional[str]):
-            factories = {"vertex": Mock(), "anthropic": Mock(), "litellm": Mock()}
+            factories = {"anthropic": Mock(), "litellm": Mock()}
             payload = Mock(
                 prompt_id=None,
                 model_provider=provider,
@@ -1895,7 +1895,6 @@ class TestModelBoundary:
                 payload,
                 Mock(),
                 Mock(),
-                factories["vertex"],
                 factories["anthropic"],
                 factories["litellm"],
                 Mock(),
@@ -1924,16 +1923,6 @@ class TestModelBoundary:
                 ),
                 "boundary.self_hosted",
                 id="litellm",
-            ),
-            pytest.param(
-                None,
-                None,
-                "vertex",
-                _boundary_claim(
-                    {"set_by": "acme", "policy_version": 7}, gitlab_hosted=False
-                ),
-                "boundary.gitlab_hosted",
-                id="vertex",
             ),
         ]
 
@@ -1977,7 +1966,6 @@ class TestModelBoundary:
                 pytest.param(
                     KindModelProvider.LITELLM, "mistral", "mistral", id="litellm"
                 ),
-                pytest.param(None, None, "this model", id="vertex"),
             ],
         )
         def test_any_models_block_refuses_a_model_outside_the_catalog(
