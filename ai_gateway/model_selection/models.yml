@@ -701,6 +701,8 @@ models:
     max_context_tokens: 1_000_000  # https://console.aws.amazon.com/bedrock/home#/model-catalog/serverless/anthropic.claude-opus-4-6-v1
     model_class_provider: litellm
     uses_cache_breakpoints: true
+    family:
+      - claude
     effort_levels: *claude_4_6_effort
     params:
       model: bedrock/global.anthropic.claude-opus-4-6-v1
@@ -1090,7 +1092,7 @@ models:
     max_context_tokens: 1_000_000
     model_class_provider: google_genai
     family:
-      - google_genai
+      - gemini
     effort_levels: &gemini_3_effort [low, medium, high]
     params:
       model: "gemini-3.1-pro-preview"
