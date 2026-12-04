@@ -418,11 +418,6 @@ memory as one snapshot. `AIGW_MODEL_SELECTION__CATALOG__STORAGE` selects the pro
 - `env`: one single-file catalog in `AIGW_MODEL_SELECTION__CATALOG__CONTENT`, set at deploy time. For GitLab.com,
   where the catalog repository's activation job writes it to Vault and a deployment picks it up. See
   [Catalog from an environment variable](#catalog-from-an-environment-variable).
-- `repo`: one `catalog.yml` read from a GitLab repository through the GitLab API. For GitLab.com only. The
-  latest release of the repository is the active catalog: the provider looks up the tag of the latest release
-  (by `released_at`), reads `catalog.yml` at that tag, and reports the tag as the catalog version. To read a
-  fixed tag, branch or commit instead, set `AIGW_MODEL_SELECTION__CATALOG__REPO_REF`. Useful for evaluating a
-  catalog change that is not released yet, for example in CEF.
 
 A single-file catalog (`catalog.yml`) holds the top-level keys of the three files in one document: `models`,
 `configurable_unit_primitives`, `flows` and `restricted_models`, each with the schema it has in its file. An
@@ -430,7 +425,7 @@ optional `version` key names the catalog version; the activation job sets it to 
 edited by hand. `python -m ai_gateway.catalog combine` prints the shipped files as one such catalog, comments
 and YAML anchors included, and checks that it parses to the same data as the separate files.
 
-With storage `env` or `repo`, AI Gateway and the Duo Workflow Service load the catalog at startup and run
+With storage `env`, AI Gateway and the Duo Workflow Service load the catalog at startup and run
 `ModelSelectionConfig.validate()` on it, with the environment overrides applied, before they take traffic. If the
 catalog cannot be read or is invalid, the process does not start: the deployment stops and the previous revision
 keeps serving. With storage `file`, the catalog still loads on first use, and this repository's CI checks it.

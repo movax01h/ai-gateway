@@ -2,9 +2,8 @@
 
 The model catalog is the data in ``models.yml``, ``unit_primitives.yml`` and ``model_restrictions.yml``. A
 ``CatalogProvider`` reads it and hands back the parsed YAML documents; ``ModelSelectionConfig`` validates them and
-builds its in-memory snapshot. By default it reads the files shipped in the image (``file``). GitLab.com can read
-the catalog from an environment variable set at deploy time (``env``), or from a repository through the GitLab API
-(``repo``).
+builds its in-memory snapshot. By default it reads the files shipped in the image (``file``). GitLab.com reads
+the catalog from an environment variable set at deploy time (``env``).
 """
 
 import base64
@@ -18,9 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote
 
-import httpx
 import yaml
 from pydantic import SecretStr
 
@@ -33,7 +30,6 @@ __all__ = [
     "CatalogProvider",
     "EnvCatalogProvider",
     "FileCatalogProvider",
-    "RepoCatalogProvider",
     "SingleFileCatalogProvider",
     "catalog_provider_from_config",
     "decode_catalog",
@@ -71,8 +67,8 @@ class CatalogDocuments:
         models: The ``models.yml`` document (``{"models": [...]}``).
         unit_primitives: The ``unit_primitives.yml`` document (``configurable_unit_primitives`` and ``flows``).
         model_restrictions: The ``model_restrictions.yml`` document (``{"restricted_models": [...]}``).
-        version: Identifies this version of the catalog: for ``repo``, the release tag, or the SHA of the last commit
-            that changed the file when a ref is pinned; a content hash otherwise.
+        version: Identifies this version of the catalog: the ``version`` key of a single-file catalog when it has
+            one, a content hash otherwise.
     """
 
     models: dict[str, Any]
@@ -210,7 +206,7 @@ class CatalogProvider(ABC):
     @property
     @abstractmethod
     def storage(self) -> str:
-        """The name of the storage, for logs and metrics (``file``, ``repo`` or ``env``)."""
+        """The name of the storage, for logs and metrics (``file`` or ``env``)."""
 
     @abstractmethod
     def load(self) -> CatalogDocuments:
@@ -301,107 +297,6 @@ class EnvCatalogProvider(CatalogProvider):
         )
 
 
-class RepoCatalogProvider(CatalogProvider):
-    """Reads a single-file catalog from a GitLab repository through the GitLab API.
-
-    By default it reads the file at the tag of the repository's latest release (by ``released_at``), and the
-    version is that tag. With ``ref``, it reads the file at that tag, branch or commit instead, and the version is
-    the SHA of the last commit that changed the file there.
-
-    Reads are synchronous: they run at startup and, from a later phase, on a background refresh, never on the
-    request path.
-    """
-
-    def __init__(
-        self,
-        *,
-        gitlab_url: str,
-        project: str,
-        path: str,
-        token: SecretStr,
-        ref: Optional[str] = None,
-        timeout: float = 10.0,
-        transport: Optional[httpx.BaseTransport] = None,
-    ) -> None:
-        project_url = (
-            f"{gitlab_url.rstrip('/')}/api/v4/projects/{quote(project, safe='')}"
-        )
-        self._releases_url = f"{project_url}/releases"
-        self._file_url = f"{project_url}/repository/files/{quote(path, safe='')}"
-        self._ref = ref or None
-        self._path = path
-        self._token = token
-        self._timeout = timeout
-        self._transport = transport
-
-    @property
-    def storage(self) -> str:
-        return "repo"
-
-    def load(self) -> CatalogDocuments:
-        try:
-            with httpx.Client(
-                timeout=self._timeout,
-                transport=self._transport,
-                headers={"PRIVATE-TOKEN": self._token.get_secret_value()},
-            ) as client:
-                ref = self._ref or self._latest_release_tag(client)
-                body = self._get_json(
-                    client, self._file_url, {"ref": ref}, f"{self._path} at {ref}"
-                )
-        except httpx.HTTPError as exc:
-            raise CatalogLoadError(
-                f"Could not reach the catalog repository: {type(exc).__name__}"
-            ) from exc
-
-        try:
-            content = base64.b64decode(body["content"], validate=True)
-            version = ref if self._ref is None else str(body["last_commit_id"])
-        except (ValueError, KeyError, TypeError) as exc:
-            raise CatalogLoadError(
-                "Catalog repository returned an unexpected response"
-            ) from exc
-
-        return CatalogDocuments.from_catalog_document(
-            _parse_yaml(content, self._path), version
-        )
-
-    def _latest_release_tag(self, client: httpx.Client) -> str:
-        releases = self._get_json(
-            client,
-            self._releases_url,
-            {"order_by": "released_at", "sort": "desc", "per_page": 1},
-            "the latest release",
-        )
-        if releases == []:
-            raise CatalogLoadError("Catalog repository has no releases")
-        try:
-            tag = releases[0]["tag_name"]
-        except (KeyError, TypeError, IndexError) as exc:
-            raise CatalogLoadError(
-                "Catalog repository returned an unexpected response"
-            ) from exc
-        if not isinstance(tag, str) or not tag:
-            raise CatalogLoadError("Catalog repository returned an unexpected response")
-        return tag
-
-    @staticmethod
-    def _get_json(
-        client: httpx.Client, url: str, params: dict[str, Any], what: str
-    ) -> Any:
-        response = client.get(url, params=params)
-        if response.status_code != httpx.codes.OK:
-            raise CatalogLoadError(
-                f"Catalog repository returned HTTP {response.status_code} for {what}"
-            )
-        try:
-            return response.json()
-        except ValueError as exc:
-            raise CatalogLoadError(
-                "Catalog repository returned an unexpected response"
-            ) from exc
-
-
 def catalog_provider_from_config(
     config: ConfigModelCatalog, shipped_files: FileCatalogProvider
 ) -> CatalogProvider:
@@ -416,16 +311,4 @@ def catalog_provider_from_config(
             # ConfigModelCatalog already rejects this; kept for the type checker.
             raise ValueError("model catalog storage 'env' needs content")
         return EnvCatalogProvider(config.content)
-    if config.storage == "repo":
-        if config.repo_token is None:
-            # ConfigModelCatalog already rejects this; kept for the type checker.
-            raise ValueError("model catalog storage 'repo' needs repo_token")
-        return RepoCatalogProvider(
-            gitlab_url=config.repo_gitlab_url,
-            project=config.repo_project,
-            ref=config.repo_ref or None,
-            path=config.repo_path,
-            token=config.repo_token,
-            timeout=config.repo_timeout,
-        )
     return shipped_files

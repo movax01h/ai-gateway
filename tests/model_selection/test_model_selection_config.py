@@ -2904,25 +2904,6 @@ class TestCatalogSnapshot:
 
         assert not errors
 
-    def test_instance_reads_the_catalog_storage_setting(self):
-        ModelSelectionConfig._instance = None
-        mock_config = MagicMock()
-        mock_config.model_selection.default_models = {}
-        mock_config.model_selection.model_params = {}
-        mock_config.model_selection.prompt_params = {}
-        mock_config.model_selection.model_releases = None
-        mock_config.model_selection.catalog = ConfigModelCatalog(
-            storage="repo", repo_project="group/catalog", repo_token=SecretStr("t")
-        )
-
-        with patch(
-            "ai_gateway.model_selection.model_selection_config.get_config",
-            return_value=mock_config,
-        ):
-            instance = ModelSelectionConfig.instance()
-
-        assert instance.catalog_storage == "repo"
-
 
 def _provenance_model(identifier, base_model=None, provider="Anthropic", family=None):
     lines = [
