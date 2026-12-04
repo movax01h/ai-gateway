@@ -215,7 +215,7 @@ BUILTIN_MODEL_METADATA: Dict[str, Dict[str, Any]] = {
 # Without an entry in its bundled `bedrock_converse_models`, LiteLLM sends a Bedrock
 # model to InvokeModel, which only fits the Anthropic entries above. Ergo answers on
 # Converse, so it is added to that set until a LiteLLM release ships it there.
-BUILTIN_CONVERSE_BASE_MODELS = ("amazon.ergo-1.0",)
+_BUILTIN_CONVERSE_BASE_MODELS = ("amazon.ergo-1.0",)
 
 
 def register_builtin_models() -> None:
@@ -225,7 +225,7 @@ def register_builtin_models() -> None:
     Safe to call multiple
     times; LiteLLM's `register_model` is idempotent for identical metadata.
     """
-    litellm.bedrock_converse_models.update(BUILTIN_CONVERSE_BASE_MODELS)
+    litellm.bedrock_converse_models.update(_BUILTIN_CONVERSE_BASE_MODELS)
 
     try:
         register_model(BUILTIN_MODEL_METADATA)

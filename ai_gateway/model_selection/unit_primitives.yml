@@ -181,6 +181,7 @@ configurable_unit_primitives:
       small: claude_haiku_4_5_20251001_vertex
       large: claude_sonnet_5_5_vertex
     selectable_models:
+      - "amazon_ergo_1_0_bedrock"
       - "claude_sonnet_4_6"
       - "claude_sonnet_4_6_vertex"
       - "claude_sonnet_4_6_bedrock"
@@ -257,7 +258,6 @@ configurable_unit_primitives:
       - "gpt_6_2_sol_bedrock"
       - "gpt_6_sol_bedrock"
       - "gpt_6_luna_bedrock"
-      - "amazon_ergo_1_0_bedrock"
       - "gpt_6_luna"
       - "gpt_6_sol"
       - "kimi_k3_fireworks"
@@ -279,6 +279,7 @@ configurable_unit_primitives:
       small: claude_haiku_4_5_20251001_vertex
       large: claude_sonnet_5_5_vertex
     selectable_models:
+      - "amazon_ergo_1_0_bedrock"
       - "claude_haiku_4_5_20251001"
       - "claude_haiku_4_5_20251001_bedrock"
       - "claude_haiku_4_5_20251001_vertex"
@@ -355,7 +356,6 @@ configurable_unit_primitives:
       - "gpt_6_2_sol_bedrock"
       - "gpt_6_sol_bedrock"
       - "gpt_6_luna_bedrock"
-      - "amazon_ergo_1_0_bedrock"
       - "gpt_6_luna"
       - "gpt_6_sol"
       - "kimi_k3_fireworks"
@@ -401,6 +401,7 @@ configurable_unit_primitives:
           - unused
       classifier: claude_haiku_5_5_vertex
     selectable_models:
+      - "amazon_ergo_1_0_bedrock"
       - "claude_sonnet_4_6"
       - "claude_sonnet_4_6_vertex"
       - "claude_sonnet_4_6_bedrock"
@@ -475,7 +476,6 @@ configurable_unit_primitives:
       - "gpt_6_2_sol_bedrock"
       - "gpt_6_sol_bedrock"
       - "gpt_6_luna_bedrock"
-      - "amazon_ergo_1_0_bedrock"
       - "gpt_6_luna"
       - "gpt_6_sol"
       - "kimi_k3_fireworks"
