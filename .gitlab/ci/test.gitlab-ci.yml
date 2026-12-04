@@ -14,6 +14,8 @@ tests:unit:
   # poetry.lock change) it installs for itself, so don't wait on the build stage.
   needs: []
   script:
+    # The real-ripgrep glob test in test_bl_discovery.py needs `rg`. The test fails in CI when `rg` is missing.
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ripgrep > /dev/null
     - make test-coverage-ci
     # On MRs, check that the changed lines have test coverage. This runs here and
     # not in a separate job, because it only needs the coverage report from the
