@@ -141,6 +141,12 @@ make test-integration
 make test-watch
 ```
 
+`make test` and `pytest tests` skip `integration_tests/` (outside pytest's `testpaths`), and CI's
+`tests:integration` job runs it. `make test` also skips `agent_tests/` and `litellm_param_tests/`. When you
+remove or rename code, run `git grep <symbol>` over the whole repo. To run the in-process Duo Workflow tests,
+use `poetry run pytest integration_tests/duo_workflow_service/`. The rest of `integration_tests/` needs a
+running AI Gateway (see `docs/tests.md`), so `make test-integration` fails without one.
+
 On merge requests, `tests:unit` also checks that every changed line has test
 coverage (`diff-cover --fail-under=100`), so 100% of the lines you add or change
 must be covered. Run the same check locally before you push:
@@ -654,6 +660,10 @@ Pipelines defined in `.gitlab-ci.yml` and `.gitlab/ci/*.gitlab-ci.yml`:
 Merge requests that change only files under `docs/` and `.gitlab/duo/` run a short pipeline without the image builds,
 the code tests and the scans. The exception is a doc that a test reads, such as `docs/flow_registry/experimental.md`,
 which keeps the full pipeline. See `workflow:rules` in `.gitlab-ci.yml` for the exact paths.
+
+`danger-review` fails merge requests of 1000 or more changed lines unless they carry the
+`pipeline::skip-large-diff` label (`danger/large_diff/Dangerfile`). If a change is large but can't be
+split (for example deleting a feature and its tests), add the label when you create the MR.
 
 Waiting for a pipeline: `glab ci get` is a point-in-time read — prefer
 `glab ci status --wait --branch <branch>` (or poll the API with backoff) over
