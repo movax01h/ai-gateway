@@ -186,7 +186,8 @@ def test_developer_4_0_0_reviews_with_decisions_then_the_reviewer():
 
 @pytest.mark.parametrize("version", [REVIEWED_VERSION, DEVELOPER_4_VERSION])
 def test_a_workspace_template_subagent_gets_the_reviewer(version):
-    """A subagent synthesized from the user's workspace agent template reviews its promoted calls too."""
+    """A subagent synthesized from the user's workspace agent template reviews its promoted calls too, and so does the
+    developer agent that coordinates it."""
     built = _build_registry_flow(
         version,
         workspace_agents=("tester",),
@@ -196,6 +197,8 @@ def test_a_workspace_template_subagent_gets_the_reviewer(version):
         ),
     )
 
+    # Workspace agents make developer_agent a supervisor, and it keeps its own review.
+    assert built.get("developer_agent") is not None
     classifier = built[WORKSPACE_AGENT]
     assert classifier is not None
     assert classifier.backend_name == ToolApprovalBackendName.OPENAI_DECISIONS
