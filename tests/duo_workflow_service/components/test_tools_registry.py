@@ -917,17 +917,8 @@ async def test_registry_toolset_with_tool_options(gl_http_client, project_mock):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "pinned, error",
-    [
-        pytest.param(100, None, id="pinned-100"),
-        # Out-of-range values fail at load, when the toolset is built.
-        pytest.param(500, "Tool option 'per_page'", id="pinned-above-max"),
-        pytest.param(0, "Tool option 'per_page'", id="pinned-zero"),
-    ],
-)
 async def test_blob_search_page_size_tool_option_overrides_the_model(
-    gl_http_client, project_mock, pinned, error
+    gl_http_client, project_mock
 ):
     """A flow that pins `per_page` for blob search wins over the model's value."""
     registry = await ToolsRegistry.configure(
@@ -940,12 +931,7 @@ async def test_blob_search_page_size_tool_option_overrides_the_model(
         outbox=_outbox,
         project=project_mock,
     )
-    tool_options = {"gitlab_blob_search": {"per_page": pinned}}
-
-    if error:
-        with pytest.raises(ValueError, match=error):
-            registry.toolset(["gitlab_blob_search"], tool_options=tool_options)
-        return
+    tool_options = {"gitlab_blob_search": {"per_page": 100}}
 
     toolset = registry.toolset(["gitlab_blob_search"], tool_options=tool_options)
     gl_http_client.aget.return_value = GitLabHttpResponse(
@@ -962,6 +948,28 @@ async def test_blob_search_page_size_tool_option_overrides_the_model(
 
     assert gl_http_client.aget.call_args.kwargs["params"]["per_page"] == 100
     assert result["incomplete"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [0, 500])
+async def test_blob_search_page_size_tool_option_out_of_range_fails_at_load(
+    gl_http_client, project_mock, pinned
+):
+    """An out-of-range pinned `per_page` is rejected when the toolset is built."""
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["read_only_gitlab"],
+            "gitlab_host": "gitlab.example.com",
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+    )
+    tool_options = {"gitlab_blob_search": {"per_page": pinned}}
+
+    with pytest.raises(ValueError, match="Tool option 'per_page'"):
+        registry.toolset(["gitlab_blob_search"], tool_options=tool_options)
 
 
 @pytest.mark.asyncio
