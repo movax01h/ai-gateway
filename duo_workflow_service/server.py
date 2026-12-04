@@ -47,6 +47,7 @@ from ai_gateway.model_selection import (
     RestrictedModelAccessError,
     ensure_paid_credits_model_access,
     ensure_restricted_model_access,
+    load_model_catalog,
 )
 from ai_gateway.prompts import BasePromptRegistry
 from ai_gateway.response_schemas.registry import schema_index
@@ -2031,7 +2032,9 @@ async def serve(config: Config, port: int) -> None:
             CorrelationIdInterceptor(),
             RequestMetadataLogInterceptor(),
             AuthenticationInterceptor(config, reflection_enabled=reflection_enabled),
-            FeatureFlagInterceptor(),
+            FeatureFlagInterceptor(
+                disallowed_flags=config.feature_flags.disallowed_flags
+            ),
             InternalEventsInterceptor(),
             ModelMetadataInterceptor(),
             MonitoringInterceptor(),
@@ -2039,6 +2042,9 @@ async def serve(config: Config, port: int) -> None:
         options=server_options,
     )
     contract_pb2_grpc.add_DuoWorkflowServicer_to_server(DuoWorkflowService(), server)
+    # A catalog not shipped in the image (storage env or repo) is loaded and checked before the service reports
+    # SERVING, and an invalid one stops startup. Off the event loop, because storage repo reads the catalog repository.
+    await asyncio.to_thread(load_model_catalog)
     health_servicer = health.aio.HealthServicer()
     await set_health_status(health_servicer, health_pb2.HealthCheckResponse.SERVING)
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)

@@ -42,3 +42,5 @@ AIGW_AUDIT_EVENT__ENABLED: "true"
 AIGW_MODEL_SELECTION__PAID_CREDIT_MODELS_GATE_MODE: "enforce"
 # Opt in to the Support KB search tool, which sends user text to support.gitlab.com. GitLab-operated only.
 AIGW_SUPPORT_KB_SEARCH__ENABLED: "true"
+# Feature flags that self-managed instances cannot turn on. Keep AI Gateway and DWS in sync.
+AIGW_FEATURE_FLAGS__DISALLOWED_FLAGS: '{"self-managed": ["expanded_ai_logging", "ai_model_release", "ai_model_catalog"]}'

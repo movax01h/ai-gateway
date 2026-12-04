@@ -45,7 +45,11 @@ from ai_gateway.code_suggestions.processing.pre import PromptTooLongError
 from ai_gateway.config import Config, setup_litellm
 from ai_gateway.container import ContainerApplication
 from ai_gateway.instrumentators.threads import monitor_threads
-from ai_gateway.model_selection import ModelBoundaryRefusal, RestrictedModelAccessError
+from ai_gateway.model_selection import (
+    ModelBoundaryRefusal,
+    RestrictedModelAccessError,
+    load_model_catalog,
+)
 from ai_gateway.models import ModelAPIError
 from ai_gateway.models.base import ModelAPICallError
 from ai_gateway.profiling import setup_profiling
@@ -116,6 +120,10 @@ async def lifespan(app: FastAPI):
         )
 
     setup_litellm(config)
+
+    # A catalog not shipped in the image (storage env or repo) is loaded and checked before the first request, and
+    # an invalid one stops startup. Off the event loop, because storage repo reads the catalog repository.
+    await asyncio.to_thread(load_model_catalog)
 
     yield
 

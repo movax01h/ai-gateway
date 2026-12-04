@@ -1,4 +1,5 @@
 import functools
+import operator
 import random
 import re
 import threading
@@ -26,6 +27,7 @@ from ai_gateway.catalog import (
     FileCatalogProvider,
     catalog_provider_from_config,
 )
+from ai_gateway.catalog.metrics import record_catalog_version
 from ai_gateway.config import (
     ModelReleaseFeatureAttachment,
     ModelReleasesPayload,
@@ -457,13 +459,18 @@ class UnitPrimitiveConfig(BaseModel):
         )
 
 
+def shipped_catalog_paths() -> tuple[Path, Path, Path]:
+    """Return the paths of the catalog files shipped in the image, in single-file catalog order."""
+    return (
+        MODELS_CONFIG_PATH,
+        UNIT_PRIMITIVE_CONFIG_PATH,
+        MODEL_RESTRICTIONS_CONFIG_PATH,
+    )
+
+
 def shipped_catalog_provider() -> FileCatalogProvider:
     """Return the provider for the catalog files shipped in the image."""
-    return FileCatalogProvider(
-        models_path=MODELS_CONFIG_PATH,
-        unit_primitives_path=UNIT_PRIMITIVE_CONFIG_PATH,
-        model_restrictions_path=MODEL_RESTRICTIONS_CONFIG_PATH,
-    )
+    return FileCatalogProvider(*shipped_catalog_paths())
 
 
 class _CatalogSnapshot:
@@ -510,6 +517,53 @@ def _one_snapshot(method: _Method) -> _Method:
     return cast(_Method, wrapper)
 
 
+_Result = TypeVar("_Result")
+
+
+def _strictest_of_rollout_catalogs(
+    combine: Callable[[_Result, _Result], _Result],
+) -> Callable[[Callable[..., _Result]], Callable[..., _Result]]:
+    """Run an access check against both catalogs during a feature flag rollout, and combine the results.
+
+    During a rollout, ``FeatureFlag.AI_MODEL_CATALOG`` picks the catalog per request, and that flag comes from a
+    request header. Checks that deny access read both catalogs instead, so the flag cannot pick a weaker one:
+    ``combine`` keeps the stricter of the two results. Outside a rollout, the check reads one snapshot, as with
+    ``_one_snapshot``.
+    """
+
+    def decorator(method: Callable[..., _Result]) -> Callable[..., _Result]:
+        @functools.wraps(method)
+        def wrapper(self: "ModelSelectionConfig", *args: Any, **kwargs: Any) -> _Result:
+            if self._pinned:
+                return method(self, *args, **kwargs)
+            return functools.reduce(
+                combine,
+                (
+                    method(self._pinned_to(snapshot), *args, **kwargs)
+                    for snapshot in self._access_check_snapshots()
+                ),
+            )
+
+        return wrapper
+
+    return decorator
+
+
+def _intersect_allowed_flows(
+    first: Optional[frozenset[str]], second: Optional[frozenset[str]]
+) -> Optional[frozenset[str]]:
+    """Combine two ``restricted_flows_for`` results: restricted if either restricts, to flows both allow."""
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return first & second
+
+
+def _union_sorted(first: list[str], second: list[str]) -> list[str]:
+    return sorted({*first, *second})
+
+
 class ModelSelectionConfig:
     _instance: Optional["ModelSelectionConfig"] = None
 
@@ -521,12 +575,22 @@ class ModelSelectionConfig:
         model_releases: Optional[str] = None,
         models_for_tags_override: dict[str, dict[str, str]] | None = None,
         catalog_provider: Optional[CatalogProvider] = None,
+        rollout_fallback_provider: Optional[CatalogProvider] = None,
     ) -> None:
+        """Create a model selection config.
+
+        Args:
+            catalog_provider: Where the catalog is read from. Defaults to the files shipped in the image.
+            rollout_fallback_provider: For a feature flag rollout of ``catalog_provider``: the catalog for every
+                request without ``FeatureFlag.AI_MODEL_CATALOG``, and for any use outside a request.
+        """
         self._catalog_provider: CatalogProvider = (
             catalog_provider or shipped_catalog_provider()
         )
+        self._rollout_fallback_provider = rollout_fallback_provider
         # Replaced as a whole, never changed in place; see _CatalogSnapshot.
         self._snapshot: Optional[_CatalogSnapshot] = None
+        self._rollout_fallback_snapshot: Optional[_CatalogSnapshot] = None
         self._snapshot_lock = threading.Lock()
         # True on a view from _pinned_to, which always reads the same snapshot.
         self._pinned = False
@@ -552,6 +616,8 @@ class ModelSelectionConfig:
         if cls._instance is None:
             cfg = get_config()
             model_releases = cfg.model_selection.model_releases
+            catalog = cfg.model_selection.catalog
+            rollout = catalog.feature_flag_rollout and catalog.storage != "file"
             cls._instance = cls(
                 default_models_override=cfg.model_selection.default_models,
                 model_params_override=cfg.model_selection.model_params,
@@ -561,14 +627,17 @@ class ModelSelectionConfig:
                 ),
                 models_for_tags_override=cfg.model_selection.models_for_tags,
                 catalog_provider=catalog_provider_from_config(
-                    cfg.model_selection.catalog, shipped_catalog_provider()
+                    catalog, shipped_catalog_provider()
+                ),
+                rollout_fallback_provider=(
+                    shipped_catalog_provider() if rollout else None
                 ),
             )
         return cls._instance
 
     @property
     def catalog_storage(self) -> str:
-        """The storage the catalog is read from (``file`` or ``repo``)."""
+        """The storage the catalog is read from (``file``, ``repo`` or ``env``)."""
         return self._catalog_provider.storage
 
     @property
@@ -577,14 +646,65 @@ class ModelSelectionConfig:
         return self._current().version
 
     def _current(self) -> _CatalogSnapshot:
-        """Return the current snapshot, loading the catalog on first use."""
+        """Return the snapshot for the current request, loading the catalog on first use.
+
+        During a feature flag rollout, that is the configured catalog only with ``FeatureFlag.AI_MODEL_CATALOG``.
+        """
+        if self._pinned:
+            return cast(_CatalogSnapshot, self._snapshot)
+        if self._rollout_fallback_provider is not None and not is_feature_enabled(
+            FeatureFlag.AI_MODEL_CATALOG
+        ):
+            return self._rollout_fallback_current(self._rollout_fallback_provider)
+        return self._configured_current()
+
+    def _access_check_snapshots(self) -> list[_CatalogSnapshot]:
+        """Return the snapshots an access check reads: both catalogs during a rollout, else the current one."""
+        if self._rollout_fallback_provider is None:
+            return [self._current()]
+        return [
+            self._configured_current(),
+            self._rollout_fallback_current(self._rollout_fallback_provider),
+        ]
+
+    def _configured_current(self) -> _CatalogSnapshot:
+        """Return the snapshot of the configured catalog, loading it on first use."""
         snapshot = self._snapshot
         if snapshot is not None:
             return snapshot
         with self._snapshot_lock:
             if self._snapshot is None:
-                self._snapshot = self._build_snapshot(self._catalog_provider.load())
+                self._snapshot = self._load_snapshot(self._catalog_provider)
             return self._snapshot
+
+    def _rollout_fallback_current(self, provider: CatalogProvider) -> _CatalogSnapshot:
+        snapshot = self._rollout_fallback_snapshot
+        if snapshot is not None:
+            return snapshot
+        with self._snapshot_lock:
+            if self._rollout_fallback_snapshot is None:
+                self._rollout_fallback_snapshot = self._load_snapshot(provider)
+            return self._rollout_fallback_snapshot
+
+    def _load_snapshot(self, provider: CatalogProvider) -> _CatalogSnapshot:
+        """Load and build a snapshot that goes into use right away."""
+        snapshot = self._build_snapshot(provider.load())
+        record_catalog_version(provider.storage, snapshot.version)
+        return snapshot
+
+    def load_at_startup(self) -> None:
+        """Load and check a catalog that is not shipped in the image, before the service takes traffic.
+
+        With storage ``env`` or ``repo``, this loads the catalog and runs validate() on it, with the env overrides
+        applied. A failure raises, so the process does not start: the deployment stops, and the previous revision
+        keeps serving. During a feature flag rollout, it also loads the shipped files. With storage ``file``, the
+        catalog keeps loading on first use; this repository's CI checks the shipped files.
+        """
+        if self._catalog_provider.storage == "file":
+            return
+        self.refresh(validate=True)
+        if self._rollout_fallback_provider is not None:
+            self._rollout_fallback_current(self._rollout_fallback_provider)
 
     def _build_snapshot(self, documents: CatalogDocuments) -> _CatalogSnapshot:
         """Validate one catalog version and apply the env overrides to it.
@@ -1198,17 +1318,19 @@ class ModelSelectionConfig:
         with self._snapshot_lock:
             self._snapshot = snapshot
             self._model_provenance = None
+        record_catalog_version(self.catalog_storage, snapshot.version)
         log.info(
             "Model catalog loaded",
             catalog_storage=self.catalog_storage,
             catalog_version=snapshot.version,
         )
 
-    @_one_snapshot
     def get_proxy_models_for_provider(self, provider: str) -> list[str]:
         """Get list of allowed model names for a provider's proxy endpoint.
 
-        Restricted models (model_restrictions.yml) are never exposed on the proxy.
+        Restricted models (model_restrictions.yml) are never exposed on the proxy. The models come from the catalog
+        of the current request, and the restriction check reads both catalogs during a rollout, so a model either
+        catalog restricts is left out.
 
         Args:
             provider: The provider name (e.g., "anthropic", "openai")
@@ -1216,13 +1338,17 @@ class ModelSelectionConfig:
         Returns:
             List of model names allowed for proxy
         """
-        llm_definitions = self.get_llm_definitions()
+        # Not @_one_snapshot: on a pinned view, restricted_flows_for would read only that snapshot. The model list is
+        # still read from one snapshot, by the single get_llm_definitions() call.
+        models = [
+            llm_def.params.model
+            for llm_def in self.get_llm_definitions().values()
+            if llm_def.supports_proxy_provider(provider) and llm_def.params.model
+        ]
         return [
-            llm_def.params.model or ""
-            for llm_def in llm_definitions.values()
-            if llm_def.supports_proxy_provider(provider)
-            and llm_def.params.model
-            and self.restricted_flows_for(models=[llm_def.params.model]) is None
+            model
+            for model in models
+            if self.restricted_flows_for(models=[model]) is None
         ]
 
     def _restricted_definitions(self) -> list[tuple[LLMDefinition, frozenset[str]]]:
@@ -1238,7 +1364,7 @@ class ModelSelectionConfig:
             if llm_def.gitlab_identifier in flows_by_identifier
         ]
 
-    @_one_snapshot
+    @_strictest_of_rollout_catalogs(_intersect_allowed_flows)
     def restricted_flows_for(
         self,
         identifiers: Iterable[Optional[str]] = (),
@@ -1272,7 +1398,7 @@ class ModelSelectionConfig:
                 allowed = flows if allowed is None else allowed & flows
         return allowed
 
-    @_one_snapshot
+    @_strictest_of_rollout_catalogs(_union_sorted)
     def paid_credit_models_for(
         self,
         identifiers: Iterable[Optional[str]] = (),
@@ -1303,9 +1429,9 @@ class ModelSelectionConfig:
             if llm_def.requires_paid_credits
         ]
 
-    @_one_snapshot
+    @_strictest_of_rollout_catalogs(operator.or_)
     def all_restricted_flows(self) -> frozenset[str]:
-        """Return every flow id that some restricted model is restricted to."""
+        """Return every flow id that some restricted model is restricted to, in either catalog during a rollout."""
         return frozenset(
             flow for _, flows in self._restricted_definitions() for flow in flows
         )
@@ -1488,3 +1614,8 @@ def ensure_paid_credits_model_access(
 
 def validate_model_selection_config():
     ModelSelectionConfig.instance().validate()
+
+
+def load_model_catalog() -> None:
+    """Load and check the model catalog at startup; see ``ModelSelectionConfig.load_at_startup``."""
+    ModelSelectionConfig.instance().load_at_startup()

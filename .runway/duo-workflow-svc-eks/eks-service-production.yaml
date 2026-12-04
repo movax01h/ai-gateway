@@ -25,6 +25,8 @@ duo-workflow-svc-eks:
       # Paid credit models gate, enforce: reject models marked requires_paid_credits for
       # self-managed trials without purchased GitLab Credits. Keep AI Gateway and DWS in sync.
       AIGW_MODEL_SELECTION__PAID_CREDIT_MODELS_GATE_MODE: "enforce"
+      # Feature flags that self-managed instances cannot turn on. Keep AI Gateway and DWS in sync.
+      AIGW_FEATURE_FLAGS__DISALLOWED_FLAGS: '{"self-managed": ["expanded_ai_logging", "ai_model_release", "ai_model_catalog"]}'
 
   workloadSecrets:
     - name: env-vars

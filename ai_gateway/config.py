@@ -534,7 +534,7 @@ ActorLimitMode = Literal["off", "log", "enforce"]
 
 PaidCreditModelsGateMode = Literal["off", "log", "enforce"]
 
-CatalogStorage = Literal["file", "repo"]
+CatalogStorage = Literal["file", "repo", "env"]
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -547,7 +547,23 @@ class ConfigModelCatalog(BaseModel):
         description=(
             "'file': the models.yml, unit_primitives.yml and model_restrictions.yml shipped in the "
             "image. 'repo': a single catalog file in a GitLab repository, read through the GitLab API "
-            "(GitLab.com only)."
+            "(GitLab.com only). 'env': a single-file catalog in content, set at deploy time (GitLab.com only)."
+        ),
+    )
+    content: Optional[SecretStr] = Field(
+        default=None,
+        description=(
+            "The catalog for storage 'env': the value `python -m ai_gateway.catalog encode` prints (compact "
+            "JSON, gzip, then base64), or a single-file catalog as plain JSON or YAML. Required when storage "
+            "is 'env'."
+        ),
+    )
+    feature_flag_rollout: bool = Field(
+        default=False,
+        description=(
+            "Serve the catalog from storage only to requests with the ai_model_catalog feature flag; every "
+            "other request, and any use outside a request, gets the catalog files shipped in the image. For "
+            "rolling out a new storage on GitLab.com. Has no effect when storage is 'file'."
         ),
     )
     repo_gitlab_url: str = Field(
@@ -613,6 +629,8 @@ class ConfigModelCatalog(BaseModel):
                 raise ValueError(
                     f"model catalog storage 'repo' needs {', '.join(missing)}"
                 )
+        if self.storage == "env" and not self.content:
+            raise ValueError("model catalog storage 'env' needs content")
         return self
 
 
