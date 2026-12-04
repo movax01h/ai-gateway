@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Run a read-only query against the DWS production logs in ClickHouse through the Grafana API.
+#
+# Usage: clickhouse-query <sql-file> [from] [to]
+#   from/to are Grafana time strings, default now-7d and now.
+#
+# GRAFANA_TOKEN must hold a read-only (Viewer) token. The token is passed to curl on stdin,
+# so it never appears in output, in the command line, or in `ps`.
+set -euo pipefail
+
+MAX_SQL_BYTES=262144
+DATASOURCE_UID="clickhouse-runway-production"
+GRAFANA_URL="https://dashboards.gitlab.net"
+
+if [ "$#" -lt 1 ] || [ ! -f "$1" ]; then
+  echo "usage: clickhouse-query <sql-file> [from] [to]" >&2
+  exit 2
+fi
+
+: "${GRAFANA_TOKEN:?GRAFANA_TOKEN is not set: export a read-only Grafana token for ${GRAFANA_URL}}"
+
+SQL_FILE="$1"
+FROM="${2:-now-7d}"
+TO="${3:-now}"
+
+if [ "$(wc -c < "${SQL_FILE}")" -gt "${MAX_SQL_BYTES}" ]; then
+  echo "refusing to run: query is larger than ${MAX_SQL_BYTES} bytes" >&2
+  exit 1
+fi
+
+# Only a SELECT may be sent. Anything else (DDL, INSERT, SYSTEM, SET, ...) is rejected
+# before it reaches the datasource.
+if ! LC_ALL=C tr '\n' ' ' < "${SQL_FILE}" | grep -Eqi '^[[:space:]]*SELECT[[:space:]]'; then
+  echo "refusing to run: query must start with SELECT" >&2
+  exit 1
+fi
+
+BODY=$(jq -n --rawfile sql "${SQL_FILE}" --arg from "${FROM}" --arg to "${TO}" --arg uid "${DATASOURCE_UID}" \
+  '{queries: [{refId: "A", datasource: {uid: $uid, type: "gitlab-clickhouse-datasource"}, rawSql: $sql, format: 1}], from: $from, to: $to}')
+
+printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "${GRAFANA_TOKEN}" |
+  curl -sS --fail-with-body --max-time 120 -K - -X POST "${GRAFANA_URL}/api/ds/query" --data-binary "${BODY}" |
+  jq -r '.results.A | if .error then "ERROR: \(.error)" else (.frames[0] | (.schema.fields | map(.name) | @tsv), ((.data.values | transpose)[] | @tsv)) end'
