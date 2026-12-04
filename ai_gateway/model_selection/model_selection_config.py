@@ -635,7 +635,7 @@ class ModelSelectionConfig:
 
     @property
     def catalog_storage(self) -> str:
-        """The storage the catalog is read from (``file``, ``repo`` or ``env``)."""
+        """The storage the catalog is read from (``file`` or ``env``)."""
         return self._catalog_provider.storage
 
     @property
@@ -693,7 +693,7 @@ class ModelSelectionConfig:
     def load_at_startup(self) -> None:
         """Load and check a catalog that is not shipped in the image, before the service takes traffic.
 
-        With storage ``env`` or ``repo``, this loads the catalog and runs validate() on it, with the env overrides
+        With storage ``env``, this loads the catalog and runs validate() on it, with the env overrides
         applied. A failure raises, so the process does not start: the deployment stops, and the previous revision
         keeps serving. During a feature flag rollout, it also loads the shipped files. With storage ``file``, the
         catalog keeps loading on first use; this repository's CI checks the shipped files.
