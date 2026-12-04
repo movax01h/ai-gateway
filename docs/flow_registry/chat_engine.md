@@ -48,8 +48,8 @@ component.
    Clarifying-input gates, when they arrive, are elicitation
    ([epic &55](https://gitlab.com/groups/gitlab-org/modelops/applied-ml/code-suggestions/-/work_items/55)) under the
    same rule.
-1. **Documented grain only.** Plain input starts turns and `Command(resume=)` answers interrupts. Nothing else is
-   graph input.
+1. **Documented grain only.** Plain input starts turns, and a resume with no value wakes the gates that wait. An
+   answer reaches its gate through the run's inbox. Nothing else is graph input.
 
 One live turn per thread is a client contract, not an engine invariant. Nothing fences concurrent entry today, and
 clients disable send while a turn runs. Admission, fencing, and zombie termination are out of scope for the chat
@@ -130,7 +130,7 @@ Fencing that is tracked in
 |-----|-------|------|-----------|
 | No checkpoints | message | START | New invocation, the message through the run's inbox |
 | Boundary: `END` reached, `IDLE`, nothing pending | message | TURN | New invocation from the tip, the message through the run's inbox |
-| Pending `__interrupt__` writes | approval or rejection | RESUME | `Command(resume=)` |
+| Pending `__interrupt__` writes | approval or rejection | RESUME | A resume with no value, the decision through the run's inbox as an answer |
 | Stopped or failed mid-turn | message | RECOVER_TURN | Continue the tip: what it still had to run runs again, with the message in the run's inbox and the engine's recovery beside it. See [Recovery](#recovery) |
 | Stopped or failed mid-turn | approval or rejection | REJECT | Stale event, structured error. A stop ends what the turn waited for, and a failure leaves nothing paused to answer |
 | Stopped mid-turn | reconnect, no message | REJECT | An error that says the session waits for the next message |
@@ -138,7 +138,7 @@ Fencing that is tracked in
 | Recovery under way | approval or rejection | REJECT | Stale event, structured error. The recovery ended what the turn waited for |
 | Recovery under way | reconnect, no message | REJECT | An error that says the session waits for the next message. The message the recovery was for lived only in its run's inbox, so a replay would recover the turn without it. Becomes RECOVER_TURN once the Rails mailbox delivers, because the message is then still waiting |
 | Mid-turn, running | message, approval or rejection | REJECT | An error that asks the user to retry first. No message is dropped, and a decision has nothing paused to answer |
-| Pending `__interrupt__` writes | message | RESUME | `Command(resume=)`: the message answers the wait, see [What crosses the line inbound](#what-crosses-the-line-inbound) |
+| Pending `__interrupt__` writes | message | RESUME | A resume with no value, the message through the run's inbox as an answer. See [What crosses the line inbound](#what-crosses-the-line-inbound) |
 | Mid-turn at rest, waiting, running or failed | reconnect, no message | RETRY | Replay from the tip, unchanged. A client can offer it as `/retry` |
 | Any checkpoint pinned by `resume_checkpoint_ts` | message | TURN | New invocation from the pinned checkpoint, the message through the run's inbox. LangGraph writes the fork checkpoint |
 | Any checkpoint pinned by `resume_checkpoint_ts` | approval, rejection or reconnect | REJECT | Nothing waits on a pinned checkpoint, so it takes a new message only |
@@ -183,10 +183,12 @@ reset it.
 A message after a stop or a failure rolls forward: the turn is over where it ended, so nothing waits for an answer
 (see [Recovery](#recovery)).
 
-**A message that answers a wait**, at a gate or a tool approval, is a resume value. LangGraph hands it straight to the
-node that waits, so `ChatFlow` hands the entry to `Flow`'s resume, which already refreshes the envelope inputs, and
-the run's inbox stays empty. The waiting component writes the USER UI log entry itself. What the wait does with the
-message stays the waiting component's.
+**A message that answers a wait**, at a gate or a tool approval, enters through the run's inbox too, and so does an
+approval or a rejection. `ChatFlow` hands the entry to `Flow`'s resume, which already refreshes the envelope inputs.
+The resume resolves what the client sent to the questions that wait and puts the answers in the inbox. The graph gets
+no resume value: the resume wakes the gates that wait, and each claims the answer to its own question. A gate that
+finds none pauses again. A reply that answers no waiting question is refused, and the turn stays paused. The waiting
+component writes the USER UI log entry itself. What the wait does with the message stays the waiting component's.
 
 The message in the inbox isn't kept in state, so it lasts only as long as its run. A run that ends before the agent
 renders it loses it, and a retry replays the turn without it.

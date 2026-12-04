@@ -18,6 +18,7 @@ from typing import (
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from duo_workflow_service.agent_platform.core.inbox.message import Answer
 from duo_workflow_service.agent_platform.utils.exceptions import (
     MissingAdditionalContextError,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "agent_context_limits_reducer",
     "conversation_history_replace_reducer",
     "create_nested_dict",
+    "flow_event_of",
     "get_vars_from_state",
     "merge_nested_dict",
     "merge_nested_dict_reducer",
@@ -65,6 +67,22 @@ class FlowEvent(TypedDict):
     # non-APPROVE events.
     approval_source: NotRequired[str]
     policy_ref: NotRequired[dict[str, str]]
+
+
+def flow_event_of(answer: Answer) -> FlowEvent:
+    """The event a gate handles for an answer it claimed from the run's inbox."""
+    if answer.decision is None:
+        return FlowEvent(event_type=FlowEventType.RESPONSE, message=answer.text)
+    if not answer.decision.approves:
+        if answer.text:
+            return FlowEvent(event_type=FlowEventType.MODIFY, message=answer.text)
+        return FlowEvent(event_type=FlowEventType.REJECT)
+    event = FlowEvent(event_type=FlowEventType.APPROVE)
+    if answer.decision.approval_source is not None:
+        event["approval_source"] = answer.decision.approval_source
+    if answer.decision.policy_ref is not None:
+        event["policy_ref"] = dict(answer.decision.policy_ref)
+    return event
 
 
 def merge_nested_dict(existing: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:

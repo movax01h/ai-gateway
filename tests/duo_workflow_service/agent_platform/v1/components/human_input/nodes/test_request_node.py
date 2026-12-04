@@ -15,6 +15,12 @@ from duo_workflow_service.entities import MessageTypeEnum
 from duo_workflow_service.entities.state import WorkflowStatusEnum
 
 
+def _question_id_key(component_name: str = "test_component") -> IOKey:
+    return IOKey(
+        target="context", subkeys=[component_name, "question_id"], optional=True
+    )
+
+
 class TestRequestNode:
     """Test suite for RequestNode."""
 
@@ -24,6 +30,7 @@ class TestRequestNode:
         return RequestNode(
             name="test_component#request",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             message_template="Formatted prompt content with {{test_key}}",
             inputs=[IOKey(target="context", subkeys=["test_key"])],
             ui_history=UIHistory(
@@ -96,6 +103,7 @@ class TestRequestNode:
         request_node = RequestNode(
             name="test_component#request",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             message_template="Formatted prompt content with {{test_key}}",
             inputs=[IOKey(target="context", subkeys=["test_key"])],
             ui_history=UIHistory(
@@ -118,6 +126,7 @@ class TestRequestNode:
         request_node = RequestNode(
             name="test_component#request",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             message_template="Simple template without variables",
             inputs=[],
             ui_history=UIHistory(
@@ -161,3 +170,41 @@ class TestRequestNode:
 
             # Verify get_vars_from_state was called with correct inputs and state
             mock_get_vars.assert_called_once_with(request_node._inputs, sample_state)
+
+    @pytest.mark.asyncio
+    async def test_a_run_with_an_inbox_stores_a_question_id(
+        self, request_node, sample_state, runtime_with_inbox
+    ):
+        result = await request_node.run(sample_state, runtime_with_inbox())
+
+        question_id = _question_id_key().value_from_state(result)
+        assert result["context"] == {"test_component": {"question_id": question_id}}
+        assert question_id.startswith("question-")
+        assert result[FlowStateKeys.STATUS] == WorkflowStatusEnum.INPUT_REQUIRED.value
+        assert len(result[FlowStateKeys.UI_CHAT_LOG]) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_run_with_an_inbox_puts_the_question_id_on_the_card(
+        self, request_node, sample_state, runtime_with_inbox
+    ):
+        result = await request_node.run(sample_state, runtime_with_inbox())
+
+        [card] = result[FlowStateKeys.UI_CHAT_LOG]
+        assert card["correlation_id"] == _question_id_key().value_from_state(result)
+
+    @pytest.mark.asyncio
+    async def test_a_run_without_an_inbox_stores_no_question_id(
+        self, request_node, sample_state
+    ):
+        result = await request_node.run(sample_state)
+
+        assert "context" not in result
+
+    @pytest.mark.asyncio
+    async def test_a_card_carries_no_question_id_in_a_run_without_an_inbox(
+        self, request_node, sample_state
+    ):
+        result = await request_node.run(sample_state)
+
+        [card] = result[FlowStateKeys.UI_CHAT_LOG]
+        assert card["correlation_id"] is None

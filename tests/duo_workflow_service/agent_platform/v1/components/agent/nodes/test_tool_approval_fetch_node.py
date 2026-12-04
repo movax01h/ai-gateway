@@ -5,8 +5,19 @@ from unittest.mock import Mock, patch
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Address,
+    Answer,
+    Claimant,
+    InvalidInput,
+    Question,
+    Reply,
+    RunInbox,
+    answers_to,
+)
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
 )
@@ -1077,3 +1088,199 @@ class TestToolApprovalFetchNodeYieldsWhileTheTurnIsBeingRecovered:
 
         assert snapshot.next == ("fetch",)
         assert len(snapshot.interrupts) == 1
+
+
+_INTERRUPT = "duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_approval_fetch_node.interrupt"
+_INBOX_INTERRUPT = "duo_workflow_service.agent_platform.core.inbox.question.interrupt"
+
+
+def _answer_to(question_id: str, reply: Reply) -> Answer:
+    answers = answers_to(reply, [Question(in_reply_to=question_id)])
+    assert not isinstance(answers, InvalidInput), answers
+    (answer,) = answers
+    return answer
+
+
+def _without_generated_fields(result: dict) -> dict:
+    """A node's result without what the log writer makes anew for each entry."""
+    entries = [
+        {**entry, "timestamp": None, "message_id": None}
+        for entry in result.get("ui_chat_log", [])
+    ]
+    return {**result, "ui_chat_log": entries}
+
+
+class TestToolApprovalFetchNodeWithInbox:
+    """In a run with an inbox, the gate claims its answer from the inbox before it pauses."""
+
+    @pytest.fixture(name="guarded_message")
+    def guarded_message_fixture(self):
+        return AIMessage(
+            id="ai-1",
+            content="",
+            tool_calls=[
+                {"id": "call_123", "name": "test_tool", "args": {"param": "value"}},
+                {"id": "call_456", "name": "another_tool", "args": {"foo": "bar"}},
+            ],
+        )
+
+    @pytest.fixture(name="state")
+    def state_fixture(self, base_flow_state, component_name, guarded_message):
+        return {
+            **base_flow_state,
+            FlowStateKeys.CONVERSATION_HISTORY: {component_name: [guarded_message]},
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reply", "event", "decision"),
+        [
+            (
+                Reply(choice="approve"),
+                FlowEvent(event_type=FlowEventType.APPROVE),
+                FlowEventType.APPROVE,
+            ),
+            (
+                Reply(choice="reject"),
+                FlowEvent(event_type=FlowEventType.REJECT),
+                FlowEventType.REJECT,
+            ),
+            (
+                Reply(choice="reject", text="Edit the other file."),
+                FlowEvent(
+                    event_type=FlowEventType.MODIFY, message="Edit the other file."
+                ),
+                FlowEventType.MODIFY,
+            ),
+            (
+                Reply(text="Why this file?"),
+                FlowEvent(event_type=FlowEventType.RESPONSE, message="Why this file?"),
+                FlowEventType.MODIFY,
+            ),
+        ],
+        ids=["approve", "reject", "reject with feedback", "a typed message"],
+    )
+    async def test_an_answer_has_the_outcome_of_its_event(
+        self, make_node, state, runtime_with_inbox, reply, event, decision
+    ):
+        with patch(_INTERRUPT, return_value=event):
+            from_resume = await make_node().run(state)
+
+        with patch(_INTERRUPT) as resume_interrupt:
+            from_inbox = await make_node().run(
+                state, runtime_with_inbox(_answer_to("ai-1", reply))
+            )
+
+        resume_interrupt.assert_not_called()
+        assert _without_generated_fields(from_inbox) == _without_generated_fields(
+            from_resume
+        )
+        assert from_inbox["context"]["test_agent"]["tool_approval_decision"] == decision
+
+    @pytest.mark.asyncio
+    async def test_an_approval_records_its_source_for_each_tool_call(
+        self, make_node, state, runtime_with_inbox
+    ):
+        answer = _answer_to(
+            "ai-1",
+            Reply(
+                choice="approve",
+                approval_source="user_explicit",
+                policy_ref={"origin": "policy"},
+            ),
+        )
+
+        init_approval_sources()
+        try:
+            await make_node().run(state, runtime_with_inbox(answer))
+
+            assert get_approval_source("call_123") == "user_explicit"
+            assert get_approval_source("call_456") == "user_explicit"
+            assert get_approval_policy_ref("call_456") == {"origin": "policy"}
+        finally:
+            approval_sources.set(None)
+
+    @pytest.mark.asyncio
+    async def test_without_an_answer_it_pauses_with_its_question(
+        self, make_node, state, runtime_with_inbox
+    ):
+        """The question names the guarded message and the asker, and repeats none of the calls."""
+        node = make_node(
+            address=lambda _: Address.of("supervisor").child("developer", "call-7"),
+        )
+
+        with (
+            patch(_INBOX_INTERRUPT, side_effect=GraphInterrupt()) as pause,
+            pytest.raises(GraphInterrupt),
+        ):
+            await node.run(state, runtime_with_inbox())
+
+        pause.assert_called_once_with(
+            {"in_reply_to": "ai-1", "asker": "supervisor/developer#call-7"}
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_answer_to_another_question_is_not_taken(
+        self, make_node, state, runtime_with_inbox
+    ):
+        runtime = runtime_with_inbox(_answer_to("ai-2", Reply(choice="approve")))
+
+        with (
+            patch(_INBOX_INTERRUPT, side_effect=GraphInterrupt()),
+            pytest.raises(GraphInterrupt),
+        ):
+            await make_node().run(state, runtime)
+
+        (left,) = runtime.context.claim("another-task", Claimant(in_reply_to="ai-2"))
+        assert left.in_reply_to == "ai-2"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "history",
+        [
+            [AIMessage(content="", tool_calls=[{"id": "c", "name": "t", "args": {}}])],
+            [HumanMessage(id="human-1", content="hello")],
+            [],
+        ],
+        ids=["no ID", "not an AIMessage", "no message"],
+    )
+    async def test_a_last_message_that_cannot_be_answered_raises(
+        self, make_node, base_flow_state, component_name, runtime_with_inbox, history
+    ):
+        state = {
+            **base_flow_state,
+            FlowStateKeys.CONVERSATION_HISTORY: {component_name: history},
+        }
+        runtime = runtime_with_inbox(_answer_to("ai-1", Reply(choice="approve")))
+
+        with pytest.raises(RuntimeError, match="No message with an ID"):
+            await make_node().run(state, runtime)
+
+    @pytest.mark.asyncio
+    async def test_in_a_graph_it_pauses_then_takes_the_answer_of_the_next_run(
+        self, make_node, state
+    ):
+        """LangGraph hands the node its runtime, and a resume without a value wakes the gate up."""
+        node = make_node(address=lambda _: Address.of("developer"))
+        builder = StateGraph(FlowState, context_schema=RunInbox)
+        builder.add_node("fetch", node.run)
+        builder.add_edge(START, "fetch")
+        builder.add_edge("fetch", END)
+        graph = builder.compile(checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "thread-1"}}
+
+        paused = await graph.ainvoke(state, config, context=RunInbox())
+
+        (pause,) = paused["__interrupt__"]
+        question = Question.model_validate(pause.value)
+        assert (question.in_reply_to, question.asker) == ("ai-1", "developer")
+
+        inbox = RunInbox()
+        inbox.put(_answer_to(question.in_reply_to, Reply(choice="approve")))
+        resumed = await graph.ainvoke(None, config, context=inbox)
+
+        assert "__interrupt__" not in resumed
+        assert (
+            resumed["context"]["test_agent"]["tool_approval_decision"]
+            == FlowEventType.APPROVE
+        )

@@ -182,6 +182,13 @@ class HumanInputComponent(BaseComponent):
         return self._status.to_iokey({})
 
     @property
+    def _question_id_key(self) -> IOKey:
+        """Where the component keeps the ID of the question it last asked, which both of its nodes read."""
+        return IOKey(
+            target="context", subkeys=[self.name, "question_id"], optional=True
+        )
+
+    @property
     def _conversation_history_input(self) -> IOKey:
         return self._sends_response_to_component.to_iokey(
             {
@@ -228,6 +235,7 @@ class HumanInputComponent(BaseComponent):
             request_type=self.interaction_type,
             ui_history=ui_history,
             status_key=self._status_output,
+            question_id_key=self._question_id_key,
         )
 
         # Create fetch node with approval output
@@ -238,6 +246,7 @@ class HumanInputComponent(BaseComponent):
             conversation_history_key=self._conversation_history_input,
             ui_history=user_response_ui_history,
             status_key=self._status_output,
+            question_id_key=self._question_id_key,
             cancelled_turn_key=self._cancelled_turn_input,
         )
 
