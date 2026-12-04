@@ -6,7 +6,7 @@ import operator
 import zlib
 from asyncio import CancelledError
 from copy import deepcopy
-from typing import Annotated, Any, Literal, Optional, Sequence, TypedDict
+from typing import Annotated, Any, Literal, Optional, Sequence, TypedDict, cast
 from unittest.mock import ANY, AsyncMock, Mock, call, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -15,6 +15,7 @@ from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import ToolException
 from langgraph.checkpoint.base import (
+    BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
     CheckpointMetadata,
@@ -30,8 +31,11 @@ from structlog.testing import capture_logs
 
 from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
+    Question,
     RunInbox,
+    answer_or_pause,
     current_task_id,
+    waiting_questions,
 )
 from duo_workflow_service.agent_platform.core.inbox.message import (
     InternalDirective,
@@ -9683,3 +9687,231 @@ class TestWhatTheTipOfAStoppedTurnHolds:
         assert not tip.pending_writes
         assert tip.checkpoint["channel_values"]["status"] == "execution"
         assert rails.stored()[-1]["writes"] == []
+
+
+class _SubagentWaitsState(TypedDict, total=False):
+    status: str
+
+
+_APPROVAL = Question(in_reply_to="ai-1", asker="supervisor/developer#call-1")
+
+
+def _a_flow_whose_subagent_waits(saver: BaseCheckpointSaver) -> Any:
+    """A flow that says it is executing while a nested run of it waits at a gate, which asks through the inbox."""
+
+    async def start(_state: _SubagentWaitsState) -> _SubagentWaitsState:
+        return {"status": WorkflowStatusEnum.EXECUTION}
+
+    async def gate(
+        _state: _SubagentWaitsState, runtime: Runtime[RunInbox]
+    ) -> _SubagentWaitsState:
+        answer_or_pause(runtime, _APPROVAL)
+        return {}
+
+    subagent: Any = StateGraph(_SubagentWaitsState, context_schema=RunInbox)
+    subagent.add_node("gate", gate)
+    subagent.add_edge(START, "gate")
+    subagent.add_edge("gate", END)
+
+    flow: Any = StateGraph(_SubagentWaitsState, context_schema=RunInbox)
+    flow.add_node("start", start)
+    flow.add_node("subagent", subagent.compile())
+    flow.add_edge(START, "start")
+    flow.add_edge("start", "subagent")
+    flow.add_edge("subagent", END)
+    return flow.compile(checkpointer=saver)
+
+
+class TestRestoreTheStatusAResumeFound:
+    """A resume that leaves a task paused, with no status of its own, leaves the session waiting as it found it."""
+
+    @staticmethod
+    async def _found(
+        gitlab_workflow: GitLabWorkflow,
+        status: str,
+        *,
+        sent: Sequence[WorkflowStatusEventEnum] = (WorkflowStatusEventEnum.RESUME,),
+        paused: bool = True,
+    ) -> AsyncMock:
+        """A request that found the session in `status`, sent these status events, and has a task paused or not."""
+        gitlab_workflow._workflow_config["workflow_status"] = status
+        gitlab_workflow._status_handler = AsyncMock()
+        for event in sent:
+            await gitlab_workflow._update_workflow_status(event)
+        gitlab_workflow._paused_tasks["checkpoint-1"].update(
+            {"task-1"} if paused else set()
+        )
+        return gitlab_workflow._status_handler.update_workflow_status
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("found_status", "restored"),
+        [
+            (
+                WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED,
+                WorkflowStatusEventEnum.REQUIRE_TOOL_CALL_APPROVAL,
+            ),
+            (
+                WorkflowStatusEnum.INPUT_REQUIRED,
+                WorkflowStatusEventEnum.REQUIRE_INPUT,
+            ),
+            (
+                WorkflowStatusEnum.PLAN_APPROVAL_REQUIRED,
+                WorkflowStatusEventEnum.REQUIRE_PLAN_APPROVAL,
+            ),
+        ],
+    )
+    async def test_it_restores_the_waiting_status_the_request_found(
+        self, gitlab_workflow, found_status, restored
+    ):
+        update_status = await self._found(gitlab_workflow, found_status)
+
+        assert await gitlab_workflow._restore_the_status_a_resume_found() is True
+
+        assert [call.args[1] for call in update_status.call_args_list] == [
+            WorkflowStatusEventEnum.RESUME,
+            restored,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("found_status", "sent", "paused"),
+        [
+            (
+                WorkflowStatusEnum.INPUT_REQUIRED,
+                [
+                    WorkflowStatusEventEnum.RESUME,
+                    WorkflowStatusEventEnum.REQUIRE_TOOL_CALL_APPROVAL,
+                ],
+                True,
+            ),
+            (WorkflowStatusEnum.INPUT_REQUIRED, [WorkflowStatusEventEnum.RETRY], True),
+            (
+                WorkflowStatusEnum.INPUT_REQUIRED,
+                [WorkflowStatusEventEnum.RESUME],
+                False,
+            ),
+            (WorkflowStatusEnum.CREATED, [WorkflowStatusEventEnum.RESUME], True),
+            ("running", [WorkflowStatusEventEnum.RESUME], True),
+            ("stopped", [WorkflowStatusEventEnum.RESUME], True),
+            ("finished", [WorkflowStatusEventEnum.RESUME], True),
+            ("failed", [WorkflowStatusEventEnum.RESUME], True),
+            ("paused", [WorkflowStatusEventEnum.RESUME], True),
+            ("idle", [WorkflowStatusEventEnum.RESUME], True),
+        ],
+        ids=[
+            "the request sent a status of its own after the resume",
+            "the request was not a resume",
+            "nothing is paused",
+            "the session was found created",
+            "the session was found running",
+            "the session was found stopped",
+            "the session was found finished",
+            "the session was found failed",
+            "the session was found paused",
+            "the session was found idle",
+        ],
+    )
+    async def test_it_sends_nothing_otherwise(
+        self, gitlab_workflow, found_status, sent, paused
+    ):
+        update_status = await self._found(
+            gitlab_workflow, found_status, sent=sent, paused=paused
+        )
+
+        assert await gitlab_workflow._restore_the_status_a_resume_found() is False
+
+        assert [call.args[1] for call in update_status.call_args_list] == sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("paused_again", [True, False])
+    async def test_a_clean_exit_restores_it_only_if_a_step_paused_again_in_the_request(
+        self, gitlab_workflow, internal_event_client, paused_again: bool
+    ):
+        gitlab_workflow._internal_event_client = internal_event_client
+        update_status = await self._found(
+            gitlab_workflow, WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED
+        )
+        if paused_again:
+            gitlab_workflow._steps_with_a_pause.add("checkpoint-1")
+
+        await gitlab_workflow.__aexit__(None, None, None)
+
+        restored = WorkflowStatusEventEnum.REQUIRE_TOOL_CALL_APPROVAL in [
+            call.args[1] for call in update_status.call_args_list
+        ]
+        assert restored == paused_again
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("paused", "status_events"),
+        [
+            (
+                True,
+                [WorkflowStatusEventEnum.RESUME, WorkflowStatusEventEnum.REQUIRE_INPUT],
+            ),
+            (False, [WorkflowStatusEventEnum.RESUME]),
+        ],
+        ids=["a task is paused", "nothing is paused"],
+    )
+    async def test_a_refused_request_restores_it_when_the_checkpoint_status_is_running(
+        self,
+        http_client,
+        workflow_id,
+        workflow_type,
+        internal_event_client: Mock,
+        paused: bool,
+        status_events,
+    ):
+        gitlab_workflow, status_handler = _make_workflow_for_reconciliation(
+            http_client,
+            workflow_id,
+            workflow_type,
+            checkpoint_status=WorkflowStatusEnum.EXECUTION,
+        )
+        gitlab_workflow._internal_event_client = internal_event_client
+        if paused:
+            gitlab_workflow._paused_tasks["checkpoint-1"].add("task-1")
+
+        with pytest.raises(InvalidRequestException):
+            async with gitlab_workflow:
+                raise InvalidRequestException("The reply answers nothing.")
+
+        assert [
+            call.args[1]
+            for call in status_handler.update_workflow_status.call_args_list
+        ] == status_events
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class", [InMemoryRails, GraphQLTipRails], ids=["REST", "GraphQL"]
+    )
+    async def test_a_reply_refused_once_the_waiting_questions_are_read_restores_it(
+        self, rails_class: type[InMemoryRails]
+    ):
+        """The request learns that a task waits from what GitLab stored, as the entry of a flow with an inbox does.
+
+        GraphQL hands the request the tip without its writes, so only reading the questions shows the paused task.
+        """
+        config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+        rails = rails_class()
+        savers = gitlab_savers(rails)
+        await _a_flow_whose_subagent_waits(savers()).ainvoke(
+            {}, config, context=RunInbox()
+        )
+        sent_before = len(rails.status_events)
+
+        later_request = cast(GitLabWorkflow, savers())
+        later_request._workflow_config["workflow_status"] = (
+            "tool_call_approval_required"
+        )
+        flow = _a_flow_whose_subagent_waits(later_request)
+        with pytest.raises(InvalidRequestException):
+            async with later_request:
+                assert await waiting_questions(flow, config) == (_APPROVAL,)
+                raise InvalidRequestException("The reply answers no waiting question.")
+
+        assert rails.status_events[sent_before:] == [
+            "resume",
+            "require_tool_call_approval",
+        ]

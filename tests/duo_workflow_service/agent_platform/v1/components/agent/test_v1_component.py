@@ -2588,6 +2588,22 @@ class TestAgentComponentToolApprovalExecutionFlow:
         kwargs = mock_tool_approval_request_node_cls.call_args.kwargs
         assert kwargs["halt_on_unanswerable_approval"] is expect_halt
 
+    @pytest.mark.usefixtures("all_node_mocks")
+    def test_approval_gate_of_a_top_level_component_asks_under_its_name(
+        self,
+        make_agent_component,
+        mock_router,
+        mock_tool_approval_fetch_node_cls,
+        base_flow_state,
+        component_name,
+    ):
+        """A top-level component runs once per flow, so its name is its inbox address."""
+        component = make_agent_component(require_tool_approval=True)
+        component.attach(StateGraph(FlowState), mock_router)
+
+        address = mock_tool_approval_fetch_node_cls.call_args.kwargs["address"]
+        assert address(base_flow_state) == Address.of(component_name)
+
     @pytest.mark.asyncio
     async def test_integration_unanswerable_approval_halts_through_compiled_graph(
         self,

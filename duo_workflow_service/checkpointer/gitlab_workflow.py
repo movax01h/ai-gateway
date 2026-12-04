@@ -163,6 +163,16 @@ _MAX_CHECKPOINT_WRITES_PER_BATCH = 10
 # invocation (e.g. a delegated subagent) runs under its own non-blank namespace.
 TOP_LEVEL_CHECKPOINT_NS = ""
 
+# The statuses a session waits on the user in, each with the event that puts the session back in it.
+_WAITING_STATUS_EVENTS = {
+    status: CHECKPOINT_STATUS_TO_STATUS_EVENT[status]
+    for status in (
+        "INPUT_REQUIRED",
+        "PLAN_APPROVAL_REQUIRED",
+        "TOOL_CALL_APPROVAL_REQUIRED",
+    )
+}
+
 
 def _latest_interrupts(
     pending_writes: Sequence[Tuple[int, str, str, Any]],
@@ -1058,6 +1068,8 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
 
         # If we're handling a "clean" exit (no `exc_type`), reraise any completion handling errors.
         await self._handle_completion(reraise_errors=True)
+        if self._steps_with_a_pause:
+            await self._restore_the_status_a_resume_found()
 
     # `List`, not `list`: in the class body the bare name is the `list()` saver method.
     def _name_consumed_messages(
@@ -1616,6 +1628,24 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             return None
         return checkpoint["checkpoint"].get("channel_values", {}).get("status")
 
+    async def _restore_the_status_a_resume_found(self) -> bool:
+        """Put the session back in the waiting status a resume took it out of, and say whether it was.
+
+        A resume moves the session to running before the graph runs. The status only moves on when a node writes one,
+        and a gate that pauses again writes nothing. So a request that leaves a task of the session paused, with no
+        status of its own, has to say that the session waits as the request found it.
+        """
+        found_status = str(self._workflow_config["workflow_status"]).upper()
+        found_event = _WAITING_STATUS_EVENTS.get(found_status)
+        if (
+            found_event is None
+            or self._last_status_event != WorkflowStatusEventEnum.RESUME
+            or not any(self._paused_tasks.values())
+        ):
+            return False
+        await self._update_workflow_status_safely(found_event)
+        return True
+
     async def _reconcile_session_status(self) -> None:
         """Reconcile Rails workflow status against the latest checkpoint.
 
@@ -1653,6 +1683,11 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
 
             target_event = CHECKPOINT_STATUS_TO_STATUS_EVENT.get(checkpoint_status_str)
             if target_event is None:
+                # The flow's own checkpoint is running while a nested run of it waits
+                # on the user. The refused request changed nothing, so the session
+                # goes back to the status the request found it in.
+                if await self._restore_the_status_a_resume_found():
+                    return
                 self._logger.info(
                     "Checkpoint status maps to no Rails status event; skipping reconciliation.",
                     workflow_id=self._workflow_id,

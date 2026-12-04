@@ -34,6 +34,7 @@ from duo_workflow_service.agent_platform.core.inbox import (
     RunInbox,
     User,
     current_task_id,
+    uses_inbox,
 )
 from duo_workflow_service.agent_platform.core.inbox.view import inbound_messages_view
 from duo_workflow_service.agent_platform.node_naming import component_name_from_node
@@ -785,6 +786,18 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         ):
             self._interrupted_call_settler.settle(state, self._ui_history)
 
+    @staticmethod
+    def _identified(
+        completion: AIMessage, runtime: Optional[Runtime[Optional[RunInbox]]]
+    ) -> AIMessage:
+        """Give a completion an ID in a run with an inbox.
+
+        A tool approval is answered by the ID of the message it guards.
+        """
+        if uses_inbox(runtime) and not completion.id:
+            return completion.model_copy(update={"id": f"ai-{uuid4()}"})
+        return completion
+
     async def _run(
         self,
         state: FlowState,
@@ -846,17 +859,20 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         while True:
             try:
                 with mark_llm_call_retry(retrying_failed_call):
-                    completion: AIMessage = cast(
-                        AIMessage,
-                        await prompt.ainvoke(
-                            input={
-                                **template_inputs,
-                                **variables,
-                                "history": history,
-                                **self._predefined_runtime_variables(),
-                            },
-                            config=self._invoke_config,
+                    completion: AIMessage = self._identified(
+                        cast(
+                            AIMessage,
+                            await prompt.ainvoke(
+                                input={
+                                    **template_inputs,
+                                    **variables,
+                                    "history": history,
+                                    **self._predefined_runtime_variables(),
+                                },
+                                config=self._invoke_config,
+                            ),
                         ),
+                        runtime,
                     )
                 retrying_failed_call = False
                 finish_reason = extract_finish_reason(completion.response_metadata)

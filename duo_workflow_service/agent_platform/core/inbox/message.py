@@ -216,6 +216,11 @@ class Decision(BaseModel):
         )
 
     @property
+    def approves(self) -> bool:
+        """Whether it's an approval, which is the only choice a gate takes as one."""
+        return self.choice == "approve"
+
+    @property
     def takes_feedback(self) -> bool:
         """Whether text can go with it: a rejection says why, and an approval carries nothing."""
         return self.choice == "reject"

@@ -676,6 +676,80 @@ class TestSupervisorExecutionFlow:
         assert nodes["agent"].run.call_count == 1
         nodes["final_response"].run.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_each_dispatched_run_resolves_an_address_of_its_own(
+        self,
+        mock_agent_node_cls,
+        mock_tool_node_cls,
+        mock_final_response_node_cls,
+        mock_router,
+        base_flow_state,
+        supervisor_name,
+        developer_name,
+        tester_name,
+        delegate_tool_call,
+        delegate_tool_call_id,
+        make_supervisor,
+    ):
+        """A run is addressed as `<supervisor>/<subagent>#<delegate_task call ID>`, from the state its dispatch seeds.
+
+        The prepare and dispatch nodes are real, so the address is resolved from what a dispatch really hands a run.
+        """
+        addresses: list[str] = []
+
+        class _AddressRecordingSubagent:
+            name = developer_name
+            description = "A test subagent."
+
+            def compile_as_subagent(self, address=None):
+                def _run(state):
+                    addresses.append(str(address(state)))
+                    return {
+                        "status": WorkflowStatusEnum.COMPLETED,
+                        "context": {self.name: {"final_answer": "Done."}},
+                    }
+
+                graph = StateGraph(FlowState)
+                graph.add_node(self.name, _run)
+                graph.set_entry_point(self.name)
+                graph.set_finish_point(self.name)
+                return graph.compile()
+
+        supervisor = make_supervisor(
+            subagent_components={
+                developer_name: _AddressRecordingSubagent(),
+                tester_name: MockSubagentComponent(name=tester_name),
+            }
+        )
+        second_call = {**delegate_tool_call, "id": "delegate_call_456"}
+        mock_agent_node_cls.return_value.run.side_effect = [
+            {
+                **base_flow_state,
+                FlowStateKeys.CONVERSATION_HISTORY: {
+                    supervisor_name: [
+                        AIMessage(
+                            content="", tool_calls=[delegate_tool_call, second_call]
+                        )
+                    ]
+                },
+            },
+            {
+                **base_flow_state,
+                FlowStateKeys.CONVERSATION_HISTORY: {
+                    supervisor_name: [AIMessage(content="All done.", tool_calls=[])]
+                },
+            },
+        ]
+        mock_final_response_node_cls.return_value.run.return_value = {**base_flow_state}
+        mock_router.route.return_value = END
+
+        await _compile(supervisor, mock_router).ainvoke(base_flow_state)
+
+        assert sorted(addresses) == [
+            f"{supervisor_name}/{developer_name}#{delegate_tool_call_id}",
+            f"{supervisor_name}/{developer_name}#delegate_call_456",
+        ]
+
 
 class TestSupervisorFinalResponseWhileTheTurnIsBeingRecovered:
     """The edge out of the final response goes back to the agent only while a turn is being recovered."""

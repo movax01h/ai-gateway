@@ -157,6 +157,11 @@ class HumanInputComponent(BaseComponent):
             writer_class=user_log_writer_class(component_name=self.name),
         )
 
+        # The v1 nodes keep a question's ID here in a run with an inbox, which an experimental flow never has.
+        question_id_key = IOKey(
+            target="context", subkeys=[self.name, "question_id"], optional=True
+        )
+
         # Create request node (experimental IOKey compatible with v1 IOKey at runtime)
         request_node = RequestNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}request",
@@ -166,6 +171,7 @@ class HumanInputComponent(BaseComponent):
             request_type=self.interaction_type,
             ui_history=ui_history,
             status_key=self._status_output,
+            question_id_key=question_id_key,
         )
 
         # Create fetch node (experimental IOKey compatible with v1 IOKey at runtime)
@@ -176,6 +182,7 @@ class HumanInputComponent(BaseComponent):
             conversation_history_key=self._conversation_history_input,
             ui_history=user_response_ui_history,
             status_key=self._status_output,
+            question_id_key=question_id_key,
         )
 
         # Wrapper functions with experimental.FlowState type hints

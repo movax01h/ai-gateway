@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -33,6 +34,11 @@ from duo_workflow_service.agent_platform.core.inbox import (
 )
 from duo_workflow_service.agent_platform.core.inbox import question as question_module
 from duo_workflow_service.checkpointer.utils.serializer import CheckpointSerializer
+from tests.duo_workflow_service.checkpointer.in_memory_rails import (
+    GraphQLTipRails,
+    InMemoryRails,
+    gitlab_savers,
+)
 
 APPROVAL_A = Question(in_reply_to="ai-a", asker="supervisor/dev#1")
 APPROVAL_B = Question(in_reply_to="ai-b", asker="supervisor/dev#2")
@@ -228,10 +234,13 @@ def _answers(reply: Reply, *waiting: Question) -> tuple[Answer, ...]:
     return answers
 
 
-def _gated_graph(*questions: Question) -> _GatedGraph:
+def _gated_graph(
+    *questions: Question, saver: Optional[BaseCheckpointSaver] = None
+) -> _GatedGraph:
     """Prepare -> one gate for each question, in one step.
 
-    A gate claims its answer or pauses with its question.
+    A gate claims its answer or pauses with its question. A request to DWS compiles the graph on a saver of its own,
+    which a test hands in as `saver`.
     """
     asked = {question.in_reply_to: question for question in questions}
 
@@ -250,7 +259,7 @@ def _gated_graph(*questions: Question) -> _GatedGraph:
     graph.add_node("gate", gate)
     graph.add_edge(START, "prepare")
     graph.add_edge("gate", END)
-    return graph.compile(checkpointer=InMemorySaver())
+    return graph.compile(checkpointer=saver or InMemorySaver())
 
 
 async def _request(
@@ -340,6 +349,21 @@ class TestWaitingQuestions:
         await _request(graph, {})
 
         assert await waiting_questions(graph, CONFIG) == (APPROVAL_A, APPROVAL_B)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class", [InMemoryRails, GraphQLTipRails], ids=["REST", "GraphQL"]
+    )
+    async def test_a_later_request_reads_the_question_however_gitlab_handed_it_the_tip(
+        self, rails_class: type[InMemoryRails]
+    ):
+        """GraphQL hands a request the newest checkpoint without its pending writes, which hold the question."""
+        savers = gitlab_savers(rails_class())
+        await _request(_gated_graph(APPROVAL_A, saver=savers()), {})
+
+        later_request = _gated_graph(APPROVAL_A, saver=savers())
+
+        assert await waiting_questions(later_request, CONFIG) == (APPROVAL_A,)
 
     @pytest.mark.asyncio
     async def test_a_gate_that_was_answered_no_longer_waits(self):
