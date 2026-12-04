@@ -3093,16 +3093,17 @@ class TestModelProvenance:
             "remove it from _FAMILY_CHECK_EXEMPT_IDENTIFIERS"
         )
 
-    def test_exemption_does_not_hide_drift_between_other_variants(self, write_catalog):
+    @pytest.mark.parametrize("exempt", sorted(module._FAMILY_CHECK_EXEMPT_IDENTIFIERS))
+    def test_exemption_does_not_hide_drift_between_other_variants(
+        self, write_catalog, exempt
+    ):
         config = write_catalog(
             [
                 _provenance_model("sibling_a", base_model="m", family=["claude"]),
                 _provenance_model(
                     "sibling_b", base_model="m", provider="Vertex", family=["gpt_5"]
                 ),
-                _provenance_model(
-                    "claude_opus_4_6_bedrock", base_model="m", provider="Bedrock"
-                ),
+                _provenance_model(exempt, base_model="m", provider="Bedrock"),
             ],
             _provenance_provenance("m"),
         )
