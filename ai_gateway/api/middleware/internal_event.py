@@ -48,6 +48,8 @@ from lib.internal_events import (
     validate_event_context,
 )
 from lib.jwt import (
+    billing_subject_global_user_id_from_claims_extra,
+    billing_subject_id_from_claims_extra,
     global_user_id_from_claims_extra,
     global_user_id_from_header,
     resolve_feature_enablement_type,
@@ -117,11 +119,17 @@ class InternalEventMiddleware:
         user_id = None
         global_user_id = None
         user_type = None
+        billing_subject_id = None
+        billing_subject_global_user_id = None
         if claims and claims.gitlab_realm == "saas":
             root_namespace_id = root_namespace_id_from_claims_extra(claims.extra)
             user_id = user_id_from_claims_extra(claims.extra)
             global_user_id = global_user_id_from_claims_extra(claims.extra)
             user_type = subject_type_from_claims_extra(claims.extra)
+            billing_subject_id = billing_subject_id_from_claims_extra(claims.extra)
+            billing_subject_global_user_id = (
+                billing_subject_global_user_id_from_claims_extra(claims.extra)
+            )
 
         if root_namespace_id is None:
             root_namespace_id = root_namespace_id_from_header(
@@ -179,6 +187,8 @@ class InternalEventMiddleware:
             global_user_id=global_user_id,
             user_id=user_id,
             user_type=user_type,
+            billing_subject_id=billing_subject_id,
+            billing_subject_global_user_id=billing_subject_global_user_id,
             is_gitlab_team_member=request.headers.get(X_GITLAB_TEAM_MEMBER_HEADER),  # type: ignore[arg-type]
             client_type=request.headers.get(X_GITLAB_CLIENT_TYPE),
             client_name=request.headers.get(X_GITLAB_CLIENT_NAME),

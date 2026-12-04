@@ -4,6 +4,8 @@ from typing import Any
 GITLAB_USER_ID_CLAIM = "gitlab_user_id"
 GITLAB_GLOBAL_USER_ID_CLAIM = "gitlab_global_user_id"
 GITLAB_SUBJECT_TYPE_CLAIM = "gitlab_subject_type"
+GITLAB_BILLING_SUBJECT_ID_CLAIM = "gitlab_billing_subject_id"
+GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM = "gitlab_billing_subject_global_user_id"
 
 # Values Rails can legitimately send that carry no identity information.
 _ABSENT_HEADER_VALUES = frozenset({None, "", "null", "undefined"})
@@ -91,6 +93,28 @@ def subject_type_from_claims_extra(extra: Mapping[str, Any] | None) -> str | Non
     jwt_subject_type = extra.get(GITLAB_SUBJECT_TYPE_CLAIM) if extra else None
 
     return parse_opaque_str(jwt_subject_type)
+
+
+def billing_subject_id_from_claims_extra(extra: Mapping[str, Any] | None) -> str | None:
+    """Read `gitlab_billing_subject_id` from verified JWT claims.
+
+    No header reader exists on purpose: only SaaS tokens carry this claim, and
+    other realms bill the user.
+    """
+    return parse_user_id(extra.get(GITLAB_BILLING_SUBJECT_ID_CLAIM) if extra else None)
+
+
+def billing_subject_global_user_id_from_claims_extra(
+    extra: Mapping[str, Any] | None,
+) -> str | None:
+    """Read `gitlab_billing_subject_global_user_id` from verified JWT claims.
+
+    No header reader exists on purpose: only SaaS tokens carry this claim, and
+    other realms bill the user.
+    """
+    return parse_opaque_str(
+        extra.get(GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM) if extra else None
+    )
 
 
 def user_id_from_header(value: str | None) -> str | None:

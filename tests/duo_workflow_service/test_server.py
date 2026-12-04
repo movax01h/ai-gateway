@@ -7415,6 +7415,58 @@ async def test_generate_token_does_not_verify_unrestricted_flow_with_saas_header
     assert "restricted_flow_verified" not in extra_claims
 
 
+BILLING_SUBJECT_CLAIMS = {
+    "gitlab_billing_subject_id": 88,
+    "gitlab_billing_subject_global_user_id": "global-88",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "expected_copied"),
+    [
+        pytest.param(
+            _instance_user(extra=BILLING_SUBJECT_CLAIMS), True, id="gitlab-com"
+        ),
+        pytest.param(
+            _instance_user(
+                issuer="https://customers.gitlab.com",
+                realm="self-managed",
+                extra=BILLING_SUBJECT_CLAIMS,
+            ),
+            False,
+            id="customers-dot",
+        ),
+        pytest.param(
+            _instance_user(
+                issuer="https://self-managed.example.com",
+                extra=BILLING_SUBJECT_CLAIMS,
+            ),
+            False,
+            id="other-issuer-with-saas-realm",
+        ),
+    ],
+)
+@patch("duo_workflow_service.server.TokenAuthority")
+async def test_generate_token_copies_billing_subject_claims_only_for_gitlab_com(
+    mock_token_authority, mock_context, caller, expected_copied
+):
+    mock_token_authority.return_value.encode.return_value = ("token", 0)
+    current_user.set(caller)
+    mock_context.invocation_metadata.return_value = [("x-gitlab-realm", "saas")]
+
+    with patch.dict(os.environ, RESTRICTED_MODEL_ENV):
+        await DuoWorkflowService().GenerateToken(
+            contract_pb2.GenerateTokenRequest(), mock_context
+        )
+
+    extra_claims = mock_token_authority.return_value.encode.call_args.kwargs[
+        "extra_claims"
+    ]
+    for claim, value in BILLING_SUBJECT_CLAIMS.items():
+        assert extra_claims.get(claim) == (value if expected_copied else None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("flow_enabled")
 @pytest.mark.usefixtures("fake_restricted_model")

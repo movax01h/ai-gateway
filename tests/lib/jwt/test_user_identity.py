@@ -1,9 +1,13 @@
 import pytest
 
 from lib.jwt import (
+    GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM,
+    GITLAB_BILLING_SUBJECT_ID_CLAIM,
     GITLAB_GLOBAL_USER_ID_CLAIM,
     GITLAB_SUBJECT_TYPE_CLAIM,
     GITLAB_USER_ID_CLAIM,
+    billing_subject_global_user_id_from_claims_extra,
+    billing_subject_id_from_claims_extra,
     global_user_id_from_claims_extra,
     global_user_id_from_header,
     parse_opaque_str,
@@ -20,6 +24,11 @@ def test_claim_name_constants():
     assert GITLAB_USER_ID_CLAIM == "gitlab_user_id"
     assert GITLAB_GLOBAL_USER_ID_CLAIM == "gitlab_global_user_id"
     assert GITLAB_SUBJECT_TYPE_CLAIM == "gitlab_subject_type"
+    assert GITLAB_BILLING_SUBJECT_ID_CLAIM == "gitlab_billing_subject_id"
+    assert (
+        GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM
+        == "gitlab_billing_subject_global_user_id"
+    )
 
 
 class TestParseUserId:
@@ -126,6 +135,41 @@ class TestSubjectTypeFromClaimsExtra:
     )
     def test_returns_validated_claim(self, extra, expected):
         assert subject_type_from_claims_extra(extra) == expected
+
+
+class TestBillingSubjectIdFromClaimsExtra:
+    @pytest.mark.parametrize(
+        "extra,expected",
+        [
+            ({"gitlab_billing_subject_id": 42}, "42"),
+            ({"gitlab_billing_subject_id": "77"}, "77"),
+            ({"gitlab_billing_subject_id": "forged-1"}, None),
+            ({"gitlab_billing_subject_id": None}, None),
+            ({}, None),
+            (None, None),
+        ],
+    )
+    def test_returns_validated_claim(self, extra, expected):
+        assert billing_subject_id_from_claims_extra(extra) == expected
+
+
+class TestBillingSubjectGlobalUserIdFromClaimsExtra:
+    @pytest.mark.parametrize(
+        "extra,expected",
+        [
+            ({"gitlab_billing_subject_global_user_id": 42}, None),
+            (
+                {"gitlab_billing_subject_global_user_id": "test-global-user-id"},
+                "test-global-user-id",
+            ),
+            ({"gitlab_billing_subject_global_user_id": ""}, None),
+            ({"gitlab_billing_subject_global_user_id": None}, None),
+            ({}, None),
+            (None, None),
+        ],
+    )
+    def test_returns_validated_claim(self, extra, expected):
+        assert billing_subject_global_user_id_from_claims_extra(extra) == expected
 
 
 class TestUserIdFromHeader:

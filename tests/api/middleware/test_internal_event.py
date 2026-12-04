@@ -966,6 +966,82 @@ async def test_middleware_user_identity_claims_ignored_for_non_saas(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "realm, jwt_extra, expected_id, expected_global_id",
+    [
+        pytest.param(
+            "saas",
+            {
+                "gitlab_billing_subject_id": 88,
+                "gitlab_billing_subject_global_user_id": "global-88",
+            },
+            "88",
+            "global-88",
+            id="saas_claims",
+        ),
+        pytest.param(
+            "saas",
+            {"gitlab_billing_subject_id": 88},
+            "88",
+            None,
+            id="saas_partial_claims",
+        ),
+        pytest.param("saas", {}, None, None, id="saas_no_claims_headers_ignored"),
+        pytest.param(
+            "self-managed",
+            {
+                "gitlab_billing_subject_id": 88,
+                "gitlab_billing_subject_global_user_id": "global-88",
+            },
+            None,
+            None,
+            id="self_managed_ignored",
+        ),
+        pytest.param(None, None, None, None, id="no_claims_headers_ignored"),
+    ],
+)
+async def test_middleware_billing_subject_from_saas_claims_only(
+    internal_event_middleware, realm, jwt_extra, expected_id, expected_global_id
+):
+    claims = (
+        UserClaims(
+            gitlab_realm=realm,
+            scopes=[],
+            gitlab_instance_uid="test-uid",
+            issuer="",
+            extra=jwt_extra,
+        )
+        if jwt_extra is not None
+        else None
+    )
+    wrapped = StarletteUser(CloudConnectorUser(authenticated=True, claims=claims))
+
+    request = Request(
+        {
+            "type": "http",
+            "path": "/api/endpoint",
+            "headers": [
+                (b"x-gitlab-billing-subject-id", b"99"),
+                (b"x-gitlab-billing-subject-global-user-id", b"global-99"),
+            ],
+            "user": wrapped,
+        }
+    )
+
+    with (
+        request_cycle_context({}),
+        patch(
+            "ai_gateway.api.middleware.internal_event.current_event_context"
+        ) as mock_event_context,
+    ):
+        await internal_event_middleware(request.scope, AsyncMock(), AsyncMock())
+
+        set_context = mock_event_context.set.call_args[0][0]
+        assert set_context.billing_subject_id == expected_id
+        assert set_context.billing_subject_global_user_id == expected_global_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "global_user_id_header, expected_global_user_id",
     [
         pytest.param(b"777", "777", id="valid"),
