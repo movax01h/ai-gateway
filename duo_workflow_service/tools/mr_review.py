@@ -398,7 +398,7 @@ class SubmitMrReview(DuoBaseTool):
         # comment must not sink an otherwise-complete review. Comments that fail to
         # post inline are NOT dropped: they are folded into the internal summary below
         # so the developer always sees the finding and the published count stays honest.
-        posted_count = 0
+        draft_note_ids: list[int] = []
         unanchored: list[MrReviewComment] = []
         if parsed_comments:
             mr_data = await self._fetch_mr_data(project_id, merge_request_iid)
@@ -433,10 +433,11 @@ class SubmitMrReview(DuoBaseTool):
                     old_line=resolved_comment.old_line,
                 )
                 try:
-                    await self._create_draft_note(
-                        project_id, merge_request_iid, diff_refs, resolved_comment
+                    draft_note_ids.append(
+                        await self._create_draft_note(
+                            project_id, merge_request_iid, diff_refs, resolved_comment
+                        )
                     )
-                    posted_count += 1
                 # Deliberately resilient: a comment that fails to post (e.g. a stale
                 # diff line) is set aside rather than sinking the review, and folded
                 # into the summary below so it's never silently lost.
@@ -453,6 +454,7 @@ class SubmitMrReview(DuoBaseTool):
         # Last-resort safety net: any finding that could not be posted inline is folded
         # into the summary (forced internal, since it carries finding detail) so the
         # developer sees it and the summary never overstates what was posted inline.
+        posted_count = len(draft_note_ids)
         failed_count = len(unanchored)
         if unanchored:
             summary = self._append_unanchored_findings(summary, unanchored)
@@ -468,6 +470,7 @@ class SubmitMrReview(DuoBaseTool):
         await self._bulk_publish(
             project_id,
             merge_request_iid,
+            draft_note_ids,
             verdict,
             summary,
             summary_internal,
@@ -647,8 +650,8 @@ class SubmitMrReview(DuoBaseTool):
         merge_request_iid: int,
         diff_refs: dict,
         comment: MrReviewComment,
-    ) -> None:
-        """Create a single draft note for an inline comment."""
+    ) -> int:
+        """Create a single draft note for an inline comment and return its ID."""
         body = self._fix_newlines(comment.body)
         if comment.suggestion:
             body += f"\n\n```suggestion:-0+0\n{comment.suggestion}\n```"
@@ -672,12 +675,9 @@ class SubmitMrReview(DuoBaseTool):
         }
 
         path = f"/api/v4/projects/{project_id}/merge_requests/{merge_request_iid}/draft_notes"
-        response = await self.gitlab_client.apost(
-            path=path,
-            body=json.dumps(payload),
-            parse_json=False,
-        )
-        self._process_http_response("create draft note", response, logger)
+        response = await self.gitlab_client.apost(path=path, body=json.dumps(payload))
+        draft_note = self._process_http_response("create draft note", response, logger)
+        return draft_note["id"]
 
     @staticmethod
     def _longest_backtick_run(text: str) -> int:
@@ -707,16 +707,21 @@ class SubmitMrReview(DuoBaseTool):
         self,
         project_id: int,
         merge_request_iid: int,
+        draft_note_ids: list[int],
         verdict: Optional[str],
         summary: Optional[str],
         summary_internal: bool,
     ) -> None:
-        """Bulk publish all draft notes, optionally setting verdict and posting summary.
+        """Publish the draft notes this review created, optionally setting verdict and posting summary.
+
+        Under a composite identity the API user is the human who requested the review, so publishing without
+        `ids` would also publish that human's own pending drafts. On GitLab with `ids` support, an empty list
+        publishes none.
 
         The summary is posted as-is; the caller is responsible for any footer or
         disclaimer it wants to include in `summary`.
         """
-        payload: dict[str, Any] = {}
+        payload: dict[str, Any] = {"ids": draft_note_ids}
         if verdict:
             payload["reviewer_state"] = verdict
         if summary:
