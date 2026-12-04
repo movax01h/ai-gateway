@@ -3,13 +3,19 @@
 The model catalog is the data in ``models.yml``, ``unit_primitives.yml`` and ``model_restrictions.yml``. A
 ``CatalogProvider`` reads it and hands back the parsed YAML documents; ``ModelSelectionConfig`` validates them and
 builds its in-memory snapshot. By default it reads the files shipped in the image (``file``). GitLab.com can read
-the catalog from a repository through the GitLab API instead (``repo``).
+the catalog from an environment variable set at deploy time (``env``), or from a repository through the GitLab API
+(``repo``).
 """
 
 import base64
+import binascii
+import gzip
 import hashlib
+import json
+import zlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
@@ -25,10 +31,13 @@ __all__ = [
     "CatalogDocuments",
     "CatalogLoadError",
     "CatalogProvider",
+    "EnvCatalogProvider",
     "FileCatalogProvider",
     "RepoCatalogProvider",
     "SingleFileCatalogProvider",
     "catalog_provider_from_config",
+    "decode_catalog",
+    "encode_catalog",
 ]
 
 # The top-level keys of a single-file catalog and the shipped file each one comes from.
@@ -38,6 +47,13 @@ CATALOG_DOCUMENT_KEYS: dict[str, str] = {
     "flows": "unit_primitives.yml",
     "restricted_models": "model_restrictions.yml",
 }
+
+# The optional top-level key of a single-file catalog that names its version. ``encode`` sets it to the release tag;
+# it is not meant to be edited by hand.
+CATALOG_VERSION_KEY = "version"
+
+# Every gzip stream starts with the bytes 1f 8b 08, which base64 encodes as "H4sI".
+_ENCODED_PREFIX = "H4sI"
 
 
 class CatalogLoadError(Exception):
@@ -69,13 +85,23 @@ class CatalogDocuments:
         """Split a single-file catalog into the three documents.
 
         A single-file catalog has the top-level keys of the three shipped files in one document (see
-        ``CATALOG_DOCUMENT_KEYS``); ``models`` and ``configurable_unit_primitives`` are required.
+        ``CATALOG_DOCUMENT_KEYS``); ``models`` and ``configurable_unit_primitives`` are required. An optional
+        ``version`` key names the version, and then takes precedence over the ``version`` argument.
 
         Raises:
             CatalogLoadError: If the document is not a mapping, misses a required key or has an unknown one.
         """
         if not isinstance(document, dict):
             raise CatalogLoadError("Catalog document must be a mapping")
+
+        if CATALOG_VERSION_KEY in document:
+            document = dict(document)
+            named_version = document.pop(CATALOG_VERSION_KEY)
+            if not isinstance(named_version, str) or not named_version:
+                raise CatalogLoadError(
+                    "Catalog document version must be a non-empty string"
+                )
+            version = named_version
 
         unknown = sorted(set(document) - CATALOG_DOCUMENT_KEYS.keys())
         if unknown:
@@ -115,13 +141,76 @@ def _parse_yaml(content: bytes, source: str) -> Any:
         raise CatalogLoadError(f"{source} is not valid YAML") from exc
 
 
+def _json_default(value: Any) -> str:
+    # YAML reads an unquoted date such as 2026-11-23 as a date, which JSON has no type for. The schema parses the
+    # ISO string back to the same date.
+    if isinstance(value, date):
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def encode_catalog(document: dict[str, Any], version: Optional[str] = None) -> str:
+    """Encode a single-file catalog for storage ``env``: compact JSON, gzip, then base64.
+
+    YAML anchors are expanded and comments dropped. The result is the same for the same document and version.
+
+    Args:
+        document: The parsed single-file catalog.
+        version: Stored as the ``version`` key, for example the release tag. Replaces the document's own
+            ``version`` key. Without it, the document's key, if any, is kept.
+
+    Raises:
+        TypeError: If the document holds a value JSON cannot represent, other than a date.
+    """
+    if version is not None:
+        # The argument replaces a version key the document already has; the key stays first for readability.
+        document = {
+            CATALOG_VERSION_KEY: version,
+            **{
+                key: value
+                for key, value in document.items()
+                if key != CATALOG_VERSION_KEY
+            },
+        }
+    payload = json.dumps(
+        document, separators=(",", ":"), ensure_ascii=False, default=_json_default
+    )
+    # mtime=0 keeps the output the same for the same input.
+    compressed = gzip.compress(payload.encode(), compresslevel=9, mtime=0)
+    return base64.b64encode(compressed).decode("ascii")
+
+
+def decode_catalog(value: str, source: str) -> Any:
+    """Parse a single-file catalog that is either encoded (see ``encode_catalog``) or plain JSON or YAML.
+
+    Args:
+        value: The encoded value, or the catalog as text.
+        source: Names the value in error messages.
+
+    Raises:
+        CatalogLoadError: If the value cannot be decoded or parsed. The message never includes the value.
+    """
+    text = value.strip()
+    if not text.startswith(_ENCODED_PREFIX):
+        return _parse_yaml(text.encode(), source)
+    try:
+        # Line breaks are dropped, in case the value was wrapped when it was copied.
+        payload = gzip.decompress(
+            base64.b64decode("".join(text.split()), validate=True)
+        )
+        return json.loads(payload)
+    # zlib.error is raised for a corrupted deflate stream and is not an OSError.
+    except (binascii.Error, OSError, EOFError, ValueError, zlib.error) as exc:
+        raise CatalogLoadError(f"{source} is not a valid encoded catalog") from exc
+
+
 class CatalogProvider(ABC):
     """Reads the model catalog from its storage."""
 
     @property
     @abstractmethod
     def storage(self) -> str:
-        """The name of the storage, for logs and metrics (``file`` or ``repo``)."""
+        """The name of the storage, for logs and metrics (``file``, ``repo`` or ``env``)."""
 
     @abstractmethod
     def load(self) -> CatalogDocuments:
@@ -184,7 +273,31 @@ class SingleFileCatalogProvider(CatalogProvider):
     def load(self) -> CatalogDocuments:
         content = self._path.read_bytes()
         return CatalogDocuments.from_catalog_document(
-            _parse_yaml(content, self._path.name), _content_version(content)
+            decode_catalog(content.decode(), self._path.name),
+            _content_version(content),
+        )
+
+
+class EnvCatalogProvider(CatalogProvider):
+    """Reads a single-file catalog from a value set at deploy time, ``AIGW_MODEL_SELECTION__CATALOG__CONTENT``.
+
+    The value is what ``python -m ai_gateway.catalog encode`` prints, or the catalog as plain JSON or YAML. The
+    version is the catalog's ``version`` key, which ``encode`` sets to the release tag, or a content hash without one.
+    The value cannot change while the process runs, so a new catalog takes a new deployment.
+    """
+
+    def __init__(self, content: SecretStr) -> None:
+        self._content = content
+
+    @property
+    def storage(self) -> str:
+        return "env"
+
+    def load(self) -> CatalogDocuments:
+        value = self._content.get_secret_value()
+        return CatalogDocuments.from_catalog_document(
+            decode_catalog(value, "AIGW_MODEL_SELECTION__CATALOG__CONTENT"),
+            _content_version(value.encode()),
         )
 
 
@@ -298,6 +411,11 @@ def catalog_provider_from_config(
         config: The catalog settings.
         shipped_files: The provider for the files shipped in the image, used for ``file`` storage.
     """
+    if config.storage == "env":
+        if config.content is None:
+            # ConfigModelCatalog already rejects this; kept for the type checker.
+            raise ValueError("model catalog storage 'env' needs content")
+        return EnvCatalogProvider(config.content)
     if config.storage == "repo":
         if config.repo_token is None:
             # ConfigModelCatalog already rejects this; kept for the type checker.

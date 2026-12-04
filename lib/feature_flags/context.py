@@ -35,6 +35,11 @@ class FeatureFlag(StrEnum):
     DUO_CHAT_TOOL_CALL_LIMITS = "duo_chat_tool_call_limits"
     DUO_DEVELOPER_MODEL_ROUTING = "duo_developer_model_routing"
     AI_MODEL_RELEASE = "ai_model_release"
+    # Serves the model catalog from its configured storage instead of the files shipped in the image, while
+    # AIGW_MODEL_SELECTION__CATALOG__FEATURE_FLAG_ROLLOUT is on, see
+    # ai_gateway/model_selection/model_selection_config.py. Definition (gitlab_com_derisk):
+    # https://gitlab.com/gitlab-org/gitlab/-/blob/master/ee/config/feature_flags/gitlab_com_derisk/ai_model_catalog.yml
+    AI_MODEL_CATALOG = "ai_model_catalog"
     # Gates tool-read image support, conversion and advertisement together, see
     # duo_workflow_service/tools/filesystem.py. Definition:
     # https://gitlab.com/gitlab-org/gitlab/-/blob/master/ee/config/feature_flags/beta/dap_tool_image_input.yml

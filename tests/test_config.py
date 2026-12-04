@@ -1055,6 +1055,33 @@ def test_config_model_catalog_defaults_to_the_shipped_files():
     assert catalog.storage == "file"
     assert catalog.repo_ref == ""
     assert catalog.repo_path == "catalog.yml"
+    assert catalog.content is None
+    assert catalog.feature_flag_rollout is False
+
+
+def test_config_model_catalog_reads_env_settings():
+    env = {
+        "AIGW_MODEL_SELECTION__CATALOG__STORAGE": "env",
+        "AIGW_MODEL_SELECTION__CATALOG__CONTENT": "H4sIencoded",
+        "AIGW_MODEL_SELECTION__CATALOG__FEATURE_FLAG_ROLLOUT": "true",
+    }
+    with mock.patch.dict(os.environ, env, clear=True):
+        catalog = Config(_env_file=None).model_selection.catalog
+
+    assert catalog.storage == "env"
+    assert catalog.content is not None
+    assert catalog.content.get_secret_value() == "H4sIencoded"
+    assert catalog.feature_flag_rollout is True
+
+
+@pytest.mark.parametrize("content", [None, ""])
+def test_config_model_catalog_env_storage_needs_content(content):
+    env = {"AIGW_MODEL_SELECTION__CATALOG__STORAGE": "env"}
+    if content is not None:
+        env["AIGW_MODEL_SELECTION__CATALOG__CONTENT"] = content
+    with mock.patch.dict(os.environ, env, clear=True):
+        with pytest.raises(ValidationError, match="needs content"):
+            Config(_env_file=None)
 
 
 def test_config_model_catalog_reads_repo_settings():

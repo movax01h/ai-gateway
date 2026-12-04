@@ -3,10 +3,13 @@ from .provider import (
     CatalogDocuments,
     CatalogLoadError,
     CatalogProvider,
+    EnvCatalogProvider,
     FileCatalogProvider,
     RepoCatalogProvider,
     SingleFileCatalogProvider,
     catalog_provider_from_config,
+    decode_catalog,
+    encode_catalog,
 )
 
 __all__ = [
@@ -14,8 +17,11 @@ __all__ = [
     "CatalogDocuments",
     "CatalogLoadError",
     "CatalogProvider",
+    "EnvCatalogProvider",
     "FileCatalogProvider",
     "RepoCatalogProvider",
     "SingleFileCatalogProvider",
     "catalog_provider_from_config",
+    "decode_catalog",
+    "encode_catalog",
 ]

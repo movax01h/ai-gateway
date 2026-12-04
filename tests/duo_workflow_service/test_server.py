@@ -45,6 +45,7 @@ from ai_gateway.config import (
     Config,
     ConfigCustomModels,
     ConfigDuoWorkflow,
+    ConfigFeatureFlags,
     ConfigGoogleCloudPlatform,
     ConfigTLS,
     get_config,
@@ -350,6 +351,7 @@ def create_mock_default_config():
     """Helper function to create a mock default config for tests."""
     mock_config = MagicMock(spec=Config)
     mock_config.custom_models = ConfigCustomModels()
+    mock_config.feature_flags = ConfigFeatureFlags()
     mock_config.duo_workflow = MagicMock()
     mock_config.duo_workflow.tls = ConfigTLS()
     return mock_config
@@ -3221,6 +3223,67 @@ async def test_grpc_server_sets_health_status_serving(mock_cloud_connector_ready
     mock_cloud_connector_ready.assert_called_once()
 
 
+@patch(
+    "duo_workflow_service.interceptors.authentication_interceptor.cloud_connector_ready",
+    return_value=True,
+)
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_litellm_module_level_aclient")
+async def test_grpc_server_does_not_start_with_an_invalid_model_catalog(
+    _mock_cloud_connector_ready,
+):
+    mock_server = AsyncMock()
+
+    with (
+        patch.dict(os.environ, {"DUO_WORKFLOW_AUTH__ENABLED": "true"}),
+        patch(
+            "duo_workflow_service.server.grpc.aio.server",
+            return_value=mock_server,
+        ),
+        patch(
+            "duo_workflow_service.server.contract_pb2_grpc.add_DuoWorkflowServicer_to_server"
+        ),
+        patch("duo_workflow_service.server.MonitoringInterceptor"),
+        patch(
+            "duo_workflow_service.server.load_model_catalog",
+            side_effect=ValueError("invalid catalog"),
+        ) as load_model_catalog,
+    ):
+        with pytest.raises(ValueError, match="invalid catalog"):
+            await serve(create_mock_default_config(), 50052)
+
+    load_model_catalog.assert_called_once_with()
+    mock_server.start.assert_not_called()
+
+
+@patch(
+    "duo_workflow_service.interceptors.authentication_interceptor.cloud_connector_ready",
+    return_value=True,
+)
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_litellm_module_level_aclient")
+async def test_grpc_server_suppresses_the_disallowed_feature_flags(
+    _mock_cloud_connector_ready,
+):
+    mock_config = create_mock_default_config()
+    mock_config.feature_flags.disallowed_flags = {"self-managed": {"ai_model_catalog"}}
+
+    with (
+        patch.dict(os.environ, {"DUO_WORKFLOW_AUTH__ENABLED": "true"}),
+        patch("duo_workflow_service.server.grpc.aio.server", return_value=AsyncMock()),
+        patch(
+            "duo_workflow_service.server.contract_pb2_grpc.add_DuoWorkflowServicer_to_server"
+        ),
+        patch("duo_workflow_service.server.MonitoringInterceptor"),
+        patch("duo_workflow_service.server.FeatureFlagInterceptor") as interceptor,
+    ):
+        await serve(mock_config, 50052)
+
+    interceptor.assert_called_once_with(
+        disallowed_flags={"self-managed": {"ai_model_catalog"}}
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "signal_type,grace_period_env,expected_grace_period",
@@ -3514,6 +3577,7 @@ class TestServeTLS:
 
         mock_config = MagicMock(spec=Config)
         mock_config.custom_models = ConfigCustomModels()
+        mock_config.feature_flags = ConfigFeatureFlags()
         mock_config.duo_workflow = MagicMock()
         mock_config.duo_workflow.tls = ConfigTLS(
             enabled=tls_enabled, cert_file=cert_file, key_file=key_file
