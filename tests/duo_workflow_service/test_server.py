@@ -161,7 +161,7 @@ from duo_workflow_service.workflows.type_definitions import (
     AdditionalContext,
 )
 from lib.billing_events import BillingEvent, ExecutionEnvironment
-from lib.context import agent_mode, client_capabilities
+from lib.context import agent_mode, client_capabilities, gitlab_version
 from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
@@ -8669,7 +8669,8 @@ async def test_execute_workflow_denies_restricted_model_for_instance_token(
 async def test_execute_workflow_open_gated_flow_keeps_restricted_models_denied(
     mock_resolve_flow, mock_context
 ):
-    """An open gated flow runs on any instance, but not with restricted models."""
+    """An open gated flow runs on any instance of a high enough version, but not with restricted models."""
+    gitlab_version.set("19.6.0")
     current_user.set(_instance_user(realm="self-managed", extra=BL_SECURITY_CLAIM))
 
     with pytest.raises(grpc.RpcError):
@@ -8679,6 +8680,37 @@ async def test_execute_workflow_open_gated_flow_keeps_restricted_models_denied(
 
     mock_context.abort.assert_awaited_once_with(
         grpc.StatusCode.PERMISSION_DENIED, "Model not available for this flow"
+    )
+    mock_resolve_flow.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["19.5.6", None])
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+@patch.dict(
+    os.environ,
+    {
+        **RESTRICTED_MODEL_ENV,
+        "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": "true",
+        "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS": "bl_security",
+    },
+)
+async def test_execute_workflow_open_gated_flow_refused_below_minimum_version(
+    mock_resolve_flow, mock_workflow_class, mock_context, version
+):
+    """An open gated flow is refused to a Self-Managed instance reporting an old or no GitLab version."""
+    gitlab_version.set(version)
+    current_user.set(_instance_user(realm="self-managed"))
+
+    with pytest.raises(grpc.RpcError):
+        await _execute_registry_flow(
+            "bl_security", mock_context, mock_resolve_flow, mock_workflow_class
+        )
+
+    mock_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.PERMISSION_DENIED,
+        "Flow 'bl_security' is not enabled for this instance",
     )
     mock_resolve_flow.assert_not_called()
 
