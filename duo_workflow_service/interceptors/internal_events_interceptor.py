@@ -27,9 +27,13 @@ from duo_workflow_service.interceptors import (
     X_GITLAB_TRACKING_CONTEXT_HEADER,
     X_GITLAB_USER_ID_HEADER,
 )
-from duo_workflow_service.interceptors.authentication_interceptor import current_user
+from duo_workflow_service.interceptors.authentication_interceptor import (
+    current_user,
+    oidc_gitlab_url,
+)
 from duo_workflow_service.interceptors.correlation_id_interceptor import correlation_id
 from lib.context import gitlab_version, language_server_version
+from lib.flow_enablement import is_gitlab_com_caller
 from lib.internal_events import (
     RESERVED_AI_CONTEXT_EXTRA_KEYS,
     EventContext,
@@ -38,6 +42,8 @@ from lib.internal_events import (
     validate_event_context,
 )
 from lib.jwt import (
+    billing_subject_global_user_id_from_claims_extra,
+    billing_subject_id_from_claims_extra,
     global_user_id_from_claims_extra,
     global_user_id_from_header,
     resolve_feature_enablement_type,
@@ -127,6 +133,8 @@ class InternalEventsInterceptor(grpc.aio.ServerInterceptor):
         user_id = None
         global_user_id = None
         user_type = None
+        billing_subject_id = None
+        billing_subject_global_user_id = None
 
         user = current_user.get()
         if hasattr(user, "claims") and user.claims:
@@ -136,6 +144,13 @@ class InternalEventsInterceptor(grpc.aio.ServerInterceptor):
             user_id = user_id_from_claims_extra(user.claims.extra)
             global_user_id = global_user_id_from_claims_extra(user.claims.extra)
             user_type = subject_type_from_claims_extra(user.claims.extra)
+            if is_gitlab_com_caller(user.claims, oidc_gitlab_url()):
+                billing_subject_id = billing_subject_id_from_claims_extra(
+                    user.claims.extra
+                )
+                billing_subject_global_user_id = (
+                    billing_subject_global_user_id_from_claims_extra(user.claims.extra)
+                )
 
         feature_enablement_type = resolve_feature_enablement_type(
             claims_extra, metadata.get(X_GITLAB_FEATURE_ENABLEMENT_TYPE)
@@ -172,6 +187,8 @@ class InternalEventsInterceptor(grpc.aio.ServerInterceptor):
             global_user_id=global_user_id,
             user_id=user_id,
             user_type=user_type,
+            billing_subject_id=billing_subject_id,
+            billing_subject_global_user_id=billing_subject_global_user_id,
             context_generated_at=datetime.now(timezone.utc).isoformat(),
             correlation_id=correlation_id.get(),
             project_id=project_id,

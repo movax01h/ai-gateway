@@ -80,6 +80,22 @@ def test_event_context_optional_fields():
     assert context.source == "ai-gateway-python"
 
 
+def test_event_context_keeps_billing_subject():
+    context = EventContext(
+        billing_subject_id="87", billing_subject_global_user_id="global-87"
+    )
+
+    assert context.billing_subject_id == "87"
+    assert context.billing_subject_global_user_id == "global-87"
+
+
+def test_event_context_billing_subject_defaults_to_none():
+    context = EventContext()
+
+    assert context.billing_subject_id is None
+    assert context.billing_subject_global_user_id is None
+
+
 def test_merge_event_context_extra_merges_without_clobbering():
     token = current_event_context.set(EventContext(extra={"existing": "value"}))
     try:

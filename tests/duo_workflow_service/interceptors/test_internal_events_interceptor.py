@@ -1140,6 +1140,109 @@ async def test_interceptor_user_identity_jwt_authoritative(
     assert event_context.user_type == expected["user_type"]
 
 
+BILLING_SUBJECT_CLAIMS = {
+    "gitlab_billing_subject_id": 88,
+    "gitlab_billing_subject_global_user_id": "global-88",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "issuer, claims_realm, extra_claims, expected_id, expected_global_id",
+    [
+        pytest.param(
+            "https://gitlab.com",
+            "saas",
+            BILLING_SUBJECT_CLAIMS,
+            "88",
+            "global-88",
+            id="gitlab_com_signed",
+        ),
+        pytest.param(
+            "gitlab-duo-workflow-service",
+            "saas",
+            {**BILLING_SUBJECT_CLAIMS, "gitlab_com_verified": True},
+            "88",
+            "global-88",
+            id="dws_minted_for_gitlab_com",
+        ),
+        pytest.param(
+            "gitlab-duo-workflow-service",
+            "saas",
+            BILLING_SUBJECT_CLAIMS,
+            None,
+            None,
+            id="dws_minted_with_header_realm_ignored",
+        ),
+        pytest.param(
+            "https://gitlab.com",
+            "saas",
+            {"gitlab_billing_subject_id": 88},
+            "88",
+            None,
+            id="gitlab_com_partial_claims",
+        ),
+        pytest.param(
+            "https://gitlab.com",
+            "saas",
+            {},
+            None,
+            None,
+            id="gitlab_com_no_claims_metadata_ignored",
+        ),
+        pytest.param(
+            "https://customers.gitlab.com",
+            "self-managed",
+            BILLING_SUBJECT_CLAIMS,
+            None,
+            None,
+            id="self_managed_claims_with_saas_metadata_ignored",
+        ),
+        pytest.param(None, None, None, None, None, id="no_claims_metadata_ignored"),
+    ],
+)
+async def test_interceptor_billing_subject_from_gitlab_com_claims_only(
+    interceptor,
+    mock_continuation,
+    monkeypatch,
+    issuer,
+    claims_realm,
+    extra_claims,
+    expected_id,
+    expected_global_id,
+):
+    monkeypatch.setenv("CLOUD_CONNECTOR_SERVICE_NAME", "gitlab-duo-workflow-service")
+    monkeypatch.setenv("DUO_WORKFLOW_AUTH__OIDC_GITLAB_URL", "https://gitlab.com")
+    claims = (
+        UserClaims(
+            scopes=[],
+            subject="1234",
+            issuer=issuer,
+            gitlab_realm=claims_realm,
+            gitlab_instance_uid="00000000-1111-2222-3333-000000000000",
+            extra=extra_claims,
+        )
+        if extra_claims is not None
+        else None
+    )
+    current_user.set(CloudConnectorUser(authenticated=True, claims=claims))
+    handler_call_details = create_handler_call_details(
+        {
+            "x-gitlab-realm": "saas",
+            "x-gitlab-instance-id": "test-instance-id",
+            "x-gitlab-host-name": "test-gitlab-host",
+            "x-gitlab-billing-subject-id": "99",
+            "x-gitlab-billing-subject-global-user-id": "global-99",
+        }
+    )
+
+    await interceptor.intercept_service(mock_continuation, handler_call_details)
+
+    event_context = current_event_context.get()
+    assert event_context.billing_subject_id == expected_id
+    assert event_context.billing_subject_global_user_id == expected_global_id
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "global_user_id_metadata, expected_global_user_id",

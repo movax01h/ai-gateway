@@ -57,6 +57,7 @@ _PAYLOAD_EVENT_TYPES = [*_EVENT_TYPES, "unknown"]
         "billing_events_emitted_total",
         "billing_events_delivered_total",
         "billing_events_dropped_total",
+        "billing_events_partial_billing_subject_total",
     ],
 )
 @pytest.mark.usefixtures("metrics")
@@ -83,6 +84,10 @@ def test_counters_are_exposed_before_any_event(registry, metric_name):
             for reason, event_type in product(
                 BillingEventDropReason, _PAYLOAD_EVENT_TYPES
             )
+        ),
+        *(
+            ("billing_events_partial_billing_subject_total", {"event_type": event_type})
+            for event_type in _EVENT_TYPES
         ),
     ],
 )
