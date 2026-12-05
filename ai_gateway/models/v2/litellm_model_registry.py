@@ -215,6 +215,7 @@ BUILTIN_MODEL_METADATA: Dict[str, Dict[str, Any]] = {
 # Without an entry in its bundled `bedrock_converse_models`, LiteLLM sends a Bedrock
 # model to InvokeModel, which only fits the Anthropic entries above. Ergo answers on
 # Converse, so it is added to that set until a LiteLLM release ships it there.
+# Remove with `_ERGO_1_0_BEDROCK_METADATA`: https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/issues/4332
 _BUILTIN_CONVERSE_BASE_MODELS = ("amazon.ergo-1.0",)
 
 
