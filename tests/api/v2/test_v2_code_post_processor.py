@@ -129,7 +129,7 @@ class TestCreatePostProcessorForModel:
     def test_vertex_non_codestral_returns_none(self, mock_config, model_metadata):
         """Test that Vertex AI with non-codestral model returns None."""
         result = _create_post_processor_for_model(
-            model_name="code-bison",
+            model_name="gemini-pro",
             config=mock_config,
             model_metadata=model_metadata,
         )

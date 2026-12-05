@@ -70,7 +70,6 @@ def real_model_container_fixture():
     from tests.duo_workflow_service.conftest import CONTAINER_APPLICATION_PACKAGES
 
     with (
-        patch("ai_gateway.models.base.PredictionServiceAsyncClient"),
         patch("ai_gateway.searches.container.discoveryengine.SearchServiceAsyncClient"),
         patch(
             "ai_gateway.models.v2.container.connect_google_gen_vertex_ai",

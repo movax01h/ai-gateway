@@ -77,15 +77,15 @@ def _allowlist(enforce):
         yield
 
 
-def _get(client: TestClient, realm: str = "self-managed"):
-    return client.get(
-        "/flows/enabled",
-        headers={
-            "Authorization": "Bearer 12345",
-            "X-Gitlab-Authentication-Type": "oidc",
-            "X-Gitlab-Realm": realm,
-        },
-    )
+def _get(client: TestClient, realm: str = "self-managed", version: str | None = None):
+    headers = {
+        "Authorization": "Bearer 12345",
+        "X-Gitlab-Authentication-Type": "oidc",
+        "X-Gitlab-Realm": realm,
+    }
+    if version is not None:
+        headers["X-Gitlab-Version"] = version
+    return client.get("/flows/enabled", headers=headers)
 
 
 @pytest.mark.parametrize(
@@ -98,6 +98,26 @@ def test_enabled_flows_for_caller_instance(mock_client: TestClient, expected):
     assert response.json() == {"enabled_flows": expected}
     assert OTHER not in response.text
     assert ALLOWED not in response.text
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("19.6.0", ["bl_security"]),
+        ("19.5.6", []),
+        ("not-a-version", []),
+        (None, []),
+    ],
+)
+@pytest.mark.parametrize("instance_uid", [OTHER])
+def test_open_gated_flows_require_minimum_gitlab_version(
+    mock_client: TestClient, version, expected
+):
+    with patch.dict(os.environ, {"DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS": "bl_security"}):
+        response = _get(mock_client, version=version)
+
+    assert response.status_code == 200
+    assert response.json() == {"enabled_flows": expected}
 
 
 @pytest.mark.parametrize("enforce", [""])

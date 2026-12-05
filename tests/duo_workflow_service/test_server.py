@@ -45,6 +45,7 @@ from ai_gateway.config import (
     Config,
     ConfigCustomModels,
     ConfigDuoWorkflow,
+    ConfigFeatureFlags,
     ConfigGoogleCloudPlatform,
     ConfigTLS,
     get_config,
@@ -160,7 +161,7 @@ from duo_workflow_service.workflows.type_definitions import (
     AdditionalContext,
 )
 from lib.billing_events import BillingEvent, ExecutionEnvironment
-from lib.context import agent_mode, client_capabilities
+from lib.context import agent_mode, client_capabilities, gitlab_version
 from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
@@ -270,7 +271,6 @@ def mock_duo_workflow_service_container_fixture():
     safe to do on a shared wired container.
     """
     with (
-        patch("ai_gateway.models.base.PredictionServiceAsyncClient"),
         patch("ai_gateway.searches.container.discoveryengine.SearchServiceAsyncClient"),
         patch(
             "ai_gateway.models.v2.container.connect_google_gen_vertex_ai",
@@ -350,6 +350,7 @@ def create_mock_default_config():
     """Helper function to create a mock default config for tests."""
     mock_config = MagicMock(spec=Config)
     mock_config.custom_models = ConfigCustomModels()
+    mock_config.feature_flags = ConfigFeatureFlags()
     mock_config.duo_workflow = MagicMock()
     mock_config.duo_workflow.tls = ConfigTLS()
     return mock_config
@@ -3221,6 +3222,67 @@ async def test_grpc_server_sets_health_status_serving(mock_cloud_connector_ready
     mock_cloud_connector_ready.assert_called_once()
 
 
+@patch(
+    "duo_workflow_service.interceptors.authentication_interceptor.cloud_connector_ready",
+    return_value=True,
+)
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_litellm_module_level_aclient")
+async def test_grpc_server_does_not_start_with_an_invalid_model_catalog(
+    _mock_cloud_connector_ready,
+):
+    mock_server = AsyncMock()
+
+    with (
+        patch.dict(os.environ, {"DUO_WORKFLOW_AUTH__ENABLED": "true"}),
+        patch(
+            "duo_workflow_service.server.grpc.aio.server",
+            return_value=mock_server,
+        ),
+        patch(
+            "duo_workflow_service.server.contract_pb2_grpc.add_DuoWorkflowServicer_to_server"
+        ),
+        patch("duo_workflow_service.server.MonitoringInterceptor"),
+        patch(
+            "duo_workflow_service.server.load_model_catalog",
+            side_effect=ValueError("invalid catalog"),
+        ) as load_model_catalog,
+    ):
+        with pytest.raises(ValueError, match="invalid catalog"):
+            await serve(create_mock_default_config(), 50052)
+
+    load_model_catalog.assert_called_once_with()
+    mock_server.start.assert_not_called()
+
+
+@patch(
+    "duo_workflow_service.interceptors.authentication_interceptor.cloud_connector_ready",
+    return_value=True,
+)
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_litellm_module_level_aclient")
+async def test_grpc_server_suppresses_the_disallowed_feature_flags(
+    _mock_cloud_connector_ready,
+):
+    mock_config = create_mock_default_config()
+    mock_config.feature_flags.disallowed_flags = {"self-managed": {"ai_model_catalog"}}
+
+    with (
+        patch.dict(os.environ, {"DUO_WORKFLOW_AUTH__ENABLED": "true"}),
+        patch("duo_workflow_service.server.grpc.aio.server", return_value=AsyncMock()),
+        patch(
+            "duo_workflow_service.server.contract_pb2_grpc.add_DuoWorkflowServicer_to_server"
+        ),
+        patch("duo_workflow_service.server.MonitoringInterceptor"),
+        patch("duo_workflow_service.server.FeatureFlagInterceptor") as interceptor,
+    ):
+        await serve(mock_config, 50052)
+
+    interceptor.assert_called_once_with(
+        disallowed_flags={"self-managed": {"ai_model_catalog"}}
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "signal_type,grace_period_env,expected_grace_period",
@@ -3514,6 +3576,7 @@ class TestServeTLS:
 
         mock_config = MagicMock(spec=Config)
         mock_config.custom_models = ConfigCustomModels()
+        mock_config.feature_flags = ConfigFeatureFlags()
         mock_config.duo_workflow = MagicMock()
         mock_config.duo_workflow.tls = ConfigTLS(
             enabled=tls_enabled, cert_file=cert_file, key_file=key_file
@@ -7351,6 +7414,58 @@ async def test_generate_token_does_not_verify_unrestricted_flow_with_saas_header
     assert "restricted_flow_verified" not in extra_claims
 
 
+BILLING_SUBJECT_CLAIMS = {
+    "gitlab_billing_subject_id": 88,
+    "gitlab_billing_subject_global_user_id": "global-88",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "expected_copied"),
+    [
+        pytest.param(
+            _instance_user(extra=BILLING_SUBJECT_CLAIMS), True, id="gitlab-com"
+        ),
+        pytest.param(
+            _instance_user(
+                issuer="https://customers.gitlab.com",
+                realm="self-managed",
+                extra=BILLING_SUBJECT_CLAIMS,
+            ),
+            False,
+            id="customers-dot",
+        ),
+        pytest.param(
+            _instance_user(
+                issuer="https://self-managed.example.com",
+                extra=BILLING_SUBJECT_CLAIMS,
+            ),
+            False,
+            id="other-issuer-with-saas-realm",
+        ),
+    ],
+)
+@patch("duo_workflow_service.server.TokenAuthority")
+async def test_generate_token_copies_billing_subject_claims_only_for_gitlab_com(
+    mock_token_authority, mock_context, caller, expected_copied
+):
+    mock_token_authority.return_value.encode.return_value = ("token", 0)
+    current_user.set(caller)
+    mock_context.invocation_metadata.return_value = [("x-gitlab-realm", "saas")]
+
+    with patch.dict(os.environ, RESTRICTED_MODEL_ENV):
+        await DuoWorkflowService().GenerateToken(
+            contract_pb2.GenerateTokenRequest(), mock_context
+        )
+
+    extra_claims = mock_token_authority.return_value.encode.call_args.kwargs[
+        "extra_claims"
+    ]
+    for claim, value in BILLING_SUBJECT_CLAIMS.items():
+        assert extra_claims.get(claim) == (value if expected_copied else None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("flow_enabled")
 @pytest.mark.usefixtures("fake_restricted_model")
@@ -8605,7 +8720,8 @@ async def test_execute_workflow_denies_restricted_model_for_instance_token(
 async def test_execute_workflow_open_gated_flow_keeps_restricted_models_denied(
     mock_resolve_flow, mock_context
 ):
-    """An open gated flow runs on any instance, but not with restricted models."""
+    """An open gated flow runs on any instance of a high enough version, but not with restricted models."""
+    gitlab_version.set("19.6.0")
     current_user.set(_instance_user(realm="self-managed", extra=BL_SECURITY_CLAIM))
 
     with pytest.raises(grpc.RpcError):
@@ -8615,6 +8731,37 @@ async def test_execute_workflow_open_gated_flow_keeps_restricted_models_denied(
 
     mock_context.abort.assert_awaited_once_with(
         grpc.StatusCode.PERMISSION_DENIED, "Model not available for this flow"
+    )
+    mock_resolve_flow.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["19.5.6", None])
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+@patch.dict(
+    os.environ,
+    {
+        **RESTRICTED_MODEL_ENV,
+        "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": "true",
+        "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS": "bl_security",
+    },
+)
+async def test_execute_workflow_open_gated_flow_refused_below_minimum_version(
+    mock_resolve_flow, mock_workflow_class, mock_context, version
+):
+    """An open gated flow is refused to a Self-Managed instance reporting an old or no GitLab version."""
+    gitlab_version.set(version)
+    current_user.set(_instance_user(realm="self-managed"))
+
+    with pytest.raises(grpc.RpcError):
+        await _execute_registry_flow(
+            "bl_security", mock_context, mock_resolve_flow, mock_workflow_class
+        )
+
+    mock_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.PERMISSION_DENIED,
+        "Flow 'bl_security' is not enabled for this instance",
     )
     mock_resolve_flow.assert_not_called()
 

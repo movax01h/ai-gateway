@@ -8,6 +8,7 @@ import asyncio
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -285,7 +286,11 @@ class TestFindFilesPatterns:
             dirs[named[-1]] = "not_" + dirs[named[-1]]
             assert not _glob_match("/".join(dirs + [name]), wire), glob
 
-    @pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+    # CI installs ripgrep for `tests:unit`, so the test must run there and not skip.
+    @pytest.mark.skipif(
+        shutil.which("rg") is None and "CI" not in os.environ,  # pylint: disable=direct-environment-variable-reference
+        reason="needs ripgrep",
+    )
     def test_glob_model_agrees_with_real_ripgrep_for_every_authz_glob(self, tmp_path):
         # `_glob_match` is hand-written; the executor runs `rg --files -g <pattern>`.
         # Per glob: a top-level, a nested and a wrong-extension sample.

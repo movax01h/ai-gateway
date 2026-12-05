@@ -48,7 +48,12 @@ _FEATURE_BY_UNIT_PRIMITIVE: Dict[GitLabUnitPrimitive, str] = {
 
 # Features whose requests are rejected when mandatory fields are missing and the
 # validation mode is `enforce`. Add a feature_qualified_name once its requests send every field.
-_ENFORCED_FEATURE_QUALIFIED_NAMES: FrozenSet[str] = frozenset()
+_ENFORCED_FEATURE_QUALIFIED_NAMES: FrozenSet[str] = frozenset(
+    {
+        "bl_security",
+        "business_context_security_guidelines",
+    }
+)
 
 
 def billable_feature_for_unit_primitive(

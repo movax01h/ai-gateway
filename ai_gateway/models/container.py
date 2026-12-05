@@ -1,6 +1,5 @@
 import httpx
 from dependency_injector import containers, providers
-from google.cloud.aiplatform.gapic import PredictionServiceAsyncClient
 from openai import AsyncOpenAI
 
 from ai_gateway.config import ConfigModelLimits
@@ -8,9 +7,8 @@ from ai_gateway.models import mock
 from ai_gateway.models.agent_model import AgentModel
 from ai_gateway.models.amazon_q import AmazonQModel
 from ai_gateway.models.anthropic import AnthropicChatModel
-from ai_gateway.models.base import grpc_connect_vertex, init_anthropic_client
+from ai_gateway.models.base import init_anthropic_client
 from ai_gateway.models.litellm import LiteLlmChatModel, LiteLlmTextGenModel
-from ai_gateway.models.vertex_text import PalmCodeBisonModel
 from ai_gateway.proxy.clients import (
     AnthropicProxyModelFactory,
     OpenAIProxyModelFactory,
@@ -21,16 +19,6 @@ from ai_gateway.proxy.clients import (
 __all__ = [
     "ContainerModels",
 ]
-
-
-def _init_vertex_grpc_client(
-    endpoint: str,
-    mock_model_responses: bool,
-    custom_models_enabled: bool,
-) -> PredictionServiceAsyncClient | None:
-    if mock_model_responses or custom_models_enabled:
-        return None
-    return grpc_connect_vertex({"api_endpoint": endpoint})
 
 
 def _init_async_fireworks_client(
@@ -49,7 +37,7 @@ def _init_async_fireworks_client(
 
 class ContainerModels(containers.DeclarativeContainer):
     # We need to resolve the model based on the model name provided by the upstream container.
-    # Hence, `VertexTextBaseModel.from_model_name` and `AnthropicChatModel.from_model_name` are only partially applied here.
+    # Hence, `AnthropicChatModel.from_model_name` is only partially applied here.
 
     config = providers.Configuration(strict=True)
     integrations = providers.DependenciesContainer()
@@ -61,13 +49,6 @@ class ContainerModels(containers.DeclarativeContainer):
         config.mock_model_responses,
     )
 
-    grpc_client_vertex = providers.Singleton(
-        _init_vertex_grpc_client,
-        endpoint=config.vertex_text_model.endpoint,
-        mock_model_responses=config.mock_model_responses,
-        custom_models_enabled=config.custom_models.enabled,
-    )
-
     async_fireworks_client = providers.Singleton(
         _init_async_fireworks_client,
         model_keys=config.model_keys,
@@ -75,17 +56,6 @@ class ContainerModels(containers.DeclarativeContainer):
     )
 
     http_client_anthropic = providers.Singleton(init_anthropic_client)
-
-    vertex_code_bison = providers.Selector(
-        _mock_selector,
-        original=providers.Factory(
-            PalmCodeBisonModel.from_model_name,
-            client=grpc_client_vertex,
-            project=config.vertex_text_model.project,
-            location=config.vertex_text_model.location,
-        ),
-        mocked=providers.Factory(mock.LLM),
-    )
 
     anthropic_claude_chat = providers.Selector(
         _mock_selector,

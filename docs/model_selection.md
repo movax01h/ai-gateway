@@ -415,13 +415,23 @@ memory as one snapshot. `AIGW_MODEL_SELECTION__CATALOG__STORAGE` selects the pro
   their selectable model list from their GitLab instance, but still resolve the self-hosted model families (for
   example `Self-Hosted Claude`) from the shipped `models.yml`, so they keep using `file`. This option is not meant to
   stay: once those families live in code, it goes away.
-- `repo`: one `catalog.yml` read from a GitLab repository through the GitLab API. For GitLab.com only. The
-  latest release of the repository is the active catalog: the provider looks up the tag of the latest release
-  (by `released_at`), reads `catalog.yml` at that tag, and reports the tag as the catalog version. To read a
-  fixed tag, branch or commit instead, set `AIGW_MODEL_SELECTION__CATALOG__REPO_REF`.
+- `env`: one single-file catalog in `AIGW_MODEL_SELECTION__CATALOG__CONTENT`, set at deploy time. For GitLab.com,
+  where the catalog repository's activation job writes it to Vault and a deployment picks it up. See
+  [Catalog from an environment variable](#catalog-from-an-environment-variable).
 
-A `catalog.yml` holds the top-level keys of the three files in one document: `models`,
-`configurable_unit_primitives`, `flows` and `restricted_models`.
+A single-file catalog (`catalog.yml`) holds the top-level keys of the three files in one document: `models`,
+`configurable_unit_primitives`, `flows` and `restricted_models`, each with the schema it has in its file. An
+optional `version` key names the catalog version; the activation job sets it to the release tag, so it is not
+edited by hand. `python -m ai_gateway.catalog combine` prints the shipped files as one such catalog, comments
+and YAML anchors included, and checks that it parses to the same data as the separate files.
+
+With storage `env`, AI Gateway and the Duo Workflow Service load the catalog at startup and run
+`ModelSelectionConfig.validate()` on it, with the environment overrides applied, before they take traffic. If the
+catalog cannot be read or is invalid, the process does not start: the deployment stops and the previous revision
+keeps serving. With storage `file`, the catalog still loads on first use, and this repository's CI checks it.
+
+The metric `model_catalog_version_info{storage, version}` is `1` for the catalog version in use. With storage
+`env`, the version is the release tag, so a dashboard shows which release each service runs.
 
 `ModelSelectionConfig.refresh()` loads the catalog again and swaps the new snapshot in as one step. If the load
 fails, the current snapshot stays in use. Each public method reads one snapshot from start to end, so a swap never
@@ -433,12 +443,58 @@ gives a caller, for example, the feature lists of one version and the model defi
 # The catalog files shipped in this checkout or image
 poetry run python -m ai_gateway.catalog validate
 
-# A single-file catalog, for example in the catalog repository's CI
+# A single-file catalog, for example in the catalog repository's CI. The file can also hold an encoded value.
 poetry run python -m ai_gateway.catalog validate path/to/catalog.yml
 ```
 
 The command runs the same checks as `ModelSelectionConfig.validate()`. It exits with `0` when the catalog is valid
 and `1` when it is not. Environment overrides such as `AIGW_MODEL_SELECTION__DEFAULT_MODELS` are not applied.
+
+### Catalog from an environment variable
+
+With `AIGW_MODEL_SELECTION__CATALOG__STORAGE=env`, the catalog is the value of
+`AIGW_MODEL_SELECTION__CATALOG__CONTENT`. The value cannot change while a process runs, so a new catalog takes a new
+deployment, and starting an instance needs no network access. When the deployment pins the secret values it read,
+every instance of a revision serves the same catalog, and rolling back a revision also rolls back its catalog.
+
+The value is the catalog as compact JSON, compressed with `gzip` and encoded as base64. Encoding keeps it small: the
+shipped catalog is about 70 KB as JSON and about 8 KB encoded, which keeps it well below the size limits for
+environment variables and secrets on Cloud Run and in Secret Manager. AI Gateway also accepts the
+catalog as plain JSON or YAML, which is easier to read in tests and local development.
+
+```shell
+# Validate a catalog file and print the value. It prints nothing when the catalog is invalid.
+poetry run python -m ai_gateway.catalog encode catalog.yml --version v12 > value.txt
+
+# Show the catalog in a value, for example the one in Vault
+poetry run python -m ai_gateway.catalog decode < value.txt
+
+# Run AI Gateway with it
+export AIGW_MODEL_SELECTION__CATALOG__STORAGE=env
+export AIGW_MODEL_SELECTION__CATALOG__CONTENT="$(cat value.txt)"
+```
+
+On GitLab.com, the catalog repository is the source of truth. A change to its `catalog.yml` goes through a merge
+request, CI runs `validate` with the AI Gateway image, and CODEOWNERS approve it. The manual activation job then
+runs `encode` with the next release tag, writes the value to the Vault secrets of `ai-gateway` and
+`duo-workflow-svc`, and creates the release. A person then deploys both services. The value is never edited by
+hand or assembled from CI inputs: a regenerated value always matches the reviewed file, including entries that were
+removed from it.
+
+#### Feature flag rollout
+
+With `AIGW_MODEL_SELECTION__CATALOG__FEATURE_FLAG_ROLLOUT=true`, the catalog from storage is served only to requests
+with the `ai_model_catalog` feature flag. Every other request, and every use outside a request (for example code
+that runs at startup), gets the files shipped in the image. Both catalogs are loaded at startup, and the metric
+reports both: the shipped files as storage `file`. Once the flag is enabled for everyone, the setting is removed,
+and so are the shipped files.
+
+During the rollout, both catalogs have to describe the same models, or flagged and unflagged users see different
+lists. `python -m ai_gateway.catalog combine` gives the catalog repository the shipped files as one `catalog.yml`.
+
+The flag comes from a request header, so it doesn't decide the checks that deny access. Model restrictions and
+`requires_paid_credits` are checked against both catalogs, and the stricter result applies: a model that either
+catalog restricts or marks as paid is restricted or paid for every request.
 
 ## Configuring model selection
 

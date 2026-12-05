@@ -3,9 +3,19 @@ from unittest.mock import patch
 import pytest
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Answer,
+    Claimant,
+    InvalidInput,
+    Question,
+    Reply,
+    RunInbox,
+    answers_to,
+)
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -23,10 +33,16 @@ from duo_workflow_service.agent_platform.v1.state import (
     NoneIOKey,
     RuntimeIOKey,
 )
-from duo_workflow_service.agent_platform.v1.state.base import FlowEventType
+from duo_workflow_service.agent_platform.v1.state.base import FlowEvent, FlowEventType
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities.state import WorkflowStatusEnum
 from duo_workflow_service.errors.typing import InvalidRequestException
+
+
+def _question_id_key(component_name: str = "test_component") -> IOKey:
+    return IOKey(
+        target="context", subkeys=[component_name, "question_id"], optional=True
+    )
 
 
 class TestFetchNode:
@@ -42,6 +58,7 @@ class TestFetchNode:
         return FetchNode(
             name="test_component#fetch",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             output=IOKey(target="context", subkeys=["test_component", "approval"]),
             conversation_history_key=IOKey(
                 target="conversation_history", subkeys=["target_agent"]
@@ -287,6 +304,7 @@ class TestFetchNodeCancelledTurn:
         return FetchNode(
             name="test_component#fetch",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             output=IOKey(target="context", subkeys=["test_component", "approval"]),
             conversation_history_key=IOKey(
                 target="conversation_history", subkeys=["target_agent"]
@@ -484,6 +502,7 @@ class TestFetchNodeCancelledTurn:
         node = FetchNode(
             name="test_component#fetch",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             output=IOKey(target="context", subkeys=["test_component", "approval"]),
             conversation_history_key=IOKey(
                 target="conversation_history", subkeys=["target_agent"]
@@ -520,6 +539,7 @@ class TestFetchNodeCancelledTurn:
         node = FetchNode(
             name="test_component#fetch",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             output=IOKey(target="context", subkeys=["test_component", "approval"]),
             conversation_history_key=IOKey(
                 target="conversation_history", subkeys=["target_agent"]
@@ -551,6 +571,7 @@ class TestFetchNodeCancelledTurn:
         node = FetchNode(
             name="test_component#fetch",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             output=IOKey(target="context", subkeys=["test_component", "approval"]),
             conversation_history_key=IOKey(
                 target="conversation_history", subkeys=["target_agent"]
@@ -600,6 +621,7 @@ class TestFetchNodeCancelledTurn:
         node = FetchNode(
             name="test_component#fetch",
             component_name="test_component",
+            question_id_key=_question_id_key("test_component"),
             output=IOKey(target="context", subkeys=["test_component", "approval"]),
             conversation_history_key=IOKey(
                 target="conversation_history", subkeys=["target_agent"]
@@ -628,6 +650,7 @@ def _build_resume_integration_graph():
     node = FetchNode(
         name="hi#fetch",
         component_name="hi",
+        question_id_key=_question_id_key("hi"),
         output=IOKey(target="context", subkeys=["hi", "approval"]),
         conversation_history_key=IOKey(
             target="conversation_history", subkeys=["agent"]
@@ -726,3 +749,158 @@ class TestFetchNodeResumeIntegration:
         assert "__interrupt__" not in result
         assert result["status"] == WorkflowStatusEnum.EXECUTION.value
         assert result["conversation_history"]["agent"][-1].content == "hello"
+
+
+_INTERRUPT = "duo_workflow_service.agent_platform.v1.components.human_input.nodes.fetch_node.interrupt"
+_INBOX_INTERRUPT = "duo_workflow_service.agent_platform.core.inbox.question.interrupt"
+
+
+def _answer_to(question_id: str, reply: Reply) -> Answer:
+    answers = answers_to(reply, [Question(in_reply_to=question_id)])
+    assert not isinstance(answers, InvalidInput), answers
+    (answer,) = answers
+    return answer
+
+
+def _without_generated_fields(result: dict) -> dict:
+    """A node's result without what the log writer makes anew for each entry."""
+    entries = [
+        {**entry, "timestamp": None, "message_id": None}
+        for entry in result.get("ui_chat_log", [])
+    ]
+    return {**result, "ui_chat_log": entries}
+
+
+class TestFetchNodeWithInbox:
+    """In a run with an inbox, the gate claims the answer to the stored question ID before it pauses."""
+
+    @pytest.fixture(name="make_node")
+    def make_node_fixture(self):
+        def _make():
+            return FetchNode(
+                name="test_component#fetch",
+                component_name="test_component",
+                question_id_key=_question_id_key("test_component"),
+                output=IOKey(target="context", subkeys=["test_component", "approval"]),
+                conversation_history_key=IOKey(
+                    target="conversation_history", subkeys=["target_agent"]
+                ),
+                ui_history=UIHistory(
+                    events=[UILogEventsHumanInput.ON_USER_RESPONSE],
+                    writer_class=user_log_writer_class(component_name="test_component"),
+                ),
+                status_key=IOKey(target="status"),
+            )
+
+        return _make
+
+    @pytest.fixture(name="state")
+    def state_fixture(self):
+        return {
+            "status": WorkflowStatusEnum.INPUT_REQUIRED,
+            "conversation_history": {"target_agent": []},
+            "ui_chat_log": [],
+            "context": {"test_component": {"question_id": "question-1"}},
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reply", "event"),
+        [
+            (Reply(choice="approve"), FlowEvent(event_type=FlowEventType.APPROVE)),
+            (Reply(choice="reject"), FlowEvent(event_type=FlowEventType.REJECT)),
+            (
+                Reply(choice="reject", text="Ask the reviewer first."),
+                FlowEvent(
+                    event_type=FlowEventType.MODIFY, message="Ask the reviewer first."
+                ),
+            ),
+            (
+                Reply(text="Use the staging branch."),
+                FlowEvent(
+                    event_type=FlowEventType.RESPONSE, message="Use the staging branch."
+                ),
+            ),
+        ],
+        ids=["approve", "reject", "reject with feedback", "a typed message"],
+    )
+    async def test_an_answer_has_the_outcome_of_its_event(
+        self, make_node, state, runtime_with_inbox, reply, event
+    ):
+        with patch(_INTERRUPT, return_value=event):
+            from_resume = await make_node().run(state)
+
+        with patch(_INTERRUPT) as resume_interrupt:
+            from_inbox = await make_node().run(
+                state, runtime_with_inbox(_answer_to("question-1", reply))
+            )
+
+        resume_interrupt.assert_not_called()
+        assert _without_generated_fields(from_inbox) == _without_generated_fields(
+            from_resume
+        )
+
+    @pytest.mark.asyncio
+    async def test_without_an_answer_it_pauses_with_its_question(
+        self, make_node, state, runtime_with_inbox
+    ):
+        with (
+            patch(_INBOX_INTERRUPT, side_effect=GraphInterrupt()) as pause,
+            pytest.raises(GraphInterrupt),
+        ):
+            await make_node().run(state, runtime_with_inbox())
+
+        pause.assert_called_once_with(
+            {"in_reply_to": "question-1", "asker": "test_component"}
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_answer_to_another_question_is_not_taken(
+        self, make_node, state, runtime_with_inbox
+    ):
+        runtime = runtime_with_inbox(_answer_to("question-2", Reply(text="hello")))
+
+        with (
+            patch(_INBOX_INTERRUPT, side_effect=GraphInterrupt()),
+            pytest.raises(GraphInterrupt),
+        ):
+            await make_node().run(state, runtime)
+
+        (left,) = runtime.context.claim(
+            "another-task", Claimant(in_reply_to="question-2")
+        )
+        assert left.in_reply_to == "question-2"
+
+    @pytest.mark.asyncio
+    async def test_no_stored_question_id_raises(
+        self, make_node, state, runtime_with_inbox
+    ):
+        state["context"] = {}
+        runtime = runtime_with_inbox(_answer_to("question-1", Reply(text="hello")))
+
+        with pytest.raises(RuntimeError, match="No question ID found"):
+            await make_node().run(state, runtime)
+
+    @pytest.mark.asyncio
+    async def test_in_a_graph_it_pauses_then_takes_the_answer_of_the_next_run(self):
+        """LangGraph hands the node its runtime, and a resume without a value wakes the gate up."""
+        graph = _build_resume_integration_graph()
+        config = {"configurable": {"thread_id": "t-inbox"}}
+        state = {
+            **_resume_integration_initial_state(),
+            "context": {"hi": {"question_id": "question-1"}},
+        }
+
+        paused = await graph.ainvoke(state, config, context=RunInbox())
+
+        (pause,) = paused["__interrupt__"]
+        assert Question.model_validate(pause.value) == Question(
+            in_reply_to="question-1", asker="hi"
+        )
+
+        inbox = RunInbox()
+        inbox.put(_answer_to("question-1", Reply(text="hello")))
+        resumed = await graph.ainvoke(None, config, context=inbox)
+
+        assert "__interrupt__" not in resumed
+        assert resumed["conversation_history"]["agent"][-1].content == "hello"

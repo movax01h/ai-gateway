@@ -98,6 +98,12 @@ class TestHumanInputComponent:
 
             human_input_component.attach(graph, router)
 
+            question_id_key = IOKey(
+                target="context",
+                subkeys=["test_human_input", "question_id"],
+                optional=True,
+            )
+
             # Verify nodes were created with correct arguments
             mock_request_node.assert_called_once_with(
                 name="test_human_input#request",
@@ -107,6 +113,7 @@ class TestHumanInputComponent:
                 request_type="approval",
                 ui_history=mock_request_node.call_args[1]["ui_history"],
                 status_key=human_input_component._status_output,
+                question_id_key=question_id_key,
             )
 
             mock_fetch_node.assert_called_once_with(
@@ -116,6 +123,7 @@ class TestHumanInputComponent:
                 conversation_history_key=human_input_component._conversation_history_input,
                 ui_history=mock_fetch_node.call_args[1]["ui_history"],
                 status_key=human_input_component._status_output,
+                question_id_key=question_id_key,
             )
 
             # Verify graph received calls to add_node, add_edge and add_conditional_edges

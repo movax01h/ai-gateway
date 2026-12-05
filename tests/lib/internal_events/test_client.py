@@ -136,13 +136,22 @@ class TestInternalEventsClientAIContext:
         assert ai_context_json["ephemeral_5m_input_tokens"] == 5
         assert ai_context_json["ephemeral_1h_input_tokens"] == 15
 
-    def test_track_event_standard_context_field_routing(self, client, mock_tracker):
+    @pytest.mark.parametrize("billing_id", [None, "billing-user-87"])
+    def test_track_event_standard_context_field_routing(
+        self, client, mock_tracker, billing_id
+    ):
         """The gitlab_standard payload defines `user_type` but not `subject_type`.
 
         `user_type` must be present (sourced from EventContext); `subject_type`
         must be absent (it is billing-only and lives on a dedicated ContextVar).
         """
-        current_event_context.set(EventContext(user_type="service_account"))
+        current_event_context.set(
+            EventContext(
+                user_type="service_account",
+                billing_subject_id=billing_id,
+                billing_subject_global_user_id=billing_id,
+            )
+        )
 
         client.track_event("some_event")
 
@@ -156,6 +165,7 @@ class TestInternalEventsClientAIContext:
         )
         assert standard_context.data["user_type"] == "service_account"
         assert "subject_type" not in standard_context.data
+        assert not any(k.startswith("billing_subject") for k in standard_context.data)
 
     def test_track_event_forwards_context_extra_into_emitted_payload(
         self, client, mock_tracker

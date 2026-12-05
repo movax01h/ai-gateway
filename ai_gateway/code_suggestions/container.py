@@ -24,24 +24,12 @@ __all__ = [
 
 class ContainerCodeGenerations(containers.DeclarativeContainer):
     tokenizer = providers.Dependency(instance_of=PreTrainedTokenizerFast)
-    vertex_code_bison = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
     anthropic_claude_chat = providers.Dependency(instance_of=ChatModelBase)  # type: ignore[type-abstract]
     amazon_q_model = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
     litellm_chat = providers.Dependency(instance_of=ChatModelBase)  # type: ignore[type-abstract]
     agent_model = providers.Dependency(instance_of=TextGenModelBase)  # type: ignore[type-abstract]
 
     billing_event_service = providers.Dependency(instance_of=BillingEventService)
-
-    vertex = providers.Factory(
-        CodeGenerations,
-        model=providers.Factory(
-            vertex_code_bison, name=KindVertexTextModel.CODE_BISON_002
-        ),
-        tokenization_strategy=providers.Factory(
-            TokenizerTokenStrategy, tokenizer=tokenizer
-        ),
-        billing_event_service=billing_event_service,
-    )
 
     anthropic_chat_factory = providers.Factory(
         CodeGenerations,
@@ -149,7 +137,6 @@ class ContainerCodeSuggestions(containers.DeclarativeContainer):
     generations = providers.Container(
         ContainerCodeGenerations,
         tokenizer=tokenizer,
-        vertex_code_bison=models.vertex_code_bison,
         anthropic_claude_chat=models.anthropic_claude_chat,
         litellm_chat=models.litellm_chat,
         agent_model=models.agent_model,

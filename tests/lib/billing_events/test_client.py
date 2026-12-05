@@ -699,6 +699,113 @@ class TestBillingEventsClient:
         assert billing_data["subject_type"] == subject_type
         assert context.schema == "iglu:com.gitlab/billable_usage/jsonschema/1-0-3"
 
+    @pytest.mark.parametrize(
+        (
+            "billing_subject_id",
+            "billing_subject_global_user_id",
+            "expected_subject",
+            "expected_global_user_id",
+        ),
+        [
+            ("sa-88", "global-sa-88", "sa-88", "global-sa-88"),
+            (None, None, "user-456", "global-user-456"),
+            ("", "", "user-456", "global-user-456"),
+        ],
+        ids=[
+            "billing subject sent",
+            "billing subject missing",
+            "billing subject empty",
+        ],
+    )
+    def test_track_billing_event_with_billing_subject(
+        self,
+        client,
+        user,
+        mock_dependencies,
+        billing_subject_id,
+        billing_subject_global_user_id,
+        expected_subject,
+        expected_global_user_id,
+    ):
+        current_event_context.set(
+            EventContext(
+                realm="saas",
+                user_id="user-456",
+                global_user_id="global-user-456",
+                billing_subject_id=billing_subject_id,
+                billing_subject_global_user_id=billing_subject_global_user_id,
+                user_type="service_account",
+            )
+        )
+
+        client.track_billing_event(
+            user=user,
+            event=BillingEvent.AIGW_PROXY_USE,
+            category="test_category",
+            unit_of_measure="tokens",
+            quantity=50.0,
+        )
+
+        event_init_args = mock_dependencies["structured_event_init"].call_args[1]
+        billing_data = event_init_args["context"][0].data
+
+        assert billing_data["subject"] == expected_subject
+        assert billing_data["global_user_id"] == expected_global_user_id
+        assert billing_data["subject_type"] == "service_account"
+
+    @pytest.mark.usefixtures("mock_dependencies")
+    @pytest.mark.parametrize(
+        ("user_type", "billing_subject_id", "billing_subject_global_user_id", "logged"),
+        [
+            ("human", "person-88", "global-person-88", True),
+            ("", "person-88", "global-person-88", True),
+            (None, "person-88", "global-person-88", True),
+            ("service_account", "sa-88", "global-sa-88", False),
+            ("human", "user-456", "global-user-456", False),
+            ("human", "person-88", None, False),
+        ],
+        ids=[
+            "human type, other person",
+            "empty type, other person",
+            "no type, other person",
+            "service account type",
+            "human type, same person",
+            "partial billing subject",
+        ],
+    )
+    def test_logs_a_human_billing_subject_that_is_not_the_token_user(
+        self,
+        client,
+        user,
+        user_type,
+        billing_subject_id,
+        billing_subject_global_user_id,
+        logged,
+    ):
+        current_event_context.set(
+            EventContext(
+                realm="saas",
+                user_id="user-456",
+                global_user_id="global-user-456",
+                billing_subject_id=billing_subject_id,
+                billing_subject_global_user_id=billing_subject_global_user_id,
+                user_type=user_type,
+                correlation_id="corr-1",
+            )
+        )
+
+        with mock.patch.object(client._logger, "warning") as mock_warning:
+            client.track_billing_event(
+                user=user, event=BillingEvent.AIGW_PROXY_USE, category=__name__
+            )
+
+        expected = mock.call(
+            "Human billing subject is not the token user",
+            event_type="ai_gateway_proxy_use",
+            correlation_id="corr-1",
+        )
+        assert (expected in mock_warning.call_args_list) is logged
+
     @mock.patch("snowplow_tracker.Tracker.__init__")
     @mock.patch("snowplow_tracker.emitters.AsyncEmitter.__init__")
     def test_initialization_with_callbacks(self, mock_emitter_init, mock_tracker_init):
@@ -972,6 +1079,12 @@ def _dropped(registry, reason, event_type):
     )
 
 
+def _partial_billing_subject(registry, event_type):
+    return _sample(
+        registry, "billing_events_partial_billing_subject_total", event_type=event_type
+    )
+
+
 def _no_drops(registry, event_type):
     return all(
         _dropped(registry, reason, event_type) == 0 for reason in BillingEventDropReason
@@ -983,6 +1096,45 @@ def _payload(event, eid="event-id-1"):
 
 
 class TestBillingEventsClientMetrics:
+    @pytest.mark.parametrize(
+        ("billing_subject_id", "billing_subject_global_user_id"),
+        [("88", None), (None, "global-88"), ("88", "")],
+        ids=["only the id", "only the global id", "id and empty global id"],
+    )
+    def test_partial_billing_subject_bills_the_user(
+        self,
+        metered_client,
+        user,
+        registry,
+        mock_dependencies,
+        billing_subject_id,
+        billing_subject_global_user_id,
+    ):
+        current_event_context.set(
+            EventContext(
+                realm="saas",
+                user_id="user-456",
+                global_user_id="global-user-456",
+                billing_subject_id=billing_subject_id,
+                billing_subject_global_user_id=billing_subject_global_user_id,
+            )
+        )
+
+        with mock.patch.object(metered_client._logger, "error") as mock_error:
+            tracked = metered_client.track_billing_event(
+                user=user, event=BillingEvent.AIGW_PROXY_USE, category=__name__
+            )
+
+        billing_data = (
+            mock_dependencies["structured_event_init"].call_args[1]["context"][0].data
+        )
+        assert tracked is True
+        assert billing_data["subject"] == "user-456"
+        assert billing_data["global_user_id"] == "global-user-456"
+        mock_error.assert_called_once()
+        assert _partial_billing_subject(registry, "ai_gateway_proxy_use") == 1
+        assert _no_drops(registry, "ai_gateway_proxy_use")
+
     @pytest.mark.usefixtures("mock_dependencies")
     @pytest.mark.parametrize(
         ("method", "expected_emitted"),

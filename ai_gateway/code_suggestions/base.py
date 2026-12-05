@@ -81,7 +81,6 @@ USE_CASES_MODELS_MAP = {
         KindGitLabModel.CLAUDE_5_5_SONNET_VERTEX,
     },
     KindUseCase.CODE_GENERATIONS: {
-        KindVertexTextModel.CODE_BISON_002,
         KindLiteLlmModel.CODEGEMMA,
         KindLiteLlmModel.CODELLAMA,
         KindLiteLlmModel.CODESTRAL,

@@ -53,10 +53,6 @@ async def get_snowplow_instrumentator():
     yield get_container_application().snowplow.instrumentator()
 
 
-async def get_code_suggestions_generations_vertex_provider():
-    yield get_container_application().code_suggestions.generations.vertex
-
-
 async def get_code_suggestions_generations_anthropic_chat_factory_provider():
     yield get_container_application().code_suggestions.generations.anthropic_chat_factory
 

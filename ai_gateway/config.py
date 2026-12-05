@@ -534,9 +534,7 @@ ActorLimitMode = Literal["off", "log", "enforce"]
 
 PaidCreditModelsGateMode = Literal["off", "log", "enforce"]
 
-CatalogStorage = Literal["file", "repo"]
-
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+CatalogStorage = Literal["file", "env"]
 
 
 class ConfigModelCatalog(BaseModel):
@@ -546,73 +544,30 @@ class ConfigModelCatalog(BaseModel):
         default="file",
         description=(
             "'file': the models.yml, unit_primitives.yml and model_restrictions.yml shipped in the "
-            "image. 'repo': a single catalog file in a GitLab repository, read through the GitLab API "
-            "(GitLab.com only)."
+            "image. 'env': a single-file catalog in content, set at deploy time (GitLab.com only)."
         ),
     )
-    repo_gitlab_url: str = Field(
-        default="https://gitlab.com",
-        description=(
-            "GitLab instance that hosts the catalog repository. Must use https://, except for a "
-            "loopback host (localhost, 127.0.0.1, ::1) in local development."
-        ),
-    )
-    repo_project: str = Field(
-        default="",
-        description="Full path or ID of the catalog repository. Required when storage is 'repo'.",
-    )
-    repo_ref: str = Field(
-        default="",
-        description=(
-            "Tag, branch or commit to read the catalog at. Empty (default): the tag of the latest release, "
-            "which is the active catalog."
-        ),
-    )
-    repo_path: str = Field(
-        default="catalog.yml",
-        description="Path of the catalog file in the repository.",
-    )
-    repo_token: Optional[SecretStr] = Field(
+    content: Optional[SecretStr] = Field(
         default=None,
-        description="Read-only project access token for the catalog repository. Required when storage is 'repo'.",
+        description=(
+            "The catalog for storage 'env': the value `python -m ai_gateway.catalog encode` prints (compact "
+            "JSON, gzip, then base64), or a single-file catalog as plain JSON or YAML. Required when storage "
+            "is 'env'."
+        ),
     )
-    repo_timeout: float = Field(
-        default=10.0,
-        gt=0,
-        description="Timeout in seconds for one read of the catalog repository.",
+    feature_flag_rollout: bool = Field(
+        default=False,
+        description=(
+            "Serve the catalog from storage only to requests with the ai_model_catalog feature flag; every "
+            "other request, and any use outside a request, gets the catalog files shipped in the image. For "
+            "rolling out a new storage on GitLab.com. Has no effect when storage is 'file'."
+        ),
     )
-
-    @field_validator("repo_gitlab_url")
-    @classmethod
-    def _repo_gitlab_url_is_https(cls, value: str) -> str:
-        # The catalog token is sent to this host, so never send it in plain text.
-        parsed = urlparse(value)
-        if not parsed.hostname:
-            raise ValueError("repo_gitlab_url must be an absolute URL with a host")
-        if parsed.scheme == "https":
-            return value
-        if parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS:
-            return value
-        raise ValueError(
-            "repo_gitlab_url must use https:// (http:// is allowed only for localhost, "
-            "127.0.0.1 and ::1)"
-        )
 
     @model_validator(mode="after")
-    def _repo_settings_present(self) -> "ConfigModelCatalog":
-        if self.storage == "repo":
-            missing = [
-                name
-                for name, value in (
-                    ("repo_project", self.repo_project),
-                    ("repo_token", self.repo_token),
-                )
-                if not value
-            ]
-            if missing:
-                raise ValueError(
-                    f"model catalog storage 'repo' needs {', '.join(missing)}"
-                )
+    def _env_content_present(self) -> "ConfigModelCatalog":
+        if self.storage == "env" and not self.content:
+            raise ValueError("model catalog storage 'env' needs content")
         return self
 
 

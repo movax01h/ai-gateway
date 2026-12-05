@@ -135,14 +135,6 @@ def _mock_async_generate(klass: str, mock_output: TextGenModelOutput):
         yield mock
 
 
-@pytest.fixture(name="mock_code_bison")
-def mock_code_bison_fixture(mock_output: TextGenModelOutput):
-    with _mock_generate(
-        "ai_gateway.models.vertex_text.PalmCodeBisonModel", mock_output
-    ) as mock:
-        yield mock
-
-
 @pytest.fixture(name="mock_anthropic_chat")
 def mock_anthropic_chat_fixture(mock_output: TextGenModelOutput):
     with _mock_generate(

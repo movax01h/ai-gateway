@@ -300,6 +300,7 @@ _outbox = MagicMock(spec=Outbox)
                 "list_project_audit_events",
                 "create_commit",
                 "dismiss_vulnerability",
+                "attach_security_scan_profile",
                 "confirm_vulnerability",
                 "get_current_user",
                 "ascp_create_scan",
@@ -651,6 +652,9 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "get_commit_comments": tools.GetCommitComments(metadata=expected_metadata),
         "create_commit": tools.CreateCommit(metadata=expected_metadata),
         "dismiss_vulnerability": tools.DismissVulnerability(metadata=expected_metadata),
+        "attach_security_scan_profile": tools.AttachSecurityScanProfile(
+            metadata=expected_metadata
+        ),
         "confirm_vulnerability": tools.ConfirmVulnerability(metadata=expected_metadata),
         "list_instance_audit_events": tools.ListInstanceAuditEvents(
             metadata=expected_metadata
@@ -1167,6 +1171,7 @@ def test_approval_required_returns_true_for_enabled_but_not_preapproved_tool(
     # read_write_gitlab tools should not be preapproved
     assert not registry.is_preapproved("create_issue")
     assert not registry.is_preapproved("create_merge_request")
+    assert not registry.is_preapproved("attach_security_scan_profile")
 
 
 @pytest.mark.asyncio
@@ -3647,6 +3652,7 @@ class TestNotifyMeWhenPreapproval:
 @pytest.mark.parametrize(
     ("tool_name", "expected"),
     [
+        ("attach_security_scan_profile", ["read_write_gitlab"]),
         ("run_command", ["run_commands"]),
         ("read_file", ["read_only_files", "read_write_files"]),
         ("get_security_scan_coverage", ["read_write_gitlab", "read_only_gitlab"]),

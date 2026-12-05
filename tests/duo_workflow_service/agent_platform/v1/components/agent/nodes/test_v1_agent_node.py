@@ -769,6 +769,11 @@ class TestAgentNodeClaim:
             return_value=HumanMessage(content="rendered")
         )
 
+    @pytest.fixture(autouse=True)
+    def _a_model_that_answers(self, mock_prompt):
+        # A run with an inbox reads the reply's ID, so the reply is a real message.
+        mock_prompt.ainvoke = AsyncMock(return_value=AIMessage(content="answer"))
+
     @staticmethod
     def _message(id: str, recipient: str | None = None) -> Message:
         return Message(
@@ -2617,6 +2622,8 @@ class TestAgentNodeMaxCycles:
         mock_prompt.render_message = AsyncMock(
             return_value=HumanMessage(content="rendered")
         )
+        # A run with an inbox reads the reply's ID, so the reply is a real message.
+        mock_prompt.ainvoke = AsyncMock(return_value=AIMessage(content="answer"))
         agent_node = make_agent_node()
         agent_node.claimant = lambda _state: Claimant(accepts_unaddressed=True)
         inbox = RunInbox()
@@ -5194,3 +5201,96 @@ class TestTheAgentRendersWhatItReceives:
 class _NoOptimizer:
     async def optimize(self, history):
         return history, []
+
+
+class TestAgentNodeCompletionId:
+    """A tool approval is answered by the ID of the completion it guards, so a run with an inbox stores one."""
+
+    @pytest.fixture(autouse=True)
+    def _a_prompt_that_renders_no_messages(self, mock_prompt):
+        # The agent claims nothing, so only the completion is under test.
+        mock_prompt.message_tpl = None
+
+    @staticmethod
+    def _stored(result, component_name) -> AIMessage:
+        return result[FlowStateKeys.CONVERSATION_HISTORY][component_name][-1]
+
+    @pytest.mark.asyncio
+    async def test_a_completion_without_an_id_gets_one_in_a_run_with_an_inbox(
+        self,
+        mock_prompt,
+        agent_node,
+        base_flow_state,
+        component_name,
+        runtime_with_inbox,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        completion = _tool_call_completion()
+        mock_prompt.ainvoke = AsyncMock(return_value=completion)
+
+        result = await agent_node.run(base_flow_state, runtime_with_inbox())
+
+        stored = self._stored(result, component_name)
+        assert completion.id is None
+        assert stored.id is not None and stored.id.startswith("ai-")
+        assert stored.tool_calls == completion.tool_calls
+
+    @pytest.mark.asyncio
+    async def test_a_completion_with_an_empty_id_gets_one_in_a_run_with_an_inbox(
+        self,
+        mock_prompt,
+        agent_node,
+        base_flow_state,
+        component_name,
+        runtime_with_inbox,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        completion = _tool_call_completion()
+        completion.id = ""
+        mock_prompt.ainvoke = AsyncMock(return_value=completion)
+
+        result = await agent_node.run(base_flow_state, runtime_with_inbox())
+
+        stored = self._stored(result, component_name)
+        assert stored.id.startswith("ai-")
+        assert stored.tool_calls == completion.tool_calls
+
+    @pytest.mark.asyncio
+    async def test_a_completion_with_an_id_keeps_it(
+        self,
+        mock_prompt,
+        agent_node,
+        base_flow_state,
+        component_name,
+        runtime_with_inbox,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        completion = _tool_call_completion()
+        completion.id = "msg_from_the_provider"
+        mock_prompt.ainvoke = AsyncMock(return_value=completion)
+
+        result = await agent_node.run(base_flow_state, runtime_with_inbox())
+
+        assert self._stored(result, component_name) is completion
+        assert completion.id == "msg_from_the_provider"
+
+    @pytest.mark.asyncio
+    async def test_a_run_without_an_inbox_stores_the_completion_as_it_came(
+        self,
+        mock_prompt,
+        agent_node,
+        base_flow_state,
+        component_name,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        completion = _tool_call_completion()
+        mock_prompt.ainvoke = AsyncMock(return_value=completion)
+
+        result = await agent_node.run(base_flow_state)
+
+        assert self._stored(result, component_name) is completion
+        assert completion.id is None

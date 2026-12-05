@@ -28,6 +28,7 @@ from ai_gateway.models.v2.chat_litellm import (
     _TEMPERATURE_REJECTING_MODELS,
     _WEB_SEARCH_UNAVAILABLE_NOTE,
     ChatLiteLLM,
+    _drop_server_tool_blocks,
     _drop_temperature_for_claude_reasoning_effort,
     _drop_unsupported_web_search,
     _force_gpt_5_max_completion_tokens,
@@ -706,6 +707,111 @@ class TestDropUnsupportedWebSearch:
         assert ("web_search_options" in forwarded) is expect_forwarded
 
 
+SEARCHED_TURN = [
+    {"role": "user", "content": "latest news?"},
+    {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {"query": "news"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [],
+            },
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_2",
+                "name": "web_fetch",
+                "input": {"url": "https://example.com/news"},
+            },
+            {
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srvtoolu_2",
+                "content": {},
+            },
+            {"type": "text", "text": "Here is the news."},
+        ],
+    },
+    {"role": "user", "content": "more"},
+]
+SEARCHED_TURN_WITHOUT_SEARCH = [
+    SEARCHED_TURN[0],
+    {"role": "assistant", "content": [{"type": "text", "text": "Here is the news."}]},
+    SEARCHED_TURN[2],
+]
+
+
+class TestServerToolBlocksWithoutWebSearch:
+    """A request without native search must not replay native search calls."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "search", "expected_messages"),
+        [
+            pytest.param("vertex_ai", {}, SEARCHED_TURN, id="native-search"),
+            pytest.param(
+                "bedrock", {}, SEARCHED_TURN_WITHOUT_SEARCH, id="no-native-search"
+            ),
+            pytest.param(
+                "vertex_ai", None, SEARCHED_TURN_WITHOUT_SEARCH, id="search-off"
+            ),
+        ],
+    )
+    @pytest.mark.usefixtures("vertex_cleared")
+    async def test_history_matches_the_request(
+        self, provider, search, expected_messages
+    ):
+        chat = ChatLiteLLM(model="claude-sonnet-4-6")
+        kwargs = {} if search is None else {"web_search_options": search}
+
+        with patch.object(
+            _LChatLiteLLM, "acompletion_with_retry", new=AsyncMock()
+        ) as mock_parent:
+            await chat.acompletion_with_retry(
+                model="claude-sonnet-4-6",
+                custom_llm_provider=provider,
+                messages=SEARCHED_TURN,
+                **kwargs,
+            )
+
+        assert mock_parent.call_args.kwargs["messages"] == expected_messages
+
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            [],
+            [{"role": "assistant", "content": "hello"}],
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_1"}, "text"],
+                }
+            ],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1"}
+                    ],
+                }
+            ],
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "code_execution_tool_result"}],
+                }
+            ],
+        ],
+    )
+    def test_returns_input_when_there_is_nothing_to_drop(self, messages):
+        assert _drop_server_tool_blocks(messages) is messages
+
+
 @pytest.mark.usefixtures("vertex_cleared")
 class TestWebSearchPolicyFallback:
     POLICY_ERROR = (
@@ -720,7 +826,7 @@ class TestWebSearchPolicyFallback:
             message=message, model="claude-sonnet-4-6", llm_provider="vertex_ai"
         )
 
-    async def _call(self, side_effect, **kwargs):
+    async def _call(self, side_effect, messages=None, **kwargs):
         chat = ChatLiteLLM(model="claude-sonnet-4-6")
         with patch.object(
             _LChatLiteLLM, "acompletion_with_retry", new=AsyncMock()
@@ -729,10 +835,24 @@ class TestWebSearchPolicyFallback:
             result = await chat.acompletion_with_retry(
                 model="claude-sonnet-4-6",
                 custom_llm_provider="vertex_ai",
-                messages=[{"role": "user", "content": "hi"}],
+                messages=messages or [{"role": "user", "content": "hi"}],
                 **kwargs,
             )
         return result, mock_parent
+
+    @pytest.mark.asyncio
+    async def test_retry_drops_native_search_calls_from_history(self):
+        _, mock_parent = await self._call(
+            [self._bad_request(self.POLICY_ERROR), "response"],
+            messages=SEARCHED_TURN,
+            web_search_options={},
+        )
+
+        assert mock_parent.call_args_list[0].kwargs["messages"] == SEARCHED_TURN
+        assert (
+            mock_parent.call_args_list[1].kwargs["messages"][:-1]
+            == SEARCHED_TURN_WITHOUT_SEARCH
+        )
 
     @pytest.mark.asyncio
     async def test_retries_without_web_search_on_policy_error(self):

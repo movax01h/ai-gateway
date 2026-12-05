@@ -7,6 +7,7 @@ import pytest
 from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 from structlog.testing import capture_logs
 
+from lib.context import gitlab_version
 from lib.flow_enablement import (
     enabled_gated_flows,
     is_flow_enabled,
@@ -21,6 +22,13 @@ ENV = "DUO_WORKFLOW_AUTH__ENABLED_FLOW_INSTANCE_UIDS"
 ENFORCE_ENV = "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT"
 OPEN_ENV = "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS"
 SERVICE = "gitlab-duo-workflow-service"
+
+
+@pytest.fixture(autouse=True)
+def _gitlab_version():
+    token = gitlab_version.set("19.6.0")
+    yield
+    gitlab_version.reset(token)
 
 
 @pytest.fixture(autouse=True)
@@ -221,6 +229,70 @@ def test_open_gated_flows_enable_every_instance(open_flows, enforce, expected):
     with patch.dict(os.environ, {OPEN_ENV: open_flows, ENFORCE_ENV: enforce, ENV: ""}):
         for user in (_user(OTHER), _user("")):
             assert enabled_gated_flows(user, gitlab_issuer=GITLAB) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("19.6.0", ["bl_security"]),
+        ("19.6", ["bl_security"]),
+        ("19.6.0.1", ["bl_security"]),
+        ("19.6.0-pre", ["bl_security"]),
+        ("19.6.0-pre-g1234abcd", ["bl_security"]),
+        ("19.7.1", ["bl_security"]),
+        ("20.0.0", ["bl_security"]),
+        ("19.5.6", []),
+        ("19.5.99", []),
+        ("19.5.6-pre-g1234abcd", []),
+        ("19", []),
+        ("18.11.0", []),
+        ("not-a-version", []),
+        ("", []),
+        (None, []),
+    ],
+)
+def test_open_gated_flows_require_minimum_gitlab_version(version, expected):
+    gitlab_version.set(version)
+
+    with patch.dict(os.environ, {OPEN_ENV: "bl_security", ENV: ""}):
+        for user in (_user(OTHER), _user("")):
+            assert enabled_gated_flows(user, gitlab_issuer=GITLAB) == expected
+
+
+@pytest.mark.parametrize("version", ["19.5.6", "not-a-version", None])
+def test_open_gated_flows_version_does_not_affect_allowlist(version):
+    gitlab_version.set(version)
+
+    with patch.dict(
+        os.environ, {OPEN_ENV: "", ENV: json.dumps({"bl_security": [ALLOWED]})}
+    ):
+        assert enabled_gated_flows(_user(ALLOWED), gitlab_issuer=GITLAB) == [
+            "bl_security"
+        ]
+        assert enabled_gated_flows(_user(OTHER), gitlab_issuer=GITLAB) == []
+
+
+@pytest.mark.parametrize("version", ["19.5.6", None])
+def test_open_gated_flows_below_minimum_version_fall_back_to_allowlist(version):
+    gitlab_version.set(version)
+
+    with patch.dict(
+        os.environ,
+        {OPEN_ENV: "bl_security", ENV: json.dumps({"bl_security": [ALLOWED]})},
+    ):
+        assert enabled_gated_flows(_user(ALLOWED), gitlab_issuer=GITLAB) == [
+            "bl_security"
+        ]
+        assert enabled_gated_flows(_user(OTHER), gitlab_issuer=GITLAB) == []
+
+
+@pytest.mark.parametrize("version", ["19.5.6", None])
+def test_open_gated_flows_version_does_not_affect_gitlab_com(version):
+    gitlab_version.set(version)
+
+    with patch.dict(os.environ, {OPEN_ENV: "bl_security"}):
+        user = _user(issuer=GITLAB, realm="saas")
+        assert enabled_gated_flows(user, gitlab_issuer=GITLAB) == ["bl_security"]
 
 
 @pytest.mark.parametrize(

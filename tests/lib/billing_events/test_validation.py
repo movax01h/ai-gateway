@@ -165,6 +165,8 @@ def test_billable_feature_for_unit_primitive_without_user():
         ("enforce", "software_development", False),
         ("log", "code_suggestions", False),
         ("log", "fix_pipeline/v1", False),
+        ("enforce", "fix_pipeline2", False),
+        ("enforce", "code_suggestions_extra", False),
     ],
 )
 def test_is_billing_validation_enforced(mode, feature_qualified_name, expected):
@@ -175,5 +177,19 @@ def test_is_billing_validation_enforced(mode, feature_qualified_name, expected):
         assert is_billing_validation_enforced(mode, feature_qualified_name) is expected
 
 
-def test_no_feature_is_enforced_by_default():
+def test_code_suggestions_is_not_enforced_by_default():
     assert not is_billing_validation_enforced("enforce", "code_suggestions")
+
+
+@pytest.mark.parametrize(
+    "feature_qualified_name",
+    [
+        "bl_security",
+        "bl_security/experimental",
+        "business_context_security_guidelines",
+        "business_context_security_guidelines/experimental",
+    ],
+)
+def test_code_security_features_are_enforced(feature_qualified_name):
+    assert is_billing_validation_enforced("enforce", feature_qualified_name)
+    assert not is_billing_validation_enforced("log", feature_qualified_name)

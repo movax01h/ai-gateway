@@ -9,6 +9,8 @@ The file also holds one hook that makes each pytest process exit faster.
 
 import atexit
 import gc
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from unittest.mock import AsyncMock
 
 import pytest
@@ -19,6 +21,7 @@ from ai_gateway.prompts.base import (
 )
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient
+from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 
 
 @pytest.hookimpl(trylast=True)
@@ -42,6 +45,40 @@ def pytest_unconfigure() -> None:
 def clear_jinja2_variables_caches() -> None:
     _jinja2_variables_cache.clear()
     _jinja2_variables_recursive_cache.clear()
+
+
+@pytest.fixture(name="reset_feature_flag_context", autouse=True)
+def reset_feature_flag_context_fixture() -> Iterator[None]:
+    """Start every test, in every tree, with no feature flags enabled and restore the context afterwards.
+
+    A test that sets ``current_feature_flag_context`` without resetting it cannot leak the flags into later tests. The
+    token reset unwinds a value that a fixture sets inside the test, too.
+    """
+    token = current_feature_flag_context.set(set())
+    yield
+    current_feature_flag_context.reset(token)
+
+
+@pytest.fixture(name="enable_feature_flags")
+def enable_feature_flags_fixture() -> Callable[..., AbstractContextManager[None]]:
+    """Return a context manager factory that enables feature flags and restores the context on exit.
+
+    Example:
+        with enable_feature_flags(FeatureFlag.EXPANDED_AI_LOGGING):
+            ...
+    """
+
+    @contextmanager
+    def _enable(*flags: str | FeatureFlag) -> Iterator[None]:
+        token = current_feature_flag_context.set(
+            current_feature_flag_context.get() | {str(flag) for flag in flags}
+        )
+        try:
+            yield
+        finally:
+            current_feature_flag_context.reset(token)
+
+    return _enable
 
 
 @pytest.fixture(name="gl_http_client", scope="function")

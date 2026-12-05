@@ -903,6 +903,7 @@ class AgentComponentBase(PromptReference, BaseComponent):
             approval_skip_sources_key=approval_skip_sources_key,
             toolset=self.toolset,
             pre_approved_tools=self.pre_approved_tools,
+            address=self._inbox_address,
         )
 
         graph.add_node(node_tool_approval_request.name, node_tool_approval_request.run)
