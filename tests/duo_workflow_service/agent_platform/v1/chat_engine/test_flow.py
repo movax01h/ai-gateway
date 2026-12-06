@@ -1208,7 +1208,7 @@ class TestAReconnectAfterAFailedRun:
         assert retry.client_events[-1][FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
 
     @pytest.mark.asyncio
-    async def test_a_pinned_run_that_saved_nothing_keeps_its_error_entry_on_the_pin(
+    async def test_a_failed_run_pinned_to_an_earlier_checkpoint_stays_on_its_branch(
         self, rails_class
     ):
         rails = rails_class()
@@ -1216,7 +1216,7 @@ class TestAReconnectAfterAFailedRun:
         await session.request("created", "hello", respond=tool_then_done)
         first_turn = rails.stored()
         pinned = first_turn[0]["thread_ts"]
-        # Pinned to the session's first checkpoint, the run fails in its first model call.
+        # Pinned to the session's first checkpoint, behind the first turn's tip, the run fails in its first model call.
         failed = await session.request(
             "input_required",
             "next",
@@ -1226,10 +1226,14 @@ class TestAReconnectAfterAFailedRun:
         )
         assert isinstance(failed.last_error, RuntimeError)
         new = [row for row in rails.stored() if row not in first_turn]
-        assert new, "the run stored nothing, not even its error entry"
-        assert new[-1]["metadata"]["source"] == "update"
-        # The run's own checkpoints, if any, sit on the branch it forked from the pin, never on the old tip.
-        assert new[0]["parent_ts"] == pinned
+        *run_checkpoints, error_entry = new
+        assert run_checkpoints, (
+            "the run saved its input checkpoint before the model call failed"
+        )
+        assert error_entry["metadata"]["source"] == "update"
+        # The run forks from the pin, and its error entry builds on what it saved, never on the pin or the old tip.
+        assert run_checkpoints[0]["parent_ts"] == pinned
+        assert error_entry["parent_ts"] == run_checkpoints[-1]["thread_ts"]
         assert all(row["parent_ts"] != first_turn[-1]["thread_ts"] for row in new)
 
 
