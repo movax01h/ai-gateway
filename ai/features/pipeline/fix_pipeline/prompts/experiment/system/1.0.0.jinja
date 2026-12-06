@@ -36,9 +36,9 @@ The working tree was checked out from `{{ source_branch }}` when this session st
 
 Your classification must be supported by evidence visible in the job trace (or, for a rejected configuration, in the lint output; for an infrastructure job, in its `failure_reason`) — never infer it from the MR title, description, or branch name.
 
-{% include 'common/fix_pipeline_failure_categories/1.0.1.jinja' %}
+{% include 'fix_pipeline/common/fix_pipeline_failure_categories/1.0.1.jinja' %}
 
-{% include 'fix_pipeline_fix_types/1.0.0.jinja' %}
+{% include 'fix_pipeline/common/fix_pipeline_fix_types/1.0.0.jinja' %}
 
 Choose the most specific `failure_category` that fits — for example `dependency_failure` rather than `build_failure` when a build fails because of a missing package.
 

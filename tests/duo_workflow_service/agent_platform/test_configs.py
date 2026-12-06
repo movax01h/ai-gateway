@@ -1063,10 +1063,22 @@ class TestFixPipelineConfigVersions:
     @pytest.mark.parametrize(
         ("prompt", "expected_categories_version"),
         [
-            ("fix_pipeline_context/system/2.0.1.jinja", "1.0.1"),
-            ("fix_pipeline_context/system/2.0.0.jinja", "1.0.0"),
-            ("fix_pipeline_context/system/1.0.0.jinja", "1.0.0"),
-            ("fix_pipeline_experiment/system/1.0.0.jinja", "1.0.1"),
+            (
+                "ai_gateway/prompts/definitions/fix_pipeline_context/system/2.0.1.jinja",
+                "1.0.1",
+            ),
+            (
+                "ai_gateway/prompts/definitions/fix_pipeline_context/system/2.0.0.jinja",
+                "1.0.0",
+            ),
+            (
+                "ai_gateway/prompts/definitions/fix_pipeline_context/system/1.0.0.jinja",
+                "1.0.0",
+            ),
+            (
+                "ai/features/pipeline/fix_pipeline/prompts/experiment/system/1.0.0.jinja",
+                "1.0.1",
+            ),
         ],
     )
     def test_failure_categories_partial_is_versioned_per_prompt(
@@ -1075,7 +1087,7 @@ class TestFixPipelineConfigVersions:
         """The partial is shared, so a new revision must be cut rather than edited in place."""
         include = f"fix_pipeline_failure_categories/{expected_categories_version}.jinja"
 
-        assert include in (Path("ai_gateway/prompts/definitions") / prompt).read_text()
+        assert include in Path(prompt).read_text()
 
     @pytest.mark.parametrize(
         ("prompt_version", "has_failing_jobs"),
