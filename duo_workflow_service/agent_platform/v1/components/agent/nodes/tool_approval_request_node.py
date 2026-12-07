@@ -654,7 +654,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
     async def _tool_call_policy_verdict(self, tool_call: dict) -> ToolCallVerdict:
         try:
             verdict = await self._toolset.tool_call_policy_verdict(
-                tool_call["name"], tool_call.get("args") or {}
+                tool_call["name"], tool_call.get("args") or {}, tool_call.get("id")
             )
         except ToolCallPolicyUnavailable:
             return ALLOW
@@ -666,10 +666,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
             )
             return ALLOW
 
-        if verdict.decision == "ask" and self._halt_on_unanswerable_approval:
-            log_applied_verdict(tool_call["name"], tool_call.get("id"), "ask", "deny")
-            verdict = ToolCallVerdict("deny", verdict.message)
-        elif verdict.decision != "allow":
+        if verdict.decision != "allow":
             log_applied_verdict(
                 tool_call["name"],
                 tool_call.get("id"),

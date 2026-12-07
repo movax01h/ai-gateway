@@ -43,7 +43,12 @@ from duo_workflow_service.tools.tool_output_manager import (
     truncate_redacted_window,
     truncate_tool_response,
 )
-from lib.context import current_tool_call_id, get_approval_source
+from lib.context import (
+    current_tool_call_id,
+    current_tool_call_name,
+    get_approval_source,
+    running_tool_call,
+)
 from lib.feature_flags import FeatureFlag, is_feature_enabled
 
 log = structlog.stdlib.get_logger("workflow")
@@ -163,6 +168,10 @@ class DuoBaseTool(BaseTool):
         return (self.metadata and self.metadata.get("workflow_id")) or ""
 
     @property
+    def can_ask_user(self) -> bool:
+        return bool(self.metadata and self.metadata.get("can_ask_user"))
+
+    @property
     def project(self) -> Project:
         return self.metadata and self.metadata.get("project")  # type: ignore
 
@@ -257,15 +266,18 @@ class DuoBaseTool(BaseTool):
     def _tool_call_descriptions(self, _kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         return []
 
-    async def tool_call_policy_verdict(self, kwargs: dict[str, Any]) -> ToolCallVerdict:
-        return await self._tool_call_policy_check().strictest_verdict(
-            lambda: self._tool_calls_to_check(self._run_kwargs(kwargs))
-        )
+    async def tool_call_policy_verdict(
+        self, kwargs: dict[str, Any], tool_call_id: str | None = None
+    ) -> ToolCallVerdict:
+        with running_tool_call(tool_call_id, self.name):
+            return await self._tool_call_policy_check().strictest_verdict(
+                lambda: self._tool_calls_to_check(self._run_kwargs(kwargs))
+            )
 
     async def _enforce_tool_call_policies(self, kwargs: dict[str, Any]) -> None:
-        await self._tool_call_policy_check().enforce_before_run(
-            self.name, lambda: self._tool_calls_to_check(kwargs)
-        )
+        await self._tool_call_policy_check(
+            user_approved=self._user_approved_this_call()
+        ).enforce_before_run(self.name, lambda: self._tool_calls_to_check(kwargs))
 
     def _run_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         return self._apply_tool_options(
@@ -275,7 +287,9 @@ class DuoBaseTool(BaseTool):
     def _tool_calls_to_check(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         return self._tool_call_descriptions(kwargs) or [other_tool_call(self.name)]
 
-    def _tool_call_policy_check(self) -> ToolCallPolicyCheck | NoToolCallPolicyCheck:
+    def _tool_call_policy_check(
+        self, user_approved: bool = False
+    ) -> ToolCallPolicyCheck | NoToolCallPolicyCheck:
         if not is_feature_enabled(FeatureFlag.AI_AGENT_TOOL_CALL_POLICIES):
             return NoToolCallPolicyCheck()
 
@@ -286,7 +300,17 @@ class DuoBaseTool(BaseTool):
             gitlab_client=self.gitlab_client,
             project_id=self.project["id"],
             session_id=self.workflow_id,
+            can_ask_user=self.can_ask_user,
+            tool_call_id=current_tool_call_id.get(),
+            user_approved=user_approved,
             accepted_decisions=self._accepted_policy_decisions(),
+        )
+
+    def _user_approved_this_call(self) -> bool:
+        return (
+            current_tool_call_name.get() == self.name
+            and get_approval_source(current_tool_call_id.get())
+            == ApprovalSource.USER_EXPLICIT
         )
 
     def _accepted_policy_decisions(self) -> tuple[str, ...]:
