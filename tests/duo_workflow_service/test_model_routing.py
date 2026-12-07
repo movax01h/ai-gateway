@@ -1,8 +1,10 @@
 import asyncio
+import gc
 import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import pytest_asyncio
 from langchain_core.messages import AIMessage
 from structlog.testing import capture_logs
 
@@ -24,6 +26,7 @@ from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
 )
+from lib.feature_flags import FeatureFlag
 from lib.feature_flags.context import current_feature_flag_context
 from lib.internal_events.ai_context import AIContext
 from lib.internal_events.client import InternalEventsClient
@@ -55,10 +58,29 @@ def routable_context_fixture():
     current_model_metadata_context.set(None)
 
 
+@pytest.fixture(name="clean_cancelling_calls", autouse=True)
+def clean_cancelling_calls_fixture():
+    """Start each test without cancelled calls left over by an earlier test in the same process."""
+    model_routing._cancelling_calls.clear()
+    yield
+    model_routing._cancelling_calls.clear()
+
+
 @pytest.fixture(name="flag_on")
 def flag_on_fixture():
     token = current_feature_flag_context.set({"duo_developer_model_routing"})
     yield
+    current_feature_flag_context.reset(token)
+
+
+@pytest.fixture(name="request_logging")
+def request_logging_fixture(request):
+    """Allow request data in logs for the test when parametrized with True, through the real feature flag."""
+    token = current_feature_flag_context.set(
+        current_feature_flag_context.get()
+        | ({FeatureFlag.EXPANDED_AI_LOGGING.value} if request.param else set())
+    )
+    yield request.param
     current_feature_flag_context.reset(token)
 
 
@@ -79,7 +101,6 @@ async def _slow(*_args, **_kwargs):
     [
         (AsyncMock(return_value=AIMessage(content="small")), "small"),
         (AsyncMock(return_value=AIMessage(content="Large.\nWhy")), "large"),
-        (AsyncMock(return_value=AIMessage(content="unsure")), None),
         (AsyncMock(side_effect=_slow), None),
         (AsyncMock(side_effect=RuntimeError("boom")), None),
     ],
@@ -97,6 +118,162 @@ async def test_route_default_model(
     assert tag == expected_tag
     expected = routable_context.by_tag[tag] if tag else routable_context.default
     assert current_model_metadata_context.get() is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on")
+@pytest.mark.parametrize(
+    ("request_logging", "expected_reasoning"),
+    [(True, "Needs a plan."), (False, None)],
+    indirect=["request_logging"],
+)
+@pytest.mark.parametrize(
+    ("response_metadata", "expected_stop_reason"),
+    [
+        ({"stop_reason": "end_turn"}, "end_turn"),
+        ({"finish_reason": "stop"}, "stop"),
+        ({"stopReason": "end_turn"}, "end_turn"),
+        ({"finish_reason": "unheard_of"}, None),
+        ({}, None),
+    ],
+)
+async def test_logs_the_stop_reason_and_the_reasoning_when_allowed(
+    routable_context,
+    request_logging,
+    expected_reasoning,
+    response_metadata,
+    expected_stop_reason,
+):
+    message = AIMessage(
+        content="large\nNeeds a plan.", response_metadata=response_metadata
+    )
+    registry = _registry(AsyncMock(return_value=message))
+
+    with capture_logs() as cap_logs:
+        await route_default_model(
+            "Add pagination", Mock(), None, None, Mock(), registry
+        )
+
+    classified = next(e for e in cap_logs if e["event"] == "Classified goal tier")
+    assert classified["stop_reason"] == expected_stop_reason
+    assert classified.get("reasoning") == expected_reasoning
+
+
+@pytest.mark.asyncio
+async def test_invoke_within_returns_the_result():
+    async def answer():
+        return "small"
+
+    assert await model_routing._invoke_within(answer(), 1) == "small"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_cancel_does_not_hold_up_the_timeout():
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def slow_to_cancel():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await release.wait()
+            finished.set()
+            raise
+
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(asyncio.TimeoutError):
+        await model_routing._invoke_within(slow_to_cancel(), 0.01)
+
+    assert asyncio.get_running_loop().time() - started < 1
+    assert not finished.is_set()
+    assert len(model_routing._cancelling_calls) == 1
+
+    release.set()
+    await asyncio.sleep(0.01)
+    assert finished.is_set()
+    assert not model_routing._cancelling_calls
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_caller_cancels_the_call():
+    cancelled = asyncio.Event()
+
+    async def call():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    task = asyncio.ensure_future(model_routing._invoke_within(call(), 10))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cancelled.is_set()
+
+
+async def _fails_while_cancelling():
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        raise RuntimeError("boom") from None
+
+
+@pytest_asyncio.fixture(name="unretrieved_errors")
+async def unretrieved_errors_fixture():
+    """Contexts of the errors asyncio reported when a failed task was dropped without reading its exception."""
+    reported: list[dict] = []
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    yield reported
+    loop.set_exception_handler(previous)
+
+
+async def _let_the_unwind_finish():
+    await asyncio.sleep(0.01)
+    # asyncio reports an unretrieved exception when the failed task is garbage collected.
+    gc.collect()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_call_after_the_caller_is_cancelled_is_retrieved(
+    unretrieved_errors,
+):
+    task = asyncio.ensure_future(
+        model_routing._invoke_within(_fails_while_cancelling(), 10)
+    )
+    await asyncio.sleep(0.01)
+
+    with capture_logs() as cap_logs:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _let_the_unwind_finish()
+
+    assert not unretrieved_errors
+    assert not model_routing._cancelling_calls
+    assert [(e["event"], e["error"]) for e in cap_logs] == [
+        ("Cancelled classifier call failed while unwinding", "boom")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_call_after_the_timeout_is_retrieved_and_logged(
+    unretrieved_errors,
+):
+    with capture_logs() as cap_logs:
+        with pytest.raises(asyncio.TimeoutError):
+            await model_routing._invoke_within(_fails_while_cancelling(), 0.01)
+        await _let_the_unwind_finish()
+
+    assert not unretrieved_errors
+    assert not model_routing._cancelling_calls
+    assert [(e["event"], e["error"]) for e in cap_logs] == [
+        ("Cancelled classifier call failed while unwinding", "boom")
+    ]
 
 
 @pytest.mark.asyncio
@@ -428,10 +605,41 @@ async def test_a_mention_is_classified_by_its_comment_with_the_resource_as_conte
 @pytest.mark.usefixtures("flag_on", "routable_context")
 @pytest.mark.parametrize("event_type", ["assign", None])
 async def test_other_triggers_are_classified_by_the_resource(event_type):
-    _, inputs = await _route_triggered("large", _triggered_context(event_type))
+    with capture_logs() as cap_logs:
+        _, inputs = await _route_triggered("large", _triggered_context(event_type))
 
     assert inputs["goal"] == RESOURCE
     assert (inputs["hint_tag"], inputs["hint_keyword"]) == ("large", "concurrency")
+    assert "Ignoring malformed trigger context" not in [e["event"] for e in cap_logs]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on", "routable_context")
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        "[]",
+        '"mention"',
+        json.dumps({"event_type": "mention", "triggering_conversation": 123}),
+    ],
+)
+async def test_a_malformed_trigger_context_is_classified_by_the_resource(content):
+    context = _triggered_context(None) + [
+        AdditionalContext(category="agent_platform_trigger_context", content=content)
+    ]
+
+    with capture_logs() as cap_logs:
+        decision, inputs = await _route_triggered("large", context)
+
+    assert inputs["goal"] == RESOURCE
+    assert decision.tag == "large"
+    assert any(
+        log["event"] == "Ignoring malformed trigger context"
+        and log["log_level"] == "debug"
+        and log["error_type"] == "ValidationError"
+        for log in cap_logs
+    )
 
 
 @pytest.mark.asyncio

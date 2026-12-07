@@ -1616,6 +1616,21 @@ models:
       custom_llm_provider: bedrock_mantle
       max_tokens: 128_000
 
+  - name: "Amazon Ergo 1.0"
+    provider: "Bedrock"
+    gitlab_identifier: "amazon_ergo_1_0_bedrock"
+    base_model: "amazon_ergo_1_0"
+    requires_paid_credits: false
+    description: "Amazon's open-weight model for software engineering and agentic workflows."
+    cost_indicator: "$"
+    max_context_tokens: 1_000_000  # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
+    supports_vision: false  # 2026-12-04 - text-only input per the Bedrock model card
+    model_class_provider: litellm
+    params:
+      model: bedrock/global.amazon.ergo-1.0
+      custom_llm_provider: bedrock
+      max_tokens: 128_000
+
   - name: "GPT-5.5"
     provider: "OpenAI"
     gitlab_identifier: "gpt_5_5"
