@@ -2011,9 +2011,7 @@ class TestCodeFlowAcrossFiles:
         ] == [("source", "routes.js", 1), ("sink", "orders.js", 3)]
 
     @pytest.mark.asyncio
-    async def test_a_code_flow_does_not_replace_the_model_row(
-        self, monkeypatch, bl_writer
-    ):
+    async def test_a_code_flow_does_not_replace_the_model_row(self, bl_writer):
         # Both rows are facts about the same finding: the flow must be added
         # beside the model, not instead of it.
         files = {
@@ -2023,15 +2021,6 @@ class TestCodeFlowAcrossFiles:
             "    order.refund()\n"
             "}\n",
         }
-        writes = {}
-
-        async def _fake(metadata, action):
-            if action.HasField("runReadFile"):
-                return files.get(action.runReadFile.filepath, "")
-            writes["contents"] = action.runWriteFile.contents
-            return "ok"
-
-        monkeypatch.setattr(bl, "_execute_action", _fake)
         finding = {
             "cwe": "CWE-639",
             "file": "routes.js",
@@ -2044,12 +2033,22 @@ class TestCodeFlowAcrossFiles:
             ],
         }
 
+        async def _fake(metadata, action):
+            if action.HasField("runReadFile"):
+                return files.get(action.runReadFile.filepath, "")
+            return "ok"
+
         current_model_metadata_with_size_context.set(
             TestModelDetail._by_tag("claude_sonnet_5_5_vertex")
         )
-        await bl_writer._execute(json.dumps([finding]))
+        with patch.object(
+            bl, "_execute_action", new_callable=AsyncMock, side_effect=_fake
+        ) as write:
+            await bl_writer._execute(json.dumps([finding]))
 
-        (vuln,) = json.loads(writes["contents"])["vulnerabilities"]
+        (vuln,) = json.loads(write.call_args.args[1].runWriteFile.contents)[
+            "vulnerabilities"
+        ]
         assert set(vuln["details"]) == {"Model", "code_flows"}
 
 
