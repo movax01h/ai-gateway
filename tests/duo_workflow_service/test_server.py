@@ -144,6 +144,7 @@ from duo_workflow_service.status_updater.gitlab_status_updater import (
     BadStatusEvent,
     CreatedWorkflowHasCheckpoints,
     ForbiddenStatusEvent,
+    SessionAlreadyStopped,
     UnsupportedStatusEvent,
 )
 from duo_workflow_service.tools.duo_base_tool import (
@@ -1616,6 +1617,13 @@ def _cyclic_error() -> BaseException:
             None,
             grpc.StatusCode.OK,
             "workflow already finished",
+        ),
+        (
+            SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
+            False,
+            None,
+            grpc.StatusCode.OK,
+            "workflow already stopped",
         ),
         (
             RestrictedModelAccessError(),

@@ -98,6 +98,7 @@ from duo_workflow_service.status_projection import rails_status_event
 from duo_workflow_service.status_updater.gitlab_status_updater import (
     ForbiddenStatusEvent,
     GitLabStatusUpdater,
+    SessionAlreadyStopped,
     UnsupportedStatusEvent,
 )
 from duo_workflow_service.tracking.duo_workflow_metrics import (
@@ -764,6 +765,16 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 workflow_id=self._workflow_id,
             )
             raise e
+        except SessionAlreadyStopped as e:
+            # Rails stopped the session before this run reached it, e.g. a newer
+            # session superseded it. Not a rejection: skip the WORKFLOW_REJECT
+            # tracking and leave the `stopped` session as it is.
+            self._logger.info(
+                "Session already stopped; ending the run without executing the graph",
+                workflow_id=self._workflow_id,
+                status_event=e.status_event,
+            )
+            raise e
         except (
             UnsupportedStatusEvent,
             ForbiddenStatusEvent,
@@ -853,7 +864,10 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         audit_status = "success"
         if exc_type:
             audit_status = "failure"
-            if isinstance(exc_value, asyncio.exceptions.CancelledError):
+            if isinstance(exc_value, SessionAlreadyStopped):
+                # Rails stopped the session during the run, so it ended as a stop.
+                audit_status = "stopped"
+            elif isinstance(exc_value, asyncio.exceptions.CancelledError):
                 # Both stop kinds audit as "stopped". An infra stop used to arrive as
                 # AIO_CANCEL_STOP_WORKFLOW_REQUEST, so this preserves the exact
                 # pre-existing audit value: `ai_agent_session_ended.details.status` is a
@@ -899,12 +913,15 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             if status == WorkflowStatusEnum.IDLE:
                 return "idle"
             return "success"
-        if isinstance(exc_value, asyncio.exceptions.CancelledError):
-            if str(exc_value) in (
-                AIO_CANCEL_STOP_WORKFLOW_REQUEST,
-                AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
-            ):
-                return "stopped"
+        is_cancel = isinstance(exc_value, asyncio.exceptions.CancelledError)
+        is_stop_request = is_cancel and str(exc_value) in (
+            AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+            AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+        )
+        # Rails stopping the session during the run ends it as a stop, like a stop request.
+        if is_stop_request or isinstance(exc_value, SessionAlreadyStopped):
+            return "stopped"
+        if is_cancel:
             return "aborted"
         return "failure"
 
@@ -958,11 +975,17 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         # CheckpointSaveError means that premise is false: with a pending FINISH it
         # is the answer checkpoint that failed to save, so drop rather than finish
         # a session whose answer is gone (issue 627533).
+        # SessionAlreadyStopped means Rails ended the session, so FINISH cannot land.
         if (
             self._is_status_deferred(WorkflowStatusEventEnum.FINISH)
             and exc_type is not None
             and not isinstance(
-                exc_value, (OutgoingMessageTooLargeError, CheckpointSaveError)
+                exc_value,
+                (
+                    OutgoingMessageTooLargeError,
+                    CheckpointSaveError,
+                    SessionAlreadyStopped,
+                ),
             )
         ):
             # May be a genuine persistence failure, not just a benign disconnect,
@@ -1040,6 +1063,14 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 return False
 
             if str(exc_value) == AIO_CANCEL_STOP_WORKFLOW_REQUEST:
+                status = WorkflowStatusEventEnum.STOP
+            elif isinstance(exc_value, SessionAlreadyStopped):
+                # Rails stopped the session mid-run, so end it as a stop, not a failure.
+                self._logger.info(
+                    "Session stopped in GitLab during the run; ending it as stopped",
+                    workflow_id=self._workflow_id,
+                    status_event=exc_value.status_event,
+                )
                 status = WorkflowStatusEventEnum.STOP
             else:
                 status = WorkflowStatusEventEnum.DROP
@@ -1472,6 +1503,12 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         """
         try:
             await self._update_workflow_status(status)
+        except SessionAlreadyStopped:
+            self._logger.info(
+                "Session already stopped; skipping its status update",
+                workflow_id=self._workflow_id,
+                status_event=status,
+            )
         except Exception as e:
             log_exception(e, extra={"workflow_id": self._workflow_id})
         return False

@@ -120,6 +120,7 @@ from duo_workflow_service.model_routing import (
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.status_updater.gitlab_status_updater import (
     GitLabStatusUpdater,
+    SessionAlreadyStopped,
 )
 from duo_workflow_service.tools.mcp_tools import (
     FirstPartyVerdict,
@@ -1349,6 +1350,7 @@ class AbstractWorkflow(ABC):
         is_infra_cancel = str(e) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
         is_invalid_request = isinstance(e, InvalidRequestException)
         is_already_finished = isinstance(e, WorkflowAlreadyFinishedException)
+        is_already_stopped = isinstance(e, SessionAlreadyStopped)
 
         self.last_error = e.__cause__ if (is_notifiable or is_notifiable_agent) else e
 
@@ -1374,6 +1376,17 @@ class AbstractWorkflow(ABC):
         if is_already_finished:
             self.log.info(
                 "Session already finished; nothing to execute",
+                workflow_id=self._workflow_id,
+            )
+            raise TraceableException(e)
+
+        # Rails stopped the session, e.g. a newer session superseded it, and rejected
+        # this run's status event. Same reasoning as above: the session ended the way
+        # Rails wants, so leave it `stopped` and write no error entry into the
+        # ui_chat_log. The server layer maps this to an OK gRPC status.
+        if is_already_stopped:
+            self.log.info(
+                "Session already stopped; ending the run",
                 workflow_id=self._workflow_id,
             )
             raise TraceableException(e)
