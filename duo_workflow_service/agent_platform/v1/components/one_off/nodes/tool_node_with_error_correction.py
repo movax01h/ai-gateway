@@ -28,7 +28,7 @@ from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.tools.toolset import Toolset
-from lib.context import record_approval_source
+from lib.context import record_approval_source, running_tool_call
 from lib.hidden_layer_log import set_hidden_layer_log_context
 from lib.internal_events.event_enum import EventEnum
 
@@ -435,8 +435,11 @@ class ToolNodeWithErrorCorrection:  # pylint: disable=too-many-instance-attribut
             # tool_call_id no-ops here, so no branch is needed.
             record_approval_source(tool_call_id, ApprovalSource.PREAPPROVED_CONFIG)
 
-            with duo_workflow_metrics.time_tool_call(
-                tool_name=tool.name, flow_type=self._tracker.flow_type.value
+            with (
+                duo_workflow_metrics.time_tool_call(
+                    tool_name=tool.name, flow_type=self._tracker.flow_type.value
+                ),
+                running_tool_call(tool_call_id, tool.name),
             ):
                 # Wrap as a ToolCall dict (not bare args) so tool_call_id threads through
                 # to on_tool_start for approval_source lookup; unwrap the resulting

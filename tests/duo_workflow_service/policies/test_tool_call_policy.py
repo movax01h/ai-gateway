@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 from functools import partial
 from typing import Type
@@ -72,7 +73,10 @@ def gitlab_client_fixture():
 @pytest.fixture(name="check")
 def check_fixture(gitlab_client):
     return ToolCallPolicyCheck(
-        gitlab_client=gitlab_client, project_id=2, session_id="workflow-1"
+        gitlab_client=gitlab_client,
+        project_id=2,
+        session_id="workflow-1",
+        can_ask_user=True,
     )
 
 
@@ -133,10 +137,35 @@ async def test_enforce_asks_gitlab_about_the_tool_call_once_and_quickly(
     assert json.loads(call["body"]) == {
         "harness": "duo-agent-platform",
         "session_id": "workflow-1",
+        "can_ask_user": True,
+        "user_approved": False,
         **TOOL_CALL,
     }
     assert call["timeout"] == 5.0
     assert call["retry_transient_errors"] is False
+
+
+@pytest.mark.asyncio
+async def test_enforce_tells_gitlab_which_call_it_checks_and_that_the_user_approved_it(
+    gitlab_client,
+):
+    gitlab_client.apost.return_value = GitLabHttpResponse(
+        status_code=200, body={"decision": "allow"}
+    )
+    check = ToolCallPolicyCheck(
+        gitlab_client=gitlab_client,
+        project_id=2,
+        session_id="workflow-1",
+        can_ask_user=True,
+        tool_call_id="call_publish",
+        user_approved=True,
+    )
+
+    await check.enforce(TOOL_CALL)
+
+    body = json.loads(gitlab_client.apost.await_args.kwargs["body"])
+    assert body["tool_call_id"] == "call_publish"
+    assert body["user_approved"] is True
 
 
 @pytest.mark.asyncio
@@ -318,6 +347,7 @@ async def test_enforce_lets_an_asked_call_run_once_the_user_approved_it(
         gitlab_client=gitlab_client,
         project_id=2,
         session_id="workflow-1",
+        can_ask_user=True,
         accepted_decisions=ACCEPTED_DECISIONS_AFTER_APPROVAL,
     )
     gitlab_client.apost.return_value = GitLabHttpResponse(
@@ -352,7 +382,6 @@ async def test_enforce_lets_an_asked_call_run_once_the_user_approved_it(
     [
         ("ask", "ask", "policy_ask", "unknown"),
         ("deny", "deny", "policy_deny", "failure"),
-        ("ask", "deny", "ask_without_prompt_capability", "failure"),
     ],
 )
 def test_log_applied_verdict(policy_decision, decision, reason, outcome):
@@ -378,6 +407,7 @@ async def test_enforce_refuses_a_denied_call_even_after_the_user_approved_it(
         gitlab_client=gitlab_client,
         project_id=2,
         session_id="workflow-1",
+        can_ask_user=True,
         accepted_decisions=ACCEPTED_DECISIONS_AFTER_APPROVAL,
     )
     gitlab_client.apost.return_value = GitLabHttpResponse(
@@ -519,6 +549,7 @@ async def test_arun_enforces_tool_call_policies_before_running_the_tool(
             "gitlab_client": gitlab_client,
             "project": {"id": 2},
             "workflow_id": "workflow-1",
+            "can_ask_user": True,
         }
     )
 
@@ -529,6 +560,9 @@ async def test_arun_enforces_tool_call_policies_before_running_the_tool(
         gitlab_client=gitlab_client,
         project_id=2,
         session_id="workflow-1",
+        can_ask_user=True,
+        tool_call_id=None,
+        user_approved=False,
         accepted_decisions=("allow",),
     )
     tool_call_policy_check.return_value.enforce.assert_awaited_once_with(
@@ -537,6 +571,29 @@ async def test_arun_enforces_tool_call_policies_before_running_the_tool(
             "command": {"raw": "npm publish"},
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("tool_call_policies_enabled")
+@pytest.mark.parametrize(
+    ("metadata", "can_ask_user"),
+    [
+        ({"can_ask_user": True}, True),
+        ({"can_ask_user": False}, False),
+        ({}, False),
+    ],
+    ids=["session_can_ask", "session_cannot_ask", "not_known"],
+)
+async def test_arun_tells_gitlab_whether_the_session_can_ask_the_user(
+    tool_call_policy_check, metadata, can_ask_user
+):
+    tool = GovernedEchoTool(
+        metadata={"gitlab_client": MagicMock(), "project": {"id": 2}, **metadata}
+    )
+
+    await tool._arun(raw="npm publish")
+
+    assert tool_call_policy_check.call_args.kwargs["can_ask_user"] is can_ask_user
 
 
 @pytest.mark.asyncio
@@ -1270,6 +1327,73 @@ async def test_arun_refuses_an_asked_call_the_user_did_not_approve(
     with running_tool_call(current_call):
         with pytest.raises(ToolCallBlockedByPolicy, match="Publishing needs a yes"):
             await tool._arun(raw="npm publish")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("tool_call_policies_enabled", "approval_registry")
+@pytest.mark.parametrize(
+    ("approval_source", "user_approved"),
+    [("user_explicit", True), ("preapproved_config", False)],
+    ids=["user_approved_the_call", "preapproved_call"],
+)
+async def test_arun_tells_gitlab_whether_the_user_approved_the_call(
+    gitlab_client, approval_source, user_approved
+):
+    tool = asking_tool(gitlab_client)
+    record_approval_source("call-1", approval_source)
+
+    with running_tool_call("call-1", tool.name):
+        with contextlib.suppress(ToolCallBlockedByPolicy):
+            await tool._arun(raw="npm publish")
+
+    body = json.loads(gitlab_client.apost.await_args.kwargs["body"])
+    assert body["tool_call_id"] == "call-1"
+    assert body["user_approved"] is user_approved
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures(
+    "tool_call_policies_enabled", "approval_registry", "verdict_registry"
+)
+async def test_arun_does_not_count_the_users_approval_for_a_tool_another_tool_runs(
+    gitlab_client,
+):
+    gitlab_client.apost.return_value = GitLabHttpResponse(
+        status_code=200, body={"decision": "deny", "message": "No publishing"}
+    )
+    tool = RunTests(
+        metadata={
+            "gitlab_client": gitlab_client,
+            "project": {"id": 2},
+            "workflow_id": "workflow-1",
+        }
+    )
+    record_approval_source("call-1", "user_explicit")
+    record_tool_call_policy_verdict("call-1", tool.name, ALLOW)
+
+    with running_tool_call("call-1", tool.name):
+        with pytest.raises(ToolCallBlockedByPolicy):
+            await tool._arun(command="npm publish")
+
+    body = json.loads(gitlab_client.apost.await_args.kwargs["body"])
+    assert body["tool"] == {"name": "run_command", "facet": "command"}
+    assert body["tool_call_id"] == "call-1"
+    assert body["user_approved"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("tool_call_policies_enabled", "approval_registry")
+async def test_tool_call_policy_verdict_tells_gitlab_which_call_it_decides(
+    gitlab_client,
+):
+    tool = asking_tool(gitlab_client)
+    record_approval_source("call-1", "user_explicit")
+
+    await tool.tool_call_policy_verdict({"raw": "npm publish"}, "call-1")
+
+    body = json.loads(gitlab_client.apost.await_args.kwargs["body"])
+    assert body["tool_call_id"] == "call-1"
+    assert body["user_approved"] is False
 
 
 @pytest.mark.asyncio
