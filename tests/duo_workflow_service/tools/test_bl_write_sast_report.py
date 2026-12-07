@@ -1214,6 +1214,35 @@ class TestScanCoverageIsDisclosedInTheReport:
 
         assert not any(v.startswith("Discovery:") for v in values)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "units, reason",
+        [
+            (None, "missing"),
+            ("", "unreadable"),
+            ("not json", "unreadable"),
+            ({"a": 1}, "unreadable"),
+        ],
+    )
+    async def test_a_skipped_discovery_line_is_logged(self, bl_writer, units, reason):
+        with capture_logs() as logs:
+            await self._written_values(bl_writer, discovery_units=units)
+
+        skipped = [
+            e
+            for e in logs
+            if e["event"] == "bl_write_sast_report discovery line skipped"
+        ]
+        assert [(e["log_level"], e["reason"]) for e in skipped] == [("warning", reason)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("units", [_UNITS, [], "[]", [1, 2]])
+    async def test_a_written_discovery_line_logs_no_skip(self, bl_writer, units):
+        with capture_logs() as logs:
+            await self._written_values(bl_writer, discovery_units=units)
+
+        assert not any("discovery line skipped" in e["event"] for e in logs)
+
     def test_the_tool_declares_an_argument_for_every_stage(self):
         fields = bl.BlWriteSastReportInput.model_fields
 

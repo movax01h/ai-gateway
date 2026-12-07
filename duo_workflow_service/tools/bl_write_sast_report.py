@@ -1370,6 +1370,12 @@ class BlWriteSastReport(DuoBaseTool):
             if discovery_units is not None
             else ""
         )
+        if not discovery:
+            # No line is written; without this a missing or unreadable input looks like nothing to report.
+            _log.warning(
+                "bl_write_sast_report discovery line skipped",
+                reason="missing" if discovery_units is None else "unreadable",
+            )
         report = self._build_report(
             parsed,
             coverage,
