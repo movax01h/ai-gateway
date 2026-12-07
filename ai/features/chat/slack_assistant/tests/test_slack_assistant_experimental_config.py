@@ -60,13 +60,21 @@ def test_the_agent_selects_slack_orbit_and_gitlab_tools_by_server_and_name():
     assert "toolset" not in _agent()
 
 
-def test_every_gitlab_name_is_a_native_tool():
-    """No name under gitlab needs the GitLab MCP server, so the flow still works where Rails offers none."""
+def test_gitlab_writes_come_from_the_gitlab_mcp_server():
+    """The native write tools are gone, so a session with no GitLab MCP server keeps only the native names."""
     registry = _make_validation_tools_registry()
+    names = _selectors()["gitlab"]
 
-    missing = [name for name in _selectors()["gitlab"] if registry.get(name) is None]
+    native = [name for name in names if registry.get(name) is not None]
+    mcp_only = [name for name in names if registry.get(name) is None]
 
-    assert missing == []
+    assert native == ["gitlab_api_get", "gitlab_graphql", "todo_write", "start_flow"]
+    assert mcp_only == [
+        "save_work_item",
+        "save_note",
+        "save_merge_request",
+        "get_mcp_server_version",
+    ]
 
 
 def _rendered_user_prompt(additional_context: list[AdditionalContext]) -> str:
