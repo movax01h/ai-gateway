@@ -3,7 +3,7 @@
 __all__ = ["PROXY_ROUTED_EVENTS", "proxy_routed_events_for"]
 
 PROXY_ROUTED_EVENTS: dict[str, frozenset[str]] = {
-    "staging": frozenset(),
+    "staging": frozenset({"request_duo_classic_chat"}),
     "production": frozenset(),
 }
 
