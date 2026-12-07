@@ -180,6 +180,8 @@ def enter_fixture(mock_checkpointer, mock_state_graph):
     hands the graph nothing: ``run`` records why in ``last_error`` and returns.
     """
     component = MagicMock(spec=BaseComponent)
+    component.name = "chat_agent"
+    component.inputs = []  # A real router revalidates the components it joins.
     component.__entry_hook__.return_value = "chat_agent#agent"
     component.max_iterations.return_value = 1
     component.graph_steps.side_effect = lambda added_nodes: added_nodes
@@ -211,7 +213,6 @@ def enter_fixture(mock_checkpointer, mock_state_graph):
             "duo_workflow_service.agent_platform.v1.flows.graph_builder.load_component_class",
             return_value=MagicMock(return_value=component),
         ),
-        patch("duo_workflow_service.agent_platform.v1.flows.graph_builder.Router"),
         patch(
             "duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure",
             AsyncMock(return_value=tools_registry),
