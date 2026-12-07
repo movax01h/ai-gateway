@@ -319,6 +319,17 @@ class DuoWorkflowMetrics:  # pylint: disable=too-many-instance-attributes,too-ma
             registry=registry,
         )
 
+        # One observation per backend review of a promoted call in auto mode. `outcome` is
+        # a verdict (allow, ask, deny) or why there was none (no_verdict, timeout, error,
+        # interrupted); `backend` is openai_decisions or llm. Both are bounded enums.
+        self.tool_approval_classifier_duration = Histogram(
+            "duo_workflow_tool_approval_classifier_seconds",
+            "Duration and outcome of auto mode tool-approval classifier reviews",
+            ["flow_type", "backend", "outcome"] + METADATA_LABELS,
+            registry=registry,
+            buckets=TOOL_CALL_TIME_SCALE_BUCKETS,
+        )
+
     def count_checkpoints(
         self,
         endpoint="unknown",
@@ -430,6 +441,21 @@ class DuoWorkflowMetrics:  # pylint: disable=too-many-instance-attributes,too-ma
             outcome=outcome,
             **build_metadata_labels(),
         ).inc()
+
+    def observe_tool_approval_classifier(
+        self,
+        flow_type: str = "unknown",
+        backend: str = "unknown",
+        outcome: str = "unknown",
+        seconds: float = 0.0,
+    ) -> None:
+        """Record one auto mode classifier review: its backend, how it ended, and how long it took."""
+        self.tool_approval_classifier_duration.labels(
+            flow_type=flow_type,
+            backend=backend,
+            outcome=outcome,
+            **build_metadata_labels(),
+        ).observe(seconds)
 
     def count_agent_platform_tool_failure(
         self,

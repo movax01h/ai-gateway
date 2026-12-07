@@ -5,11 +5,19 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import ValidationError
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Decision,
+    Question,
+    Reply,
+    answers_to,
+)
 from duo_workflow_service.agent_platform.utils.exceptions import (
     MissingAdditionalContextError,
 )
 from duo_workflow_service.agent_platform.v1.state import (
     BaseIOKey,
+    FlowEvent,
+    FlowEventType,
     FlowState,
     IOKey,
     IOKeyFactory,
@@ -19,6 +27,7 @@ from duo_workflow_service.agent_platform.v1.state import (
     agent_context_limits_reducer,
     conversation_history_replace_reducer,
     create_nested_dict,
+    flow_event_of,
     get_vars_from_state,
     merge_nested_dict,
     merge_nested_dict_reducer,
@@ -1893,3 +1902,59 @@ class TestNoneIOKey:
         """NoneIOKey is not a RuntimeIOKey instance."""
         key = NoneIOKey(alias="session_id")
         assert not isinstance(key, RuntimeIOKey)
+
+
+class TestFlowEventOf:
+    """Tests for the event a gate handles for an answer it claimed from the run's inbox."""
+
+    @pytest.mark.parametrize(
+        ("reply", "event"),
+        [
+            (Reply(choice="approve"), FlowEvent(event_type=FlowEventType.APPROVE)),
+            (
+                Reply(
+                    choice="approve",
+                    approval_source="user_explicit",
+                    policy_ref={"origin": "policy"},
+                ),
+                FlowEvent(
+                    event_type=FlowEventType.APPROVE,
+                    approval_source="user_explicit",
+                    policy_ref={"origin": "policy"},
+                ),
+            ),
+            (Reply(choice="reject"), FlowEvent(event_type=FlowEventType.REJECT)),
+            (
+                Reply(choice="reject", text="Edit the other file."),
+                FlowEvent(
+                    event_type=FlowEventType.MODIFY, message="Edit the other file."
+                ),
+            ),
+            (
+                Reply(text="Why this file?"),
+                FlowEvent(event_type=FlowEventType.RESPONSE, message="Why this file?"),
+            ),
+        ],
+        ids=[
+            "an approval",
+            "an approval with its source and policy",
+            "a rejection",
+            "a rejection with feedback",
+            "a typed message",
+        ],
+    )
+    def test_an_answer_maps_to_the_event_a_gate_handles(self, reply, event):
+        (answer,) = answers_to(reply, [Question(in_reply_to="question-1")])
+
+        assert flow_event_of(answer) == event
+
+    def test_a_choice_that_is_not_an_approval_rejects(self):
+        (approval,) = answers_to(
+            Reply(choice="approve"), [Question(in_reply_to="question-1")]
+        )
+        # A choice no decision validates as, which only code that skips validation can build.
+        answer = approval.model_copy(
+            update={"decision": Decision.model_construct(choice="defer")}
+        )
+
+        assert flow_event_of(answer) == FlowEvent(event_type=FlowEventType.REJECT)

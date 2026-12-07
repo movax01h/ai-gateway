@@ -1,0 +1,31 @@
+---
+description: Tracks one review of a tool call by the auto mode tool-approval classifier. In an auto mode turn with tool governance active, the classifier reviews each call that promotion would otherwise pre-approve. One event per backend review, so a call the first backend gave no verdict for, and that the fallback then reviewed, emits two. Carries no tool arguments, messages, or reasons.
+internal_events: true
+action: classify_duo_workflow_tool_call
+product_group: compliance
+product_categories:
+  - duo_agent_platform
+additional_properties:
+  label:
+    description: Flow type (e.g. chat)
+  property:
+    description: "How the review ended: a verdict (allow, ask, deny) or why there was none (no_verdict, timeout, error, interrupted)"
+  value:
+    description: Workflow Id that can be used to connect this event to others that happen during the same workflow.
+  tool_name:
+    description: Name of the reviewed tool
+  backend:
+    description: "The classifier backend that reviewed the call: openai_decisions or llm"
+  model:
+    description: gitlab_identifier of the backend's model, when known
+  latency_ms:
+    description: How long the review took, in milliseconds
+  fallback:
+    description: Whether the backend reviewed as the fallback, after the first backend reached no verdict
+  truncated:
+    description: Whether the call's arguments were cut before the backend saw them, so an allow became ask
+milestone: '19.7'
+introduced_by_url: https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/merge_requests/8076
+tiers:
+  - premium
+  - ultimate

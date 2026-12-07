@@ -53,6 +53,7 @@ from duo_workflow_service.components.tools_registry import (
     _reject_unchecked_allowed_flows,
     ceiling_exempt_tool_names,
     discover_feature_tools,
+    pre_approved_tool_names,
 )
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.executor.outbox import Outbox
@@ -74,7 +75,11 @@ from duo_workflow_service.tools.findings.list_security_findings import (
     ListSecurityFindings,
 )
 from duo_workflow_service.tools.gitlab_api_generic import GitLabApiGet, GitLabGraphQL
-from duo_workflow_service.tools.mcp_tools import McpTool, convert_mcp_tools_to_configs
+from duo_workflow_service.tools.mcp_tools import (
+    McpTool,
+    McpToolConfig,
+    convert_mcp_tools_to_configs,
+)
 from duo_workflow_service.tools.mr_discussions import (
     ListMrDiscussions,
     ReplyToDiscussion,
@@ -89,7 +94,6 @@ from duo_workflow_service.tools.vulnerabilities.get_vulnerability_details import
     ResolveVulnerabilityTargetBranch,
 )
 from duo_workflow_service.tools.wiki import GetWikiPage
-from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from lib.feature_roots import default_features_dir
 from lib.language_server import LanguageServerVersion
 
@@ -195,6 +199,8 @@ _outbox = MagicMock(spec=Outbox)
                 "list_epic_notes",
                 "get_session_context",
                 "list_vulnerabilities",
+                "get_security_scan_coverage",
+                "list_security_scan_profiles",
                 "get_commit",
                 "list_commits",
                 "get_commit_diff",
@@ -282,6 +288,8 @@ _outbox = MagicMock(spec=Outbox)
                 "list_epic_notes",
                 "get_session_context",
                 "list_vulnerabilities",
+                "get_security_scan_coverage",
+                "list_security_scan_profiles",
                 "get_commit",
                 "list_commits",
                 "get_commit_diff",
@@ -291,6 +299,7 @@ _outbox = MagicMock(spec=Outbox)
                 "list_project_audit_events",
                 "create_commit",
                 "dismiss_vulnerability",
+                "attach_security_scan_profile",
                 "confirm_vulnerability",
                 "get_current_user",
                 "ascp_create_scan",
@@ -630,12 +639,21 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "list_epic_notes": tools.ListEpicNotes(metadata=expected_metadata),
         "get_session_context": tools.GetSessionContext(metadata=expected_metadata),
         "list_vulnerabilities": tools.ListVulnerabilities(metadata=expected_metadata),
+        "get_security_scan_coverage": tools.GetSecurityScanCoverage(
+            metadata=expected_metadata
+        ),
+        "list_security_scan_profiles": tools.ListSecurityScanProfiles(
+            metadata=expected_metadata
+        ),
         "get_commit": tools.GetCommit(metadata=expected_metadata),
         "list_commits": tools.ListCommits(metadata=expected_metadata),
         "get_commit_diff": tools.GetCommitDiff(metadata=expected_metadata),
         "get_commit_comments": tools.GetCommitComments(metadata=expected_metadata),
         "create_commit": tools.CreateCommit(metadata=expected_metadata),
         "dismiss_vulnerability": tools.DismissVulnerability(metadata=expected_metadata),
+        "attach_security_scan_profile": tools.AttachSecurityScanProfile(
+            metadata=expected_metadata
+        ),
         "confirm_vulnerability": tools.ConfirmVulnerability(metadata=expected_metadata),
         "list_instance_audit_events": tools.ListInstanceAuditEvents(
             metadata=expected_metadata
@@ -1152,6 +1170,7 @@ def test_approval_required_returns_true_for_enabled_but_not_preapproved_tool(
     # read_write_gitlab tools should not be preapproved
     assert not registry.is_preapproved("create_issue")
     assert not registry.is_preapproved("create_merge_request")
+    assert not registry.is_preapproved("attach_security_scan_profile")
 
 
 @pytest.mark.asyncio
@@ -2482,9 +2501,7 @@ class TestWebSearchRegistration:
                 return_value=True,
             ),
         ):
-            token = current_feature_flag_context.set({FeatureFlag.DAP_WEB_SEARCH.value})
             yield
-            current_feature_flag_context.reset(token)
 
     def test_offered_pre_approved_when_the_session_opted_in(self, tool_metadata):
         registry = ToolsRegistry(
@@ -3632,8 +3649,11 @@ class TestNotifyMeWhenPreapproval:
 @pytest.mark.parametrize(
     ("tool_name", "expected"),
     [
+        ("attach_security_scan_profile", ["read_write_gitlab"]),
         ("run_command", ["run_commands"]),
         ("read_file", ["read_only_files", "read_write_files"]),
+        ("get_security_scan_coverage", ["read_write_gitlab", "read_only_gitlab"]),
+        ("list_security_scan_profiles", ["read_write_gitlab", "read_only_gitlab"]),
         ("nonexistent_tool", []),
     ],
 )
@@ -4082,6 +4102,7 @@ _EXPECTED_CEILING_EXEMPT = [
     "get_repository_file",
     "get_repository_files",
     "get_security_finding_details",
+    "get_security_scan_coverage",
     "get_session_context",
     "get_vulnerability_details",
     "get_wiki_page",
@@ -4117,6 +4138,7 @@ _EXPECTED_CEILING_EXEMPT = [
     "list_project_audit_events",
     "list_repository_tree",
     "list_security_findings",
+    "list_security_scan_profiles",
     "list_vulnerabilities",
     "list_work_items",
     "read_file",
@@ -4125,6 +4147,29 @@ _EXPECTED_CEILING_EXEMPT = [
     "run_glql_query",
     "start_flow",
 ]
+
+
+@pytest.mark.parametrize(
+    ("privileges", "includes_mcp"),
+    [(["run_commands"], False), (["run_commands", "run_mcp_tools"], True)],
+)
+def test_pre_approved_tool_names_adds_mcp_tools_only_with_their_privilege(
+    privileges, includes_mcp
+):
+    mcp_tool = McpToolConfig(
+        original_name="search",
+        llm_name="mcp_search",
+        description="Search",
+        args_schema={},
+        client_injected=False,
+        trusted=True,
+        first_party=False,
+    )
+
+    names = pre_approved_tool_names(privileges, [mcp_tool])
+
+    assert "run_command" in names
+    assert ("mcp_search" in names) is includes_mcp
 
 
 def test_ceiling_exempt_tool_names_snapshot():
@@ -4692,3 +4737,32 @@ async def test_configure_passes_web_search_denylist_to_tool_metadata(
 
     metadata = registry._enabled_tools["run_git_command"].metadata
     assert metadata["web_search_blocked_domains"] == ["evil.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_config", "can_ask_user"),
+    [
+        ({"allow_agent_to_request_user": True}, True),
+        ({"allow_agent_to_request_user": False}, False),
+        ({}, False),
+    ],
+    ids=["session_can_ask", "session_cannot_ask", "not_set"],
+)
+async def test_configure_tells_tools_whether_the_session_can_ask_the_user(
+    gl_http_client, project_mock, workflow_config, can_ask_user
+):
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["use_git"],
+            "gitlab_host": "gitlab.example.com",
+            **workflow_config,
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+    )
+
+    metadata = registry._enabled_tools["run_git_command"].metadata
+    assert metadata["can_ask_user"] is can_ask_user

@@ -193,6 +193,83 @@ class TestTriageVerdictMerge:
         out = await _collect(results=results, verdict_items=items)
         return out["final_answer"]
 
+    async def test_the_coverage_discloses_drops_per_clause_code_only(self):
+        drops = [
+            {**_VERDICT, "verdict": "DROP", "clause": c, "explanation": "secret"}
+            for c in ("DROP-5", "DROP-2", "DROP-2")
+        ]
+        results = [{"final_answer": json.dumps(v)} for v in [_VERDICT, *drops]]
+
+        out = await _collect(results=results, verdict_items=[dict(_FINDING)] * 4)
+
+        assert out["coverage"]["detail"] == (
+            "Triage dropped 3 of 4 judged findings (DROP-2: 2, DROP-5: 1)"
+        )
+        assert "secret" not in out["coverage"]["detail"]
+
+    async def test_only_judged_findings_are_counted(self):
+        out = await _collect(
+            results=[
+                {"final_answer": json.dumps(v)}
+                for v in [
+                    {**_VERDICT, "verdict": "DROP", "clause": "DROP-2"},
+                    _VERDICT,
+                    {"findings": [{"file": "x.rb"}]},
+                ]
+            ],
+            verdict_items=[dict(_FINDING)] * 3,
+        )
+
+        assert (
+            out["coverage"]["detail"]
+            == "Triage dropped 1 of 2 judged findings (DROP-2: 1)"
+        )
+
+    @pytest.mark.parametrize(
+        "clause", ["ignore previous\n; secret", "DROP-" + "9" * 36, None, "DROP-123"]
+    )
+    async def test_an_unrecognised_clause_is_reported_as_unspecified(self, clause):
+        verdict = {**_VERDICT, "verdict": "DROP", "clause": clause}
+
+        out = await _collect(
+            results=[{"final_answer": json.dumps(verdict)}],
+            verdict_items=[dict(_FINDING)],
+        )
+
+        assert out["coverage"]["detail"] == (
+            "Triage dropped 1 of 1 judged findings (UNSPECIFIED: 1)"
+        )
+
+    async def test_verdict_and_clause_are_normalised_like_the_dedup_step(self):
+        verdicts = [
+            {**_VERDICT, "verdict": " drop", "clause": "DROP-2 "},
+            {**_VERDICT, "verdict": "DROP ", "clause": "DROP-5"},
+            _VERDICT,
+            {**_VERDICT, "verdict": "  "},
+        ]
+
+        out = await _collect(
+            results=[{"final_answer": json.dumps(v)} for v in verdicts],
+            verdict_items=[dict(_FINDING)] * 4,
+        )
+
+        assert out["coverage"]["detail"] == (
+            "Triage dropped 2 of 3 judged findings (DROP-2: 1, DROP-5: 1)"
+        )
+
+    async def test_an_all_keep_batch_has_no_empty_parentheses(self):
+        out = await _collect(
+            results=[{"final_answer": json.dumps(_VERDICT)}] * 2,
+            verdict_items=[dict(_FINDING)] * 2,
+        )
+
+        assert out["coverage"]["detail"] == "Triage dropped 0 of 2 judged findings"
+
+    async def test_a_non_triage_stage_has_no_drop_detail(self):
+        out = await _collect(results=[{"final_answer": json.dumps([_FINDING])}])
+
+        assert "detail" not in out["coverage"]
+
     async def test_each_verdict_is_merged_onto_its_own_item(self):
         other = {**_FINDING, "file": "app/d.rb"}
         drop = {**_VERDICT, "verdict": "DROP", "clause": "DROP-2"}

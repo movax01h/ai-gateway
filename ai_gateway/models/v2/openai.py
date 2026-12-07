@@ -9,6 +9,7 @@ from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI as _LChatOpenAI
 
 from ai_gateway.models.base import validate_custom_endpoint
+from ai_gateway.models.v2.web_search_support import blocked_sites_note
 
 __all__ = ["ChatOpenAI"]
 
@@ -41,6 +42,39 @@ class ChatOpenAI(_LChatOpenAI):
             api_key=kwargs.get("api_key"),
         )
         return super().bind(**kwargs)
+
+    @override
+    def _get_request_payload(
+        self,
+        input_: LanguageModelInput,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        # langchain-openai only turns `reasoning_effort` into `reasoning` when no block
+        # is set, and the prompt definitions set one for `summary`. A bound level is
+        # the user's choice, so it replaces the block's effort.
+        if "reasoning" in payload and "reasoning_effort" in payload:
+            payload["reasoning"] = {
+                **(payload["reasoning"] or {}),
+                "effort": payload.pop("reasoning_effort"),
+            }
+        # OpenAI reports a blocked site only when the model tries to open it, so tell the model up front.
+        blocked = next(
+            (
+                tool["filters"]["blocked_domains"]
+                for tool in payload.get("tools") or []
+                if tool.get("type") == "web_search"
+                and (tool.get("filters") or {}).get("blocked_domains")
+            ),
+            None,
+        )
+        if blocked and isinstance(payload.get("input"), list):
+            payload["input"].append(
+                {"role": "developer", "content": blocked_sites_note(blocked)}
+            )
+        return payload
 
     @override
     def bind_tools(

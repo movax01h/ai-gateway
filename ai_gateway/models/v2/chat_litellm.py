@@ -26,7 +26,7 @@ from ai_gateway.models.v2._model_compat import (
     hoist_tool_result_images,
     normalize_image_blocks,
     remove_trailing_assistant_message,
-    strip_extra_thinking_block_keys,
+    strip_extra_anthropic_block_keys,
     strip_image_blocks_for_non_vision_model,
     supports_assistant_prefill,
 )
@@ -145,13 +145,46 @@ def _is_web_search_policy_error(error: litellm.BadRequestError) -> bool:
 def _without_web_search(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """Drop web search and tell the model, so it doesn't claim to have searched."""
     messages = [
-        *kwargs.get("messages", []),
+        *_drop_server_tool_blocks(kwargs.get("messages", [])),
         {"role": "system", "content": _WEB_SEARCH_UNAVAILABLE_NOTE},
     ]
     return {
         **{k: v for k, v in kwargs.items() if k != "web_search_options"},
         "messages": messages,
     }
+
+
+_SERVER_TOOL_BLOCK_TYPES = frozenset(
+    {"server_tool_use", "web_search_tool_result", "web_fetch_tool_result"}
+)
+
+
+def _drop_server_tool_blocks(messages: list[dict]) -> list[dict]:
+    """Remove server tool calls and results from assistant messages.
+
+    Anthropic rejects one whose tool the request declares as a client tool, like the AgentCore ``web_search``.
+    """
+    cleaned = [_without_server_tool_blocks(message) for message in messages]
+    if all(new is old for new, old in zip(cleaned, messages)):
+        return messages
+    return cleaned
+
+
+def _without_server_tool_blocks(message: dict) -> dict:
+    content = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(content, list):
+        return message
+
+    blocks = [
+        block
+        for block in content
+        if not (
+            isinstance(block, dict) and block.get("type") in _SERVER_TOOL_BLOCK_TYPES
+        )
+    ]
+    if len(blocks) == len(content):
+        return message
+    return {**message, "content": blocks}
 
 
 def _force_gpt_5_max_completion_tokens(kwargs: Dict[str, Any]) -> None:
@@ -189,6 +222,19 @@ def _remove_deprecated_temperature_parameters(kwargs: Dict[str, Any]) -> None:
     if kwargs.get("temperature") is None:
         return
     del kwargs["temperature"]
+
+
+def _drop_temperature_for_claude_reasoning_effort(kwargs: Dict[str, Any]) -> None:
+    """Drop `temperature` when a Claude request carries `reasoning_effort`.
+
+    litellm turns the level into adaptive thinking, and Anthropic then rejects any temperature other than 1, its
+    default. litellm only drops the temperature itself on its `/v1/messages` pass-through, not on this path.
+    """
+    if (
+        kwargs.get("reasoning_effort")
+        and "claude" in (kwargs.get("model") or "").lower()
+    ):
+        kwargs.pop("temperature", None)
 
 
 # Identifiers whose provider rejected `temperature` as deprecated, learned at runtime so that later requests drop it up
@@ -420,7 +466,7 @@ class ChatLiteLLM(_LChatLiteLLM):
             message_dicts, self.custom_llm_provider
         )
         # After the flatten, which already removes these blocks for its providers.
-        message_dicts = strip_extra_thinking_block_keys(message_dicts)
+        message_dicts = strip_extra_anthropic_block_keys(message_dicts)
         if not supports_assistant_prefill(model_name):
             payload = remove_trailing_assistant_message({"messages": message_dicts})
             message_dicts = payload["messages"]
@@ -437,9 +483,12 @@ class ChatLiteLLM(_LChatLiteLLM):
         # are mirrored in the sync completion_with_retry.
         _force_gpt_5_max_completion_tokens(kwargs)
         _remove_deprecated_temperature_parameters(kwargs)
+        _drop_temperature_for_claude_reasoning_effort(kwargs)
         _rewrite_trailing_assistant_prefill(kwargs)
         inject_user_identity_header(kwargs, self.user_id_header)
         _drop_unsupported_web_search(kwargs)
+        if kwargs.get("web_search_options") is None and "messages" in kwargs:
+            kwargs["messages"] = _drop_server_tool_blocks(kwargs["messages"])
         try:
             return await super().acompletion_with_retry(
                 run_manager=run_manager, **kwargs

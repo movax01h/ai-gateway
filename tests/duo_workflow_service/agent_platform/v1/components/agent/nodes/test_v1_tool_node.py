@@ -39,6 +39,7 @@ from duo_workflow_service.agent_platform.v1.state.base import NoneIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.security.prompt_security import SecurityException
+from lib.context import current_tool_call_id, current_tool_call_name
 from lib.context.orbit import orbit_tool_call_count, total_tool_call_count
 from lib.context.tool_loop import init_tool_loop_counters, tool_loop_stats
 from lib.internal_events import InternalEventAdditionalProperties
@@ -2535,3 +2536,53 @@ class TestToolNodeYieldsWhileTheTurnIsBeingRecovered:
         await tool_node.run(state)
 
         mock_tool.ainvoke.assert_called_once()
+
+
+class TestToolNodeCurrentToolCall:
+    @pytest.mark.asyncio
+    async def test_run_runs_the_tool_as_the_current_tool_call(
+        self, tool_node, flow_state_with_tool_calls, mock_tool, mock_tool_call
+    ):
+        current_calls = []
+
+        async def record_current_call(_tool_call):
+            current_calls.append(
+                (current_tool_call_id.get(), current_tool_call_name.get())
+            )
+            return "Tool execution result"
+
+        mock_tool.ainvoke.side_effect = record_current_call
+
+        await tool_node.run(flow_state_with_tool_calls)
+
+        assert current_calls == [(mock_tool_call["id"], mock_tool.name)]
+
+    @pytest.mark.asyncio
+    async def test_run_runs_each_call_of_a_batch_as_its_own_tool_call(
+        self,
+        tool_node,
+        base_flow_state,
+        component_name,
+        mock_tool,
+        mock_ai_message_with_multiple_tool_calls,
+    ):
+        both_running = asyncio.Barrier(2)
+        current_calls = {}
+
+        async def record_current_call(tool_call):
+            await asyncio.wait_for(both_running.wait(), timeout=1)
+            current_calls[tool_call["id"]] = current_tool_call_id.get()
+            return "Tool execution result"
+
+        mock_tool.ainvoke.side_effect = record_current_call
+        state = base_flow_state.copy()
+        state["conversation_history"] = {
+            component_name: [mock_ai_message_with_multiple_tool_calls]
+        }
+
+        await tool_node.run(state)
+
+        assert current_calls == {
+            "tool_call_id_1": "tool_call_id_1",
+            "tool_call_id_2": "tool_call_id_2",
+        }

@@ -27,9 +27,13 @@ from duo_workflow_service.interceptors import (
     X_GITLAB_TRACKING_CONTEXT_HEADER,
     X_GITLAB_USER_ID_HEADER,
 )
-from duo_workflow_service.interceptors.authentication_interceptor import current_user
+from duo_workflow_service.interceptors.authentication_interceptor import (
+    current_user,
+    oidc_gitlab_url,
+)
 from duo_workflow_service.interceptors.correlation_id_interceptor import correlation_id
 from lib.context import gitlab_version, language_server_version
+from lib.flow_enablement import is_gitlab_com_caller
 from lib.internal_events import (
     RESERVED_AI_CONTEXT_EXTRA_KEYS,
     EventContext,
@@ -38,9 +42,17 @@ from lib.internal_events import (
     validate_event_context,
 )
 from lib.jwt import (
+    billing_subject_global_user_id_from_claims_extra,
+    billing_subject_id_from_claims_extra,
+    global_user_id_from_claims_extra,
+    global_user_id_from_header,
     resolve_feature_enablement_type,
     root_namespace_id_from_claims_extra,
     root_namespace_id_from_header,
+    subject_type_from_claims_extra,
+    subject_type_from_header,
+    user_id_from_claims_extra,
+    user_id_from_header,
 )
 
 
@@ -118,12 +130,27 @@ class InternalEventsInterceptor(grpc.aio.ServerInterceptor):
         unique_instance_id = None
         root_namespace_id = None
         claims_extra = None
+        user_id = None
+        global_user_id = None
+        user_type = None
+        billing_subject_id = None
+        billing_subject_global_user_id = None
 
         user = current_user.get()
         if hasattr(user, "claims") and user.claims:
             unique_instance_id = getattr(user.claims, "gitlab_instance_uid", None)
             root_namespace_id = root_namespace_id_from_claims_extra(user.claims.extra)
             claims_extra = user.claims.extra
+            user_id = user_id_from_claims_extra(user.claims.extra)
+            global_user_id = global_user_id_from_claims_extra(user.claims.extra)
+            user_type = subject_type_from_claims_extra(user.claims.extra)
+            if is_gitlab_com_caller(user.claims, oidc_gitlab_url()):
+                billing_subject_id = billing_subject_id_from_claims_extra(
+                    user.claims.extra
+                )
+                billing_subject_global_user_id = (
+                    billing_subject_global_user_id_from_claims_extra(user.claims.extra)
+                )
 
         feature_enablement_type = resolve_feature_enablement_type(
             claims_extra, metadata.get(X_GITLAB_FEATURE_ENABLEMENT_TYPE)
@@ -133,6 +160,19 @@ class InternalEventsInterceptor(grpc.aio.ServerInterceptor):
             root_namespace_id = root_namespace_id_from_header(
                 metadata.get(X_GITLAB_ROOT_NAMESPACE_ID)
             )
+
+        if user_id is None:
+            user_id = user_id_from_header(metadata.get(X_GITLAB_USER_ID_HEADER))
+
+        if global_user_id is None:
+            # `CloudConnectorUser.global_user_id` is a raw copy of this metadata, not
+            # a verified value, so read the metadata directly to filter sentinels.
+            global_user_id = global_user_id_from_header(
+                metadata.get(X_GITLAB_GLOBAL_USER_ID_HEADER)
+            )
+
+        if user_type is None:
+            user_type = subject_type_from_header(metadata.get(X_GITLAB_SUBJECT_TYPE))
 
         context = EventContext(
             realm=metadata.get(X_GITLAB_REALM_HEADER),
@@ -144,9 +184,11 @@ class InternalEventsInterceptor(grpc.aio.ServerInterceptor):
             unique_instance_id=unique_instance_id,
             host_name=metadata.get(X_GITLAB_HOST_NAME),
             instance_version=instance_version_value,
-            global_user_id=metadata.get(X_GITLAB_GLOBAL_USER_ID_HEADER),
-            user_id=metadata.get(X_GITLAB_USER_ID_HEADER),
-            user_type=metadata.get(X_GITLAB_SUBJECT_TYPE),
+            global_user_id=global_user_id,
+            user_id=user_id,
+            user_type=user_type,
+            billing_subject_id=billing_subject_id,
+            billing_subject_global_user_id=billing_subject_global_user_id,
             context_generated_at=datetime.now(timezone.utc).isoformat(),
             correlation_id=correlation_id.get(),
             project_id=project_id,

@@ -154,6 +154,9 @@ Models are defined in `ai_gateway/model_selection/models.yml`, and each model ha
 - `name`: A human-readable name for the model, to be displayed in UI
 - `gitlab_identifier`: an identifier used to reference the model within GitLab configuration
 - `provider` (optional): The provider of the model, used for display in the UI (e.g "Vertex", "Anthropic")
+- `base_model` (**required** when `provider` is set): groups the provider variants of one model, for example `claude_opus_5`, `claude_opus_5_vertex` and `claude_opus_5_bedrock` all set `claude_opus_5`.
+  Every `base_model` needs an entry in `ai_gateway/model_selection/model_provenance.yml` with `family` (the lab's model line, for example `Claude`).
+  `make check-model-selection` fails when a `base_model` has no entry, an entry has no `base_model`, or variants of one `base_model` disagree on `family` (the prompt `family` list below, not the provenance `family`; the `completion_text` and `completion_fim` tags are ignored, and identifiers in `_FAMILY_CHECK_EXEMPT_IDENTIFIERS` in `model_selection_config.py` are skipped as known catalog drift to fix).
 - `description`: **Required** for GitLab UI-selectable models. A brief description of the model (up to 90 characters) used for display in the UI e.g "Fast, cost-effective responses". When adding descriptions, tag `@badesoji` (BJ Adesoji) for a vendor approval on the copy.
 - `cost_indicator`: **Required** for GitLab UI-selectable models. A visual cost indicator for the model, used for display in the UI (i.e `$`, `$$`, `$$$`, `$$$$`). See [Determining model cost indicators](#determining-model-cost-indicators).
 - `requires_paid_credits` (optional, defaults to `true`): Marks the model as available only to accounts that have purchased GitLab credits. Surfaced in the `/v1/models/definitions` response so clients can show a "Requires paid credits" indicator and block chat input. A newly added model is therefore unavailable to trials until it explicitly sets `requires_paid_credits: false`.
@@ -192,6 +195,34 @@ models:
     prompt_params:
       timeout: 60
 ```
+
+### Models without origin fields
+
+The model boundary reads a model's origin from the catalog: its `provider`, its `base_model`, and the
+`model_provenance.yml` entry of that `base_model`, which supplies the model's `family`.
+`make check-model-selection` enforces these for `models.yml`. It doesn't check a model release that an operator injects
+with `AIGW_MODEL_SELECTION__MODEL_RELEASES`, and it doesn't require a `base_model` for an entry that has no `provider`.
+An entry like that can reach a running gateway with some of the origin fields missing.
+
+The gateway handles a missing field as follows. None of this applies to a request with no boundary, which runs as it
+did before.
+
+- `GET /v1/models/definitions` returns `base_model` and `family` as `null` for the entry. It also returns
+  them as `null` when the entry has a `base_model` that no `model_provenance.yml` entry matches.
+- A level that blocks model families refuses the entry. The refusal says GitLab doesn't know which family the model
+  belongs to.
+- A level that excludes developer countries refuses the entry. The refusal says GitLab doesn't know where the developer
+  of the model is based.
+- A level that blocks providers refuses an entry with no `provider`. An entry with a `provider` passes unless a level
+  blocks that provider.
+- With no `base_model`, a block on specific models matches the entry's `gitlab_identifier` instead. The entry has no
+  provider variants, so when a level blocks its provider, the request is refused and isn't moved to another provider.
+- The gateway skips the origin rules for a request that the client labels self-hosted, when this gateway has custom
+  models enabled (`AIGW_CUSTOM_MODELS__ENABLED=true`). It checks only whether the instance allows self-hosted models.
+  When custom models aren't enabled, the request runs on the GitLab-managed keys and the origin rules apply to the entry.
+
+To make an entry checkable, set `provider`, set `base_model` to the model that its variants share, and add that
+`base_model` to `ai_gateway/model_selection/model_provenance.yml` with its `family`.
 
 ### Thinking configuration for Claude models
 
@@ -384,13 +415,23 @@ memory as one snapshot. `AIGW_MODEL_SELECTION__CATALOG__STORAGE` selects the pro
   their selectable model list from their GitLab instance, but still resolve the self-hosted model families (for
   example `Self-Hosted Claude`) from the shipped `models.yml`, so they keep using `file`. This option is not meant to
   stay: once those families live in code, it goes away.
-- `repo`: one `catalog.yml` read from a GitLab repository through the GitLab API. For GitLab.com only. The
-  latest release of the repository is the active catalog: the provider looks up the tag of the latest release
-  (by `released_at`), reads `catalog.yml` at that tag, and reports the tag as the catalog version. To read a
-  fixed tag, branch or commit instead, set `AIGW_MODEL_SELECTION__CATALOG__REPO_REF`.
+- `env`: one single-file catalog in `AIGW_MODEL_SELECTION__CATALOG__CONTENT`, set at deploy time. For GitLab.com,
+  where the catalog repository's activation job writes it to Vault and a deployment picks it up. See
+  [Catalog from an environment variable](#catalog-from-an-environment-variable).
 
-A `catalog.yml` holds the top-level keys of the three files in one document: `models`,
-`configurable_unit_primitives`, `flows` and `restricted_models`.
+A single-file catalog (`catalog.yml`) holds the top-level keys of the three files in one document: `models`,
+`configurable_unit_primitives`, `flows` and `restricted_models`, each with the schema it has in its file. An
+optional `version` key names the catalog version; the activation job sets it to the release tag, so it is not
+edited by hand. `python -m ai_gateway.catalog combine` prints the shipped files as one such catalog, comments
+and YAML anchors included, and checks that it parses to the same data as the separate files.
+
+With storage `env`, AI Gateway and the Duo Workflow Service load the catalog at startup and run
+`ModelSelectionConfig.validate()` on it, with the environment overrides applied, before they take traffic. If the
+catalog cannot be read or is invalid, the process does not start: the deployment stops and the previous revision
+keeps serving. With storage `file`, the catalog still loads on first use, and this repository's CI checks it.
+
+The metric `model_catalog_version_info{storage, version}` is `1` for the catalog version in use. With storage
+`env`, the version is the release tag, so a dashboard shows which release each service runs.
 
 `ModelSelectionConfig.refresh()` loads the catalog again and swaps the new snapshot in as one step. If the load
 fails, the current snapshot stays in use. Each public method reads one snapshot from start to end, so a swap never
@@ -402,12 +443,58 @@ gives a caller, for example, the feature lists of one version and the model defi
 # The catalog files shipped in this checkout or image
 poetry run python -m ai_gateway.catalog validate
 
-# A single-file catalog, for example in the catalog repository's CI
+# A single-file catalog, for example in the catalog repository's CI. The file can also hold an encoded value.
 poetry run python -m ai_gateway.catalog validate path/to/catalog.yml
 ```
 
 The command runs the same checks as `ModelSelectionConfig.validate()`. It exits with `0` when the catalog is valid
 and `1` when it is not. Environment overrides such as `AIGW_MODEL_SELECTION__DEFAULT_MODELS` are not applied.
+
+### Catalog from an environment variable
+
+With `AIGW_MODEL_SELECTION__CATALOG__STORAGE=env`, the catalog is the value of
+`AIGW_MODEL_SELECTION__CATALOG__CONTENT`. The value cannot change while a process runs, so a new catalog takes a new
+deployment, and starting an instance needs no network access. When the deployment pins the secret values it read,
+every instance of a revision serves the same catalog, and rolling back a revision also rolls back its catalog.
+
+The value is the catalog as compact JSON, compressed with `gzip` and encoded as base64. Encoding keeps it small: the
+shipped catalog is about 70 KB as JSON and about 8 KB encoded, which keeps it well below the size limits for
+environment variables and secrets on Cloud Run and in Secret Manager. AI Gateway also accepts the
+catalog as plain JSON or YAML, which is easier to read in tests and local development.
+
+```shell
+# Validate a catalog file and print the value. It prints nothing when the catalog is invalid.
+poetry run python -m ai_gateway.catalog encode catalog.yml --version v12 > value.txt
+
+# Show the catalog in a value, for example the one in Vault
+poetry run python -m ai_gateway.catalog decode < value.txt
+
+# Run AI Gateway with it
+export AIGW_MODEL_SELECTION__CATALOG__STORAGE=env
+export AIGW_MODEL_SELECTION__CATALOG__CONTENT="$(cat value.txt)"
+```
+
+On GitLab.com, the catalog repository is the source of truth. A change to its `catalog.yml` goes through a merge
+request, CI runs `validate` with the AI Gateway image, and CODEOWNERS approve it. The manual activation job then
+runs `encode` with the next release tag, writes the value to the Vault secrets of `ai-gateway` and
+`duo-workflow-svc`, and creates the release. A person then deploys both services. The value is never edited by
+hand or assembled from CI inputs: a regenerated value always matches the reviewed file, including entries that were
+removed from it.
+
+#### Feature flag rollout
+
+With `AIGW_MODEL_SELECTION__CATALOG__FEATURE_FLAG_ROLLOUT=true`, the catalog from storage is served only to requests
+with the `ai_model_catalog` feature flag. Every other request, and every use outside a request (for example code
+that runs at startup), gets the files shipped in the image. Both catalogs are loaded at startup, and the metric
+reports both: the shipped files as storage `file`. Once the flag is enabled for everyone, the setting is removed,
+and so are the shipped files.
+
+During the rollout, both catalogs have to describe the same models, or flagged and unflagged users see different
+lists. `python -m ai_gateway.catalog combine` gives the catalog repository the shipped files as one `catalog.yml`.
+
+The flag comes from a request header, so it doesn't decide the checks that deny access. Model restrictions and
+`requires_paid_credits` are checked against both catalogs, and the stricter result applies: a model that either
+catalog restricts or marks as paid is restricted or paid for every request.
 
 ## Configuring model selection
 
@@ -690,6 +777,32 @@ Models per feature and default models are documented in the following pages:
 If you change models for a feature, update the corresponding page.
 
 There's an [open issue](https://gitlab.com/gitlab-org/gitlab/-/work_items/587907) to explore automation for these updates. Until then, manual updates are required to keep our customer documentation accurate.
+
+## Model boundary rollout
+
+The model boundary limits which models a request can run, by where the model runs, family, model, developer country
+and provider. GitLab Rails writes the boundary into the token of each request, or into the `x-gitlab-model-boundary`
+header beside a CustomersDot token. A request with no boundary runs as it did before.
+
+The AI Gateway confirms the boundary it applied:
+
+- The AI Gateway adds `x-gitlab-model-boundary-applied` to the HTTP response of each request that a boundary check
+  ran on: the routes that run a model, such as prompts, chat, code suggestions and embeddings. The `/v1/proxy/*`
+  routes run no boundary check, so they send no confirmation. The gateway refuses a malformed boundary, and that
+  refusal gets no header. Docs search runs no model, and Amazon Q runs outside the boundary on the customer's own AWS
+  role, so neither gets the header.
+- `GET /v1/models/definitions` reports `model_boundary_version`, the claim shape that the gateway enforces. GitLab sends
+  a request that relies on the boundary only to a gateway that reports it.
+
+A GitLab release that checks the confirmation refuses a successful response that lacks it whenever the boundary
+refuses anything. A service that doesn't confirm doesn't fail open: GitLab stops the response instead. Deploy in this
+order:
+
+1. Ship this change to the GitLab-operated AI Gateway before any instance turns the `model_boundary` flag on. An older
+   AI Gateway can't send the confirmation, so a request that reaches it stops.
+1. For the HTTP paths, ship the AI Gateway before GitLab Rails. A Rails release that expects the confirmation, sent to
+   an older gateway, stops the request.
+1. Turn the flag on last.
 
 ## Feature allowlist for GitLab-managed models
 

@@ -5,6 +5,7 @@ import pytest
 from ai_gateway.model_selection.models import ModelClassProvider
 from ai_gateway.models.v2.web_search_support import (
     bind_web_search,
+    blocked_sites_note,
     supports_native_web_search,
 )
 
@@ -208,3 +209,13 @@ def test_native_only_offer_with_a_denylist(model, expected):
         )
 
     assert params == expected
+
+
+def test_blocked_sites_note():
+    assert blocked_sites_note(["python.org", "evil.example"]) == (
+        "Search as usual. The organization's settings block these websites and their "
+        "subdomains for web search: python.org, evil.example. If a page the user "
+        "asked about is on one of them and search can't find or open it, tell the "
+        "user their organization's settings block that website. If you answer from "
+        "another source, say which one."
+    )

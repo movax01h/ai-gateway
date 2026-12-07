@@ -3,7 +3,7 @@
 # pylint: disable=file-naming-for-tests
 """Tests for the auto mode classifier wiring of AgentComponentBase."""
 
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -24,14 +24,18 @@ from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_class
     TOOL_APPROVAL_REVIEWER_NAME,
     LLMReviewerBackend,
     OpenAIDecisionsBackend,
+    ToolApprovalAttempt,
     ToolApprovalBackendName,
     ToolApprovalClassifier,
+    ToolApprovalOutcome,
     ToolApprovalRequest,
     ToolApprovalVerdict,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowState, IOKey
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.tools import Toolset
+
+_COMPONENT_MODULE = "duo_workflow_service.agent_platform.v1.components.agent.component"
 
 
 @pytest.fixture(name="make_component")
@@ -135,7 +139,7 @@ class TestBuildToolApprovalClassifier:
         classifier = make_developer()._build_tool_approval_classifier()
 
         assert classifier._timeout_seconds == DEFAULT_TIMEOUT_SECONDS
-        assert classifier._backend.model_identifier == DEFAULT_DECISION_MODEL
+        assert classifier._backend.model == DEFAULT_DECISION_MODEL
         assert classifier._backend._min_probability == DEFAULT_MIN_PROBABILITY
 
     def test_the_reviewer_gets_none_of_its_own(self, make_component, reviewer):
@@ -262,3 +266,50 @@ class TestARealCompiledReviewer:
         assert len(reviews) == 1
         assert reviews[0] is not None
         assert reviews[0].verdict == ToolApprovalVerdict.DENY
+
+
+class TestToolApprovalTelemetry:
+    def test_records_each_review_with_the_flow(
+        self, make_developer, flow_id, flow_type
+    ):
+        classifier = make_developer()._build_tool_approval_classifier()
+        attempt = ToolApprovalAttempt(
+            tool_name="run_command",
+            backend=ToolApprovalBackendName.LLM,
+            model="gpt_6_luna",
+            outcome=ToolApprovalOutcome.ALLOW,
+            latency_ms=1200,
+            fallback=True,
+            truncated=True,
+        )
+
+        with patch(f"{_COMPONENT_MODULE}.track_tool_approval_classification") as track:
+            classifier._recorder(attempt)
+
+        track.assert_called_once()
+        assert track.call_args.kwargs == {
+            "flow_type": flow_type.value,
+            "flow_id": flow_id,
+            "tool_name": "run_command",
+            "backend": "llm",
+            "model": "gpt_6_luna",
+            "outcome": "allow",
+            "latency_ms": 1200,
+            "fallback": True,
+            "truncated": True,
+        }
+
+    def test_the_reviewer_reports_its_model(self, make_developer):
+        metadata = Mock()
+        metadata.llm_definition.gitlab_identifier = "gpt_6_luna"
+
+        with patch(f"{_COMPONENT_MODULE}.get_model_metadata", return_value=metadata):
+            classifier = make_developer()._build_tool_approval_classifier()
+
+        assert classifier._fallback.model == "gpt_6_luna"
+
+    def test_an_unknown_reviewer_model_is_none(self, make_developer):
+        with patch(f"{_COMPONENT_MODULE}.get_model_metadata", return_value=None):
+            classifier = make_developer()._build_tool_approval_classifier()
+
+        assert classifier._fallback.model is None

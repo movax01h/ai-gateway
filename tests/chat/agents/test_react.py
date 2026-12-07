@@ -32,7 +32,7 @@ from ai_gateway.chat.tools.gitlab import IssueReader, MergeRequestReader
 from ai_gateway.model_selection.models import ModelClassProvider
 from ai_gateway.models.base_chat import Role
 from ai_gateway.prompts import Prompt
-from lib.feature_flags.context import current_feature_flag_context
+from lib.feature_flags.context import FeatureFlag
 from lib.guardrails import GUARDRAIL_INTERVENED_WARNING
 
 
@@ -66,9 +66,9 @@ def agent_fixture(prompt: Prompt):
 
 
 @pytest.fixture(autouse=True)
-def stub_feature_flags():
-    current_feature_flag_context.set(["expanded_ai_logging"])
-    yield
+def stub_feature_flags(enable_feature_flags):
+    with enable_feature_flags(FeatureFlag.EXPANDED_AI_LOGGING):
+        yield
 
 
 class TestReActPlainTextParser:

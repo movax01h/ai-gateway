@@ -9,7 +9,9 @@ from typing import Any, Mapping, Optional
 
 import structlog
 from gitlab_cloud_connector import CloudConnectorConfig
+from packaging.version import InvalidVersion, Version
 
+from lib.context import gitlab_version
 from lib.jwt import trusted_instance_id
 
 # JSON object mapping a gated flow to the instance UUIDs it is enabled for, e.g. {"bl_security": ["<uuid>"]}.
@@ -18,8 +20,16 @@ ENABLED_FLOW_INSTANCE_UIDS_ENV = "DUO_WORKFLOW_AUTH__ENABLED_FLOW_INSTANCE_UIDS"
 # refuses them; ExecuteWorkflow refuses them using their own token (see refused_while_not_enforced). Debug users
 # (Duo Workflow Service authentication disabled) are exempt from both.
 ENFORCE_FLOW_ENABLEMENT_ENV = "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT"
+# Comma-separated gated flows enabled for every caller reporting at least _OPEN_GATED_FLOWS_MIN_VERSION while
+# enforcement is on, e.g. "bl_security". Older or version-less callers fall back to the allowlist. Empty by default.
+# Restricted models keep their own checks; this setting does not change them.
+OPEN_GATED_FLOWS_ENV = "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS"
+# Minimum GitLab version for OPEN_GATED_FLOWS_ENV only. The version comes from an unsigned header, so this stops honest
+# old instances, not spoofed ones.
+_OPEN_GATED_FLOWS_MIN_VERSION = Version("19.6.0")
 # Flows refused to callers other than GitLab.com unless enforcement is on and the caller's signed instance UID is
 # listed for the flow in ENABLED_FLOW_INSTANCE_UIDS_ENV, which GitLab sets per Dedicated or Self-Managed instance.
+# Enforcement on is required for both that allowlist and OPEN_GATED_FLOWS_ENV.
 # To gate another flow, add its id here and set the flow's `available_on` in GitLab to use
 # `:dedicated_enabled_instances`, plus `:self_managed` to offer it on Self-Managed
 # (e.g. `%i[gitlab_com self_managed dedicated_enabled_instances]`).
@@ -111,12 +121,47 @@ def flow_enablement_enforced() -> bool:
     return value.strip().lower() in ("true", "1")
 
 
+def _open_gated_flows() -> frozenset[str]:
+    # pylint: disable-next=direct-environment-variable-reference
+    raw = os.environ.get(OPEN_GATED_FLOWS_ENV, "")
+    return frozenset(f.strip() for f in raw.split(",")) & GATED_FLOWS
+
+
+def _padded_release(version: Version) -> tuple[int, ...]:
+    """The first three release numbers padded with zeros, so "19.6" == "19.6.0"."""
+    release = version.release[:3]
+    return release + (0,) * (3 - len(release))
+
+
+def _meets_open_gated_flows_min_version() -> bool:
+    """Whether the reported GitLab version is at least _OPEN_GATED_FLOWS_MIN_VERSION.
+
+    A missing or unparsable version is refused. Only .release is compared, so pre-release builds like 19.6.0-pre pass. A
+    version that does not parse is retried once with the text before its first "-", so dev-style versions like
+    19.6.0-pre-g1234abcd read as 19.6.0. This lives here, not in duo_workflow_service.tools.version_compatibility, which
+    would make an import cycle.
+    """
+    raw = gitlab_version.get()
+    if not raw:
+        return False
+    try:
+        version = Version(str(raw))
+    except InvalidVersion:
+        try:
+            version = Version(str(raw).split("-", 1)[0])
+        except InvalidVersion:
+            return False
+    return _padded_release(version) >= _padded_release(_OPEN_GATED_FLOWS_MIN_VERSION)
+
+
 def is_flow_enabled(user: Any, flow_config_id: str, *, gitlab_issuer: str) -> bool:
     """Whether the caller may run the flow.
 
-    Flows outside GATED_FLOWS are always enabled. Gated flows are enabled for GitLab.com, for instances whose signed
-    instance UUID is in the allowlist, and for debug users (authentication disabled). The allowlist is read only while
-    flow enablement is enforced.
+    Flows outside GATED_FLOWS are always enabled. Gated flows are enabled for GitLab.com, for debug users
+    (authentication disabled) and, while flow enablement is enforced, for callers reporting GitLab
+    _OPEN_GATED_FLOWS_MIN_VERSION or newer if listed in OPEN_GATED_FLOWS_ENV (a dev-style suffix like -pre-g1234abcd is
+    ignored), otherwise for instances whose signed instance UUID is in the allowlist. Callers with an older, missing or
+    unparsable version fall back to the allowlist.
     """
     if flow_config_id not in GATED_FLOWS or user.is_debug:
         return True
@@ -124,6 +169,8 @@ def is_flow_enabled(user: Any, flow_config_id: str, *, gitlab_issuer: str) -> bo
         return True
     if not flow_enablement_enforced():
         return False
+    if flow_config_id in _open_gated_flows() and _meets_open_gated_flows_min_version():
+        return True
     instance_uid = _canonical_uid(trusted_instance_id(user.claims))
     # pylint: disable-next=direct-environment-variable-reference
     allowlist = _parse_allowlist(os.environ.get(ENABLED_FLOW_INSTANCE_UIDS_ENV, ""))

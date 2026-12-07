@@ -458,6 +458,13 @@ instructions:
         can now fail in a way that leaves harmful partial state, the MR must handle that failure itself or say
         why it is safe. Why: the ordering was a safety gate nobody wrote down, and removing it moves the risk
         into the downstream job.
+      1. When a MR adds rules that skip a job or an `include:` entry in some pipeline types (for example
+        `when: never` on merge trains, schedules or tags), check every other job or include that still
+        references the skipped one through `needs:`, `extends:`, `!reference` or a same-name override of a job
+        from a template. Skip them together, or make the reference optional. Why: the skipped job no longer
+        exists in that pipeline, so the config fails CI lint (`undefined need`, `config contains unknown keys`)
+        and the pipeline cannot be created. The MR's own pipeline may not exercise the affected pipeline type,
+        so the failure only shows up after merge.
 
   - name: Lefthook pre-commit hooks
     fileFilters:

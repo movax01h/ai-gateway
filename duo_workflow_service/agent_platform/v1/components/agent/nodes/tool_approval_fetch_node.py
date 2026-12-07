@@ -1,13 +1,23 @@
 __all__ = ["ToolApprovalFetchNode"]
 
-from typing import Any
+from typing import Any, Callable, Optional
 
 import structlog.stdlib
 from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
+from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Address,
+    RunInbox,
+    answer_or_pause,
+    uses_inbox,
+)
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._approval_question import (
+    approval_question,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import (
     BaseAgentComponentNode,
@@ -23,6 +33,7 @@ from duo_workflow_service.agent_platform.v1.state import (
     FlowEventType,
     FlowState,
     RuntimeIOKey,
+    flow_event_of,
 )
 from duo_workflow_service.agent_platform.v1.state.base import BaseIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import (
@@ -31,6 +42,10 @@ from duo_workflow_service.agent_platform.v1.ui_log import (
 )
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.errors.typing import InvalidRequestException
+from duo_workflow_service.policies.tool_call_policy import (
+    ToolCallVerdict,
+    record_tool_call_policy_verdict,
+)
 from duo_workflow_service.tools.toolset import Toolset
 from lib.context import record_approval_policy_ref, record_approval_source
 from lib.internal_events.event_enum import EventEnum, EventPropertyEnum
@@ -69,6 +84,8 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
             ToolApprovalRequestNode; reads the source of each call that skipped approval.
         toolset: The request node's toolset, to confirm a replayed source.
         pre_approved_tools: The request node's component-level pre-approved tools.
+        address: Resolves the address of the agent this gate asks for, which a
+            run with an inbox reports with its question.
     """
 
     def __init__(
@@ -85,6 +102,7 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
         approval_skip_sources_key: RuntimeIOKey | None = None,
         toolset: Toolset | None = None,
         pre_approved_tools: list[str] | None = None,
+        address: Callable[[FlowState], Address] | None = None,
     ):
         super().__init__(
             name=name,
@@ -99,6 +117,7 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
         self._approval_skip_sources_key = approval_skip_sources_key
         self._toolset = toolset
         self._pre_approved_tools = pre_approved_tools or []
+        self._address = address
 
     def _record_skipped_tool_sources(
         self, state: FlowState, existing_history: list, decided_ids: list[str]
@@ -130,6 +149,32 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
                 self._toolset.replay_skip_source(
                     tool_call, skip_sources, self._pre_approved_tools
                 )
+
+    def _record_policy_denials(
+        self, state: FlowState, existing_history: list
+    ) -> set[str]:
+        last_message = existing_history[-1] if existing_history else None
+        if self._approval_skip_sources_key is None or not isinstance(
+            last_message, AIMessage
+        ):
+            return set()
+        persisted = self._approval_skip_sources_key.value_from_state(state)
+        policy_denials = {
+            entry.get("id"): entry["policy_denial"]
+            for entry in (persisted if isinstance(persisted, list) else [])
+            if isinstance(entry, dict) and isinstance(entry.get("policy_denial"), str)
+        }
+        denied_ids: set[str] = set()
+        for tool_call in last_message.tool_calls:
+            tool_call_id = tool_call.get("id")
+            if tool_call_id and tool_call_id in policy_denials:
+                record_tool_call_policy_verdict(
+                    tool_call_id,
+                    tool_call["name"],
+                    ToolCallVerdict("deny", policy_denials[tool_call_id]),
+                )
+                denied_ids.add(tool_call_id)
+        return denied_ids
 
     def _track_approval_resolved(
         self, state: FlowState, outcome: EventPropertyEnum
@@ -227,15 +272,25 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
             FlowEventType.REJECT
         )
 
-    async def _run(self, state: FlowState, runtime: Any = None) -> dict[str, Any]:
+    async def _run(
+        self, state: FlowState, runtime: Optional[Runtime[Optional[RunInbox]]] = None
+    ) -> dict[str, Any]:
         """Wait for approval decision and process response."""
-
-        # Interrupt workflow to wait for user input
-        event: FlowEvent = interrupt("Workflow interrupted; waiting for tool approval.")
 
         # Get conversation history
         history_iokey = self._history_iokey(state)
         existing_history = history_iokey.value_from_state(state) or []
+
+        event: FlowEvent
+        if uses_inbox(runtime):
+            # The answer comes through the inbox, claimed before the gate pauses.
+            question = approval_question(
+                existing_history, self._address(state) if self._address else None
+            )
+            event = flow_event_of(answer_or_pause(runtime, question))
+        else:
+            # Interrupt workflow to wait for user input
+            event = interrupt("Workflow interrupted; waiting for tool approval.")
 
         approval_decision_iokey = self._approval_decision_key.to_iokey(state)
 
@@ -248,7 +303,12 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
             # pre-approval / session-reuse calls in the same mixed batch.
             approval_source = event.get("approval_source")
             policy_ref = event.get("policy_ref")
-            decided_ids = self._decided_tool_call_ids(state, existing_history)
+            denied_ids = self._record_policy_denials(state, existing_history)
+            decided_ids = [
+                tool_call_id
+                for tool_call_id in self._decided_tool_call_ids(state, existing_history)
+                if tool_call_id not in denied_ids
+            ]
             for tool_call_id in decided_ids:
                 record_approval_source(tool_call_id, approval_source)
                 record_approval_policy_ref(tool_call_id, policy_ref)

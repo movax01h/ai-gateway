@@ -45,6 +45,7 @@ from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     FlowConfig,
 )
 from duo_workflow_service.agent_platform.experimental.state import IOKey, IOKeyTemplate
+from duo_workflow_service.bl_security.findings import FLOW_MAX_STEPS
 from duo_workflow_service.components.tools_registry import (
     _AGENT_PRIVILEGES,
     ToolsRegistry,
@@ -346,20 +347,28 @@ class TestCoverageIsReported:
         assert all(i.get("optional") is True for i in wired.values())
 
 
-class TestModelDetailWiring:
-    """The report names the effort level beside the model on every finding."""
+class TestDiscoveryFingerprintWiring:
+    _SOURCES = {
+        "discovery_units": "context:discover_units.tool_responses",
+        "scan_effort": "context:inputs.agent_platform_bl_security_context.scan_effort",
+        "tuner_answer": "context:tuner.final_answer",
+    }
 
-    def test_the_report_reads_the_scan_effort(self):
-        assert _input("write_report", "scan_effort")["from"] == EFFORT_KEY
+    def test_the_report_reads_the_three_discovery_inputs(self):
+        wired = {i["as"]: i["from"] for i in _component("write_report")["inputs"]}
 
-    def test_it_is_optional_and_a_report_argument(self):
-        assert _input("write_report", "scan_effort").get("optional") is True
+        assert {k: wired.get(k) for k in self._SOURCES} == self._SOURCES
+
+    def test_each_is_optional_and_a_report_argument(self):
         fields = (
             _registered_tools()["bl_write_sast_report"]
             .model_fields["args_schema"]
             .default.model_fields
         )
-        assert "scan_effort" in fields
+
+        for name in self._SOURCES:
+            assert name in fields
+            assert _input("write_report", name).get("optional") is True
 
 
 class TestDiscoveryDials:
@@ -709,10 +718,27 @@ class TestResponseSchemas:
             "title",
             "impact",
             "emission_record",
+            "flow",
         )
         assert set(item["required"]) == set(FINDING_KEYS)
+        flow = item["properties"]["flow"]
+        assert flow["maxItems"] == FLOW_MAX_STEPS
+        assert set(flow["items"]["required"]) == {"file", "line", "code_excerpt"}
         assert item["properties"]["new_line"]["type"] == "integer"
         assert item["properties"]["tier"]["type"] == "integer"
+
+    @pytest.mark.parametrize(
+        "prompt_id", ["security_scan_detect", "security_scan_sibling"]
+    )
+    def test_each_finding_prompt_asks_for_a_flow_ending_at_the_sink(self, prompt_id):
+        prompt = next(p for p in _config().prompts or [] if p.prompt_id == prompt_id)
+        text = " ".join(str(prompt.legacy_prompt_template).split())
+        assert "Set `flow` on every access-check or untrusted-input finding" in text
+        assert f"at most {FLOW_MAX_STEPS} steps" in text
+        assert "The LAST step is the sink" in text
+        assert "a read permission guarding a write" in text
+        assert "Omit `flow` only for a bug with no request path" in text
+        assert "When in doubt, include the flow." in text
 
     def test_a_triage_verdict_carries_the_audit_keys_the_report_reads(self):
         schema = _schema(TRIAGE_SCHEMA_ID)
@@ -877,6 +903,7 @@ class TestResponseSchemas:
             "new_line": 3,
             "tier": 1,
             "emission_record": dict.fromkeys(record, "x"),
+            "flow": [{"file": "a.rb", "line": 3, "code_excerpt": "x"}],
         }
         answer = model(
             summary="One handler, one finding.", findings=[finding]

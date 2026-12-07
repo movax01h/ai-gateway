@@ -18,6 +18,11 @@ from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from contract import contract_pb2
+from duo_workflow_service.bl_security.code_flow import (
+    clear_flow_state,
+    code_flows_detail,
+    verify_flow,
+)
 from duo_workflow_service.bl_security.cwe_guidance import SOLUTIONS, owasp_identifiers
 from duo_workflow_service.bl_security.executor_output import (
     EXIT_CODE_HEADER,
@@ -34,10 +39,14 @@ from duo_workflow_service.bl_security.findings import (
     coerce_to_list,
     findings_input,
     json_or_none,
+    parse_flow,
 )
 from duo_workflow_service.bl_security.model_text import model_impact, model_title
 from duo_workflow_service.bl_security.target_files import resolve_target_files
-from duo_workflow_service.bl_security.units import SCAN_EFFORT_TIERS
+from duo_workflow_service.bl_security.units import (
+    SCAN_EFFORT_TIERS,
+    discovery_fingerprint,
+)
 from duo_workflow_service.executor.action import _execute_action, _read_file_fully
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
 from duo_workflow_service.security.secret_redaction import redact_secrets
@@ -932,6 +941,10 @@ def _coverage_messages(stages: List[Any]) -> List[dict]:
         for key in ("truncation", "loss"):
             if key in sentences:
                 messages.append({"level": "warn", "value": sentences[key]})
+        # Optional info sentence after the summary: free text for humans, not a parse target.
+        detail = str(record.get("detail") or "").strip()
+        if detail:
+            messages.append({"level": "info", "value": detail})
     return messages or [{"level": "warn", "value": _COVERAGE_UNAVAILABLE}]
 
 
@@ -956,12 +969,6 @@ class BlWriteSastReportInput(BaseModel):
         "`scan.reviewed_files`: repo-relative paths with '/' separators; an empty "
         "list means nothing was reviewed. Omitted when unknown.",
     )
-    scan_effort: Optional[str] = Field(
-        default=None,
-        description="The scan effort tier (low|standard|high) "
-        "(context:inputs.agent_platform_bl_security_context.scan_effort). Names "
-        "the effort on the `Model` row of every finding and in scan.messages.",
-    )
     review_coverage: Optional[Any] = Field(
         default=None,
         description="Coverage record of the primary review fan-out "
@@ -976,6 +983,22 @@ class BlWriteSastReportInput(BaseModel):
         default=None,
         description="Coverage record of the triage fan-out over findings "
         "(context:<map>.coverage), disclosed in the report's scan.messages.",
+    )
+    discovery_units: Optional[Any] = Field(
+        default=None,
+        description="The discovery stage's file groups (context:<discover>.tool_responses), "
+        "fingerprinted in the report's scan.messages.",
+    )
+    scan_effort: Optional[str] = Field(
+        default=None,
+        description="The scan effort tier (low|standard|high) "
+        "(context:inputs.agent_platform_bl_security_context.scan_effort). Names "
+        "the effort on the `Model` row of every finding and in scan.messages, and "
+        "feeds the discovery fingerprint.",
+    )
+    tuner_answer: Optional[Any] = Field(
+        default=None,
+        description="The tuner's answer (context:tuner.final_answer), for the discovery fingerprint.",
     )
     known_findings: Optional[Any] = Field(
         default=None,
@@ -1081,6 +1104,21 @@ class _AnchorVerifier:
             _log.info("bl_anchor finding skipped", err=str(loop_err))
             return self.record(f, _ANCHOR_UNVERIFIED, _ANCHOR_RAISED)
 
+    def cached_if_allowed(self, path: str) -> Optional[str]:
+        return self.cache.get(path) if self.allowed(path) else None
+
+    async def verify_flows(self, findings: List[Finding]) -> None:
+        """Locate each step of every finding's ``flow``, through the same excerpt search as the anchor."""
+        for f in findings:
+            try:
+                for step in parse_flow(f.raw.get("flow")):
+                    if self.allowed(step.file):
+                        await self.read(step.file)
+                verify_flow(f.raw, self.cached_if_allowed, _find_excerpt_line)
+            except Exception as flow_err:
+                _log.info("bl_flow finding skipped", err=str(flow_err))
+                clear_flow_state(f.raw)
+
 
 class BlWriteSastReport(DuoBaseTool):
     name: str = "bl_write_sast_report"
@@ -1132,6 +1170,7 @@ class BlWriteSastReport(DuoBaseTool):
         verifier = verifier or _AnchorVerifier(self)
         for i, f in enumerate(findings):
             findings[i] = await verifier.check(f)
+        await verifier.verify_flows(findings)
         return verifier.counts
 
     async def _repair_path(self, file: str, listed: dict) -> str:
@@ -1168,6 +1207,7 @@ class BlWriteSastReport(DuoBaseTool):
         partial: bool = False,
         sources: Optional[dict] = None,
         reviewed_files: Optional[List[str]] = None,
+        discovery: str = "",
         model: str = "",
     ) -> dict:
         """Build the report; `partial` sets `scan.partial_scan` to `{"mode": "differential"}`.
@@ -1266,6 +1306,10 @@ class BlWriteSastReport(DuoBaseTool):
                 item = {"file": file, "start_line": line, "end_line": line}
                 item["signatures"] = [sig]
                 vuln["tracking"] = {"type": "source", "items": [item]}
+            # Every distinct located path to this finding's sink.
+            flows = code_flows_detail(f.raw)
+            if flows:
+                vuln["details"] = {"code_flows": flows}
             _add_line_note(f, vuln)
             # Whether `location.start_line` was LOCATED or merely CLAIMED, and
             # WHICH triage clause let this finding survive, go to the log, not
@@ -1291,6 +1335,7 @@ class BlWriteSastReport(DuoBaseTool):
             # then how much of what it DID report is anchored at a located line
             # rather than a claimed one (see ANCHOR VERIFICATION).
             "messages": _coverage_messages(coverage or [])
+            + ([{"level": "info", "value": discovery}] if discovery else [])
             + (
                 [{"level": "info", "value": f"{_MODEL_MESSAGE_PREFIX}{model}"}]
                 if model
@@ -1317,7 +1362,9 @@ class BlWriteSastReport(DuoBaseTool):
         target_files: Optional[Any] = None,
         reviewed_units: Optional[Any] = None,
         known_findings: Optional[Any] = None,
+        discovery_units: Optional[Any] = None,
         scan_effort: Optional[str] = None,
+        tuner_answer: Optional[Any] = None,
     ) -> str:
         known = _usable_known(known_findings)
         # Only the writer's own pinning may set these; the model's copies are not trusted.
@@ -1328,6 +1375,8 @@ class BlWriteSastReport(DuoBaseTool):
             if isinstance(f, dict)
         ]
         sources: dict = {}
+        for f in parsed:
+            clear_flow_state(f.raw)
         try:
             # Built inside the guard: its policy compiles the project's rules.
             verifier = _AnchorVerifier(self)
@@ -1381,12 +1430,21 @@ class BlWriteSastReport(DuoBaseTool):
                     for f in u.get("files") or []
                 }
             )
+        discovery = (
+            # A scoped scan skips discovery's tuner additions.
+            discovery_fingerprint(
+                discovery_units, scan_effort, None if partial else tuner_answer
+            )
+            if discovery_units is not None
+            else ""
+        )
         report = self._build_report(
             parsed,
             coverage,
             partial=partial,
             sources=sources,
             reviewed_files=reviewed,
+            discovery=discovery,
             model=_model_detail(_model_name(), scan_effort),
         )
         contents = json.dumps(report, ensure_ascii=False, indent=2)

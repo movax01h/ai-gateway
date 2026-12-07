@@ -44,7 +44,7 @@ class BillingEventDropReason(StrEnum):
 
 
 class BillingEventsMetrics:
-    """Counters for billing events emitted, delivered, and dropped."""
+    """Counters for billing events emitted, delivered, dropped, and billed with a partial billing subject."""
 
     def __init__(self, registry: CollectorRegistry = REGISTRY) -> None:
         self.emitted_counter = Counter(
@@ -65,6 +65,12 @@ class BillingEventsMetrics:
             ["reason", "event_type"],
             registry=registry,
         )
+        self.partial_billing_subject_counter = Counter(
+            "billing_events_partial_billing_subject_total",
+            "Count of billing events that received only one billing subject ID and billed the user instead",
+            ["event_type"],
+            registry=registry,
+        )
         self._initialize_series()
 
     def _initialize_series(self) -> None:
@@ -78,6 +84,7 @@ class BillingEventsMetrics:
 
         for event_type in sorted(KNOWN_EVENT_TYPES):
             self.emitted_counter.labels(event_type=event_type)
+            self.partial_billing_subject_counter.labels(event_type=event_type)
 
         for event_type in payload_event_types:
             self.delivered_counter.labels(event_type=event_type)
@@ -117,6 +124,14 @@ class BillingEventsMetrics:
         self.dropped_counter.labels(reason=reason.value, event_type=event_type).inc(
             amount
         )
+
+    def count_partial_billing_subject(self, event_type: str) -> None:
+        """Increment the partial billing subject counter for one billing event.
+
+        Args:
+            event_type: Billing event type (a ``BillingEvent`` value).
+        """
+        self.partial_billing_subject_counter.labels(event_type=event_type).inc()
 
 
 # Shared instance registered against the default registry. Import this rather than instantiating

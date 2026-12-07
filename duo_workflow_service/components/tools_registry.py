@@ -76,6 +76,7 @@ class ToolMetadata(TypedDict):
     # tools without a registry.
     granted_privileges: NotRequired[frozenset[str]]
     web_search_blocked_domains: NotRequired[list[str]]
+    can_ask_user: NotRequired[bool]
 
 
 # This tools agent uses to interact with its internal state, they are required for
@@ -182,6 +183,8 @@ _READ_ONLY_GITLAB_TOOLS: list[Type[BaseTool]] = [
     tools.GetCommitComments,
     tools.GetSessionContext,
     tools.ListVulnerabilities,
+    tools.GetSecurityScanCoverage,
+    tools.ListSecurityScanProfiles,
     tools.CiLinter,
     tools.GetWorkItem,
     tools.ListWorkItems,
@@ -253,6 +256,7 @@ _AGENT_PRIVILEGES: dict[str, list[Type[BaseTool]]] = {
         tools.CreateCommit,
         tools.CreateBranch,
         tools.DismissVulnerability,
+        tools.AttachSecurityScanProfile,
         tools.ConfirmVulnerability,
         tools.CreateWorkItem,
         tools.CreateWorkItemNote,
@@ -501,6 +505,16 @@ def _privilege_tool_names(*privileges: str) -> set[str]:
     return names
 
 
+def pre_approved_tool_names(
+    privileges: Collection[str], mcp_tools: Iterable[McpToolConfig]
+) -> set[str]:
+    """Tools these pre-approved privilege groups cover, with the MCP tools when ``run_mcp_tools`` is one of them."""
+    names = _privilege_tool_names(*privileges)
+    if _RUN_MCP_TOOLS_PRIVILEGE in privileges:
+        names |= {tool["llm_name"] for tool in mcp_tools}
+    return names
+
+
 def ceiling_exempt_tool_names(
     ruled: Iterable[str], *, keep_read_only: bool = True
 ) -> set[str]:
@@ -678,6 +692,7 @@ class ToolsRegistry:
         preapproved_tools = workflow_config.get(
             "pre_approved_agent_privileges_names", []
         )
+        can_ask_user = workflow_config.get("allow_agent_to_request_user", False)
         tool_metadata = ToolMetadata(
             workflow_id=workflow_config.get("workflow_id", ""),
             outbox=outbox,
@@ -692,6 +707,7 @@ class ToolsRegistry:
             web_search_blocked_domains=workflow_config.get(
                 "web_search_denied_domains", []
             ),
+            can_ask_user=can_ask_user,
         )
 
         return cls(
@@ -707,7 +723,7 @@ class ToolsRegistry:
             admin_allowed_preapprovals=admin_allowed_preapprovals,
             first_party_tools=first_party_tools or {},
             promotion=Promotion(promoted_tools or [], promotable_tools or []),
-            can_ask_user=workflow_config.get("allow_agent_to_request_user", False),
+            can_ask_user=can_ask_user,
             gl_http_client=gl_http_client,
             workflow_id=workflow_id,
             registry_flow_id=registry_flow_id,

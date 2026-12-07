@@ -278,6 +278,21 @@ such secret exists. Both projects share the one canonical secret, so keep the pa
   [ai-evaluation#962](https://gitlab.com/gitlab-org/modelops/ai-model-validation-and-research/ai-evaluation/prompt-library/-/work_items/962),
   which would remove the need for a stored PAT entirely.
 
+## Merge train
+
+The MR pipeline runs the full suite on the merged result, so a merge train into `main` does not run it again. It runs:
+
+- `feature-tests`, the DAP feature tests in `gitlab-org/gitlab`. They run automatically only on the merge train.
+- `pre-merge-checks`, which fails unless an MR pipeline tested the current commit, passed, and is under 24 hours old.
+  If it fails, kick off a new MR pipeline and add the merge request to the merge train again.
+  Renovate and other fork merge requests need a pipeline in the parent project first, because `pre-merge-checks` counts
+  only pipelines in this project. Run it from the **Pipelines** tab of the merge request, see
+  [Run pipelines in the parent project](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#run-pipelines-in-the-parent-project).
+- The dependency scanning job that the project's security settings add. SAST and secret detection already ran on the
+  merged result in the MR pipeline.
+
+Merge trains into stable branches and in the security fork still run the full pipeline.
+
 ## Code guidelines
 
 - Avoid using [provider overriding](https://python-dependency-injector.ets-labs.org/providers/overriding.html),

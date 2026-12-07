@@ -38,7 +38,6 @@ from ai_gateway.async_dependency_resolver import (
     get_code_suggestions_generations_agent_factory_provider,
     get_code_suggestions_generations_anthropic_chat_factory_provider,
     get_code_suggestions_generations_litellm_factory_provider,
-    get_code_suggestions_generations_vertex_provider,
     get_config,
     get_container_application,
     get_internal_event_client,
@@ -64,6 +63,7 @@ from ai_gateway.model_metadata import (
     create_model_metadata,
 )
 from ai_gateway.model_selection import LLMDefinition
+from ai_gateway.model_selection.boundary import check_model, check_self_hosted_model
 from ai_gateway.models import KindLiteLlmModel, KindModelProvider
 from ai_gateway.models.base import TokensConsumptionMetadata
 from ai_gateway.prompts import BasePromptRegistry
@@ -238,10 +238,6 @@ async def generations(
     current_user: Annotated[StarletteUser, Depends(get_current_user)],
     prompt_registry: Annotated[BasePromptRegistry, Depends(get_prompt_registry)],
     config: Annotated[Configuration, Depends(get_config)],
-    generations_vertex_factory: Annotated[
-        Factory[CodeGenerations],
-        Depends(get_code_suggestions_generations_vertex_provider),
-    ],
     generations_anthropic_chat_factory: Annotated[
         Factory[CodeGenerations],
         Depends(get_code_suggestions_generations_anthropic_chat_factory_provider),
@@ -302,7 +298,6 @@ async def generations(
         payload,
         current_user,
         prompt_registry,
-        generations_vertex_factory,
         generations_anthropic_chat_factory,
         generations_litellm_factory,
         generations_agent_factory,
@@ -407,7 +402,6 @@ def _build_code_generations(
     payload: GenerationsRequestWithVersion,
     current_user: StarletteUser,
     prompt_registry: BasePromptRegistry,
-    generations_vertex_factory: Factory[CodeGenerations],
     generations_anthropic_chat_factory: Factory[CodeGenerations],
     generations_litellm_factory: Factory[CodeGenerations],
     generations_agent_factory: Factory[CodeGenerations],
@@ -428,20 +422,27 @@ def _build_code_generations(
     # If we didn't use the prompt registry, we have to track the internal event manually
     _track_code_suggestions_event(tracking_event, internal_event_client)
 
+    # These branches build no Prompt, so the model boundary is checked here. Their models have no catalog entry.
     if payload.model_provider == KindModelProvider.ANTHROPIC:
+        check_model(None, payload.model_name, uncatalogued=True)
         return _resolve_code_generations_anthropic_chat(
             payload,
             generations_anthropic_chat_factory,
         )
 
     if payload.model_provider == KindModelProvider.LITELLM:
+        check_self_hosted_model(None, payload.model_name, uncatalogued=True)
         return generations_litellm_factory(
             model__name=payload.model_name,
             model__endpoint=payload.model_endpoint,
             model__api_key=payload.model_api_key,
         )
 
-    return generations_vertex_factory()
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail="Unsupported model provider for code generations; provide a prompt_id, "
+        "or use model_provider anthropic or litellm",
+    )
 
 
 def _resolve_agent_code_completions(

@@ -31,7 +31,7 @@ from ai_gateway.models.v2._model_compat import (
     hoist_tool_result_images,
     model_supports_vision,
     normalize_image_blocks,
-    strip_extra_thinking_block_keys,
+    strip_extra_anthropic_block_keys,
     strip_image_blocks_for_non_vision_model,
 )
 from ai_gateway.models.v2.chat_litellm import ChatLiteLLM
@@ -993,36 +993,94 @@ STREAMED_REDACTED_THINKING_BLOCK = {
     "data": "gAAAA",
     "index": 0,
 }
+ACCEPTED_SERVER_TOOL_USE_BLOCK = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_1",
+    "name": "web_search",
+    "input": {"query": "gitlab 19.0 release"},
+}
+# What langchain-anthropic saves for a server tool call it streamed.
+STREAMED_SERVER_TOOL_USE_BLOCK = {
+    **ACCEPTED_SERVER_TOOL_USE_BLOCK,
+    "input": {},
+    "caller": None,
+    "index": 1,
+    "partial_json": '{"query": "gitlab 19.0 release"}',
+}
+ACCEPTED_WEB_SEARCH_RESULT_BLOCK = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_1",
+    "content": [
+        {
+            "type": "web_search_result",
+            "url": "https://about.gitlab.com/releases/",
+            "title": "Releases",
+            "encrypted_content": "EqgfCioIARgB",
+        }
+    ],
+}
+STREAMED_WEB_SEARCH_RESULT_BLOCK = {
+    **ACCEPTED_WEB_SEARCH_RESULT_BLOCK,
+    "caller": None,
+    "index": 2,
+}
 
 
-class TestStripExtraThinkingBlockKeys:
-    """Anthropic rejects keys it does not know on a reasoning block (#4030)."""
+class TestStripExtraAnthropicBlockKeys:
+    """Anthropic rejects keys it does not know on reasoning and server tool blocks."""
 
-    def test_thinking_block_keeps_only_accepted_keys(self):
+    @pytest.mark.parametrize(
+        ("block", "expected"),
+        [
+            (ANTHROPIC_THINKING_BLOCK, ACCEPTED_THINKING_BLOCK),
+            (
+                STREAMED_REDACTED_THINKING_BLOCK,
+                {"type": "redacted_thinking", "data": "gAAAA"},
+            ),
+            (STREAMED_SERVER_TOOL_USE_BLOCK, ACCEPTED_SERVER_TOOL_USE_BLOCK),
+            # A filled `input` wins over `partial_json`.
+            (
+                {**ACCEPTED_SERVER_TOOL_USE_BLOCK, "index": 1, "partial_json": "{}"},
+                ACCEPTED_SERVER_TOOL_USE_BLOCK,
+            ),
+            (
+                {**STREAMED_SERVER_TOOL_USE_BLOCK, "partial_json": '{"query": '},
+                {**ACCEPTED_SERVER_TOOL_USE_BLOCK, "input": {}},
+            ),
+            (
+                {**STREAMED_SERVER_TOOL_USE_BLOCK, "partial_json": "[]"},
+                {**ACCEPTED_SERVER_TOOL_USE_BLOCK, "input": {}},
+            ),
+            (STREAMED_WEB_SEARCH_RESULT_BLOCK, ACCEPTED_WEB_SEARCH_RESULT_BLOCK),
+            (
+                {
+                    **STREAMED_WEB_SEARCH_RESULT_BLOCK,
+                    "type": "web_fetch_tool_result",
+                    "retrieved_at": "2026-12-03T10:00:00Z",
+                },
+                {**ACCEPTED_WEB_SEARCH_RESULT_BLOCK, "type": "web_fetch_tool_result"},
+            ),
+        ],
+    )
+    def test_block_keeps_only_accepted_keys(self, block, expected):
         messages = [
             {"role": "user", "content": "hi"},
             {
                 "role": "assistant",
-                "content": [
-                    ANTHROPIC_THINKING_BLOCK,
-                    {"type": "text", "text": "Answer"},
-                ],
+                "content": [block, {"type": "text", "text": "Answer"}],
             },
         ]
 
-        result = strip_extra_thinking_block_keys(messages)
+        result = strip_extra_anthropic_block_keys(messages)
 
         assert result[0] is messages[0]
-        assert result[1]["content"] == [
-            ACCEPTED_THINKING_BLOCK,
-            {"type": "text", "text": "Answer"},
-        ]
+        assert result[1]["content"] == [expected, {"type": "text", "text": "Answer"}]
 
     def test_cache_control_is_kept(self):
         cache_control = {"type": "ephemeral"}
         block = {**ANTHROPIC_THINKING_BLOCK, "cache_control": cache_control}
 
-        (result,) = strip_extra_thinking_block_keys(
+        (result,) = strip_extra_anthropic_block_keys(
             [{"role": "assistant", "content": [block]}]
         )
 
@@ -1030,18 +1088,11 @@ class TestStripExtraThinkingBlockKeys:
             {**ACCEPTED_THINKING_BLOCK, "cache_control": cache_control}
         ]
 
-    def test_redacted_thinking_block_keeps_only_accepted_keys(self):
-        (result,) = strip_extra_thinking_block_keys(
-            [{"role": "assistant", "content": [STREAMED_REDACTED_THINKING_BLOCK]}]
-        )
-
-        assert result["content"] == [{"type": "redacted_thinking", "data": "gAAAA"}]
-
     def test_input_is_not_mutated(self):
         block = dict(ANTHROPIC_THINKING_BLOCK)
         messages = [{"role": "assistant", "content": [block]}]
 
-        strip_extra_thinking_block_keys(messages)
+        strip_extra_anthropic_block_keys(messages)
 
         assert messages == [
             {"role": "assistant", "content": [ANTHROPIC_THINKING_BLOCK]}
@@ -1053,6 +1104,15 @@ class TestStripExtraThinkingBlockKeys:
             [],
             [{"role": "assistant", "content": "hello"}],
             [{"role": "assistant", "content": [ACCEPTED_THINKING_BLOCK]}],
+            [
+                {
+                    "role": "assistant",
+                    "content": [
+                        ACCEPTED_SERVER_TOOL_USE_BLOCK,
+                        ACCEPTED_WEB_SEARCH_RESULT_BLOCK,
+                    ],
+                }
+            ],
             # Other block types keep their keys: the converter and LiteLLM rebuild them.
             [{"role": "assistant", "content": [ANTHROPIC_TOOL_USE_BLOCK, "text"]}],
             # Only assistant turns carry reasoning blocks.
@@ -1060,11 +1120,11 @@ class TestStripExtraThinkingBlockKeys:
         ],
     )
     def test_returns_input_when_there_is_nothing_to_strip(self, messages):
-        assert strip_extra_thinking_block_keys(messages) is messages
+        assert strip_extra_anthropic_block_keys(messages) is messages
 
 
-class TestChatLiteLLMThinkingBlockIntegration:
-    """A turn streamed on the direct Anthropic route must replay through LiteLLM (#4030)."""
+class TestChatLiteLLMAnthropicBlockIntegration:
+    """A turn streamed on the direct Anthropic route must replay through LiteLLM."""
 
     HISTORY = [
         HumanMessage(content="look at MR 1"),
@@ -1106,6 +1166,31 @@ class TestChatLiteLLMThinkingBlockIntegration:
             **ACCEPTED_THINKING_BLOCK,
             "thinking": "",
         }
+
+    @pytest.mark.parametrize("provider", ["vertex_ai", "anthropic"])
+    def test_web_search_turn_carries_only_accepted_keys(self, provider):
+        history = [
+            HumanMessage(content="what is new in gitlab?"),
+            AIMessage(
+                content=[
+                    STREAMED_SERVER_TOOL_USE_BLOCK,
+                    STREAMED_WEB_SEARCH_RESULT_BLOCK,
+                    {"type": "text", "text": "GitLab 19.0 adds...", "index": 3},
+                ]
+            ),
+            HumanMessage(content="tell me more"),
+        ]
+        chat = ChatLiteLLM(model="claude-sonnet-5-5", custom_llm_provider=provider)
+
+        message_dicts, _ = chat._create_message_dicts(history, stop=None)
+        request_messages = anthropic_messages_pt(
+            messages=message_dicts, model="claude-sonnet-5-5", llm_provider=provider
+        )
+
+        assert request_messages[1]["content"][:2] == [
+            ACCEPTED_SERVER_TOOL_USE_BLOCK,
+            ACCEPTED_WEB_SEARCH_RESULT_BLOCK,
+        ]
 
 
 class TestStripImageBlocksForNonVisionModel:

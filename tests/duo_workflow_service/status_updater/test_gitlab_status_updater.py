@@ -8,8 +8,10 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.status_updater.gitlab_status_updater import (
+    BadStatusEvent,
     ForbiddenStatusEvent,
     GitLabStatusUpdater,
+    SessionAlreadyStopped,
 )
 
 
@@ -134,3 +136,50 @@ async def test_update_workflow_status_when_403_response_error(gitlab_status_upda
         )
 
         assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status_lookup,expected_error",
+    [
+        (
+            AsyncMock(
+                return_value=GitLabHttpResponse(
+                    status_code=200, body={"id": 391, "status": "stopped"}
+                )
+            ),
+            SessionAlreadyStopped,
+        ),
+        (
+            AsyncMock(
+                return_value=GitLabHttpResponse(
+                    status_code=200, body={"id": 391, "status": "failed"}
+                )
+            ),
+            BadStatusEvent,
+        ),
+        (AsyncMock(side_effect=ToolException("Connection refused")), BadStatusEvent),
+    ],
+)
+async def test_update_workflow_status_when_400_response_error(
+    gitlab_status_updater, status_lookup, expected_error
+):
+    gitlab_status_updater._client.apatch = AsyncMock(
+        return_value=GitLabHttpResponse(
+            status_code=400,
+            body={"message": "Can not retry workflow that has status stopped"},
+        )
+    )
+    gitlab_status_updater._client.aget = status_lookup
+
+    with pytest.raises(BadStatusEvent) as exc_info:
+        await gitlab_status_updater.update_workflow_status(
+            workflow_id="391", status_event=WorkflowStatusEventEnum.RETRY
+        )
+
+    assert type(exc_info.value) is expected_error
+    assert exc_info.value.status_event == WorkflowStatusEventEnum.RETRY
+    gitlab_status_updater._client.aget.assert_called_once_with(
+        path="/api/v4/ai/duo_workflows/workflows/391",
+        parse_json=True,
+    )

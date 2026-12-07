@@ -18,6 +18,8 @@ from duo_workflow_service.tools.version_compatibility import (
     HIERARCHY_WIDGET_VERSION,
     LICENSED_FEATURE_AVAILABILITY_VERSION,
     NOTE_RESOLVABLE_AND_RESOLVED_FIELDS_VERSION,
+    SECURITY_SCAN_COVERAGE_TOOLS_VERSION,
+    SECURITY_SCAN_PROFILE_ATTACH_MODES_VERSION,
     VULNERABILITY_TRACKED_REF_VERSION,
     get_gitlab_version,
     strips_client_mcp_trust,
@@ -35,6 +37,8 @@ from duo_workflow_service.tools.version_compatibility import (
     supports_licensed_feature_availability,
     supports_note_resolved_and_resolvable_fields,
     supports_project_vulnerabilities_rest_scope,
+    supports_security_scan_coverage_tools,
+    supports_security_scan_profile_attach_modes,
     supports_tool_access_policies_field,
     supports_vulnerability_tracked_ref,
 )
@@ -165,6 +169,11 @@ class TestVersionCompatibilityFunctions:
             (supports_ascp_security_boundary, "19.5.0", True),
             (supports_ascp_security_boundary, "19.4.1", False),
             (supports_ascp_security_boundary, "18.6.0", False),
+            # supports_security_scan_coverage_tools (threshold: 19.7.0)
+            (supports_security_scan_coverage_tools, "19.7.0", True),
+            (supports_security_scan_coverage_tools, "19.7", True),
+            (supports_security_scan_coverage_tools, "20.0.0", True),
+            (supports_security_scan_coverage_tools, "19.6.9", False),
             # supports_project_vulnerabilities_rest_scope (threshold: 19.0.0)
             (supports_project_vulnerabilities_rest_scope, "19.0.0", True),
             (supports_project_vulnerabilities_rest_scope, "19.1.0", True),
@@ -196,6 +205,11 @@ class TestVersionCompatibilityFunctions:
             (supports_glql_schema_endpoint, "19.2.0", False),
             (supports_glql_schema_endpoint, "19.2.9", False),
             (supports_glql_schema_endpoint, "18.6.0", False),
+            # supports_security_scan_profile_attach_modes (threshold: 19.6.0)
+            (supports_security_scan_profile_attach_modes, "19.6.0", True),
+            (supports_security_scan_profile_attach_modes, "19.6", True),
+            (supports_security_scan_profile_attach_modes, "20.0.0", True),
+            (supports_security_scan_profile_attach_modes, "19.5.9", False),
             # supports_tool_access_policies_field (threshold: 19.6.0)
             (supports_tool_access_policies_field, "19.6.0", True),
             # A GDK or GitLab.com pre-release build already serves the field.
@@ -288,6 +302,23 @@ class TestVersionCompatibilityFunctions:
     @pytest.mark.parametrize(
         "reported,expected",
         [
+            ("19.6.0-pre", True),
+            ("19.7.0-pre", True),
+            ("19.6.0-pre-g1234abcd", True),
+            ("19.5.0", False),
+            (None, False),
+        ],
+    )
+    @patch("duo_workflow_service.tools.version_compatibility.gitlab_version")
+    def test_security_scan_profile_attach_modes_reads_raw_version_strings(
+        self, mock_gitlab_version, reported, expected
+    ):
+        mock_gitlab_version.get.return_value = reported
+        assert supports_security_scan_profile_attach_modes() is expected
+
+    @pytest.mark.parametrize(
+        "reported,expected",
+        [
             ("19.5.0", True),
             ("19.5", True),
             ("19.6.0-pre", True),
@@ -353,6 +384,23 @@ class TestVersionCompatibilityFunctions:
         mock_gitlab_version.get.return_value = reported
         assert supports_chat_tool_call_limits() is expected
 
+    @pytest.mark.parametrize(
+        "reported,expected",
+        [
+            ("19.7.0-pre", True),
+            ("19.8.0-pre", True),
+            ("19.7.0-pre-g1234abcd", True),
+            ("19.6.0", False),
+            (None, False),
+        ],
+    )
+    @patch("duo_workflow_service.tools.version_compatibility.gitlab_version")
+    def test_security_scan_coverage_tools_reads_raw_version_strings(
+        self, mock_gitlab_version, reported, expected
+    ):
+        mock_gitlab_version.get.return_value = reported
+        assert supports_security_scan_coverage_tools() is expected
+
 
 class TestVersionConstants:
     """Tests for version constants."""
@@ -393,9 +441,17 @@ class TestVersionConstants:
         """Test that LICENSED_FEATURE_AVAILABILITY_VERSION is set correctly."""
         assert LICENSED_FEATURE_AVAILABILITY_VERSION == Version("18.11.0")
 
+    def test_security_scan_profile_attach_modes_version_constant(self):
+        """Test that SECURITY_SCAN_PROFILE_ATTACH_MODES_VERSION is set correctly."""
+        assert SECURITY_SCAN_PROFILE_ATTACH_MODES_VERSION == Version("19.6.0")
+
     def test_vulnerability_tracked_ref_version_constant(self):
         """Test that VULNERABILITY_TRACKED_REF_VERSION is set correctly."""
         assert VULNERABILITY_TRACKED_REF_VERSION == Version("19.5.0")
+
+    def test_security_scan_coverage_tools_version_constant(self):
+        """Test that SECURITY_SCAN_COVERAGE_TOOLS_VERSION is set correctly."""
+        assert SECURITY_SCAN_COVERAGE_TOOLS_VERSION == Version("19.7.0")
 
     def test_group_level_custom_instructions_version_constant(self):
         """Test that GROUP_LEVEL_CUSTOM_INSTRUCTIONS_VERSION is set correctly."""

@@ -6,6 +6,7 @@ remain in ai_gateway due to their complex dependencies.
 """
 
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Optional
 
 # The ModelMetadataByTag type is defined in ai_gateway.model_metadata
@@ -36,9 +37,44 @@ paid_credit_models_allowed_ctx: ContextVar[Optional[bool]] = ContextVar(
     "paid_credit_models_allowed_ctx", default=None
 )
 
+# The model boundary of this request (lib.jwt.model_boundary.ModelBoundary), resolved once after the
+# token is verified. None means the request carries no boundary and nothing changes.
+model_boundary_ctx: ContextVar[Optional[Any]] = ContextVar(
+    "model_boundary_ctx", default=None
+)
+
+# Set when the boundary served another provider variant of the model the request named
+# (ai_gateway.model_selection.boundary.BoundaryReroute), for the response to report.
+model_boundary_reroute_ctx: ContextVar[Optional[Any]] = ContextVar(
+    "model_boundary_reroute_ctx", default=None
+)
+
 
 def get_model_metadata(model_tags: list[str] | str | None = None) -> Optional[Any]:
     """Return model metadata for the given model tags, or None if no context is set."""
     if (models_metadata := current_model_metadata_with_size_context.get()) is not None:
         return models_metadata.get(model_tags)
     return None
+
+
+@dataclass
+class ModelBoundaryCheck:
+    """Whether a model boundary check ran on this HTTP request: marked where one runs, read when the response starts.
+
+    Only a request a check ran on confirms the boundary. A route that runs a model without checking it then fails closed
+    at the sender, instead of confirming a boundary nothing applied. It is mutable because a context variable set inside
+    a route isn't always visible to the middleware that writes the response headers, but an object both of them hold is.
+    """
+
+    ran: bool = False
+
+
+model_boundary_check_ctx: ContextVar[Optional[ModelBoundaryCheck]] = ContextVar(
+    "model_boundary_check_ctx", default=None
+)
+
+
+def mark_model_boundary_checked() -> None:
+    """Record that the model boundary was checked on this request (outside an HTTP request, nothing to record)."""
+    if (check := model_boundary_check_ctx.get()) is not None:
+        check.ran = True

@@ -10,7 +10,9 @@ from typing import Any, Optional
 import structlog.stdlib
 from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
 from langchain_core.runnables import RunnableConfig, ensure_config
+from langgraph.runtime import Runtime
 
+from duo_workflow_service.agent_platform.core.inbox import RunInbox, uses_inbox
 from duo_workflow_service.agent_platform.utils.exceptions import (
     TOOL_BLOCKED_BY_ADMINISTRATOR_RESULT,
     ToolApprovalUnavailableError,
@@ -18,6 +20,9 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
 )
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._approval_question import (
+    approval_question,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import (
     BaseAgentComponentNode,
@@ -53,6 +58,13 @@ from duo_workflow_service.entities import (
     WorkflowStatusEnum,
 )
 from duo_workflow_service.entities.state import build_tool_info, render_for_display
+from duo_workflow_service.policies.tool_call_policy import (
+    ALLOW,
+    ToolCallPolicyUnavailable,
+    ToolCallVerdict,
+    log_applied_verdict,
+    record_tool_call_policy_verdict,
+)
 from duo_workflow_service.tools import (
     MalformedToolCallError,
     Toolset,
@@ -218,7 +230,9 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         log.info("Not requesting tool approval: the turn is being recovered")
         return {}
 
-    async def _run(self, state: FlowState, runtime: Any = None) -> dict[str, Any]:
+    async def _run(
+        self, state: FlowState, runtime: Optional[Runtime[Optional[RunInbox]]] = None
+    ) -> dict[str, Any]:
         """Validate tool calls and request approval.
 
         The classifier gets the config LangGraph runs this node with, so its review nests under this node's trace.
@@ -285,8 +299,17 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
 
         # Filter out pre-approved and session-approved tool calls. Checks may
         # hit the GitLab instance, so run them concurrently across the batch.
-        skip_sources, reviews, denial = await self._resolve_skip_sources(
-            valid_calls, state, config
+        skip_sources, policy_verdicts = await asyncio.gather(
+            asyncio.gather(*(self._should_skip_approval(call) for call in valid_calls)),
+            asyncio.gather(
+                *(self._tool_call_policy_verdict(call) for call in valid_calls)
+            ),
+        )
+        valid_calls, skip_sources, policy_messages, policy_denials = (
+            self._apply_policy_verdicts(valid_calls, skip_sources, policy_verdicts)
+        )
+        reviews, denial = await self._review_skip_sources(
+            valid_calls, skip_sources, state, config
         )
         if denial is not None:
             return self._deny_batch(
@@ -317,7 +340,19 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
                 [call["name"] for call in needs_approval]
             )
 
-        self._emit_approval_requests(needs_approval, self._session_id(state), reviews)
+        # The ID an answer names, which a client copies from the card. A message with no ID
+        # can't be answered, so the run stops here, before a card is shown.
+        question_id = (
+            approval_question(history).in_reply_to if uses_inbox(runtime) else None
+        )
+
+        self._emit_approval_requests(
+            needs_approval,
+            self._session_id(state),
+            reviews,
+            policy_messages,
+            question_id=question_id,
+        )
 
         result = self._status_key.to_nested_dict(
             WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED, state
@@ -336,7 +371,10 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         # it across batches; merged into `result`, not spread: both share one parent.
         if self._approval_skip_sources_key is not None:
             result = merge_nested_dict(
-                result, self._approval_skip_sources_key.to_nested_dict(skipped, state)
+                result,
+                self._approval_skip_sources_key.to_nested_dict(
+                    skipped + policy_denials, state
+                ),
             )
 
         # Guard on what survived the event filter, not on what was written.
@@ -436,33 +474,31 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
             )
         return needs_approval, skipped
 
-    async def _resolve_skip_sources(
-        self, valid_calls: list, state: FlowState, config: Optional[RunnableConfig]
+    async def _review_skip_sources(
+        self,
+        valid_calls: list,
+        skip_sources: list[Optional[ApprovalSource]],
+        state: FlowState,
+        config: Optional[RunnableConfig],
     ) -> tuple[
-        list[Optional[ApprovalSource]],
         dict[str, ToolApprovalReview],
         Optional[tuple[dict, ToolApprovalReview]],
     ]:
-        """Resolve each call's skip source, then let the classifier review the promoted ones.
+        """Let the classifier review the calls only auto mode promotion pre-approved.
 
         With ``duo_auto_mode_classifier`` on, a promoted call never runs unreviewed: a node without a classifier sends
-        it to the human.
+        it to the human. A call the classifier sends to the human gets ``None`` in ``skip_sources``.
 
         Returns:
-            Each call's skip source (``None`` when the human decides), the classifier's reviews of the calls it sent
-            to the human, by call id, and the denied call with its review, if the classifier denied one.
+            The classifier's reviews of the calls it sent to the human, by call id, and the denied call with its
+            review, if the classifier denied one.
         """
-        skip_sources: list[Optional[ApprovalSource]] = list(
-            await asyncio.gather(
-                *(self._should_skip_approval(call) for call in valid_calls)
-            )
-        )
         reviews: dict[str, ToolApprovalReview] = {}
         denial = None
         if not self._promoted_calls_need_review or not is_feature_enabled(
             FeatureFlag.DUO_AUTO_MODE_CLASSIFIER
         ):
-            return skip_sources, reviews, denial
+            return reviews, denial
 
         if self._classifier is None:
             self._send_promoted_calls_to_human(valid_calls, skip_sources)
@@ -470,7 +506,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
             denial = await self._review_promoted_calls(
                 valid_calls, skip_sources, reviews, state, config
             )
-        return skip_sources, reviews, denial
+        return reviews, denial
 
     def _send_promoted_calls_to_human(
         self, valid_calls: list, skip_sources: list[Optional[ApprovalSource]]
@@ -504,7 +540,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         Returns:
             The denied call and its review, or ``None`` when nothing was denied.
         """
-        assert self._classifier is not None  # guarded by _resolve_skip_sources
+        assert self._classifier is not None  # guarded by _review_skip_sources
 
         for index, call in enumerate(valid_calls):
             if skip_sources[index] != ApprovalSource.AUTO_MODE:
@@ -606,11 +642,66 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
 
         return {**result, **self._denial_ui_history.pop_state_updates()}
 
+    @staticmethod
+    def _apply_policy_verdicts(
+        valid_calls: list,
+        skip_sources: list[Optional[ApprovalSource]],
+        policy_verdicts: list[ToolCallVerdict],
+    ) -> tuple[
+        list, list[Optional[ApprovalSource]], dict[str, str], list[dict[str, str]]
+    ]:
+        calls = []
+        sources: list[Optional[ApprovalSource]] = []
+        policy_messages: dict[str, str] = {}
+        policy_denials: list[dict[str, str]] = []
+        for call, source, verdict in zip(valid_calls, skip_sources, policy_verdicts):
+            if verdict.decision == "deny":
+                if call.get("id"):
+                    policy_denials.append(
+                        {"id": call["id"], "policy_denial": verdict.message}
+                    )
+                continue
+            calls.append(call)
+            sources.append(None if verdict.decision == "ask" else source)
+            if verdict.message:
+                policy_messages[call["id"]] = verdict.message
+
+        return calls, sources, policy_messages, policy_denials
+
+    async def _tool_call_policy_verdict(self, tool_call: dict) -> ToolCallVerdict:
+        try:
+            verdict = await self._toolset.tool_call_policy_verdict(
+                tool_call["name"], tool_call.get("args") or {}, tool_call.get("id")
+            )
+        except ToolCallPolicyUnavailable:
+            return ALLOW
+        except Exception:
+            log.warning(
+                "Could not get the tool call policy verdict, leaving it to the check before the tool runs",
+                tool_name=tool_call["name"],
+                exc_info=True,
+            )
+            return ALLOW
+
+        if verdict.decision != "allow":
+            log_applied_verdict(
+                tool_call["name"],
+                tool_call.get("id"),
+                verdict.decision,
+                verdict.decision,
+            )
+
+        record_tool_call_policy_verdict(tool_call.get("id"), tool_call["name"], verdict)
+
+        return verdict
+
     def _emit_approval_requests(
         self,
         tool_calls: list,
         session_id: Optional[str],
         reviews: Optional[dict[str, ToolApprovalReview]] = None,
+        policy_messages: Optional[dict[str, str]] = None,
+        question_id: Optional[str] = None,
     ) -> None:
         """Write one approval-request entry per renderable tool call.
 
@@ -635,11 +726,14 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
             tool_info = ToolInfo(name=call["name"], args=call["args"])
             if review := (reviews or {}).get(call["id"]):
                 tool_info["auto_mode_review"] = _review_info(review, call["name"])
+            if policy_message := (policy_messages or {}).get(call["id"]):
+                tool_info["policy_message"] = policy_message
 
             self._ui_history.log.success(
                 msg,
                 event=UILogEventsAgent.ON_TOOL_APPROVAL_REQUEST,
                 message_id=call["id"],
+                correlation_id=question_id,
                 tool_info=tool_info,
                 additional_context=None,
                 subsession_id=session_id,

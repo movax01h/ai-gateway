@@ -1,12 +1,47 @@
 import pytest
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import Runnable
 
 from ai_gateway.models.v2.openai import _WEB_SEARCH_INCLUDES, ChatOpenAI
+from ai_gateway.models.v2.web_search_support import blocked_sites_note
 
 _DEFAULTS = list(_WEB_SEARCH_INCLUDES)
 # Stands in for an include entry nothing to do with web search.
 _UNRELATED_INCLUDE = "reasoning.encrypted_content"
+
+
+@pytest.mark.parametrize(
+    ("constructor", "expected_reasoning"),
+    [
+        # The prompt's block keeps its summary; the bound level replaces its effort.
+        (
+            {"reasoning": {"summary": "auto", "effort": "low"}},
+            {"summary": "auto", "effort": "high"},
+        ),
+        # Without a block, langchain-openai builds one itself.
+        ({}, {"effort": "high"}),
+    ],
+)
+def test_bound_reasoning_effort_wins_over_the_reasoning_block(
+    constructor, expected_reasoning
+):
+    chat = ChatOpenAI(
+        model="gpt-5-4", api_key="test", use_responses_api=True, **constructor
+    )
+
+    payload = chat._get_request_payload([HumanMessage("hi")], reasoning_effort="high")
+
+    assert payload["reasoning"] == expected_reasoning
+    assert "reasoning_effort" not in payload
+
+
+def test_reasoning_effort_stays_a_chat_completions_param():
+    chat = ChatOpenAI(model="gpt-5-4", api_key="test", use_responses_api=False)
+
+    payload = chat._get_request_payload([HumanMessage("hi")], reasoning_effort="high")
+
+    assert payload["reasoning_effort"] == "high"
+    assert "reasoning" not in payload
 
 
 @pytest.mark.parametrize(
@@ -121,3 +156,53 @@ def test_bind_tools_caps_web_search_calls(bind_tools_params, expected_max_tool_c
     payload = chat._get_request_payload([HumanMessage("hi")], **result.kwargs)
 
     assert payload.get("max_tool_calls") == expected_max_tool_calls
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        pytest.param([HumanMessage("hi")], id="first-request"),
+        pytest.param(
+            [
+                HumanMessage("hi"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "get_issue", "args": {}, "id": "call_1"}],
+                ),
+                ToolMessage("issue", tool_call_id="call_1"),
+            ],
+            id="after-tool-call",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("bind_tools_params", "expected_notes"),
+    [
+        pytest.param(
+            {"web_search_options": {"blocked_domains": ["python.org", "evil.com"]}},
+            [
+                {
+                    "role": "developer",
+                    "content": blocked_sites_note(["python.org", "evil.com"]),
+                }
+            ],
+            id="denylist",
+        ),
+        pytest.param({"web_search_options": {}}, [], id="no-denylist"),
+        pytest.param({}, [], id="no-web-search"),
+    ],
+)
+def test_request_tells_the_model_which_sites_are_blocked(
+    messages, bind_tools_params, expected_notes
+):
+    chat = ChatOpenAI(model="gpt-5", api_key="test", use_responses_api=True)
+
+    result = chat.bind_tools(tools=[], **bind_tools_params)
+    payload = chat._get_request_payload(messages, **result.kwargs)
+
+    notes = [item for item in payload["input"] if item.get("role") == "developer"]
+    assert notes == expected_notes
+    assert (
+        payload["input"][len(payload["input"]) - len(expected_notes) :]
+        == expected_notes
+    )

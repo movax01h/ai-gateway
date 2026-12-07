@@ -54,22 +54,26 @@
 # Pipeline features under ai/features/pipeline/ (team ownership still under discussion)
 /ai/features/pipeline/ @gitlab-org/maintainers/duo-workflow-service
 
+# Fix Pipeline flow, prompts, and response schemas. Keep below the /ai/features/pipeline/ rule,
+# because the last matching rule in a section wins.
+/ai/features/pipeline/fix_pipeline/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
+
 # Cross-feature shared definitions under ai/shared/ (curated, platform-owned)
 /ai/shared/ @gitlab-org/maintainers/duo-workflow-service
 
 # Security Review response schema (Code Security)
-/ai_gateway/response_schemas/definitions/security_review/ @mbenayoun @philipcunningham @mtolpin
+/ai_gateway/response_schemas/definitions/security_review/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # Business Logic Security flows and tools (Code Security)
-/duo_workflow_service/agent_platform/experimental/flows/configs/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/agent_platform/experimental/flows/configs/business_context_security_guidelines/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/tools/bl_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_bl_security_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_business_context_security_guidelines_prompt.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/tools/test_bl_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/model_selection/test_shipped_bl_security_setting.py @mbenayoun @philipcunningham @mtolpin
+/duo_workflow_service/agent_platform/experimental/flows/configs/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/agent_platform/experimental/flows/configs/business_context_security_guidelines/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/tools/bl_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_bl_security_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_business_context_security_guidelines_prompt.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/tools/test_bl_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/model_selection/test_shipped_bl_security_setting.py @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # SAST vulnerability resolution flow and prompts
 /ai_gateway/prompts/definitions/validate_sast_fix_has_changes/ @mbenayoun @gitlab-org/govern/agentic-security-flows @gitlab-org/secure/static-analysis
@@ -85,7 +89,7 @@
 /ai/features/security/ @gitlab-org/maintainers/duo-workflow-service
 
 # Security Review flow and prompts (Code Security)
-/ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin
+/ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # SkillGuard flow and prompts (Code Security)
 /ai/features/security/skillguard_scan/ @mbenayoun @mtolpin @philipcunningham
@@ -109,10 +113,6 @@
 # because the last matching rule in a section wins.
 /ai/shared/code_review_findings/ @kinsingh @wanpol @iamphill @marc_shaw
 /ai/shared/code_review_summary/ @kinsingh @wanpol @iamphill @marc_shaw
-
-# Fix Pipeline shared definitions. Keep below any /ai/shared/ rule,
-# because the last matching rule in a section wins.
-/ai/shared/fix_pipeline_fix_types/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
 
 ^[Development]
 # https://gitlab.com/groups/gitlab-org/maintainers/duo-workflow-service/-/group_members?with_inherited_permissions=exclude
@@ -167,22 +167,26 @@
 # Pipeline features under ai/features/pipeline/ (team ownership still under discussion)
 /ai/features/pipeline/ @gitlab-org/maintainers/duo-workflow-service
 
+# Fix Pipeline flow, prompts, and response schemas. Keep below the /ai/features/pipeline/ rule,
+# because the last matching rule in a section wins.
+/ai/features/pipeline/fix_pipeline/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
+
 # Cross-feature shared definitions under ai/shared/ (curated, platform-owned)
 /ai/shared/ @gitlab-org/maintainers/duo-workflow-service
 
 # Security Review response schema (Code Security)
-/ai_gateway/response_schemas/definitions/security_review/ @mbenayoun @philipcunningham @mtolpin
+/ai_gateway/response_schemas/definitions/security_review/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # Business Logic Security flows and tools (Code Security)
-/duo_workflow_service/agent_platform/experimental/flows/configs/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/agent_platform/experimental/flows/configs/business_context_security_guidelines/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/duo_workflow_service/tools/bl_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_bl_security_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_business_context_security_guidelines_prompt.py @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin
-/tests/duo_workflow_service/tools/test_bl_*.py @mbenayoun @philipcunningham @mtolpin
-/tests/model_selection/test_shipped_bl_security_setting.py @mbenayoun @philipcunningham @mtolpin
+/duo_workflow_service/agent_platform/experimental/flows/configs/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/agent_platform/experimental/flows/configs/business_context_security_guidelines/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/duo_workflow_service/tools/bl_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_bl_security_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/agent_platform/experimental/flows/configs/test_business_context_security_guidelines_prompt.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/bl_security/ @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/duo_workflow_service/tools/test_bl_*.py @mbenayoun @philipcunningham @mtolpin @azaydan
+/tests/model_selection/test_shipped_bl_security_setting.py @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # SAST vulnerability resolution flow and prompts
 /ai_gateway/prompts/definitions/validate_sast_fix_has_changes/ @mbenayoun @gitlab-org/govern/agentic-security-flows @gitlab-org/secure/static-analysis
@@ -195,7 +199,7 @@
 /tests/ai_gateway/prompts/test_resolve_dep_bump_templates.py @mbenayoun @gitlab-org/govern/agentic-security-flows
 
 # Security Review flow and prompts (Code Security)
-/ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin
+/ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
 # SkillGuard flow and prompts (Code Security)
 /ai/features/security/skillguard_scan/ @mbenayoun @mtolpin @philipcunningham
@@ -223,10 +227,6 @@
 # because the last matching rule in a section wins.
 /ai/shared/code_review_findings/ @kinsingh @wanpol @iamphill @marc_shaw
 /ai/shared/code_review_summary/ @kinsingh @wanpol @iamphill @marc_shaw
-
-# Fix Pipeline shared definitions. Keep below any /ai/shared/ rule,
-# because the last matching rule in a section wins.
-/ai/shared/fix_pipeline_fix_types/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
 
 ^[Model Configuration] @gitlab-org/maintainers/duo-workflow-service
 /ai_gateway/model_selection/models.yml @gitlab-org/fulfillment/utilization

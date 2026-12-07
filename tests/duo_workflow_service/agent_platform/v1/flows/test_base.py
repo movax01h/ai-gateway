@@ -1,12 +1,18 @@
 # pylint: disable=too-many-lines
+import re
 from contextlib import contextmanager
-from typing import Any, Optional
+from typing import Annotated, Any, Optional, TypedDict
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import uuid4
 
 import pytest
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import CheckpointTuple
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
+from langgraph.graph import START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 from structlog.testing import capture_logs
 
@@ -16,7 +22,16 @@ from ai_gateway.response_schemas.config import InlineResponseSchemaConfig
 from contract import contract_pb2
 from duo_workflow_service.agent_platform.constants import RECURSION_LIMIT
 from duo_workflow_service.agent_platform.core.inbox import (
+    Answer,
+    Claimant,
+    Decision,
+    Question,
+    Reply,
     RunInbox,
+    TaskId,
+    TextPart,
+    answer_or_pause,
+    waiting_questions,
 )
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
@@ -38,6 +53,7 @@ from duo_workflow_service.agent_platform.v1.components.base import (
 from duo_workflow_service.agent_platform.v1.flows.base import (
     _ENVELOPE_DEFAULT_CONSTRAINT,
     _ENVELOPE_DEFAULT_VERSION,
+    _QUESTION_NOT_RECORDED,
     Flow,
     UserDecision,
 )
@@ -86,6 +102,66 @@ from lib.internal_events.context import (
 )
 from lib.version import resolve_version
 
+_GATED_RUN: RunnableConfig = {"configurable": {"thread_id": "test-workflow-123"}}
+_QUESTION = Question(in_reply_to="question-1", asker="agent")
+
+
+def _merged(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    return {**old, **new}
+
+
+def _appended(old: list[Answer], new: list[Answer]) -> list[Answer]:
+    return old + new
+
+
+class _GatedState(TypedDict, total=False):
+    context: Annotated[dict[str, Any], _merged]
+    answered: Annotated[list[Answer], _appended]
+
+
+def _gated_graph(
+    *, fails_before_its_gate: bool = False
+) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """A graph whose one gate asks `_QUESTION`, after a step that can fail before the gate is reached."""
+
+    async def work(state: _GatedState) -> _GatedState:
+        if fails_before_its_gate:
+            raise RuntimeError("The step before the gate was lost.")
+        return {}
+
+    async def gate(state: _GatedState, *, runtime: Runtime[RunInbox]) -> _GatedState:
+        return {"answered": [answer_or_pause(runtime, _QUESTION)]}
+
+    builder = StateGraph(_GatedState, context_schema=RunInbox)
+    builder.add_node("work", work)
+    builder.add_node("gate", gate)
+    builder.add_edge(START, "work")
+    builder.add_edge("work", "gate")
+    return builder.compile(checkpointer=InMemorySaver())
+
+
+async def _paused_at_its_gate() -> CompiledStateGraph[Any, Any, Any, Any]:
+    graph = _gated_graph()
+    await graph.ainvoke({"answered": []}, _GATED_RUN, context=RunInbox())
+    return graph
+
+
+async def _stopped_before_its_gate() -> CompiledStateGraph[Any, Any, Any, Any]:
+    graph = _gated_graph(fails_before_its_gate=True)
+    with pytest.raises(RuntimeError):
+        await graph.ainvoke({"answered": []}, _GATED_RUN, context=RunInbox())
+    return graph
+
+
+def _approval(**approved: Any) -> contract_pb2.Approval:
+    return contract_pb2.Approval(approval=contract_pb2.Approval.Approved(**approved))
+
+
+def _rejection(message: str = "") -> contract_pb2.Approval:
+    return contract_pb2.Approval(
+        rejection=contract_pb2.Approval.Rejected(message=message)
+    )
+
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
 class TestFlow:  # pylint: disable=too-many-public-methods
@@ -93,6 +169,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
 
     def mock_component(self, name: str):
         mock_component = MagicMock(spec=BaseComponent)
+        mock_component.name = name
         mock_component.__entry_hook__.return_value = f"{name}_entry_node"
         mock_component.max_iterations.return_value = 1
         mock_component.graph_steps.side_effect = lambda added_nodes: added_nodes
@@ -272,6 +349,258 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             assert "context" in input
         else:
             assert input is None
+
+    @pytest.mark.asyncio
+    @staticmethod
+    async def _enter(flow: Flow, goal: str, status_event: str, checkpoint_tuple=None):
+        flow._project = None
+        flow._namespace = None
+        return await flow._resolve_graph_invocation(
+            compiled_graph=Mock(),
+            graph_config={"configurable": {"thread_id": "test-workflow-123"}},
+            goal=goal,
+            status_event=status_event,
+            checkpoint_tuple=checkpoint_tuple,
+        )
+
+    @pytest.mark.parametrize(
+        ("approval", "goal", "reply"),
+        [
+            (
+                _approval(tool_name="run_command", tool_args_json='{"command": "ls"}'),
+                "",
+                Reply(choice="approve", approval_source="user_explicit"),
+            ),
+            (
+                _approval(
+                    approval_source=contract_pb2.Approval.APPROVAL_SOURCE_PREAPPROVED_CONFIG,
+                    policy_ref=contract_pb2.Approval.PolicyRef(origin="gitlab_default"),
+                ),
+                "",
+                Reply(
+                    choice="approve",
+                    approval_source="preapproved_config",
+                    policy_ref={"origin": "gitlab_default"},
+                ),
+            ),
+            (
+                _rejection("Not that file"),
+                "",
+                Reply(choice="reject", text="Not that file"),
+            ),
+            (_rejection(), "", Reply(choice="reject")),
+            (None, "Use the other file", Reply(text="Use the other file")),
+            (
+                contract_pb2.Approval(),
+                "Use the other file",
+                Reply(text="Use the other file"),
+            ),
+            (None, "", Reply()),
+        ],
+        ids=[
+            "an approval that names a tool call, which isn't read",
+            "an approval with the client's attribution",
+            "a rejection with a message",
+            "a rejection without a message",
+            "a typed message",
+            "a typed message beside an approval with no decision",
+            "an empty request",
+        ],
+    )
+    def test_a_request_is_read_as_the_reply_it_carries(
+        self, flow_instance: Flow, approval, goal: str, reply: Reply
+    ):
+        flow_instance._approval = approval
+
+        assert flow_instance._reply(goal) == reply
+
+    @staticmethod
+    async def _resume(flow: Flow, graph: Any, goal: str = "", approval=None):
+        flow._approval = approval
+        with patch.object(Flow, "_delivers_through_inbox", return_value=True):
+            return await flow._resolve_graph_invocation(
+                compiled_graph=graph,
+                graph_config=_GATED_RUN,
+                goal=goal,
+                status_event=WorkflowStatusEventEnum.RESUME,
+                checkpoint_tuple=None,
+            )
+
+    @staticmethod
+    def _answers_in(invocation: GraphInvocation) -> tuple:
+        return invocation.context.claim(
+            TaskId("a-task"), Claimant(in_reply_to=_QUESTION.in_reply_to)
+        )
+
+    @staticmethod
+    async def _run(
+        graph: CompiledStateGraph[Any, Any, Any, Any], invocation: GraphInvocation
+    ) -> dict:
+        return await graph.ainvoke(
+            invocation.graph_input,
+            invocation.graph_config,
+            context=invocation.context,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("approval", "goal", "answer"),
+        [
+            (
+                _approval(),
+                "",
+                Answer(
+                    id="reply-to-question-1",
+                    in_reply_to="question-1",
+                    decision=Decision(
+                        choice="approve", approval_source="user_explicit"
+                    ),
+                ),
+            ),
+            (
+                _rejection("Not that file"),
+                "",
+                Answer(
+                    id="reply-to-question-1",
+                    in_reply_to="question-1",
+                    content=(TextPart(type="text", text="Not that file"),),
+                    decision=Decision(choice="reject"),
+                ),
+            ),
+            (
+                None,
+                "Use the other file",
+                Answer(
+                    id="reply-to-question-1",
+                    in_reply_to="question-1",
+                    content=(TextPart(type="text", text="Use the other file"),),
+                ),
+            ),
+        ],
+        ids=["an approval", "a rejection with a message", "a typed message"],
+    )
+    async def test_a_reply_is_put_in_the_inbox_as_the_answer_to_the_waiting_question(
+        self, flow_instance: Flow, approval, goal: str, answer: Answer
+    ):
+        graph = await _paused_at_its_gate()
+
+        invocation = await self._resume(flow_instance, graph, goal, approval)
+
+        assert invocation.graph_input is None
+        assert invocation.graph_config == _GATED_RUN
+        assert self._answers_in(invocation) == (answer,)
+
+    @pytest.mark.asyncio
+    async def test_the_gate_a_resume_wakes_claims_the_answer_without_a_resume_value(
+        self, flow_instance: Flow
+    ):
+        graph = await _paused_at_its_gate()
+
+        invocation = await self._resume(flow_instance, graph, "Use the other file")
+        state = await self._run(graph, invocation)
+
+        assert [answer.in_reply_to for answer in state["answered"]] == ["question-1"]
+        assert await waiting_questions(graph, _GATED_RUN) == ()
+
+    @pytest.mark.asyncio
+    async def test_a_refused_reply_puts_nothing_in_the_inbox_and_leaves_the_run_paused(
+        self, flow_instance: Flow
+    ):
+        graph = await _paused_at_its_gate()
+
+        with pytest.raises(
+            InvalidRequestException, match="A reply needs a decision or a message."
+        ):
+            await self._resume(flow_instance, graph)
+
+        assert await waiting_questions(graph, _GATED_RUN) == (_QUESTION,)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("approval", "goal"),
+        [(_approval(), ""), (_rejection(), ""), (None, "Use the other file")],
+        ids=["an approval", "a rejection", "a typed message"],
+    )
+    async def test_a_reply_to_a_run_that_stopped_before_its_gate_is_refused_as_not_recorded_yet(
+        self, flow_instance: Flow, approval, goal: str
+    ):
+        graph = await _stopped_before_its_gate()
+
+        with pytest.raises(
+            InvalidRequestException, match=re.escape(_QUESTION_NOT_RECORDED)
+        ):
+            await self._resume(flow_instance, graph, goal, approval)
+
+    @pytest.mark.asyncio
+    async def test_a_request_that_says_nothing_retries_a_run_that_stopped_before_its_gate(
+        self, flow_instance: Flow
+    ):
+        graph = await _stopped_before_its_gate()
+
+        invocation = await self._resume(flow_instance, graph)
+
+        assert invocation.graph_input is None
+        assert invocation.graph_config == _GATED_RUN
+        assert self._answers_in(invocation) == ()
+
+    @pytest.mark.asyncio
+    async def test_a_reply_to_a_run_with_no_question_and_no_steps_left_answers_nothing(
+        self, flow_instance: Flow
+    ):
+        graph = await _paused_at_its_gate()
+        answered = await self._resume(flow_instance, graph, "Use the other file")
+        await self._run(graph, answered)
+
+        with pytest.raises(
+            InvalidRequestException, match="Nothing is waiting for an answer."
+        ):
+            await self._resume(flow_instance, graph, "And this one")
+
+    @pytest.mark.asyncio
+    async def test_a_resume_of_a_flow_without_an_inbox_carries_the_reply_as_its_resume_value(
+        self, flow_instance: Flow
+    ):
+        invocation = await self._enter(
+            flow_instance, "Use the other file", WorkflowStatusEventEnum.RESUME
+        )
+
+        assert isinstance(invocation.graph_input, Command)
+        assert invocation.graph_input.resume == {
+            "event_type": FlowEventType.RESPONSE,
+            "message": "Use the other file",
+        }
+        assert invocation.context is None
+
+    @pytest.mark.asyncio
+    async def test_the_state_update_of_a_stop_recovery_rides_along_with_a_resume(
+        self, flow_instance: Flow
+    ):
+        graph = await _paused_at_its_gate()
+        discarded = [
+            UiChatLog(
+                message_type=MessageTypeEnum.AGENT,
+                message_sub_type=None,
+                content="Work the stop discarded",
+                timestamp="2026-01-01T00:00:00+00:00",
+                status=ToolStatus.SUCCESS,
+                correlation_id=None,
+                tool_info=None,
+                additional_context=None,
+                message_id=None,
+            )
+        ]
+        flow_instance._discarded_ui_chat_log = discarded
+
+        invocation = await self._resume(flow_instance, graph, "Use the other file")
+        state = await self._run(graph, invocation)
+
+        assert isinstance(invocation.graph_input, Command)
+        assert invocation.graph_input.resume is None
+        assert invocation.graph_input.update == {
+            "context": {"inputs": {CANCELLED_TURN_CATEGORY: discarded}}
+        }
+        assert state["context"] == {"inputs": {CANCELLED_TURN_CATEGORY: discarded}}
+        assert [answer.in_reply_to for answer in state["answered"]] == ["question-1"]
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
@@ -945,17 +1274,22 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         mock_agent_component = self.mock_component("agent_entry")
         mock_human_input_component = self.mock_component("human_input_entry")
         mock_end_component = Mock(spec=EndComponent)
+        mock_end_component.name = "end"
 
         # Create mock component classes
         mock_agent_class = Mock(return_value=mock_agent_component)
         mock_human_input_class = Mock(return_value=mock_human_input_component)
 
-        # Create mock router instances. The builder reads the two ends of each for its loop check.
+        # Create mock router instances. The builder reads the two ends of each.
         mock_simple_router = Mock(
-            spec=Router, from_component=Mock(), to_component=Mock()
+            spec=Router,
+            from_component=mock_agent_component,
+            to_component=mock_human_input_component,
         )
         mock_conditional_router = Mock(
-            spec=Router, from_component=Mock(), to_component=Mock()
+            spec=Router,
+            from_component=mock_human_input_component,
+            to_component={"done": mock_end_component},
         )
 
         # Setup tools registry mocks

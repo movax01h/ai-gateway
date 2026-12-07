@@ -24,7 +24,7 @@ log = structlog.stdlib.get_logger("target_tool_governance")
 _CHECK_TIMEOUT_SECONDS = 5.0
 
 # The argument names GitLab's resolver reads, shared with the GitLab MCP server's tools.
-_TARGET_ARGUMENTS = ("url", "project_id", "group_id")
+_TARGET_ARGUMENTS = ("url", "project_id", "group_id", "project_ids", "group_ids")
 
 _PERMISSIONS = ("ALLOW", "ASK", "DENY")
 
@@ -61,7 +61,7 @@ def _gitlab_write_tool_classes() -> frozenset[type[BaseTool]]:
 
 
 def governs(tool: BaseTool) -> bool:
-    """Whether the tool is a GitLab write tool that names its target in an argument GitLab can resolve."""
+    """Whether the tool is a GitLab write tool that names its targets in arguments GitLab can resolve."""
     if type(tool) not in _gitlab_write_tool_classes():
         return False
 
@@ -85,7 +85,9 @@ async def enforce_target_tool_governance(
         return
 
     target_args = {
-        name: kwargs[name] for name in _TARGET_ARGUMENTS if kwargs.get(name) is not None
+        name: kwargs[name]
+        for name in _TARGET_ARGUMENTS
+        if kwargs.get(name) not in (None, [])
     }
     # A call that names no target has nothing in another group to write to.
     if not target_args:

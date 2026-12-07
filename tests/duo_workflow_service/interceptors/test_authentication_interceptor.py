@@ -10,7 +10,9 @@ from duo_workflow_service.interceptors.authentication_interceptor import (
     AuthenticationInterceptor,
     current_user,
 )
-from lib.context.model import paid_credit_models_allowed_ctx
+from lib.context.model import (
+    paid_credit_models_allowed_ctx,
+)
 
 
 @pytest.fixture(name="mock_continuation")

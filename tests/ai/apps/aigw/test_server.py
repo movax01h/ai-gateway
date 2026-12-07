@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import os
 import socket
+from contextlib import contextmanager
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,7 @@ from ai.apps.aigw.server import (
     create_fast_api_server,
     custom_http_exception_handler,
     model_api_exception_handler,
+    model_boundary_refusal_handler,
     prompt_too_long_exception_handler,
     restricted_model_access_exception_handler,
     setup_custom_exception_handlers,
@@ -47,7 +49,7 @@ from ai_gateway.config import (
     ConfigRequestBodyLimit,
 )
 from ai_gateway.container import ContainerApplication
-from ai_gateway.model_selection import RestrictedModelAccessError
+from ai_gateway.model_selection import ModelBoundaryRefusal, RestrictedModelAccessError
 from ai_gateway.models import ModelAPIError
 from ai_gateway.models.base import ModelAPICallError
 from ai_gateway.structured_logging import setup_logging
@@ -626,6 +628,7 @@ def test_setup_custom_exception_handlers(app, monkeypatch):
         mock.call(
             RestrictedModelAccessError, restricted_model_access_exception_handler
         ),
+        mock.call(ModelBoundaryRefusal, model_boundary_refusal_handler),
         mock.call(ClientDisconnectedError, client_disconnected_exception_handler),
     ]
 
@@ -648,6 +651,33 @@ def test_custom_http_exception_handler(app):
 
     assert response.status_code == 400
     assert response.json() == {"detail": "Test Exception"}
+
+
+def test_model_boundary_refusal_handler_logs_the_refusal_as_fields(app):
+    @app.get("/test")
+    def test_route():
+        raise ModelBoundaryRefusal(
+            "boundary.model", "acme", 7, "claude_opus_5", "acme doesn't allow it."
+        )
+
+    setup_custom_exception_handlers(app)
+
+    with patch("ai.apps.aigw.server.context") as mock_context:
+        response = TestClient(app).get("/test")
+
+    mock_context.__setitem__.assert_called_once_with(
+        "http_exception_details", "acme doesn't allow it."
+    )
+    mock_context.update.assert_called_once_with(
+        {
+            "model_boundary_outcome": "refused",
+            "model_boundary_rule": "boundary.model",
+            "model_boundary_set_by": "acme",
+            "model_boundary_policy_version": 7,
+            "model_boundary_requested_model": "claude_opus_5",
+        }
+    )
+    assert response.status_code == 403
 
 
 def test_client_disconnected_exception_handler(app):
@@ -871,6 +901,49 @@ async def test_lifespan_wires_and_validates():
     mock_wire.assert_called_once_with(
         mock_container.return_value, modules=server.CONTAINER_APPLICATION_MODULES
     )
+
+
+@contextmanager
+def _lifespan_dependencies(load_model_catalog_side_effect=None):
+    with (
+        patch("ai.apps.aigw.server.ContainerApplication") as mock_container,
+        patch("ai.apps.aigw.server.wire_and_validate"),
+        patch("ai.apps.aigw.server.discover_feature_prompts"),
+        patch("ai.apps.aigw.server.setup_litellm"),
+        patch(
+            "ai.apps.aigw.server.load_model_catalog",
+            side_effect=load_model_catalog_side_effect,
+        ) as load_model_catalog,
+    ):
+        mock_container.return_value.usage_quota.service.return_value.aclose = (
+            AsyncMock()
+        )
+        yield load_model_catalog
+
+
+def _lifespan_app() -> MagicMock:
+    app = MagicMock()
+    app.state.config.instrumentator.thread_monitoring_enabled = False
+    return app
+
+
+@pytest.mark.asyncio
+async def test_lifespan_loads_the_model_catalog_before_serving():
+    with _lifespan_dependencies() as load_model_catalog:
+        async with server.lifespan(_lifespan_app()):
+            load_model_catalog.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_does_not_serve_with_an_invalid_model_catalog():
+    served = False
+
+    with _lifespan_dependencies(ValueError("invalid catalog")):
+        with pytest.raises(ValueError, match="invalid catalog"):
+            async with server.lifespan(_lifespan_app()):
+                served = True
+
+    assert not served
 
 
 @pytest.mark.asyncio

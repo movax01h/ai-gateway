@@ -1,6 +1,7 @@
 """Tests for the deterministic bl_write_sast_report tool."""
 
 import json
+import re
 from typing import Optional
 from unittest.mock import AsyncMock, patch
 
@@ -381,6 +382,66 @@ class TestReanchor:
         assert counts[bl._ANCHOR_UNVERIFIED] == 1
         assert findings[0]["anchor_reason"] == bl._ANCHOR_EXCLUDED
         assert read == []
+
+    @pytest.mark.asyncio
+    async def test_a_flow_check_that_raises_leaves_the_finding_without_flow_state(
+        self, monkeypatch, bl_writer
+    ):
+        """The flow check is best-effort: a failure drops its record and never fails the anchor pass."""
+
+        async def _fake(metadata, action):
+            return "Record.find(params[:id])"
+
+        def _boom(*_args):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        monkeypatch.setattr(bl, "verify_flow", _boom)
+        excerpt = "Record.find(params[:id])"
+        flow = [{"file": "a.rb", "line": 1, "code_excerpt": excerpt}]
+        findings = [
+            {
+                "file": "a.rb",
+                "new_line": 1,
+                "code_excerpt": excerpt,
+                "flow": flow,
+                "flow_steps": [{"status": "verified"}],
+            }
+        ]
+
+        counts = await _verify_anchors(bl_writer, findings)
+
+        assert counts[bl._ANCHOR_VERIFIED] == 1
+        assert "flow_steps" not in findings[0]
+        assert "flow_sink" not in findings[0]
+
+    @pytest.mark.asyncio
+    async def test_a_flow_step_on_a_blocked_path_is_not_read_and_stays_unverified(
+        self, monkeypatch
+    ):
+        """A flow step's file goes through the same exclusion rules, denylist and traversal guard as the anchor."""
+        reads: list = []
+
+        async def _fake(metadata, action):
+            reads.append(action.runReadFile.filepath)
+            return "Record.find(params[:id])"
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        writer = BlWriteSastReport(
+            metadata={"outbox": object(), "project": {"exclusion_rules": ["secret/**"]}}
+        )
+        blocked = ["secret/b.rb", ".env", "../etc/passwd"]
+        excerpt = "Record.find(params[:id])"
+        flow = [{"file": p, "line": 1, "code_excerpt": excerpt} for p in blocked]
+        findings = [
+            {"file": "a.rb", "new_line": 1, "code_excerpt": excerpt, "flow": flow}
+        ]
+
+        await _verify_anchors(writer, findings)
+
+        assert reads == ["a.rb"]
+        assert [s["status"] for s in findings[0]["flow_steps"]] == ["unverified"] * 3
+        assert "flow_sink" not in findings[0]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1235,6 +1296,79 @@ class TestScanCoverageIsDisclosedInTheReport:
             _TRIAGE_TRUNCATION,
         ]
 
+    def test_a_stage_detail_is_an_info_message_after_its_summary(self, bl_writer):
+        record = {
+            "dispatched": 3,
+            "completed": 3,
+            "unit_noun": "findings",
+            "detail": "Triage dropped 1.",
+        }
+
+        report = _build_report(bl_writer, [{"file": "a.py"}], [record])
+
+        assert [m["value"] for m in _messages(report)] == [
+            "Reviewed 3 of 3 findings.",
+            "Triage dropped 1.",
+        ]
+
+    @staticmethod
+    async def _written_values(bl_writer, **kwargs):
+        written = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runWriteFile"):
+                written["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+            execute.side_effect = _fake
+            await bl_writer._execute(
+                [{"file": "a.rb", "body": "x", "line": 5}], **kwargs
+            )
+        scan = json.loads(written["contents"])["scan"]
+        return [m["value"] for m in scan["messages"]]
+
+    _UNITS = [
+        {"name": "a", "files": ["b.rb", "a.rb"]},
+        {"name": "c", "files": ["c.rb"]},
+    ]
+    _TUNER = {"globs": ["core/gate.ext"], "anchor_patterns": ["x"]}
+
+    @pytest.mark.asyncio
+    async def test_the_discovery_fingerprint_sits_before_the_anchor_message(
+        self, bl_writer
+    ):
+        values = await self._written_values(
+            bl_writer,
+            discovery_units=json.dumps(self._UNITS),
+            scan_effort="High",
+            tuner_answer=self._TUNER,
+        )
+
+        line = values[-2]
+        assert line.startswith(
+            "Discovery: effort high, 2 file groups discovered, "
+            "2 tuner-accepted globs/anchors, groups hash "
+        )
+        assert re.fullmatch(r"[0-9a-f]{12}", line.rsplit(" ", 1)[1])
+
+    @pytest.mark.asyncio
+    async def test_a_scoped_scan_reports_no_accepted_tuner_additions(self, bl_writer):
+        values = await self._written_values(
+            bl_writer,
+            discovery_units=self._UNITS,
+            tuner_answer=self._TUNER,
+            target_files="a.rb",
+        )
+
+        assert ", 0 tuner-accepted globs/anchors, " in values[-2]
+
+    @pytest.mark.asyncio
+    async def test_no_discovery_units_means_no_discovery_line(self, bl_writer):
+        values = await self._written_values(bl_writer, tuner_answer=self._TUNER)
+
+        assert not any(v.startswith("Discovery:") for v in values)
+
     def test_the_tool_declares_an_argument_for_every_stage(self):
         fields = bl.BlWriteSastReportInput.model_fields
 
@@ -1822,6 +1956,58 @@ class TestAnchorVerificationEndToEnd:
         assert entry["anchors_verified"] == 1
         assert entry["anchors_corrected"] == 0
         assert entry["anchors_unverified"] == 0
+
+
+class TestCodeFlowAcrossFiles:
+    @pytest.mark.asyncio
+    async def test_a_sink_in_another_file_is_read_and_reported_as_a_code_flow(
+        self, monkeypatch, bl_writer
+    ):
+        """A flow from the anchor's file to a sink in another file reads that file and reports the located steps."""
+        files = {
+            "routes.js": 'router.post("/orders/:id/refund", refund)\n',
+            "orders.js": "function refund(req) {\n"
+            "    const order = Order.find(req.params.id)\n"
+            "    order.refund()\n"
+            "}\n",
+        }
+        reads, writes = [], {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runReadFile"):
+                reads.append(action.runReadFile.filepath)
+                return files.get(action.runReadFile.filepath, "")
+            if action.HasField("runWriteFile"):
+                writes["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        route = 'router.post("/orders/:id/refund", refund)'
+        finding = {
+            "cwe": "CWE-639",
+            "file": "routes.js",
+            "new_line": 1,
+            "code_excerpt": route,
+            "body": "The refund route has no authorization.",
+            "flow": [
+                {"file": "routes.js", "line": 1, "code_excerpt": route},
+                {"file": "orders.js", "line": 3, "code_excerpt": "order.refund()"},
+            ],
+        }
+
+        await bl_writer._execute(json.dumps([finding]))
+
+        assert "orders.js" in reads
+        (vuln,) = json.loads(writes["contents"])["vulnerabilities"]
+        (flow,) = vuln["details"]["code_flows"]["items"]
+        assert [
+            (
+                n["node_type"],
+                n["file_location"]["file_name"],
+                n["file_location"]["line_start"],
+            )
+            for n in flow
+        ] == [("source", "routes.js", 1), ("sink", "orders.js", 3)]
 
 
 class TestPostReanchorCollapse:

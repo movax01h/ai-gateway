@@ -5,7 +5,7 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, NoReturn, Optional, get_args
+from typing import Any, Dict, Literal, NoReturn, Optional, get_args
 from uuid import uuid4
 
 import structlog
@@ -27,7 +27,7 @@ from langgraph.checkpoint.base import (  # pylint: disable=no-langgraph-langchai
 from langgraph.errors import (  # pylint: disable=no-langgraph-langchain-imports
     GraphRecursionError,
 )
-from langgraph.types import Command, Durability
+from langgraph.types import Command
 from langsmith import traceable, tracing_context
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -72,7 +72,10 @@ from duo_workflow_service.client_capabilities import (
     is_client_capable,
 )
 from duo_workflow_service.components import ToolsRegistry
-from duo_workflow_service.components.tools_registry import ceiling_exempt_tool_names
+from duo_workflow_service.components.tools_registry import (
+    ceiling_exempt_tool_names,
+    pre_approved_tool_names,
+)
 from duo_workflow_service.entities import DuoWorkflowStateType, WorkflowStatusEnum
 from duo_workflow_service.entities.server_tool_blocks import web_search_denied_domains
 from duo_workflow_service.entities.state import (
@@ -117,6 +120,7 @@ from duo_workflow_service.model_routing import (
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.status_updater.gitlab_status_updater import (
     GitLabStatusUpdater,
+    SessionAlreadyStopped,
 )
 from duo_workflow_service.tools.mcp_tools import (
     FirstPartyVerdict,
@@ -494,6 +498,8 @@ class AbstractWorkflow(ABC):
         # What promotion would cover whatever this turn's mode, to check a replayed auto_mode receipt.
         self._promotable_tools: list[str] = []
         self._ceiling_claim_unparsable = False
+        # Whether Rails' policy governs this session, a claim that failed closed included.
+        self._governance_applied = False
         self._session_url: Optional[str] = None
         self._last_gitlab_status: WorkflowStatusEventEnum | None = None
         self._first_response_metric_recorded = False
@@ -613,15 +619,23 @@ class AbstractWorkflow(ABC):
         """
         return None
 
+    def _auto_mode_classifier_reviews(self) -> bool:
+        """Whether the auto mode classifier reviews the calls auto mode promotes in this workflow."""
+        return False
+
     def _is_metadata_only(self) -> bool:
         """Whether the session exposes only run metadata: no model or user text in the live stream or audit events."""
         return self._registry_flow_id() in METADATA_ONLY_FLOWS
 
-    def _checkpoint_durability(self) -> Optional[Durability]:
+    def _checkpoint_durability(self) -> Optional[Literal["sync"]]:
         """When LangGraph saves each step's checkpoint; ``None`` keeps its default asynchronous saves.
 
         ``"sync"`` waits for each save before the next step starts, so a checkpoint GitLab refuses stops the run at the
         next step instead of when the graph exits. Subgraphs inherit the mode.
+
+        No flow may use ``"exit"``, and the return type makes mypy refuse it: LangGraph then saves one checkpoint when
+        the run ends, before it hands the saver the tasks' writes, so the save names no mailbox message and the
+        message of a turn that finished stays queued (see ``MailboxLedger``).
         """
         return "sync" if self._registry_flow_id() in SYNC_CHECKPOINT_FLOWS else None
 
@@ -781,6 +795,7 @@ class AbstractWorkflow(ABC):
                 exc_info=policies.error,
             )
             self._preapproved_tools = []
+            self._governance_applied = True
             if policies.requests_ceiling:
                 self._admin_allowed_preapprovals = set()
                 self._ceiling_claim_unparsable = True
@@ -801,6 +816,11 @@ class AbstractWorkflow(ABC):
         )
 
     async def _merge_governance_policies(self) -> None:
+        """Merge the policy Rails resolved, then the default policy for the classifier when none governs."""
+        await self._merge_rails_policies()
+        self._apply_default_policy_for_classifier()
+
+    async def _merge_rails_policies(self) -> None:
         """Merge the policy claim, or the policy Rails returned when the token has none."""
         if (
             self._merge_jwt_governance_claims()
@@ -855,6 +875,7 @@ class AbstractWorkflow(ABC):
             or bool(deny)
             or bool(self._ask_tools)
         )
+        self._governance_applied = governance_active
         if governance_active:
             # deny > ask > allow, matching Rails' resolution order, so a tool
             # named in both allow and ask still reaches the user.
@@ -929,6 +950,35 @@ class AbstractWorkflow(ABC):
             promoted_count=len(self._promoted_tools),
         )
         self.log.debug("Promoted default-ask tools", tool_names=self._promoted_tools)
+
+    def _apply_default_policy_for_classifier(self) -> None:
+        """Apply Rails' no-rules policy to an ungoverned auto mode turn, so the classifier reviews it.
+
+        In auto mode the client pre-approves every privilege group, so without a policy no call would reach the
+        classifier. This policy keeps the read-only tools and start_flows pre-approved and promotes the rest of the
+        client's pre-approvals. A policy Rails resolved, or a claim that failed closed, is left as it is.
+        """
+        can_ask_user = self._workflow_config.get("allow_agent_to_request_user", False)
+        if self._governance_applied or not (
+            can_ask_user
+            and self._auto_mode_classifier_reviews()
+            and self._auto_mode_engaged()
+        ):
+            return
+
+        allow = ceiling_exempt_tool_names(())
+        pre_approved = pre_approved_tool_names(
+            self._workflow_config.get("pre_approved_agent_privileges_names", []),
+            self._permitted_mcp_tools(),
+        ) | set(self._preapproved_tools or ())
+        self.log.info(
+            "No tool governance: applying the default policy for the classifier"
+        )
+        self._apply_tool_access_policies(
+            ToolAccessPolicies(
+                allow=sorted(allow), ceiling=True, promote=sorted(pre_approved - allow)
+            )
+        )
 
     def _auto_mode_engaged(self) -> bool:
         """Whether this turn runs in auto mode.
@@ -1300,6 +1350,7 @@ class AbstractWorkflow(ABC):
         is_infra_cancel = str(e) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
         is_invalid_request = isinstance(e, InvalidRequestException)
         is_already_finished = isinstance(e, WorkflowAlreadyFinishedException)
+        is_already_stopped = isinstance(e, SessionAlreadyStopped)
 
         self.last_error = e.__cause__ if (is_notifiable or is_notifiable_agent) else e
 
@@ -1325,6 +1376,17 @@ class AbstractWorkflow(ABC):
         if is_already_finished:
             self.log.info(
                 "Session already finished; nothing to execute",
+                workflow_id=self._workflow_id,
+            )
+            raise TraceableException(e)
+
+        # Rails stopped the session, e.g. a newer session superseded it, and rejected
+        # this run's status event. Same reasoning as above: the session ended the way
+        # Rails wants, so leave it `stopped` and write no error entry into the
+        # ui_chat_log. The server layer maps this to an OK gRPC status.
+        if is_already_stopped:
+            self.log.info(
+                "Session already stopped; ending the run",
                 workflow_id=self._workflow_id,
             )
             raise TraceableException(e)

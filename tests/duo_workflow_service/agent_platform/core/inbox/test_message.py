@@ -133,6 +133,12 @@ class TestInboundMessageTypeDerivation:
     def test_fields_carry_over(self, content, fields, expected):
         assert inbound_message("row-1", content, **fields) == expected
 
+    @pytest.mark.parametrize(
+        ("choice", "approves"), [("approve", True), ("reject", False)]
+    )
+    def test_only_an_approval_approves(self, choice, approves):
+        assert Decision(choice=choice).approves is approves
+
     @pytest.mark.parametrize("claimed", ["session_approval", "auto_mode"])
     def test_a_writer_cannot_claim_a_server_only_source(self, claimed):
         decision = Decision.optional("approve", claimed, None)

@@ -14,6 +14,8 @@ tests:unit:
   # poetry.lock change) it installs for itself, so don't wait on the build stage.
   needs: []
   script:
+    # The real-ripgrep glob test in test_bl_discovery.py needs `rg`. The test fails in CI when `rg` is missing.
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ripgrep > /dev/null
     - make test-coverage-ci
     # On MRs, check that the changed lines have test coverage. This runs here and
     # not in a separate job, because it only needs the coverage report from the
@@ -167,7 +169,8 @@ sanity-check-trigger:
   allow_failure: true  # a misconfigured child pipeline must never block MRs
   rules:
     # A Draft MR gets many pushes. On a Draft MR, the author starts the eval
-    # by hand. The merge train and the default branch still run it.
+    # by hand. Ready MRs and the default branch still run it. A merge train
+    # into main does not include this file.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true"
       changes: !reference [.duo-workflow-service-dependencies, changes]
       when: manual
@@ -205,27 +208,6 @@ regression-tests:
   variables:
     <<: *test-variables
     LS_DATASET_SPLIT: "validation_stratified_b06f4db4_p30"
-
-# DAP feature tests in core feature pages
-# See https://docs.gitlab.com/development/testing_guide/testing_ai_features/ for more information.
-feature-tests:
-  stage: test
-  needs: []
-  trigger:
-    project: gitlab-org/gitlab
-    branch: aigw/test-branch
-    strategy: depend
-  variables:
-    TRIGGERED_BY_AI_GATEWAY_PROJECT: "true"
-    TEST_AI_GATEWAY_REPO_REF: $CI_COMMIT_SHA
-    # Overriding the poetry version because the variable is conflicted with the one in gitlab-rails/gitlab-build-image
-    POETRY_VERSION: "2.2"
-  rules:
-    - if: $CI_PROJECT_PATH != "gitlab-org/modelops/applied-ml/code-suggestions/ai-assist"
-      when: never
-    - if: $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"
-    - when: manual
-      allow_failure: true
 
 .proto-variables:
   variables:

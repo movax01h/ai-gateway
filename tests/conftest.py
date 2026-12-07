@@ -149,12 +149,6 @@ def mock_client_fixture(
         yield test_client
 
 
-@pytest.fixture(name="mock_connect_vertex")
-def mock_connect_vertex_fixture():
-    with patch("ai_gateway.models.base.PredictionServiceAsyncClient"):
-        yield
-
-
 @pytest.fixture(name="mock_connect_google_genai")
 def mock_connect_google_genai_fixture():
     with patch(
@@ -217,7 +211,6 @@ def _apply_mock_tokenizer(container_application: ContainerApplication) -> None:
 @pytest.fixture(name="mock_container")
 def mock_container_fixture(
     mock_config: Config,
-    mock_connect_vertex: Mock,  # pylint: disable=unused-argument
     mock_connect_vertex_search: Mock,  # pylint: disable=unused-argument
     mock_connect_google_genai: Mock,  # pylint: disable=unused-argument
 ):

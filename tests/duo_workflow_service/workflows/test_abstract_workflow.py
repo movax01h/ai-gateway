@@ -45,6 +45,7 @@ from duo_workflow_service.components.tools_registry import (
 )
 from duo_workflow_service.entities.server_tool_blocks import web_search_denied_domains
 from duo_workflow_service.entities.state import (
+    ApprovalSource,
     MessageTypeEnum,
     ToolStatus,
     WorkflowStatusEnum,
@@ -61,6 +62,9 @@ from duo_workflow_service.gitlab.help_links import (
     gitlab_web_url,
 )
 from duo_workflow_service.gitlab.url_parser import SESSION_URL_PATH
+from duo_workflow_service.status_updater.gitlab_status_updater import (
+    SessionAlreadyStopped,
+)
 from duo_workflow_service.tools import UNTRUSTED_MCP_WARNING
 from duo_workflow_service.tracking import (
     MonitoringContext,
@@ -1859,10 +1863,17 @@ async def test_compile_and_run_graph_flushes_notifier(
     [
         InvalidRequestException("bad input"),
         WorkflowAlreadyFinishedException("already finished"),
+        SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
         Exception(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST),
         Exception("boom"),
     ],
-    ids=["invalid_request", "already_finished", "infra_cancel", "other_error"],
+    ids=[
+        "invalid_request",
+        "already_finished",
+        "already_stopped",
+        "infra_cancel",
+        "other_error",
+    ],
 )
 async def test_handle_compile_and_run_exception_flushes_notifier(workflow, error):
     """Two of these paths return before sending any event, so the flush has to come first."""
@@ -1915,25 +1926,32 @@ async def test_handle_compile_and_run_exception_run_text_is_not_marked_as_notice
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        WorkflowAlreadyFinishedException("already finished"),
+        SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
+    ],
+    ids=["already_finished", "already_stopped"],
+)
 @patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
 @patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
 @patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
-async def test_compile_and_run_graph_with_already_finished_session(
+async def test_compile_and_run_graph_with_already_ended_session(
     mock_tools_registry,
     mock_gitlab_workflow,
     mock_user_interface,
     mock_fetch_workflow_and_container_data,
     workflow,
+    error,
 ):
-    """A session Rails already reports as `finished` ends the run with no side-effects.
+    """A session Rails already reports as `finished` or `stopped` ends the run with no side-effects.
 
-    There is nothing to execute, so the Rails state must stay `finished` (no failure handling, which would drive a
-    `drop`) and the ui_chat_log of a completed session must not gain a spurious error entry.
+    There is nothing to execute, so the Rails state must stay as it is (no failure handling, which would drive a
+    `drop`) and the ui_chat_log of the session must not gain a spurious error entry.
     """
     mock_tools_registry.return_value = MagicMock()
-    mock_gitlab_workflow.return_value.__aenter__.side_effect = (
-        WorkflowAlreadyFinishedException("already finished")
-    )
+    mock_gitlab_workflow.return_value.__aenter__.side_effect = error
     mock_notifier = AsyncMock()
     mock_user_interface.return_value = mock_notifier
 
@@ -1945,13 +1963,11 @@ async def test_compile_and_run_graph_with_already_finished_session(
     ):
         await workflow._compile_and_run_graph("Test goal")
 
-    assert isinstance(
-        exc_info.value.original_exception, WorkflowAlreadyFinishedException
-    )
+    assert exc_info.value.original_exception is error
     mock_handle_failure.assert_not_called()
     mock_notifier.send_event.assert_not_called()
     # The server layer maps last_error to an OK gRPC status.
-    assert isinstance(workflow.last_error, WorkflowAlreadyFinishedException)
+    assert workflow.last_error is error
     assert workflow.is_done
 
 
@@ -4283,7 +4299,7 @@ async def _chat_prompts_for(
     )
     # _get_approvals reads only the project from the state.
     state: Any = {"project": None}
-    approval_required, _, _, _ = await agent._get_approvals(
+    approval_required, _, _, _, _ = await agent._get_approvals(
         message, workflow._preapproved_tools or [], state
     )
     return approval_required
@@ -5193,8 +5209,12 @@ async def _run_with_promotion(
     can_ask=True,
     gl_version="19.6.0",
     mode=contract_pb2.AGENT_MODE_UNSPECIFIED,
+    configure=None,
 ):
-    """Run the graph on an auto mode turn and return what ToolsRegistry.configure received and the workflow."""
+    """Run the graph on an auto mode turn and return what ToolsRegistry.configure received and the workflow.
+
+    ``configure`` replaces the stubbed registry, for a test that needs a real one.
+    """
     workflow_config["allow_agent_to_request_user"] = can_ask
     user = CloudConnectorUser(
         authenticated=True,
@@ -5212,10 +5232,12 @@ async def _run_with_promotion(
             "duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow"
         ) as mock_gitlab_workflow,
         patch(
-            "duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure"
+            "duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure",
+            side_effect=configure,
         ) as mock_configure,
     ):
-        mock_configure.return_value = MagicMock()
+        if configure is None:
+            mock_configure.return_value = MagicMock()
         mock_checkpointer = AsyncMock()
         mock_checkpointer.initial_status_event = "START"
         mock_gitlab_workflow.return_value.__aenter__.return_value = mock_checkpointer
@@ -5451,6 +5473,131 @@ async def test_a_promote_only_claim_stays_ungoverned(workflow_config, capabiliti
     assert kwargs["promoted_tools"] == []
     assert kwargs["promotable_tools"] == []
     assert workflow._preapproved_tools == ["run_command"]
+
+
+_UNGOVERNED_CLAIM = json.dumps({"allow": [], "ask": [], "deny": []})
+# Auto mode's client pre-approvals, so without a policy every call below runs without a prompt.
+_AUTO_MODE_PRIVILEGES = [
+    "read_only_files",
+    "read_write_files",
+    "run_commands",
+    "start_flows",
+]
+
+
+async def _approval_sources(
+    claim,
+    workflow_config,
+    *,
+    reviews=True,
+    mode=contract_pb2.AGENT_MODE_AUTO,
+    can_ask=True,
+    gl_version="19.6.0",
+):
+    """Run a turn through the real ToolsRegistry and return how each call would skip approval (``None``: it asks).
+
+    A call the registry doesn't pre-approve would go on to ask GitLab for a session approval, so it is ``None`` here.
+    """
+    workflow_config["agent_privileges_names"] = list(_AUTO_MODE_PRIVILEGES)
+    workflow_config["pre_approved_agent_privileges_names"] = list(_AUTO_MODE_PRIVILEGES)
+    real_configure = ToolsRegistry.configure
+    registries = []
+
+    async def configure(**kwargs):
+        registries.append(await real_configure(**kwargs))
+        return registries[-1]
+
+    with patch.object(
+        MockWorkflow, "_auto_mode_classifier_reviews", return_value=reviews
+    ):
+        await _run_with_promotion(
+            claim,
+            workflow_config,
+            [],
+            can_ask=can_ask,
+            gl_version=gl_version,
+            mode=mode,
+            configure=configure,
+        )
+
+    registry = registries[0]
+    names = ["read_file", "start_flow", "edit_file", "run_command"]
+    toolset = registry.toolset(names)
+    return {
+        name: (
+            await toolset.resolve_approval_source(name)
+            if registry.is_preapproved(name)
+            else None
+        )
+        for name in names
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@pytest.mark.parametrize(
+    ("claim", "gl_version"),
+    [
+        (_UNGOVERNED_CLAIM, "19.6.0"),
+        # A GitLab before the policy field sends no policy at all.
+        (None, "18.6.0"),
+    ],
+)
+async def test_ungoverned_auto_mode_sends_the_clients_write_pre_approvals_to_the_classifier(
+    workflow_config, claim, gl_version
+):
+    sources = await _approval_sources(claim, workflow_config, gl_version=gl_version)
+
+    assert sources == {
+        "read_file": ApprovalSource.PREAPPROVED_CONFIG,
+        "start_flow": ApprovalSource.PREAPPROVED_CONFIG,
+        "edit_file": ApprovalSource.AUTO_MODE,
+        "run_command": ApprovalSource.AUTO_MODE,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@pytest.mark.parametrize(
+    ("reviews", "mode", "can_ask"),
+    [
+        (False, contract_pb2.AGENT_MODE_AUTO, True),
+        (True, contract_pb2.AGENT_MODE_BUILD, True),
+        # --dangerously-skip-permissions and headless runs can't prompt.
+        (True, contract_pb2.AGENT_MODE_AUTO, False),
+    ],
+)
+async def test_the_client_keeps_its_pre_approvals_unless_the_classifier_reviews_the_turn(
+    workflow_config, reviews, mode, can_ask
+):
+    sources = await _approval_sources(
+        _UNGOVERNED_CLAIM, workflow_config, reviews=reviews, mode=mode, can_ask=can_ask
+    )
+
+    assert set(sources.values()) == {ApprovalSource.PREAPPROVED_CONFIG}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@pytest.mark.parametrize(
+    ("claim", "run_command"),
+    [
+        (json.dumps(_PROMOTE_CLAIM), ApprovalSource.PREAPPROVED_CONFIG),
+        # Governed with nothing to promote, such as a surface auto mode doesn't cover.
+        (
+            json.dumps({"allow": ["read_file"], "ask": [], "deny": []}),
+            ApprovalSource.PREAPPROVED_CONFIG,
+        ),
+        # A claim that failed closed stays closed.
+        ('{"allow": 5, "ceiling": true}', None),
+    ],
+)
+async def test_a_policy_from_rails_wins_over_the_default(
+    workflow_config, claim, run_command
+):
+    sources = await _approval_sources(claim, workflow_config)
+
+    assert sources["run_command"] == run_command
 
 
 @pytest.mark.asyncio

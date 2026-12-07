@@ -694,8 +694,9 @@ Example response:
 Given a prompt, the service will return one suggestion. This endpoint supports
 two versions of payloads.
 
-- If `vertex-ai` model provider is selected, we uses `code-bison@002`.
 - If `anthropic` model provider is selected, we uses `claude-2.0`.
+- Requests without `prompt_id` whose `model_provider` is neither `anthropic` nor `litellm`
+  (including `vertex-ai` or an omitted provider) return `422 Unprocessable Content`.
 
 ```plaintext
 POST /v2/code/generations
@@ -711,8 +712,8 @@ third-party model provider.
 | `prompt_version`                    | int    | yes      | The version of the prompt (option: 1).                                                                                                                                                             | `1`                       |
 | `project_path`                      | string | no       | The name of the project (max_len: **255**).                                                                                                                                            | `gitlab-orb/gitlab-shell` |
 | `project_id`                        | int    | no       | The ID of the project.                                                                                                                                                                 | `33191677`                |
-| `model_provider`                    | string | no       | The name of the model provider. Valid values are: `anthropic` and `vertex-ai`.                                                                                                         | `vertex-ai`               |
-| `model_name`                        | string | no       | The name of the model name. Valid values are: `claude-3-5-sonnet-20241022`, `claude-3-5-sonnet-20240620` if model_provider is `anthropic`.`code-bison`, `code-bison@002` if model_provider is `vertex-ai`. | `code-bison@002`          |
+| `model_provider`                    | string | no       | The name of the model provider. Valid values are: `anthropic` and `litellm`.                                                                                                           | `anthropic`               |
+| `model_name`                        | string | no       | The name of the model name. Valid values are: `claude-3-5-sonnet-20241022`, `claude-3-5-sonnet-20240620` if model_provider is `anthropic`. | `claude-3-5-sonnet-20241022` |
 | `current_file`                      | hash   | yes      | The data of the current file.                                                                                                                                                          |                           |
 | `current_file.file_name`            | string | yes      | The name of the current file (max_len: **255**).                                                                                                                                       | `README.md`               |
 | `current_file.content_above_cursor` | string | yes      | The content above cursor (max_len: **100,000**).                                                                                                                                       | `import numpy as np`      |
@@ -742,8 +743,8 @@ curl --request POST \
     }
     "telemetry": [
       {
-        "model_engine": "vertex-ai",
-        "model_name": "code-bison@002",
+        "model_engine": "anthropic",
+        "model_name": "claude-3-5-sonnet-20241022",
         "lang": "python",
         "requests": 1,
         "accepts": 1,
@@ -759,8 +760,8 @@ Example response:
 {
   "id": "id",
   "model": {
-    "engine": "vertex-ai",
-    "name": "code-bison@002",
+    "engine": "anthropic",
+    "name": "claude-3-5-sonnet-20241022",
     "lang": "python"
   },
   "experiments": [],
@@ -786,8 +787,8 @@ This accepts a pre-built `prompt` and forwards it directly to the third-party pr
 | `prompt_id`            | string  | no       | The ID of the prompt             | `123456` |
 | `project_path`                      | string | no       | The name of the project (max_len: **255**)                                                                                                                                             | `gitlab-orb/gitlab-shell`            |
 | `project_id`                        | int    | no       | The ID of the project                                                                                                                                                                  | `33191677`                           |
-| `model_provider`                    | string | no       | The name of the model provider. Valid values are: `anthropic` and `vertex-ai`. Default to `vertex-ai`.                                                                                 | `anthropic`                          |
-| `model_name`                        | string | no       | The name of the model name. Valid values are: `claude-3-5-sonnet-20241022`, `claude-3-5-sonnet-20240620` if model_provider is `anthropic`.`code-bison`, `code-bison@002` if model_provider is `vertex-ai`. | `claude-3-5-sonnet-20241022`                         |
+| `model_provider`                    | string | no       | The name of the model provider. Valid values are: `anthropic` and `litellm`.                                                                                                           | `anthropic`                          |
+| `model_name`                        | string | no       | The name of the model name. Valid values are: `claude-3-5-sonnet-20241022`, `claude-3-5-sonnet-20240620` if model_provider is `anthropic`. | `claude-3-5-sonnet-20241022`                         |
 | `model_endpoint`                     | string | no       | The endpoint for the model. | `https://api.example.com/v3` |
 | `model_api_key`                     | string | no       | The API key for the model. | `x3iJ-this-Is-key34EXam!pl3` |
 | `model_identifier`                   | string | no       | The identifier for the model. | `36381667` |

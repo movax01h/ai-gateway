@@ -32,9 +32,11 @@ CLIENT_MCP_TRUST_STRIPPED_BACKPORT_VERSIONS: dict[tuple[int, ...], Version] = {
 }
 VULNERABILITY_TRACKED_REF_VERSION = Version("19.5.0")
 ASCP_SECURITY_BOUNDARY_VERSION = Version("19.5.0")
+SECURITY_SCAN_COVERAGE_TOOLS_VERSION = Version("19.7.0")
 CREATE_DISCUSSION_AI_WORKFLOWS_SCOPE_VERSION = Version("19.4.0")
 TOOL_ACCESS_POLICIES_FIELD_VERSION = Version("19.6.0")
 CHAT_TOOL_CALL_LIMITS_VERSION = Version("19.6.0")
+SECURITY_SCAN_PROFILE_ATTACH_MODES_VERSION = Version("19.6.0")
 
 # Leading X.Y or X.Y.Z of a version string GitLab reports but PEP 440 cannot
 # parse, such as a GDK's `19.3.0-pre-g1234abcd`.
@@ -174,6 +176,13 @@ def supports_ascp_security_boundary() -> bool:
     )
 
 
+def supports_security_scan_coverage_tools() -> bool:
+    """Check if the scan coverage and scan profile fields accept an ai_workflows token (GitLab >= 19.7)."""
+    return _padded_release(get_gitlab_version()) >= _padded_release(
+        SECURITY_SCAN_COVERAGE_TOOLS_VERSION
+    )
+
+
 def supports_project_vulnerabilities_rest_scope() -> bool:
     """Check if the project vulnerabilities REST endpoint accepts an ai_workflows token.
 
@@ -299,4 +308,11 @@ def supports_chat_tool_call_limits() -> bool:
     # Compare .release so GitLab.com's 19.6.0-pre passes the 19.6.0 floor.
     return _padded_release(get_gitlab_version()) >= _padded_release(
         CHAT_TOOL_CALL_LIMITS_VERSION
+    )
+
+
+def supports_security_scan_profile_attach_modes() -> bool:
+    """Check if ``SecurityScanProfileAttachInput`` accepts ``mode`` and ``groupIds`` (GitLab >= 19.6)."""
+    return _padded_release(get_gitlab_version()) >= _padded_release(
+        SECURITY_SCAN_PROFILE_ATTACH_MODES_VERSION
     )

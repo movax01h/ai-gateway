@@ -11,11 +11,14 @@ import pytest
 import structlog.testing
 import yaml
 from gitlab_cloud_connector import GitLabUnitPrimitive
+from prometheus_client import REGISTRY
 from pydantic import SecretStr, ValidationError
 from pyfakefs.fake_filesystem import FakeFilesystem
 
 from ai_gateway.catalog import CatalogDocuments, CatalogLoadError, CatalogProvider
 from ai_gateway.config import ConfigModelCatalog
+from ai_gateway.model_selection import ModelProvenance
+from ai_gateway.model_selection import model_selection_config as module
 from ai_gateway.model_selection.model_selection_config import (
     MODEL_RESTRICTIONS_CONFIG_PATH,
     ChatAnthropicDefinition,
@@ -25,6 +28,7 @@ from ai_gateway.model_selection.model_selection_config import (
     ModelSelectionConfig,
     ModelTagEntry,
     UnitPrimitiveConfig,
+    load_model_catalog,
 )
 from ai_gateway.model_selection.models import MAX_MODEL_RETRIES
 from ai_gateway.model_selection.types import (
@@ -2900,21 +2904,521 @@ class TestCatalogSnapshot:
 
         assert not errors
 
-    def test_instance_reads_the_catalog_storage_setting(self):
-        ModelSelectionConfig._instance = None
-        mock_config = MagicMock()
-        mock_config.model_selection.default_models = {}
-        mock_config.model_selection.model_params = {}
-        mock_config.model_selection.prompt_params = {}
-        mock_config.model_selection.model_releases = None
-        mock_config.model_selection.catalog = ConfigModelCatalog(
-            storage="repo", repo_project="group/catalog", repo_token=SecretStr("t")
+
+def _provenance_model(identifier, base_model=None, provider="Anthropic", family=None):
+    lines = [
+        f"  - name: {identifier}",
+        f"    gitlab_identifier: {identifier}",
+        "    max_context_tokens: 1000",
+        "    model_class_provider: litellm",
+        "    params:",
+        f"      model: {identifier}",
+    ]
+    if provider:
+        lines.append(f"    provider: {provider}")
+    if base_model:
+        lines.append(f"    base_model: {base_model}")
+    if family:
+        lines.append("    family:")
+        lines.extend(f"      - {tag}" for tag in family)
+    return "\n".join(lines)
+
+
+def _provenance_provenance(*base_models):
+    return "".join(
+        dedent(f"""
+            {base_model}:
+                developer: "Acme"
+                developer_country: US
+                family: "Acme"
+            """)
+        for base_model in base_models
+    )
+
+
+class TestModelProvenance:
+    @pytest.fixture(name="write_catalog")
+    def write_catalog_fixture(self, tmp_path, monkeypatch):
+        def write(models: list[str], provenance: str | None = ""):
+            models_path = tmp_path / "models.yml"
+            models_path.write_text("models:\n" + "\n".join(models) + "\n")
+            unit_primitives_path = tmp_path / "unit_primitives.yml"
+            unit_primitives_path.write_text("configurable_unit_primitives: []\n")
+            restrictions_path = tmp_path / "model_restrictions.yml"
+            restrictions_path.write_text("restricted_models: []\n")
+            provenance_path = tmp_path / "model_provenance.yml"
+            if provenance is not None:
+                provenance_path.write_text(provenance)
+
+            monkeypatch.setattr(module, "MODELS_CONFIG_PATH", models_path)
+            monkeypatch.setattr(
+                module, "UNIT_PRIMITIVE_CONFIG_PATH", unit_primitives_path
+            )
+            monkeypatch.setattr(
+                module, "MODEL_RESTRICTIONS_CONFIG_PATH", restrictions_path
+            )
+            monkeypatch.setattr(module, "MODEL_PROVENANCE_CONFIG_PATH", provenance_path)
+            return ModelSelectionConfig(default_models_override={})
+
+        return write
+
+    def test_shipped_catalog_passes_validation(self):
+        ModelSelectionConfig(default_models_override={}).validate()
+
+    def test_every_hosted_model_in_shipped_catalog_has_a_readable_origin(self):
+        config = ModelSelectionConfig(default_models_override={})
+
+        hosted = [d for d in config.get_llm_definitions().values() if d.provider]
+
+        assert hosted
+        for definition in hosted:
+            assert config.provenance_for(definition.base_model) is not None, (
+                definition.gitlab_identifier
+            )
+
+    def test_hosted_model_without_base_model_fails(self, write_catalog):
+        config = write_catalog([_provenance_model("m_a")], _provenance_provenance())
+
+        with pytest.raises(ValueError, match="'m_a' has a provider but no base_model"):
+            config.validate()
+
+    def test_base_model_without_provenance_entry_fails(self, write_catalog):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")], _provenance_provenance("other")
         )
 
-        with patch(
-            "ai_gateway.model_selection.model_selection_config.get_config",
-            return_value=mock_config,
-        ):
-            instance = ModelSelectionConfig.instance()
+        with pytest.raises(ValueError, match="base_model 'm' has no entry"):
+            config.validate()
 
-        assert instance.catalog_storage == "repo"
+    def test_provenance_entry_without_base_model_fails(self, write_catalog):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")],
+            _provenance_provenance("m", "stale"),
+        )
+
+        with pytest.raises(ValueError, match="entry 'stale' matches no base_model"):
+            config.validate()
+
+    def test_missing_provenance_file_fails_validation_of_hosted_models(
+        self, write_catalog
+    ):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")], provenance=None
+        )
+
+        with pytest.raises(ValueError, match="base_model 'm' has no entry"):
+            config.validate()
+
+    def test_variants_that_disagree_on_family_fail(self, write_catalog):
+        config = write_catalog(
+            [
+                _provenance_model("m_a", base_model="m", family=["claude"]),
+                _provenance_model("m_b", base_model="m", provider="Bedrock"),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        with pytest.raises(ValueError, match="Variants of base_model 'm' disagree"):
+            config.validate()
+
+    def test_family_drift_names_the_identifiers_that_disagree(self, write_catalog):
+        config = write_catalog(
+            [
+                _provenance_model(
+                    "claude_opus_4_6", base_model="claude_opus_4_6", family=["claude"]
+                ),
+                _provenance_model(
+                    "claude_opus_4_6_other", base_model="claude_opus_4_6"
+                ),
+            ],
+            _provenance_provenance("claude_opus_4_6"),
+        )
+
+        with pytest.raises(ValueError, match=r"claude_opus_4_6_other: \[\]"):
+            config.validate()
+
+    @pytest.mark.parametrize("exempt", sorted(module._FAMILY_CHECK_EXEMPT_IDENTIFIERS))
+    def test_exempt_identifier_may_drift_on_family(self, write_catalog, exempt):
+        config = write_catalog(
+            [
+                _provenance_model("sibling", base_model="m", family=["claude"]),
+                _provenance_model(exempt, base_model="m", provider="Bedrock"),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        config.validate()
+
+    @pytest.mark.parametrize("exempt", sorted(module._FAMILY_CHECK_EXEMPT_IDENTIFIERS))
+    def test_exempt_identifier_still_drifts_in_the_shipped_catalog(self, exempt):
+        models = yaml.safe_load(module.MODELS_CONFIG_PATH.read_text())["models"]
+        by_id = {m["gitlab_identifier"]: m for m in models}
+        entry = by_id[exempt]
+        base = entry.get("base_model") or exempt
+
+        def tags(model):
+            return (
+                frozenset(model.get("family") or ())
+                - module._PROVIDER_FORMAT_FAMILY_TAGS
+            )
+
+        siblings = [
+            m
+            for m in models
+            if (m.get("base_model") or m["gitlab_identifier"]) == base
+            and m["gitlab_identifier"] != exempt
+        ]
+
+        assert any(tags(m) != tags(entry) for m in siblings), (
+            f"{exempt}'s family now matches its siblings in models.yml: "
+            "remove it from _FAMILY_CHECK_EXEMPT_IDENTIFIERS"
+        )
+
+    @pytest.mark.parametrize("exempt", sorted(module._FAMILY_CHECK_EXEMPT_IDENTIFIERS))
+    def test_exemption_does_not_hide_drift_between_other_variants(
+        self, write_catalog, exempt
+    ):
+        config = write_catalog(
+            [
+                _provenance_model("sibling_a", base_model="m", family=["claude"]),
+                _provenance_model(
+                    "sibling_b", base_model="m", provider="Vertex", family=["gpt_5"]
+                ),
+                _provenance_model(exempt, base_model="m", provider="Bedrock"),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        with pytest.raises(ValueError, match="Variants of base_model 'm' disagree"):
+            config.validate()
+
+    def test_variants_may_differ_on_completion_format(self, write_catalog):
+        config = write_catalog(
+            [
+                _provenance_model(
+                    "m_a", base_model="m", family=["completion_text", "codestral"]
+                ),
+                _provenance_model(
+                    "m_b",
+                    base_model="m",
+                    provider="Fireworks",
+                    family=["completion_fim", "codestral"],
+                ),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        config.validate()
+
+    def test_model_without_provider_needs_no_origin(self, write_catalog):
+        config = write_catalog(
+            [_provenance_model("self_hosted", provider=None)], _provenance_provenance()
+        )
+
+        config.validate()
+        assert config.provenance_for(None) is None
+
+    def test_provenance_for_known_base_model(self, write_catalog):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")], _provenance_provenance("m")
+        )
+
+        assert config.provenance_for("m") == ModelProvenance(
+            developer="Acme", developer_country="US", family="Acme"
+        )
+
+    @pytest.mark.parametrize("base_model", ["unknown", "", None])
+    def test_provenance_for_unreadable_origin_is_none(self, write_catalog, base_model):
+        config = write_catalog(
+            [_provenance_model("m_a", base_model="m")], _provenance_provenance("m")
+        )
+
+        assert config.provenance_for(base_model) is None
+
+    def test_unknown_provenance_field_is_rejected(self):
+        with pytest.raises(ValidationError):
+            ModelProvenance(
+                developer="Acme", developer_country="US", family="Acme", website="x"
+            )
+
+
+class _NamedStubCatalogProvider(_StubCatalogProvider):
+    def __init__(self, storage: str, *catalogs: CatalogDocuments | Exception) -> None:
+        super().__init__(*catalogs)
+        self._storage = storage
+
+    @property
+    def storage(self) -> str:
+        return self._storage
+
+
+def _version_metric(storage: str, version: str) -> float | None:
+    return REGISTRY.get_sample_value(
+        "model_catalog_version_info", {"storage": storage, "version": version}
+    )
+
+
+@pytest.fixture(name="no_shipped_provenance")
+def no_shipped_provenance_fixture(tmp_path, monkeypatch):
+    """Validate a stub catalog without the provenance of the models shipped in the image."""
+    provenance_path = tmp_path / "model_provenance.yml"
+    provenance_path.write_text("{}\n")
+    monkeypatch.setattr(module, "MODEL_PROVENANCE_CONFIG_PATH", provenance_path)
+
+
+@pytest.mark.usefixtures("no_shipped_provenance")
+class TestFeatureFlagRollout:
+    @pytest.fixture(name="config")
+    def config_fixture(self) -> ModelSelectionConfig:
+        return ModelSelectionConfig(
+            default_models_override={},
+            catalog_provider=_NamedStubCatalogProvider(
+                "env", _catalog("v1", "model_new")
+            ),
+            rollout_fallback_provider=_NamedStubCatalogProvider(
+                "file", _catalog("shipped", "model_old")
+            ),
+        )
+
+    def test_requests_with_the_flag_get_the_configured_catalog(self, config):
+        current_feature_flag_context.set({"ai_model_catalog"})
+
+        assert config.catalog_version == "v1"
+        assert config.get_model_for_feature("chat").gitlab_identifier == "model_new"
+
+    def test_other_requests_get_the_shipped_catalog(self, config):
+        current_feature_flag_context.set(set())
+
+        assert config.catalog_version == "shipped"
+        assert config.get_model_for_feature("chat").gitlab_identifier == "model_old"
+        with pytest.raises(ValueError, match="Invalid model identifier"):
+            config.get_model("model_new")
+
+    def test_load_at_startup_loads_and_checks_both_catalogs(self, config):
+        current_feature_flag_context.set(set())
+
+        config.load_at_startup()
+
+        assert config._snapshot is not None
+        assert config._snapshot.version == "v1"
+        assert config._rollout_fallback_snapshot is not None
+        assert config._rollout_fallback_snapshot.version == "shipped"
+        assert _version_metric("env", "v1") == 1
+        assert _version_metric("file", "shipped") == 1
+
+
+def _with_shared_model(
+    documents: CatalogDocuments,
+    restricted_to: list[str] | None = None,
+    requires_paid_credits: bool = False,
+) -> CatalogDocuments:
+    """Add model ``shared`` to a ``_catalog`` result, restricted to ``restricted_to`` when given."""
+    shared = {
+        **documents.models["models"][0],
+        "name": "shared",
+        "gitlab_identifier": "shared",
+        "requires_paid_credits": requires_paid_credits,
+        "params": {"model": "shared", "custom_llm_provider": "openai"},
+        "proxy_provider": "openai",
+    }
+    restricted = (
+        [{"identifier": "shared", "feature_settings": restricted_to}]
+        if restricted_to is not None
+        else []
+    )
+    return CatalogDocuments(
+        models={"models": [*documents.models["models"], shared]},
+        unit_primitives=documents.unit_primitives,
+        model_restrictions={"restricted_models": restricted},
+        version=documents.version,
+    )
+
+
+class TestAccessChecksDuringARollout:
+    """The flag comes from a request header, so access checks apply the stricter of both catalogs."""
+
+    @staticmethod
+    def _config(
+        configured: CatalogDocuments, shipped: CatalogDocuments
+    ) -> ModelSelectionConfig:
+        return ModelSelectionConfig(
+            default_models_override={},
+            catalog_provider=_NamedStubCatalogProvider("env", configured),
+            rollout_fallback_provider=_NamedStubCatalogProvider("file", shipped),
+        )
+
+    @pytest.fixture(
+        name="flag", params=[{"ai_model_catalog"}, set()], ids=["flag", "no-flag"]
+    )
+    def flag_fixture(self, request):
+        current_feature_flag_context.set(request.param)
+
+    @pytest.mark.parametrize(
+        ("configured_flows", "shipped_flows", "expected"),
+        [
+            (["flow_a"], None, frozenset({"flow_a"})),
+            (None, ["flow_b"], frozenset({"flow_b"})),
+            (["flow_a", "flow_b"], ["flow_b", "flow_c"], frozenset({"flow_b"})),
+            (None, None, None),
+        ],
+        ids=["configured-only", "shipped-only", "both", "neither"],
+    )
+    @pytest.mark.usefixtures("flag")
+    def test_a_model_either_catalog_restricts_is_restricted(
+        self, configured_flows, shipped_flows, expected
+    ):
+        config = self._config(
+            _with_shared_model(_catalog("v1", "model_new"), configured_flows),
+            _with_shared_model(_catalog("shipped", "model_old"), shipped_flows),
+        )
+
+        assert config.restricted_flows_for(["shared"]) == expected
+        assert config.all_restricted_flows() == frozenset(
+            [*(configured_flows or []), *(shipped_flows or [])]
+        )
+
+    @pytest.mark.parametrize(
+        ("configured_flows", "shipped_flows", "expected"),
+        [
+            (["flow_a"], None, []),
+            (None, ["flow_a"], []),
+            (None, None, ["shared"]),
+        ],
+        ids=["configured-only", "shipped-only", "neither"],
+    )
+    @pytest.mark.usefixtures("flag")
+    def test_the_proxy_leaves_out_a_model_either_catalog_restricts(
+        self, configured_flows, shipped_flows, expected
+    ):
+        config = self._config(
+            _with_shared_model(_catalog("v1", "model_new"), configured_flows),
+            _with_shared_model(_catalog("shipped", "model_old"), shipped_flows),
+        )
+
+        assert config.get_proxy_models_for_provider("openai") == expected
+
+    @pytest.mark.parametrize(
+        ("configured_paid", "shipped_paid", "expected"),
+        [(True, False, ["shared"]), (False, True, ["shared"]), (False, False, [])],
+        ids=["configured-only", "shipped-only", "neither"],
+    )
+    @pytest.mark.usefixtures("flag")
+    def test_a_model_either_catalog_marks_as_paid_is_paid(
+        self, configured_paid, shipped_paid, expected
+    ):
+        config = self._config(
+            _with_shared_model(
+                _catalog("v1", "model_new"), requires_paid_credits=configured_paid
+            ),
+            _with_shared_model(
+                _catalog("shipped", "model_old"), requires_paid_credits=shipped_paid
+            ),
+        )
+
+        assert config.paid_credit_models_for(["shared"]) == expected
+
+
+@pytest.mark.usefixtures("no_shipped_provenance")
+class TestLoadAtStartup:
+    def test_does_nothing_for_the_shipped_files(self):
+        provider = _NamedStubCatalogProvider("file", _catalog("v1", "model_a"))
+        config = ModelSelectionConfig(
+            default_models_override={}, catalog_provider=provider
+        )
+
+        config.load_at_startup()
+
+        assert provider.loads == 0
+
+    def test_loads_a_catalog_from_another_storage(self):
+        provider = _NamedStubCatalogProvider("env", _catalog("v9", "model_a"))
+        config = ModelSelectionConfig(
+            default_models_override={}, catalog_provider=provider
+        )
+
+        with structlog.testing.capture_logs() as logs:
+            config.load_at_startup()
+
+        assert provider.loads == 1
+        assert config.catalog_version == "v9"
+        assert _version_metric("env", "v9") == 1
+        assert {
+            "event": "Model catalog loaded",
+            "log_level": "info",
+            "catalog_storage": "env",
+            "catalog_version": "v9",
+        } in logs
+
+    def test_an_inconsistent_catalog_stops_startup(self):
+        inconsistent = _catalog("v2", "model_a")
+        inconsistent.unit_primitives["configurable_unit_primitives"][0][
+            "default_models"
+        ] = ["missing_model"]
+        config = ModelSelectionConfig(
+            default_models_override={},
+            catalog_provider=_NamedStubCatalogProvider("env", inconsistent),
+        )
+
+        with pytest.raises(ValueError, match="missing_model"):
+            config.load_at_startup()
+
+        assert _version_metric("env", "v2") is None
+
+    def test_an_override_that_does_not_fit_the_catalog_stops_startup(self):
+        config = ModelSelectionConfig(
+            default_models_override={"chat": ["model_from_another_catalog"]},
+            catalog_provider=_NamedStubCatalogProvider(
+                "env", _catalog("v3", "model_a")
+            ),
+        )
+
+        with pytest.raises(ValueError, match="model_from_another_catalog"):
+            config.load_at_startup()
+
+    def test_load_model_catalog_uses_the_instance(self):
+        with patch.object(ModelSelectionConfig, "instance") as instance:
+            load_model_catalog()
+
+        instance.return_value.load_at_startup.assert_called_once_with()
+
+
+def test_a_new_version_marks_the_previous_one_as_no_longer_in_use():
+    config = ModelSelectionConfig(
+        default_models_override={},
+        catalog_provider=_NamedStubCatalogProvider(
+            "metric-test", _catalog("v1", "model_a"), _catalog("v2", "model_b")
+        ),
+    )
+
+    config.refresh()
+    config.refresh()
+
+    assert _version_metric("metric-test", "v1") == 0
+    assert _version_metric("metric-test", "v2") == 1
+
+
+@pytest.mark.parametrize(
+    ("storage", "rollout", "has_fallback"),
+    [("env", True, True), ("env", False, False), ("file", True, False)],
+)
+def test_instance_reads_the_rollout_setting(storage, rollout, has_fallback):
+    ModelSelectionConfig._instance = None
+    mock_config = MagicMock()
+    mock_config.model_selection.default_models = {}
+    mock_config.model_selection.model_params = {}
+    mock_config.model_selection.prompt_params = {}
+    mock_config.model_selection.model_releases = None
+    mock_config.model_selection.catalog = ConfigModelCatalog(
+        storage=storage,
+        content=SecretStr("models: []") if storage == "env" else None,
+        feature_flag_rollout=rollout,
+    )
+
+    with patch(
+        "ai_gateway.model_selection.model_selection_config.get_config",
+        return_value=mock_config,
+    ):
+        instance = ModelSelectionConfig.instance()
+
+    assert instance.catalog_storage == storage
+    assert (instance._rollout_fallback_provider is not None) == has_fallback

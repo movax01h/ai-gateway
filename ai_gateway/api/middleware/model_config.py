@@ -19,7 +19,8 @@ from ai_gateway.model_metadata import (
     create_model_metadata,
     drop_default_model_ref,
 )
-from ai_gateway.model_selection import ModelSelectionError
+from ai_gateway.model_selection import ModelBoundaryRefusal, ModelSelectionError
+from ai_gateway.model_selection.boundary import check_model_metadata
 from lib.context import StarletteUser, current_model_metadata_context
 
 log = structlog.stdlib.get_logger("model_config")
@@ -119,6 +120,8 @@ class ModelConfigMiddleware:
                     if isinstance(metadata, dict):
                         metadata = remap_code_suggestion_metadata(metadata)
                     client_model_metadata = create_model_metadata(metadata)
+                    # Before the allowlist, whose fallback would replace a model the boundary refuses.
+                    check_model_metadata(client_model_metadata)
                     path = scope.get("path", "")
                     if prompt_id := _route_prompt_id(path):
                         prompt_model_check_context.set(
@@ -144,7 +147,15 @@ class ModelConfigMiddleware:
             except IamRoleNotAllowedError as exc:
                 return JSONResponse(status_code=422, content={"detail": str(exc)})
             except ModelSelectionError as exc:
-                return JSONResponse(status_code=403, content={"detail": str(exc)})
+                # A boundary refusal carries its fields at the top level of the body, and in the access log as the
+                # exception handler records them.
+                if isinstance(exc, ModelBoundaryRefusal):
+                    starlette_context["http_exception_details"] = exc.message
+                    starlette_context.update(exc.log_fields())
+                    content = exc.body()
+                else:
+                    content = {"detail": str(exc)}
+                return JSONResponse(status_code=403, content=content)
             except (json.JSONDecodeError, UnicodeDecodeError):
                 pass
             except ValueError as error:

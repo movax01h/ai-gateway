@@ -51,6 +51,8 @@ class EventContext(BaseModel):
     global_user_id: Optional[str] = None
     user_id: Optional[str] = None
     user_type: Optional[str] = None
+    billing_subject_id: Optional[str] = None
+    billing_subject_global_user_id: Optional[str] = None
     context_generated_at: Optional[str] = None
     extra: Dict[str, Any] = Field(default_factory=dict)
     is_gitlab_team_member: Optional[bool] = None

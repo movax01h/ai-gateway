@@ -151,6 +151,7 @@ matches across all three counters. Unexpected values are recorded as `unknown`.
 | `billing_events_emitted_total` | Counter | `event_type` | A billing attempt starts while billing events are enabled, counted once per attempt. This is the expected count. See the following ownership list. |
 | `billing_events_delivered_total` | Counter | `event_type` | The billing endpoint accepts an event (`on_success`). An event that succeeds after a retry is counted once. |
 | `billing_events_dropped_total` | Counter | `reason`, `event_type` | An event is lost before delivery. `reason` is `missing_field` or `http_error`. See the following list. |
+| `billing_events_partial_billing_subject_total` | Counter | `event_type` | An event has only one of the two billing subject IDs. The client bills the user and sends the event. See the following note. |
 
 Each billing attempt is counted in `billing_events_emitted_total` exactly once, by its entry point:
 
@@ -163,19 +164,24 @@ Each billing attempt is counted in `billing_events_emitted_total` exactly once, 
 
 `billing_events_delivered_total` and the `http_error` drops are always counted by the client.
 
+`billing_events_partial_billing_subject_total` counts events that have `billing_subject_id` or
+`billing_subject_global_user_id`, but not both. GitLab sets the two token claims together, so any increase means that a
+component lost one claim while it copied the claims. The client then bills the user and logs `Partial billing subject,
+billing the user` with the `correlation_id`. The event is not dropped, so this counter does not change the ratio.
+
 `reason` values for `billing_events_dropped_total`:
 
 - `missing_field`: the event is rejected before it is handed to Snowplow. In `BillingEventService.track_billing`, no
   LLM operations are available or an operation from the request context fails validation. In the client, `quantity` is
-  not positive or the `BillingEventContext` fails validation. The error is still raised to the caller.
+  negative or the `BillingEventContext` fails validation. The error is still raised to the caller.
 - `http_error`: the endpoint returns a status code that Snowplow does not retry (`400`, `401`, `403`, `410`, or `422`).
   Retryable failures (other non-2xx codes and request exceptions) go back into the buffer for another attempt and are
   not counted.
 
 Every known series is initialized at 0 when the counters are created: each `BillingEvent` value for emitted, each
-`BillingEvent` value and `unknown` for delivered, and each `reason` and `event_type` combination (including `unknown`)
-for dropped. The series exist from process start, so if the billing endpoint is down from the time a pod starts, the
-ratio returns 0 rather than no data and the alert can fire.
+`BillingEvent` value and `unknown` for delivered, each `reason` and `event_type` combination (including `unknown`)
+for dropped, and each `BillingEvent` value for partial billing subject. The series exist from process start, so if the
+billing endpoint is down from the time a pod starts, the ratio returns 0 rather than no data and the alert can fire.
 
 The reconciliation ratio is delivered divided by emitted:
 

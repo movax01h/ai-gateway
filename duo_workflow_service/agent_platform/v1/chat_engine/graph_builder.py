@@ -5,11 +5,9 @@ from duo_workflow_service.agent_platform.v1.components.base import (
     BaseComponent,
     EndComponent,
 )
-from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
     FlowGraph,
     FlowGraphBuilder,
-    declared_edges,
     reachable,
 )
 from duo_workflow_service.entities.state import WorkflowStatusEnum
@@ -47,25 +45,13 @@ class ChatGraphBuilder(FlowGraphBuilder):
         return {"end": end_component, "abort": abort_component}
 
     @override
-    def _build_routers(
-        self,
-        flow_config: FlowConfig,
-        components: dict[str, BaseComponent],
-        graph: FlowGraph,
-    ) -> None:
-        """Attach the declared routers once every turn is known to be able to end.
+    def _check_edges(self, entry_point: str, edges: dict[str, set[str]]) -> None:
+        """Reject the graph unless every turn can end.
 
         A component reachable from the entry that cannot reach ``end`` would
         leave a turn with no boundary: a dead end, or a loop with no way out.
         The graph is rejected before any router attaches.
         """
-        entry_point = flow_config.flow.entry_point
-        if entry_point is None:
-            raise ValueError(
-                "Can not build flow graph: entry_point is not defined in the flow config."
-            )
-
-        edges = declared_edges(flow_config.routers)
         can_end = reachable("end", _reversed(edges))
         stranded = sorted(
             reachable(entry_point, edges) - can_end - _TERMINAL_COMPONENT_NAMES
@@ -77,8 +63,6 @@ class ChatGraphBuilder(FlowGraphBuilder):
                 "from the entry has to route to `end`, directly or through other "
                 "components."
             )
-
-        super()._build_routers(flow_config, components, graph)
 
 
 def _reversed(edges: dict[str, set[str]]) -> dict[str, set[str]]:

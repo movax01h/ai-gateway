@@ -37,7 +37,9 @@ class ContainerPlatform(containers.DeclarativeContainer):
     )
 
     internal_event = providers.Container(
-        ContainerInternalEvent, config=config.internal_event
+        ContainerInternalEvent,
+        config=config.internal_event,
+        environment=config.environment,
     )
 
     billing_event = providers.Container(

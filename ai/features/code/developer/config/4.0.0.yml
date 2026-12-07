@@ -5,6 +5,9 @@ components:
   - name: "developer_agent"
     type: AgentComponent
     prompt_id: "developer_agent_prompt"
+    # Set here until the chat-partial defaults apply to every agent component (#4215). With workspace agents,
+    # this component is built as a SupervisorAgentComponent.
+    require_tool_approval: true
     inputs:
       - from: "context:project_id"
         as: "project_id"
@@ -36,6 +39,7 @@ components:
       - "mkdir"
       - "todo_write"
       - "run_command"
+      - "notify_me_when"
 
     identical_tool_call_limit: 3
     max_cycles: 2800

@@ -1,5 +1,5 @@
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 import requests
 import structlog
@@ -16,6 +16,9 @@ from lib.internal_events.context import (
     tracked_internal_events,
 )
 from lib.snowplow import LoggingAsyncEmitter, set_bearer_token
+
+if TYPE_CHECKING:
+    from lib.unified_events.service import UnifiedEventService
 
 __all__ = ["InternalEventsClient"]
 
@@ -41,9 +44,33 @@ class InternalEventsClient:
         batch_size: int,
         thread_count: int,
         api_key: Optional[SecretStr] = None,
+        unified_event_service: Optional["UnifiedEventService"] = None,
+        proxy_routed_events: Iterable[str] = (),
     ) -> None:
         self._logger = structlog.stdlib.get_logger("internal_events_client")
         self.enabled = enabled
+        self._unified_event_service = unified_event_service
+        self._proxy_routed_events = frozenset(proxy_routed_events)
+
+        if self._proxy_routed_events:
+            routed = sorted(self._proxy_routed_events)
+            if unified_event_service is None or not unified_event_service.enabled:
+                self._logger.warning(
+                    "proxy_routed_events is set but the events sidecar is disabled, "
+                    "so events still go through Snowplow",
+                    proxy_routed_events=routed,
+                )
+            elif not enabled:
+                self._logger.warning(
+                    "proxy_routed_events is set but internal events are disabled, "
+                    "so no events are sent",
+                    proxy_routed_events=routed,
+                )
+            else:
+                self._logger.info(
+                    "Events routed only through the events proxy",
+                    proxy_routed_events=routed,
+                )
 
         if enabled:
             self._session = requests.Session()
@@ -133,6 +160,20 @@ class InternalEventsClient:
             property=event_payload.get("se_pr"),
         )
 
+    def routes_to_proxy(self, event_name: str) -> bool:
+        """Whether the event goes only through the events proxy.
+
+        True when internal events are enabled, the event is in
+        ``proxy_routed_events`` and the unified event service is present and
+        enabled.
+        """
+        return (
+            self.enabled
+            and event_name in self._proxy_routed_events
+            and self._unified_event_service is not None
+            and self._unified_event_service.enabled
+        )
+
     def track_event(
         self,
         event_name: str,
@@ -141,7 +182,14 @@ class InternalEventsClient:
         ai_context: Optional[AIContext] = None,
         **kwargs,
     ) -> None:
-        """Send internal event to Snowplow.
+        """Send internal event to Snowplow, or to the events proxy if routed there.
+
+        When internal events are disabled nothing is sent. An event listed in
+        ``proxy_routed_events`` goes only through the events proxy (when the
+        proxy is enabled). If the proxy does not queue it (validation fails,
+        too many sends are pending) or an
+        explicit ``ai_context`` is given, it goes through the Snowplow path
+        instead. Once queued it is never resent, to avoid duplicates.
 
         Args:
             event_name: The name of the event. It should follow
@@ -156,19 +204,51 @@ class InternalEventsClient:
                 ``ephemeral_5m_input_tokens``, ``ephemeral_1h_input_tokens``) on the explicit
                 context also take precedence. Passing this parameter is the preferred path for
                 new callers; the implicit extraction from ``extra``/``kwargs`` is retained for
-                backwards compatibility.
+                backwards compatibility. It is not forwarded to the events proxy,
+                so a routed event with an explicit ``ai_context`` is sent through
+                Snowplow instead.
         """
         if not self.enabled:
             self._logger.debug("Internal events disabled")
             return
 
+        if self.routes_to_proxy(event_name):
+            service = self._unified_event_service
+            assert service is not None
+            if (
+                ai_context is None
+                and service.track(
+                    event_name, additional_properties, category, routed=True, **kwargs
+                )
+                is None
+            ):
+                return
+
+        self._track_via_sdk(
+            event_name, additional_properties, category, ai_context, **kwargs
+        )
+
+    def _track_via_sdk(
+        self,
+        event_name: str,
+        additional_properties: Optional[InternalEventAdditionalProperties],
+        category: Optional[str],
+        ai_context: Optional[AIContext],
+        **kwargs,
+    ) -> None:
         if additional_properties is None:
             additional_properties = InternalEventAdditionalProperties()
 
         context: EventContext = current_event_context.get()
         self._logger.info("Tracking internal event", event_name=event_name)
         new_context = {
-            **context.model_dump(exclude={"user_id"}),
+            **context.model_dump(
+                exclude={
+                    "user_id",
+                    "billing_subject_id",
+                    "billing_subject_global_user_id",
+                }
+            ),
             **kwargs,
         }
         # Merge the request-scoped context extra (e.g. the client-supplied

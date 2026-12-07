@@ -8,6 +8,7 @@ import asyncio
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -285,7 +286,11 @@ class TestFindFilesPatterns:
             dirs[named[-1]] = "not_" + dirs[named[-1]]
             assert not _glob_match("/".join(dirs + [name]), wire), glob
 
-    @pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+    # CI installs ripgrep for `tests:unit`, so the test must run there and not skip.
+    @pytest.mark.skipif(
+        shutil.which("rg") is None and "CI" not in os.environ,  # pylint: disable=direct-environment-variable-reference
+        reason="needs ripgrep",
+    )
     def test_glob_model_agrees_with_real_ripgrep_for_every_authz_glob(self, tmp_path):
         # `_glob_match` is hand-written; the executor runs `rg --files -g <pattern>`.
         # Per glob: a top-level, a nested and a wrong-extension sample.
@@ -515,6 +520,17 @@ class TestExecuteScopedScan:
         )
         assert (fired, selections) == ([], 0)
         assert [u["files"] for u in out] == [[path]]
+
+    def test_the_scoped_scan_logs_the_groups_hash(self, monkeypatch):
+        with structlog.testing.capture_logs() as logs:
+            out, _, _ = self._run(
+                monkeypatch, files_per_unit=8, max_units=150, target_files="a/one.rb"
+            )
+
+        scoped = next(
+            e for e in logs if e["event"] == "bl_discover_and_cluster scoped_scan"
+        )
+        assert scoped["groups_hash"] == bl_units.groups_hash(out)
 
     def test_scoped_pool_is_exactly_the_named_files(self, monkeypatch):
         named = ["a/one.rb", "b/two.go", "c/three.ex"]
@@ -958,6 +974,20 @@ class TestLogging:
             _execute(files_per_unit=8, max_units=5, project_id=42, branch="main")
         out = next(e for e in logs if e["event"] == "bl_discover_and_cluster output")
         assert (out["project_id"], out["branch"]) == (42, "main")
+
+    def test_the_groups_hash_is_logged_and_follows_the_selection(self, monkeypatch):
+        def run(paths):
+            _install(monkeypatch, paths)
+            with structlog.testing.capture_logs() as logs:
+                _execute(files_per_unit=8, max_units=5)
+            return next(
+                e for e in logs if e["event"] == "bl_discover_and_cluster output"
+            )
+
+        first = run("app/policies/a_policy.ext\n")["groups_hash"]
+        assert re.fullmatch(r"[0-9a-f]{12}", first)
+        assert run("app/policies/a_policy.ext\n")["groups_hash"] == first
+        assert run("app/policies/b_policy.ext\n")["groups_hash"] != first
 
     def test_accepted_tuner_patterns_are_logged(self, monkeypatch):
         bulk = "".join(f"bulk/b{i}.ext\n" for i in range(51))

@@ -1,0 +1,286 @@
+# Standard Duo Code Review: one investigative reviewer agent, a summary written
+# from the findings that pass the confidence gate, and a deterministic publish
+# step. No finding passes through a model after the reviewer writes it; the
+# confidence gate is the only (counted) drop.
+# The same steps run on a merge request and on a local checkout: `surface` tells
+# the first step where to read the change and the last whether to post it.
+# A dev version until it is evaluated on merge requests: only an exact pin runs it.
+# Epic: https://gitlab.com/groups/gitlab-org/-/work_items/21524
+
+version: "v1"
+
+environment: ambient
+
+components:
+  # Step 1: Fetch title, description, custom instructions and diffs in one call.
+  - name: "fetch_mr_data"
+    type: DeterministicStepComponent
+    tool_name: "build_review_merge_request_context"
+    inputs:
+      - from: "context:project_id"
+        as: "project_id"
+      # Absent on a checkout, which has no merge request.
+      - from: "context:inputs.agent_platform_resource_context.merge_request_id"
+        as: "merge_request_iid"
+        optional: true
+      # Absent means merge_request.
+      - from: "context:inputs.code_review_context.surface"
+        as: "surface"
+        optional: true
+      # Which local change to review. Used on a checkout only, where an unknown
+      # ref fails this step instead of reviewing a different change. An unknown
+      # mode fails it on either surface.
+      - from: "context:inputs.code_review_context.mode"
+        as: "mode"
+        optional: true
+      - from: "context:inputs.code_review_context.base_ref"
+        as: "base_ref"
+        optional: true
+      # The reviewer reads files on demand; preloaded contents were ~68% of the
+      # payload, re-billed every cycle, with no recall gain.
+      - from: "true"
+        as: "only_diffs"
+        literal: true
+      # The publish step renders the custom-instruction attribution itself.
+      - from: "false"
+        as: "include_instruction_format_hint"
+        literal: true
+      # The reviewer's coverage checklist.
+      - from: "true"
+        as: "include_changed_files_list"
+        literal: true
+      # Marks the lines added since the previous review.
+      - from: "context:inputs.code_review_context.last_reviewed_head_sha"
+        as: "baseline_sha"
+        optional: true
+    ui_log_events:
+      - "on_tool_execution_success"
+      - "on_tool_execution_failed"
+
+  # Step 2: Detect in code whether the review context was truncated. No UI log,
+  # so the large context stays out of the chat log; only the small result
+  # reaches publish_review. It runs ahead of the reviewer because a step carries
+  # one router, and fetch_mr_data's is taken by the failure check.
+  - name: "check_truncation"
+    type: DeterministicStepComponent
+    tool_name: "detect_review_context_truncation"
+    inputs:
+      - from: "context:fetch_mr_data.tool_responses"
+        as: "review_context"
+        optional: true
+
+  # Step 3: The inline threads this bot started on earlier reviews, with any human
+  # replies. Skipped by the router on a first review and on a checkout.
+  - name: "fetch_existing_discussions"
+    type: DeterministicStepComponent
+    tool_name: "list_mr_discussions"
+    inputs:
+      - from: "context:project_id"
+        as: "project_id"
+      - from: "context:inputs.agent_platform_resource_context.merge_request_id"
+        as: "merge_request_iid"
+        optional: true
+      - from: "context:inputs.code_review_context.duo_code_review_bot_name"
+        as: "only_from_author"
+        optional: true
+      - from: "true"
+        as: "only_resolvable"
+        literal: true
+    ui_log_events:
+      - "on_tool_execution_success"
+      - "on_tool_execution_failed"
+
+  # Step 4: The reviewer, with read-only repository tools.
+  - name: "review"
+    type: AgentComponent
+    prompt_id: "standard_code_review_reviewer"
+    prompt_version: "2.0.0-dev"
+    response_schema_id: "code_review_findings"
+    response_schema_version: "^2.0.0"
+    max_cycles: 50
+    inputs:
+      - from: "context:project_id"
+        as: "project_id"
+      - from: "context:inputs.agent_platform_resource_context.merge_request_id"
+        as: "merge_request_iid"
+        optional: true
+      - from: "context:fetch_mr_data.tool_responses"
+        as: "mr_data"
+      - from: "context:fetch_existing_discussions.tool_responses"
+        as: "existing_discussions"
+        optional: true
+      - from: "context:inputs.code_review_context.duo_code_review_bot_name"
+        as: "duo_code_review_bot_name"
+        optional: true
+      - from: "context:inputs.code_review_context.last_reviewed_head_sha"
+        as: "last_reviewed_head_sha"
+        optional: true
+      - from: "context:inputs.code_review_context.surface"
+        as: "surface"
+        optional: true
+    toolset:
+      # The repository is checked out on both surfaces, so these read local disk
+      # instead of a round trip per file.
+      - "grep"
+      - "read_file"
+      - "read_files"
+      - "find_files"
+      - "list_dir"
+      # A merge request workload checks out one revision, so other refs and history
+      # stay on the API.
+      - "get_repository_file"
+      - "list_commits"
+      - "get_commit_diff"
+      # Cross-repo reach: the checkout is this project only, and this covers what isn't.
+      - "gitlab_api_get"
+      # A local checkout has its own history, including commits that were never
+      # pushed. A toolset cannot vary by input, so the prompt names the tools for
+      # the surface it runs on.
+      - "list_local_commits"
+      - "get_local_commit_diff"
+    ui_log_events:
+      - "on_tool_execution_success"
+      - "on_tool_execution_failed"
+      - "on_agent_final_answer"
+
+  # Step 5: Apply the confidence gate in code, so the summary step never sees a
+  # finding that will not be posted (ai-assist#3606).
+  - name: "gate_findings"
+    type: DeterministicStepComponent
+    tool_name: "finalize_code_review_findings"
+    inputs:
+      - from: "context:review.final_answer.findings"
+        as: "findings"
+      # min_confidence 5 comes from the Sonnet 5.5 xhigh sweep (gitlab#637410).
+      - from: &min_confidence "5"
+        as: "min_confidence"
+        literal: true
+
+  # Step 6: Write the summary from what will be posted.
+  - name: "summarize"
+    type: AgentComponent
+    prompt_id: "standard_code_review_summarizer"
+    prompt_version: "^1.0.0"
+    response_schema_id: "code_review_summary"
+    response_schema_version: "^1.0.0"
+    inputs:
+      - from: "context:gate_findings.tool_responses.findings"
+        as: "findings"
+      - from: "context:review.final_answer.previous_findings"
+        as: "previous_findings"
+        optional: true
+      - from: "context:review.final_answer.checks"
+        as: "checks"
+        optional: true
+    toolset: []
+    ui_log_events:
+      - "on_agent_final_answer"
+
+  # Step 7: Publish in pure code from the reviewer's schema-validated answer.
+  # `findings` is required so a missing answer fails the flow instead of posting
+  # a clean review. On a checkout the tool returns the finalized review instead
+  # of posting it.
+  - name: "publish_review"
+    type: DeterministicStepComponent
+    tool_name: "post_duo_code_review_findings"
+    inputs:
+      - from: "context:project_id"
+        as: "project_id"
+      - from: "context:inputs.agent_platform_resource_context.merge_request_id"
+        as: "merge_request_iid"
+        optional: true
+      - from: "context:review.final_answer.findings"
+        as: "findings"
+      - from: "context:summarize.final_answer.summary"
+        as: "summary"
+        optional: true
+      - from: "context:review.final_answer.previous_findings"
+        as: "previous_findings"
+        optional: true
+      - from: "context:fetch_existing_discussions.tool_responses"
+        as: "existing_discussions"
+        optional: true
+      - from: *min_confidence
+        as: "min_confidence"
+        literal: true
+      - from: "context:check_truncation.tool_responses"
+        as: "review_truncation"
+        optional: true
+      - from: "context:inputs.code_review_context.surface"
+        as: "surface"
+        optional: true
+    ui_log_events:
+      - "on_tool_execution_success"
+      - "on_tool_execution_failed"
+
+routers:
+  - from: "fetch_mr_data"
+    condition:
+      # A checkout with nothing to review fails this step, as does a merge request
+      # Rails could not resolve. Neither may reach the reviewer.
+      input: "context:fetch_mr_data.execution_result"
+      routes:
+        "success": "check_truncation"
+        "default_route": "abort"
+  - from: "check_truncation"
+    condition:
+      # Absent exactly when the bot has never published a comment on this merge
+      # request, and always on a checkout, so there are no threads to fetch.
+      input:
+        from: "context:inputs.code_review_context.last_reviewed_head_sha"
+        optional: true
+      routes:
+        "None": "review"
+        "default_route": "fetch_existing_discussions"
+  - from: "fetch_existing_discussions"
+    to: "review"
+  - from: "review"
+    to: "gate_findings"
+  - from: "gate_findings"
+    to: "summarize"
+  - from: "summarize"
+    to: "publish_review"
+  - from: "publish_review"
+    condition:
+      # DeterministicStepComponent catches a failed post, or a missing findings input, and
+      # exits through the same route as a published review.
+      # See https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/2789
+      input: "context:publish_review.execution_result"
+      routes:
+        "success": "end"
+        "default_route": "abort"
+
+flow:
+  entry_point: "fetch_mr_data"
+  inputs:
+    # Sent by the additional_context_resolver on the code_review/v1 catalog entry.
+    - category: code_review_context
+      version_constraint: "^1.0.0"
+      input_schema:
+        duo_code_review_bot_name:
+          type: string
+          description: Username of the bot that authors Duo Code Review comments
+          optional: true
+        last_reviewed_head_sha:
+          type: string
+          description: Head commit SHA of the merge request at the previous review
+          optional: true
+        surface:
+          type: string
+          description: Where the change under review lives, merge_request or checkout. Absent means merge_request.
+          optional: true
+        mode:
+          type: string
+          description: Checkout only. working_tree (the default) includes uncommitted changes; branch reviews commits only.
+          optional: true
+        base_ref:
+          type: string
+          description: Checkout only. Ref to diff against. Absent means the project's default branch.
+          optional: true
+    # Built by Rails from the merge request the session is linked to. Not sent for a checkout.
+    - category: agent_platform_resource_context
+      version_constraint: "^1.0.0"
+      input_schema:
+        merge_request_id:
+          type: string
+          description: IID of the merge request under review.

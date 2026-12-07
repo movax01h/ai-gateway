@@ -351,6 +351,7 @@ class ToolInfo(TypedDict):
     # don't know the key drop it, so `tool_response` stays the display text.
     sources: NotRequired[list[SourceLink]]
     suggested_patterns: NotRequired[list[str]]
+    policy_message: NotRequired[str]
     # Semantic version of the tool that produced this entry (from
     # ``DuoBaseTool.tool_version``). Lets the client version the tool→component
     # contract for generative UI. Source/server identity for MCP tools is a
@@ -572,6 +573,7 @@ class ChatWorkflowState(TypedDict):
     # Approval source of each call in that AIMessage that skipped approval, keyed by tool-call
     # id; replayed on approval resume since the per-invocation registry doesn't survive it.
     tool_call_skip_sources: NotRequired[dict[str, str] | None]
+    tool_call_policy_denials: NotRequired[dict[str, str] | None]
     # Reset only by a new user message, so approving tools cannot restart the count.
     tool_call_budget: NotRequired[ToolCallBudget]
 

@@ -47,6 +47,7 @@ from ai_gateway.model_selection import (
     RestrictedModelAccessError,
     ensure_paid_credits_model_access,
     ensure_restricted_model_access,
+    load_model_catalog,
 )
 from ai_gateway.prompts import BasePromptRegistry
 from ai_gateway.response_schemas.registry import schema_index
@@ -138,6 +139,7 @@ from duo_workflow_service.status_updater.gitlab_status_updater import (
     BadStatusEvent,
     CreatedWorkflowHasCheckpoints,
     ForbiddenStatusEvent,
+    SessionAlreadyStopped,
 )
 from duo_workflow_service.structured_logging import set_workflow_id, setup_logging
 from duo_workflow_service.tools.duo_base_tool import (
@@ -203,11 +205,14 @@ from lib.internal_events.context import (
 from lib.internal_events.event_enum import EventEnum, EventLabelEnum, EventPropertyEnum
 from lib.jwt import (
     FEATURE_ENABLEMENT_TYPE_CLAIM,
+    GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM,
+    GITLAB_BILLING_SUBJECT_ID_CLAIM,
     PAID_CREDIT_MODELS_ALLOWED_CLAIM,
     instance_uid_claim,
     load_signing_key,
     trusted_instance_id,
 )
+from lib.jwt.user_identity import global_user_id_from_claims_extra
 from lib.usage_quota import UsageQuotaEvent
 from lib.usage_quota.client import SKIP_USAGE_CUTOFF_CLAIM
 
@@ -250,7 +255,24 @@ _PROPAGATED_EXTRA_CLAIMS = {
     PAID_CREDIT_MODELS_ALLOWED_CLAIM,
     "tool_access_policies",
     "gitlab_root_namespace_id",
+    "gitlab_global_user_id",
+    "gitlab_user_id",
+    "gitlab_subject_type",
 }
+
+_GITLAB_COM_ONLY_CLAIMS = {
+    GITLAB_BILLING_SUBJECT_ID_CLAIM,
+    GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM,
+}
+
+
+def _propagated_extra_claims(claims: Any) -> dict[str, Any]:
+    names = _PROPAGATED_EXTRA_CLAIMS
+    if is_gitlab_com_caller(claims, oidc_gitlab_url()):
+        names = names | _GITLAB_COM_ONLY_CLAIMS
+    extra = claims.extra or {}
+    return {name: extra[name] for name in names if name in extra}
+
 
 # Defines the limit for metadata/headers sent by the client:
 # https://github.com/grpc/grpc/blob/06f6f5d376a8c7abf067d060a28bf12afb664a7e/include/grpc/impl/channel_arg_names.h#L216C37-L216C59
@@ -1253,6 +1275,12 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 # nothing went wrong, so the RPC ends cleanly.
                 context.set_code(grpc.StatusCode.OK)
                 context.set_details("workflow already finished")
+            elif isinstance(workflow.last_error, SessionAlreadyStopped):
+                # Rails stopped the session, e.g. a newer session superseded it, and
+                # rejected this run's status event. The session ended the way Rails
+                # wants, so the RPC ends cleanly, like a user stop.
+                context.set_code(grpc.StatusCode.OK)
+                context.set_details("workflow already stopped")
             elif AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST in str(workflow.last_error):
                 # Infrastructure-initiated stop. UNAVAILABLE is the code Workhorse
                 # treats as "the session is resumable": for its own pod drain or run
@@ -1759,9 +1787,12 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
             extra_claims = instance_uid_claim(user.claims)
             if user.claims.extra:
                 incoming_extra = dict(user.claims.extra)
-                for claim in _PROPAGATED_EXTRA_CLAIMS:
-                    if claim in incoming_extra:
-                        extra_claims[claim] = incoming_extra[claim]
+                extra_claims.update(_propagated_extra_claims(user.claims))
+                # Rails-signed claim wins over the client-supplied header; header
+                # remains the fallback for tokens that carry no claim.
+                global_user_id = (
+                    global_user_id_from_claims_extra(incoming_extra) or global_user_id
+                )
 
         # Restricted models are enforced per model, not per flow: any caller gets a token
         # for a flow that has restricted models and can use its other models. Only
@@ -2022,7 +2053,9 @@ async def serve(config: Config, port: int) -> None:
             CorrelationIdInterceptor(),
             RequestMetadataLogInterceptor(),
             AuthenticationInterceptor(config, reflection_enabled=reflection_enabled),
-            FeatureFlagInterceptor(),
+            FeatureFlagInterceptor(
+                disallowed_flags=config.feature_flags.disallowed_flags
+            ),
             InternalEventsInterceptor(),
             ModelMetadataInterceptor(),
             MonitoringInterceptor(),
@@ -2030,6 +2063,9 @@ async def serve(config: Config, port: int) -> None:
         options=server_options,
     )
     contract_pb2_grpc.add_DuoWorkflowServicer_to_server(DuoWorkflowService(), server)
+    # A catalog not shipped in the image (storage env) is loaded and checked before the service reports SERVING,
+    # and an invalid one stops startup. Off the event loop, because decoding and checking the catalog takes a while.
+    await asyncio.to_thread(load_model_catalog)
     health_servicer = health.aio.HealthServicer()
     await set_health_status(health_servicer, health_pb2.HealthCheckResponse.SERVING)
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)

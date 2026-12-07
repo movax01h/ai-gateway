@@ -15,6 +15,7 @@ from snowplow_tracker import Snowplow
 from starlette.datastructures import CommaSeparatedStrings
 from structlog.testing import capture_logs
 
+from ai.apps.aigw.server import setup_custom_exception_handlers
 from ai_gateway.api.client_disconnect import ClientDisconnectedError
 from ai_gateway.api.error_utils import capture_validation_errors
 from ai_gateway.api.v2 import api_router
@@ -2230,7 +2231,6 @@ class TestCodeGenerations:
             "model_endpoint",
             "model_api_key",
             "mock_output_text",
-            "want_vertex_called",
             "want_anthropic_chat_called",
             "want_prompt_prepared_called",
             "want_litellm_called",
@@ -2240,125 +2240,6 @@ class TestCodeGenerations:
             "enabled_feature_flags",
         ),
         [
-            (
-                1,
-                None,
-                "foo",
-                None,
-                "vertex-ai",
-                "code-bison@002",
-                None,
-                None,
-                "foo",
-                True,
-                False,
-                False,
-                False,
-                200,
-                None,
-                [
-                    {
-                        "text": "\nfoo",
-                        "index": 0,
-                        "finish_reason": "length",
-                    }
-                ],
-                ["flag_a", "flag_b"],
-            ),  # v1 without prompt - vertex-ai
-            (
-                1,
-                None,
-                "foo",
-                "bar",
-                "vertex-ai",
-                "code-bison@002",
-                None,
-                None,
-                "foo",
-                True,
-                False,
-                False,
-                False,
-                200,
-                None,
-                [
-                    {
-                        "text": "\nfoo",
-                        "index": 0,
-                        "finish_reason": "length",
-                    }
-                ],
-                ["flag_a", "flag_b"],
-            ),  # v1 with prompt - vertex-ai
-            (
-                1,
-                None,
-                "foo",
-                "bar",
-                "vertex-ai",
-                "code-bison@002",
-                None,
-                None,
-                "foo",
-                True,
-                False,
-                False,
-                False,
-                200,
-                None,
-                [
-                    {
-                        "text": "\nfoo",
-                        "index": 0,
-                        "finish_reason": "length",
-                    }
-                ],
-                ["flag_a", "flag_b"],
-            ),  # v1 with prompt - vertex-ai
-            (
-                1,
-                None,
-                "foo",
-                "bar",
-                "vertex-ai",
-                "code-bison@002",
-                None,
-                None,
-                "",
-                True,
-                False,
-                False,
-                False,
-                200,
-                None,
-                [],
-                ["flag_a", "flag_b"],
-            ),  # v1 empty suggestions from model
-            (
-                2,
-                None,
-                "foo",
-                "bar",
-                "vertex-ai",
-                "code-bison@002",
-                None,
-                None,
-                "foo",
-                True,
-                False,
-                False,
-                False,
-                200,
-                "bar",
-                [
-                    {
-                        "text": "\nfoo",
-                        "index": 0,
-                        "finish_reason": "length",
-                    }
-                ],
-                ["flag_a", "flag_b"],
-            ),  # v2 with prompt - vertex-ai
             (
                 3,
                 "",
@@ -2372,7 +2253,6 @@ class TestCodeGenerations:
                 "http://localhost:11434/v1",
                 "api-key",
                 "foo",
-                False,
                 False,
                 True,
                 True,
@@ -2406,7 +2286,6 @@ class TestCodeGenerations:
                 False,
                 False,
                 False,
-                False,
                 200,
                 [
                     Message(role=Role.SYSTEM, content="foo"),
@@ -2426,7 +2305,6 @@ class TestCodeGenerations:
     def test_non_stream_response(  # ruff: ignore[PLR0913, PLR0917]
         self,
         mock_client,
-        mock_code_bison: Mock,
         mock_anthropic_chat: Mock,
         mock_llm_chat: Mock,
         mock_agent_model: Mock,
@@ -2439,7 +2317,6 @@ class TestCodeGenerations:
         model_name,
         model_endpoint,
         model_api_key,
-        want_vertex_called,
         want_anthropic_chat_called,
         want_prompt_prepared_called,
         want_litellm_called,
@@ -2477,7 +2354,6 @@ class TestCodeGenerations:
         )
 
         assert response.status_code == want_status
-        assert mock_code_bison.called == want_vertex_called
         assert mock_llm_chat.called == want_litellm_called
         assert mock_anthropic_chat.called == want_anthropic_chat_called
         assert mock_agent_model.called == bool(prompt_id)
@@ -2493,26 +2369,26 @@ class TestCodeGenerations:
             )
 
     @pytest.mark.parametrize(
-        ("model_details", "expected_provider", "expected_name"),
+        ("model_details", "expected_provider", "expected_name", "want_status"),
         [
-            ({}, None, None),
+            ({}, None, None, 422),
             (
-                {"model_provider": "vertex-ai", "model_name": "code-bison@002"},
-                "vertex-ai",
-                "code-bison@002",
+                {"model_provider": "litellm", "model_name": "mistral"},
+                "litellm",
+                "mistral",
+                200,
             ),
         ],
         ids=["nothing requested", "explicit model"],
     )
-    @pytest.mark.usefixtures(
-        "mock_code_bison", "mock_anthropic_chat", "mock_llm_chat", "mock_agent_model"
-    )
+    @pytest.mark.usefixtures("mock_anthropic_chat", "mock_llm_chat", "mock_agent_model")
     def test_requested_model_in_access_log(
         self,
         mock_client,
         model_details: Dict[str, str],
         expected_provider: Optional[str],
         expected_name: Optional[str],
+        want_status: int,
     ):
         with capture_logs() as cap_logs:
             response = mock_client.post(
@@ -2536,10 +2412,48 @@ class TestCodeGenerations:
                 },
             )
 
-        assert response.status_code == 200
+        assert response.status_code == want_status
         [access_log] = [log for log in cap_logs if log.get("method") == "POST"]
         assert access_log["meta.requested_model_provider"] == expected_provider
         assert access_log["meta.requested_model_name"] == expected_name
+
+    @pytest.mark.parametrize(
+        "model_details",
+        [
+            {"model_provider": "vertex-ai"},
+            {},
+        ],
+        ids=["vertex-ai provider", "no provider"],
+    )
+    def test_unsupported_provider_without_prompt_id(
+        self, mock_client, model_details: Dict[str, str]
+    ):
+        response = mock_client.post(
+            "/code/generations",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+                "X-GitLab-Instance-Id": "1234",
+                "X-GitLab-Realm": "self-managed",
+            },
+            json={
+                "prompt_version": 1,
+                "project_path": "gitlab-org/gitlab",
+                "project_id": 278964,
+                "current_file": {
+                    "file_name": "main.py",
+                    "content_above_cursor": "foo",
+                    "content_below_cursor": "\n",
+                },
+                **model_details,
+            },
+        )
+
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": "Unsupported model provider for code generations; provide a prompt_id, "
+            "or use model_provider anthropic or litellm"
+        }
 
     @pytest.mark.usefixtures("mock_llm_chat")
     def test_billing_event(
@@ -2787,8 +2701,8 @@ class TestCodeGenerations:
                     "content_above_cursor": "foo",
                     "content_below_cursor": "\n",
                 },
-                "model_provider": "vertex-ai",
-                "model_name": "code-bison@002",
+                "model_provider": "litellm",
+                "model_name": "mistral",
             },
         )
 
@@ -2837,14 +2751,14 @@ class TestUnauthorizedScopes:
         assert response.json() == {"detail": error_message}
 
     @pytest.mark.parametrize(
-        ("path", "model_name"),
+        ("path", "provider", "model_name"),
         [
-            ("/completions", "codestral-2508"),
-            ("/code/generations", "code-bison@002"),
+            ("/completions", "vertex-ai", "codestral-2508"),
+            ("/code/generations", "litellm", "mistral"),
         ],
     )
     def test_failed_authorization_logs_requested_model(
-        self, mock_client, path: str, model_name: str
+        self, mock_client, path: str, provider: str, model_name: str
     ):
         with capture_logs() as cap_logs:
             response = mock_client.post(
@@ -2862,27 +2776,27 @@ class TestUnauthorizedScopes:
                         "content_above_cursor": "foo",
                         "content_below_cursor": "\n",
                     },
-                    "model_provider": "vertex-ai",
+                    "model_provider": provider,
                     "model_name": model_name,
                 },
             )
 
         assert response.status_code == status.HTTP_403_FORBIDDEN
         [access_log] = [log for log in cap_logs if log.get("method") == "POST"]
-        assert access_log["meta.requested_model_provider"] == "vertex-ai"
+        assert access_log["meta.requested_model_provider"] == provider
         assert access_log["meta.requested_model_name"] == model_name
 
 
 class TestUsageQuotaDenied:
     @pytest.mark.parametrize(
-        ("path", "model_name"),
+        ("path", "provider", "model_name"),
         [
-            ("/completions", "codestral-2508"),
-            ("/code/generations", "code-bison@002"),
+            ("/completions", "vertex-ai", "codestral-2508"),
+            ("/code/generations", "litellm", "mistral"),
         ],
     )
     def test_denied_request_logs_requested_model(
-        self, mock_client, path: str, model_name: str
+        self, mock_client, path: str, provider: str, model_name: str
     ):
         with (
             patch(
@@ -2907,7 +2821,7 @@ class TestUsageQuotaDenied:
                         "content_above_cursor": "foo",
                         "content_below_cursor": "\n",
                     },
-                    "model_provider": "vertex-ai",
+                    "model_provider": provider,
                     "model_name": model_name,
                 },
             )
@@ -2915,7 +2829,7 @@ class TestUsageQuotaDenied:
         # The quota check returns before the handler runs
         assert response.status_code == status.HTTP_402_PAYMENT_REQUIRED
         [access_log] = [log for log in cap_logs if log.get("method") == "POST"]
-        assert access_log["meta.requested_model_provider"] == "vertex-ai"
+        assert access_log["meta.requested_model_provider"] == provider
         assert access_log["meta.requested_model_name"] == model_name
 
 
@@ -3146,3 +3060,79 @@ def test_legacy_anthropic_completion_names_map_to_bedrock_sonnet_4_5(
     identifier = _get_gitlab_identifier(KindModelProvider.ANTHROPIC, legacy_model_name)
 
     assert identifier == "claude_sonnet_4_5_20250929_bedrock"
+
+
+class TestCodeCompletionsLegacyModelBoundary:
+    """A legacy ``model_provider`` and ``model_name`` that aren't the GitLab default resolve to a catalog entry without
+    a boundary check, and the body carries no ``model_metadata`` for ModelConfigMiddleware to check, so the check in
+    ``Prompt.__init__`` is the one that refuses."""
+
+    @pytest.fixture(name="test_client", scope="class")
+    def test_client_fixture(self, test_client):
+        setup_custom_exception_handlers(test_client.app)
+        return test_client
+
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self):
+        return CloudConnectorUser(
+            authenticated=True,
+            claims=UserClaims(
+                scopes=["complete_code"],
+                subject="1234",
+                gitlab_realm="self-managed",
+                issuer="issuer",
+                extra={
+                    "gitlab_model_boundary": {
+                        "v": 1,
+                        "gitlab_hosted_models_allowed": True,
+                        "self_hosted_models_allowed": True,
+                        "levels": [
+                            {
+                                "set_by": "acme",
+                                "policy_version": 4,
+                                "families": ["Codestral"],
+                            }
+                        ],
+                    }
+                },
+            ),
+        )
+
+    @pytest.fixture(name="config_values")
+    def config_values_fixture(self) -> Dict:
+        return {
+            "custom_models": {"enabled": False},
+            "mock_model_responses": True,
+            "google_cloud_platform": {"location": "us-central1"},
+        }
+
+    @pytest.mark.usefixtures("mock_track_internal_event")
+    def test_a_blocked_model_is_refused_when_its_prompt_is_built(self, mock_client):
+        response = mock_client.post(
+            "/code/completions",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+                "X-GitLab-Instance-Id": "1234",
+                "X-GitLab-Realm": "self-managed",
+            },
+            json={
+                "prompt_version": 1,
+                "project_path": "acme/platform/payments-api",
+                "current_file": {
+                    "file_name": "app.py",
+                    "content_above_cursor": "def add(a, b):\n    ",
+                    "content_below_cursor": "",
+                },
+                "model_provider": "fireworks_ai",
+                "model_name": "codestral-2501",
+            },
+        )
+
+        assert response.status_code == 403, response.text
+        body = response.json()
+        assert (body["rule"], body["set_by"], body["requested_model"]) == (
+            "boundary.family",
+            "acme",
+            "codestral_2501_fireworks",
+        )

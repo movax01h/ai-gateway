@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import pytest
 from pydantic import SecretStr
 
+from lib.internal_events.ai_context import AIContext
 from lib.internal_events.client import InternalEventsClient
 from lib.internal_events.context import (
     EventContext,
@@ -12,7 +13,10 @@ from lib.internal_events.context import (
     current_event_context,
     merge_request_url_context,
     pipeline_source_context,
+    tracked_internal_events,
 )
+from lib.unified_events.metrics import ProxyRoutedFallbackReason
+from lib.unified_events.service import UnifiedEventService
 
 
 def _find_ai_context(structured_event):
@@ -132,13 +136,22 @@ class TestInternalEventsClientAIContext:
         assert ai_context_json["ephemeral_5m_input_tokens"] == 5
         assert ai_context_json["ephemeral_1h_input_tokens"] == 15
 
-    def test_track_event_standard_context_field_routing(self, client, mock_tracker):
+    @pytest.mark.parametrize("billing_id", [None, "billing-user-87"])
+    def test_track_event_standard_context_field_routing(
+        self, client, mock_tracker, billing_id
+    ):
         """The gitlab_standard payload defines `user_type` but not `subject_type`.
 
         `user_type` must be present (sourced from EventContext); `subject_type`
         must be absent (it is billing-only and lives on a dedicated ContextVar).
         """
-        current_event_context.set(EventContext(user_type="service_account"))
+        current_event_context.set(
+            EventContext(
+                user_type="service_account",
+                billing_subject_id=billing_id,
+                billing_subject_global_user_id=billing_id,
+            )
+        )
 
         client.track_event("some_event")
 
@@ -152,6 +165,7 @@ class TestInternalEventsClientAIContext:
         )
         assert standard_context.data["user_type"] == "service_account"
         assert "subject_type" not in standard_context.data
+        assert not any(k.startswith("billing_subject") for k in standard_context.data)
 
     def test_track_event_forwards_context_extra_into_emitted_payload(
         self, client, mock_tracker
@@ -690,3 +704,190 @@ class TestInternalEventsClientSession:
 
         assert emitter_class.call_args.kwargs["session"] is client._session
         assert client._session.headers.get("Authorization") == expected_header
+
+
+class TestInternalEventsClientProxyRouting:
+    ROUTED = "request_duo_classic_chat"
+
+    @pytest.fixture(name="tracker")
+    def tracker_fixture(self):
+        return Mock()
+
+    @pytest.fixture(name="tracked")
+    def tracked_fixture(self):
+        token = tracked_internal_events.set(set())
+        yield tracked_internal_events.get()
+        tracked_internal_events.reset(token)
+
+    @pytest.fixture(name="service")
+    def service_fixture(self):
+        service = Mock(spec=UnifiedEventService)
+        service.enabled = True
+        service.track.return_value = None
+        return service
+
+    @pytest.fixture(name="make_client")
+    def make_client_fixture(self, tracker):
+        def _make(enabled=True, **kwargs):
+            with (
+                patch("lib.internal_events.client.requests.Session"),
+                patch("lib.internal_events.client.LoggingAsyncEmitter"),
+                patch("lib.internal_events.client.Tracker") as tracker_class,
+            ):
+                tracker_class.return_value = tracker
+                return InternalEventsClient(
+                    enabled=enabled,
+                    endpoint="https://test.endpoint.com",
+                    app_id="test_app",
+                    namespace="test_namespace",
+                    batch_size=1,
+                    thread_count=1,
+                    **kwargs,
+                )
+
+        return _make
+
+    def test_routed_event_goes_only_to_the_proxy(
+        self, make_client, service, tracker, tracked
+    ):
+        client = make_client(
+            unified_event_service=service, proxy_routed_events=[self.ROUTED]
+        )
+        props = InternalEventAdditionalProperties(label="l")
+
+        client.track_event(self.ROUTED, props, category="cat", workflow_id="w")
+
+        service.track.assert_called_once_with(
+            self.ROUTED, props, "cat", routed=True, workflow_id="w"
+        )
+        tracker.track.assert_not_called()
+
+    def test_routed_event_with_sidecar_disabled_goes_to_the_sdk(
+        self, make_client, service, tracker, tracked
+    ):
+        service.enabled = False
+        client = make_client(
+            unified_event_service=service, proxy_routed_events=[self.ROUTED]
+        )
+
+        client.track_event(self.ROUTED)
+
+        service.track.assert_not_called()
+        tracker.track.assert_called_once()
+
+    def test_routed_event_without_a_service_goes_to_the_sdk(
+        self, make_client, tracker, tracked
+    ):
+        client = make_client(proxy_routed_events=[self.ROUTED])
+
+        client.track_event(self.ROUTED)
+
+        tracker.track.assert_called_once()
+
+    def test_non_routed_event_goes_to_the_sdk(
+        self, make_client, service, tracker, tracked
+    ):
+        client = make_client(
+            unified_event_service=service, proxy_routed_events=[self.ROUTED]
+        )
+
+        client.track_event("other_event")
+
+        service.track.assert_not_called()
+        tracker.track.assert_called_once()
+        assert "other_event" in tracked
+
+    def test_empty_list_is_identical_to_before(
+        self, make_client, service, tracker, tracked
+    ):
+        client = make_client(unified_event_service=service)
+
+        client.track_event(self.ROUTED)
+
+        service.track.assert_not_called()
+        tracker.track.assert_called_once()
+        assert not client.routes_to_proxy(self.ROUTED)
+
+    def test_routed_event_with_the_sdk_disabled_is_sent_nowhere(
+        self, make_client, service, tracker, tracked
+    ):
+        client = make_client(
+            enabled=False,
+            unified_event_service=service,
+            proxy_routed_events=["disabled_event"],
+        )
+
+        assert client.routes_to_proxy("disabled_event") is False
+
+        client.track_event("disabled_event")
+
+        service.track.assert_not_called()
+        tracker.track.assert_not_called()
+        assert "disabled_event" not in tracked
+
+    def test_explicit_ai_context_is_sent_through_the_sdk(
+        self, make_client, service, tracker, tracked
+    ):
+        client = make_client(
+            unified_event_service=service, proxy_routed_events=[self.ROUTED]
+        )
+
+        client.track_event(self.ROUTED, ai_context=AIContext(workflow_id="wf"))
+
+        service.track.assert_not_called()
+        tracker.track.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("service_enabled", "client_enabled", "expected_text"),
+        [
+            (False, True, "events sidecar is disabled"),
+            (True, False, "internal events are disabled"),
+        ],
+    )
+    def test_startup_warns_when_routing_is_inactive(
+        self, make_client, service, service_enabled, client_enabled, expected_text
+    ):
+        service.enabled = service_enabled
+        with patch("lib.internal_events.client.structlog.stdlib.get_logger") as get:
+            make_client(
+                enabled=client_enabled,
+                unified_event_service=service,
+                proxy_routed_events=[self.ROUTED],
+            )
+
+        logger = get.return_value
+        logger.warning.assert_called_once()
+        assert expected_text in logger.warning.call_args.args[0]
+        logger.info.assert_not_called()
+
+    def test_startup_logs_when_routing_is_effective(self, make_client, service):
+        with patch("lib.internal_events.client.structlog.stdlib.get_logger") as get:
+            make_client(
+                unified_event_service=service, proxy_routed_events=[self.ROUTED]
+            )
+
+        logger = get.return_value
+        logger.info.assert_called_once()
+        assert logger.info.call_args.kwargs["proxy_routed_events"] == [self.ROUTED]
+        logger.warning.assert_not_called()
+
+    def test_startup_is_silent_without_routed_events(self, make_client, service):
+        with patch("lib.internal_events.client.structlog.stdlib.get_logger") as get:
+            make_client(unified_event_service=service)
+
+        get.return_value.info.assert_not_called()
+        get.return_value.warning.assert_not_called()
+
+    def test_event_not_queued_falls_back_to_the_sdk_once(
+        self, make_client, service, tracker, tracked
+    ):
+        service.track.return_value = ProxyRoutedFallbackReason.QUEUE_FULL
+        client = make_client(
+            unified_event_service=service, proxy_routed_events=[self.ROUTED]
+        )
+
+        client.track_event(self.ROUTED)
+
+        service.track.assert_called_once()
+        tracker.track.assert_called_once()
+        assert self.ROUTED in tracked
