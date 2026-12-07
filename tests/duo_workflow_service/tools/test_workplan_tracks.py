@@ -1,5 +1,6 @@
 # pylint: disable=file-naming-for-tests
 import json
+import re
 from unittest.mock import Mock, patch
 
 import pytest
@@ -419,7 +420,9 @@ class FakeGitLab:
         parent_id=PARENT_ID,
         hierarchy_widget=True,
         parent_reads_before_failure=None,
+        confidential=False,
     ):
+        self.confidential = confidential
         self.parent_id = parent_id
         self.hierarchy_widget = hierarchy_widget
         # Raise on every read of the parent after this many.
@@ -477,21 +480,17 @@ class FakeGitLab:
                         }
                     }
                 )
-            return {
-                "project": {
-                    "workItems": {
-                        "nodes": [
-                            {
-                                "id": self.parent_id,
-                                "iid": "43",
-                                "webUrl": self.parent_web_url,
-                                "workItemType": {"name": self.parent_type},
-                                "widgets": widgets,
-                            }
-                        ]
-                    }
-                }
+            node = {
+                "id": self.parent_id,
+                "iid": "43",
+                "webUrl": self.parent_web_url,
+                "workItemType": {"name": self.parent_type},
+                "widgets": widgets,
             }
+            # GitLab returns only the fields that the query asks for.
+            if re.search(r"\bconfidential\b", query):
+                node["confidential"] = self.confidential
+            return {"project": {"workItems": {"nodes": [node]}}}
         if "workItemTypes" in query:
             return {
                 "namespace": {
@@ -507,6 +506,20 @@ class FakeGitLab:
             fields = variables["input"]
             if fields["title"] in self.fail_titles:
                 raise GitLabGraphQLError([{"message": "boom"}])
+            if self.confidential and not fields.get("confidential"):
+                # The rule of ParentLink#validate_confidentiality in GitLab.
+                # WorkItems::Callbacks::Hierarchy puts the parent reference in
+                # the prefix.
+                return {
+                    "workItemCreate": {
+                        "workItem": None,
+                        "errors": [
+                            "#43 cannot be added: cannot assign a non-confidential "
+                            "task to a confidential parent. Make the task "
+                            "confidential and try again."
+                        ],
+                    }
+                }
             if fields["title"] in self.saved_but_failed_titles:
                 self._save(fields)
                 raise GitLabGraphQLError([{"message": "link callback failed"}])
@@ -648,6 +661,25 @@ class TestPublish:
         assert _entry(result, "readme")["links_missing"] == []
         assert "links_missing" not in _entry(result, "go")
         assert fake.notes == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "confidential,expected",
+        [(True, True), (False, None)],
+        ids=["confidential parent", "public parent"],
+    )
+    async def test_a_child_is_confidential_when_its_parent_is(
+        self, confidential, expected
+    ):
+        # The fake refuses a non-confidential child of a confidential parent,
+        # as GitLab does, so a missing flag fails the status check.
+        fake = FakeGitLab(confidential=confidential)
+
+        result = await _run(fake, SERVERS)
+
+        assert result["status"] == "published"
+        assert len(fake.creates) == len(SERVERS)
+        assert all(c.get("confidential") is expected for c in fake.creates)
 
     @pytest.mark.asyncio
     async def test_reads_back_only_the_tracks_with_dependencies(self):

@@ -598,6 +598,11 @@ class WorkplanPublishTracks(WorkItemBaseTool):
                 ),
                 "hierarchy_widget": {"parent_id": parent["id"]},
             }
+            # GitLab refuses a non-confidential child of a confidential parent
+            # (ParentLink#validate_confidentiality), so the child of a
+            # confidential parent is confidential too.
+            if parent.get("confidential"):
+                kwargs["confidential"] = True
             if blockers:
                 kwargs["linked_items_widget"] = {
                     "link_type": "BLOCKED_BY",

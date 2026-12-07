@@ -5,6 +5,7 @@ query getWorkplanTracksParent($fullPath: ID!, $iid: String!) {
                 id
                 iid
                 webUrl
+                confidential
                 workItemType {
                     name
                 }
