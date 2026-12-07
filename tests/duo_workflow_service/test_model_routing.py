@@ -428,10 +428,41 @@ async def test_a_mention_is_classified_by_its_comment_with_the_resource_as_conte
 @pytest.mark.usefixtures("flag_on", "routable_context")
 @pytest.mark.parametrize("event_type", ["assign", None])
 async def test_other_triggers_are_classified_by_the_resource(event_type):
-    _, inputs = await _route_triggered("large", _triggered_context(event_type))
+    with capture_logs() as cap_logs:
+        _, inputs = await _route_triggered("large", _triggered_context(event_type))
 
     assert inputs["goal"] == RESOURCE
     assert (inputs["hint_tag"], inputs["hint_keyword"]) == ("large", "concurrency")
+    assert "Ignoring malformed trigger context" not in [e["event"] for e in cap_logs]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on", "routable_context")
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        "[]",
+        '"mention"',
+        json.dumps({"event_type": "mention", "triggering_conversation": 123}),
+    ],
+)
+async def test_a_malformed_trigger_context_is_classified_by_the_resource(content):
+    context = _triggered_context(None) + [
+        AdditionalContext(category="agent_platform_trigger_context", content=content)
+    ]
+
+    with capture_logs() as cap_logs:
+        decision, inputs = await _route_triggered("large", context)
+
+    assert inputs["goal"] == RESOURCE
+    assert decision.tag == "large"
+    assert any(
+        log["event"] == "Ignoring malformed trigger context"
+        and log["log_level"] == "debug"
+        and log["error_type"] == "ValidationError"
+        for log in cap_logs
+    )
 
 
 @pytest.mark.asyncio

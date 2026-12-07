@@ -15,7 +15,7 @@ from typing import Optional
 
 import structlog
 from gitlab_cloud_connector import CloudConnectorUser
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.prompts.base import BasePromptRegistry
@@ -81,6 +81,18 @@ class RoutingDecision(BaseModel):
     classifier_identifier: str
 
 
+class TriggerContext(BaseModel):
+    """The `agent_platform_trigger_context` envelope that Rails sends when an event starts the session.
+
+    Attributes:
+        event_type: The event that started the session, such as `mention` or `assign`.
+        triggering_conversation: The discussion that ends with the mention, or None when Rails sends none.
+    """
+
+    event_type: Optional[str] = None
+    triggering_conversation: Optional[str] = None
+
+
 async def route_default_model(
     goal: str,
     http_client: GitlabHttpClient,
@@ -97,14 +109,14 @@ async def route_default_model(
         return None
     try:
         resource = await resource_task_text(http_client, project, additional_context)
-        trigger = envelope_fields(additional_context, "agent_platform_trigger_context")
-        if trigger.get("event_type") != "mention":
+        trigger = mention_trigger(additional_context)
+        if trigger is None:
             # Capped like a mention, so the keyword hint reads what the classifier reads.
             return await route_default_model_by_classifier(
                 (resource or goal)[:CLASSIFIER_MAX_CHARS], user, prompt_registry
             )
 
-        conversation = trigger.get("triggering_conversation") or goal
+        conversation = trigger.triggering_conversation or goal
         return await route_default_model_by_classifier(
             conversation[-CLASSIFIER_MAX_CHARS:],
             user,
@@ -124,6 +136,34 @@ def envelope_fields(
         (c for c in additional_context or [] if c.category == category), None
     )
     return json.loads(envelope.content) if envelope and envelope.content else {}
+
+
+def mention_trigger(
+    additional_context: Optional[list[AdditionalContext]],
+) -> Optional[TriggerContext]:
+    """Parsed trigger context when a mention started the session, otherwise None.
+
+    Only the mention path reads the trigger context, so another trigger, or content that doesn't parse, routes by the
+    issue or merge request instead of skipping routing.
+    """
+    envelope = next(
+        (
+            c
+            for c in additional_context or []
+            if c.category == "agent_platform_trigger_context"
+        ),
+        None,
+    )
+    if not (envelope and envelope.content):
+        return None
+    try:
+        trigger = TriggerContext.model_validate_json(envelope.content)
+    except ValidationError as e:
+        # Invalid JSON is a ValidationError too. Input is tolerated, not enforced, so log only the error type:
+        # the content can hold user text.
+        log.debug("Ignoring malformed trigger context", error_type=type(e).__name__)
+        return None
+    return trigger if trigger.event_type == "mention" else None
 
 
 async def resource_task_text(
