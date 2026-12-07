@@ -94,11 +94,9 @@ class TestModelDetail:
         )
 
     def _name_with(self, metadata) -> str:
-        token = current_model_metadata_with_size_context.set(metadata)
-        try:
-            return bl._model_name()
-        finally:
-            current_model_metadata_with_size_context.reset(token)
+        # `reset_context` clears the context var after each test.
+        current_model_metadata_with_size_context.set(metadata)
+        return bl._model_name()
 
     def test_the_name_is_the_routed_default_model(self):
         # Routing swaps `default` to the model it picked, so the row names the model

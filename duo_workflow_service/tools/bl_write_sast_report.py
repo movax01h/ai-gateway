@@ -810,14 +810,11 @@ def _model_name() -> str:
     registry used a default of its own: the writer cannot name that model, so it says nothing.
     """
     metadata = get_model_metadata()
-    # A metadata missing the friendly name still has the model's own name in its definition, which
-    # is what models.yml calls the same thing. A blank one is treated the same way, not as a name.
-    name = ""
-    if metadata is not None:
-        name = (metadata.friendly_name or "").strip() or str(
-            metadata.llm_definition.name
-        ).strip()
-    return name
+    if metadata is None:
+        return ""
+    # A blank friendly name falls back to the name models.yml gives the model.
+    friendly_name = (metadata.friendly_name or "").strip()
+    return friendly_name or metadata.llm_definition.name.strip()
 
 
 def _model_detail(model: str, scan_effort: Optional[str]) -> str:
@@ -836,19 +833,15 @@ def _model_detail(model: str, scan_effort: Optional[str]) -> str:
 
 
 def _add_model_row(vuln: dict, model: str) -> None:
-    """Add the `Model` row to ``vuln``, beside any row the writer already put there.
+    """Add the `Model` row to ``vuln``.
 
     Never from the finding's own `details`: that dict is model output, and a value that is not a typed row
-    makes the whole report schema-invalid. A stage that adds a row adds it here, on the vulnerability.
+    makes the whole report schema-invalid. `vuln` is built here, so it starts without a `details` dict; a
+    stage that adds another row later merges into this one.
     """
-    details = vuln.get("details")
-    details = dict(details) if isinstance(details, dict) else {}
-    details[_MODEL_DETAIL_NAME] = {
-        "type": "text",
-        "name": _MODEL_DETAIL_NAME,
-        "value": model,
+    vuln["details"] = {
+        _MODEL_DETAIL_NAME: {"type": "text", "name": _MODEL_DETAIL_NAME, "value": model}
     }
-    vuln["details"] = details
 
 
 def _coverage_record(raw: Any) -> Optional[dict]:
