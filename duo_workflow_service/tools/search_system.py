@@ -1,13 +1,17 @@
 import json
 import re
+import uuid
 from typing import Any, ClassVar, Optional, Type
 
+import gitmatch
+import structlog
 from langchain_core.tools import ToolException
 from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from contract import contract_pb2
 from duo_workflow_service.executor.action import _execute_action
+from duo_workflow_service.gitlab.url_parser import GitLabUrlParser
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
 from duo_workflow_service.policies.tool_call_policy import (
     as_directory,
@@ -15,10 +19,14 @@ from duo_workflow_service.policies.tool_call_policy import (
 )
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.filesystem import (
+    DEFAULT_CONTEXT_EXCLUSIONS,
+    _author_id,
     _format_no_matches_message,
     validate_duo_context_exclusions,
 )
 from lib.context import language_server_version
+
+_security_log = structlog.stdlib.get_logger("security")
 
 _OUTPUT_OVERFLOW_MARKER = "stdout maxBuffer length exceeded"
 _OUTPUT_OVERFLOW_MESSAGE = (
@@ -29,6 +37,7 @@ _OUTPUT_OVERFLOW_MESSAGE = (
 _RESULT_HEADER = re.compile(
     r"^Found \d+ match(?:es)? across \d+ files?(?: \(showing first \d+\))?$"
 )
+_SNIPPET_PREFIX = "Snippet: "
 _SNIPPET_HEADER = re.compile(r"^(?P<path>.+):(?P<start>\d+)_(?P<end>\d+)$")
 # gitlab-lsp in this range sends the snippets without the "Found N matches" line;
 # earlier versions send one `path:matched-line` row per match, which can look like a header.
@@ -123,10 +132,16 @@ class Grep(DuoBaseTool):
             # Directory rules such as `secrets/` match the files under it, not the bare name.
             child = search_directory.rstrip("/") + "/_"
             if not (policy.is_allowed(search_directory) and policy.is_allowed(child)):
+                self._log_refusal("excluded_directory", search_directory)
                 return FileExclusionPolicy.format_llm_exclusion_message(
                     [search_directory]
                 )
-            validate_duo_context_exclusions(search_directory)
+            try:
+                validate_duo_context_exclusions(search_directory)
+            except ToolException:
+                # The denylist also rejects every absolute path.
+                self._log_refusal("denylisted_directory", search_directory)
+                raise
 
         # Executors split on ","; an empty term matches every line, and not all trim.
         terms = [term.strip() for term in keywords.split(",")]
@@ -158,24 +173,24 @@ class Grep(DuoBaseTool):
         ):
             return _format_no_matches_message(keywords, search_directory)
 
-        return self._drop_excluded(result)
+        # The repository root is reported as no directory in security events.
+        directory = None if search_directory in ("", ".", "./") else search_directory
+        return self._drop_excluded(result, directory)
 
-    def _drop_excluded(self, result: str) -> str:
+    def _drop_excluded(self, result: str, directory: Optional[str] = None) -> str:
         """Drop snippets of files excluded by the project's Duo context exclusions or the defaults."""
         lines = result.split("\n")
         start = 1 if _RESULT_HEADER.match(lines[0]) else 0
         if not start and not (
             _sends_headerless_snippets() and _SNIPPET_HEADER.match(lines[0])
         ):
-            return result if self._unparsed_allowed(lines) else _UNFILTERABLE_MESSAGE
+            return self._unparsed(result, lines, directory)
         policy = FileExclusionPolicy(self.project)
-        kept, hidden, i = lines[:start], False, start
+        kept, hidden, i = lines[:start], 0, start
         while i < len(lines):
             match = _SNIPPET_HEADER.match(lines[i])
             if not match and not _is_tail(lines[i:], start):
-                return (
-                    result if self._unparsed_allowed(lines) else _UNFILTERABLE_MESSAGE
-                )
+                return self._unparsed(result, lines, directory)
             block = [lines[i]]
             if match:
                 for _ in range(int(match["end"]) - int(match["start"]) + 1):
@@ -186,23 +201,119 @@ class Grep(DuoBaseTool):
                         break
             i += len(block)
             if match and not self._is_allowed(policy, match["path"]):
-                hidden = True
+                hidden += 1
                 continue
             kept.extend(block)
         if not hidden:
             return result
+        self._log_refusal("excluded_matches_hidden", directory, hidden=hidden)
         body = "\n".join(kept).rstrip("\n")
         return f"{body}\n{_HIDDEN_NOTE}\n".lstrip("\n")
 
-    def _unparsed_allowed(self, lines: list[str]) -> bool:
-        """Output in another format passes only when no exclusion can apply to it."""
+    def _unparsed(
+        self, result: str, lines: list[str], directory: Optional[str] = None
+    ) -> str:
+        allowed, denylisted = self._unparsed_allowed(lines)
+        if allowed:
+            return result
+        self._log_refusal("unfilterable_output", directory, denylisted=denylisted)
+        return _UNFILTERABLE_MESSAGE
+
+    def _log_refusal(
+        self,
+        reason: str,
+        directory: Optional[str] = None,
+        hidden: int = 0,
+        denylisted: bool = False,
+    ) -> None:
+        """Security event for a refused or filtered search; no contents or matched paths.
+
+        Same shape as ``_log_write_denied_outside_allowlist``; the ``event_type`` values
+        are provisional, pending a taxonomy agreed with Security Logging.
+
+        ``unfilterable_output`` is a ``security.policy_violation`` only when a real
+        denylisted path caused it: ``denylisted`` is ``True`` when a path line of the output
+        (see ``_unparsed_allowed``; content lines of a snippet don't count) matches
+        ``DEFAULT_CONTEXT_EXCLUSIONS`` itself, such as ``.env``. Every other
+        ``unfilterable_output`` refusal is a ``security.control`` event: every refusal in a
+        project with ``exclusion_rules`` (Grep can't check the client's output format against
+        them), and a refusal without rules where a content line merely fails the path checks,
+        for example ``import x from '../lib'`` with its ``..`` or a leading ``/``.
+        """
+        web_url = self.project.get("web_url") if self.project else None
+        event_type = (
+            "security.control.search_unfilterable_output"
+            if reason == "unfilterable_output" and not denylisted
+            else "security.policy_violation.search_excluded_path"
+        )
+        _security_log.info(
+            "Grep refused or hid results under file exclusions",
+            id=str(uuid.uuid4()),
+            event_type=event_type,
+            author_id=_author_id(),
+            entity_type="Project",
+            entity_id=self.project.get("id") if self.project else None,
+            entity_path=(
+                GitLabUrlParser.project_path_from_web_url(
+                    web_url, self.gitlab_relative_url_root
+                )
+                if web_url
+                else None
+            ),
+            target_type="directory",
+            target_details=directory,
+            details={
+                "outcome": "failure",
+                "provider": "duo_workflow_service",
+                "reason": reason,
+                "hidden_matches": hidden,
+            },
+            gitlab={"control_name": "duo_context_exclusions", "control_type": "policy"},
+        )
+
+    def _unparsed_allowed(self, lines: list[str]) -> tuple[bool, bool]:
+        """Output in another format passes only when no exclusion can apply to it.
+
+        Returns ``(allowed, denylisted)``. ``allowed`` is checked on every line.
+        ``denylisted`` is computed only on refusal, and is ``True`` only when, without
+        ``exclusion_rules``, the path of a path line matches ``DEFAULT_CONTEXT_EXCLUSIONS``
+        itself; traversal or absolute-path failures alone don't count. Path lines are:
+
+        - the ``Snippet: `` lines, if any line starts with it (Go executor format);
+        - else the ``_SNIPPET_HEADER`` lines, if any line matches it and the output is in
+        the snippet format (``_RESULT_HEADER`` on the first line, or a language server
+        version that sends headerless snippets; partial-parse fallback);
+        - else every line (plain ``path:matched-line`` rows, where a row can merely look
+        like a snippet header, for example ``timeout:30_000``).
+
+        Content lines of a snippet, such as the ``.env`` line of a ``.gitignore`` snippet,
+        are not paths and can't make the refusal a denylist violation.
+        """
         if lines[0].startswith("No matches found"):
-            return True
+            return True, False
         if self.project and self.project.get("exclusion_rules"):
-            return False
+            return False, False
         # Older formats start each line with the path (`path:text`, `Snippet: path?...`).
-        paths = (re.split(r"[:?]", line.removeprefix("Snippet: "))[0] for line in lines)
-        return all(_passes_default_exclusions(p) for p in paths if p)
+        paths = self._leading_paths(lines)
+        if all(_passes_default_exclusions(p) for p in paths):
+            return True, False
+        path_lines = [line for line in lines if line.startswith(_SNIPPET_PREFIX)]
+        if not path_lines and (
+            _RESULT_HEADER.match(lines[0]) or _sends_headerless_snippets()
+        ):
+            path_lines = [line for line in lines if _SNIPPET_HEADER.match(line)]
+        path_lines = path_lines or lines
+        denylisted = any(
+            _matches_default_denylist(p) for p in self._leading_paths(path_lines)
+        )
+        return False, denylisted
+
+    @staticmethod
+    def _leading_paths(lines: list[str]) -> list[str]:
+        leading = (
+            re.split(r"[:?]", line.removeprefix(_SNIPPET_PREFIX))[0] for line in lines
+        )
+        return [p for p in leading if p]
 
     @staticmethod
     def _is_allowed(policy: FileExclusionPolicy, path: str) -> bool:
@@ -241,6 +352,20 @@ def _passes_default_exclusions(path: str) -> bool:
     except ToolException:
         return False
     return True
+
+
+def _matches_default_denylist(path: str) -> bool:
+    """True when the path itself matches the denylist, not when it only fails the path checks."""
+    path = path.replace("\\", "/")
+    while path.startswith("./"):
+        path = path.replace("./", "", 1)
+    try:
+        return any(
+            bool(DEFAULT_CONTEXT_EXCLUSIONS.match(candidate))
+            for candidate in (path, path.lower())
+        )
+    except gitmatch.InvalidPathError:
+        return False
 
 
 def _is_trimmed(content: str) -> bool:

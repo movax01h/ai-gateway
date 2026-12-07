@@ -94,7 +94,6 @@ from duo_workflow_service.tools.vulnerabilities.get_vulnerability_details import
     ResolveVulnerabilityTargetBranch,
 )
 from duo_workflow_service.tools.wiki import GetWikiPage
-from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from lib.feature_roots import default_features_dir
 from lib.language_server import LanguageServerVersion
 
@@ -2502,9 +2501,7 @@ class TestWebSearchRegistration:
                 return_value=True,
             ),
         ):
-            token = current_feature_flag_context.set({FeatureFlag.DAP_WEB_SEARCH.value})
             yield
-            current_feature_flag_context.reset(token)
 
     def test_offered_pre_approved_when_the_session_opted_in(self, tool_metadata):
         registry = ToolsRegistry(
