@@ -58,6 +58,22 @@ FULL_REVIEW_GUIDANCE = "No lines are marked. Review the whole diff at full prior
 # describes one. SHA-256 repositories push the upper bound to 64.
 SHA_PATTERN = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 
+# Original file content is context for the reviewer, not the change itself, so it gets
+# whatever the output budget leaves after everything else. These bound the work done to
+# fetch it, not only what truncation later keeps.
+_MAX_ORIGINAL_FILE_LINES = 10_000
+_MAX_ORIGINAL_FILE_BYTES = 256 * 1024
+# Bytes bound nothing when files are empty or their requests fail, and every file is a
+# round trip to Rails, one after another.
+_MAX_ORIGINAL_FILE_REQUESTS = 300
+# A file over a per-file limit, or one that is not text, is only found out once it is
+# downloaded. Those bytes get an allowance of their own, sized for a few files at the
+# transport limit, so that one large file early in the diff doesn't use up the budget of
+# the files after it.
+_MAX_DISCARDED_ORIGINAL_BYTES = 4 * 1024 * 1024
+# Covers the fixed text of the <original_files> block: its tags and its two intros.
+_ORIGINAL_FILES_HEADROOM_BYTES = 1024
+
 
 class BuildReviewMergeRequestContextInput(ProjectResourceInput):
     """Input schema for building merge request review context."""
@@ -213,8 +229,13 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
         )
         include_changed_files_list = kwargs.get("include_changed_files_list", False)
         include_renamed_files = kwargs.get("include_renamed_files", False)
+        output_options = {
+            "include_diff_links": include_diff_links,
+            "include_instruction_format_hint": include_instruction_format_hint,
+            "include_changed_files_list": include_changed_files_list,
+        }
         context = await self._build_context(
-            validation_result, only_diffs, lightweight, baseline_sha
+            validation_result, only_diffs, lightweight, baseline_sha, output_options
         )
 
         if lightweight:
@@ -223,12 +244,7 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
                 include_instruction_format_hint=include_instruction_format_hint,
                 include_renamed_files=include_renamed_files,
             )
-        return self._format_output(
-            context,
-            include_diff_links=include_diff_links,
-            include_instruction_format_hint=include_instruction_format_hint,
-            include_changed_files_list=include_changed_files_list,
-        )
+        return self._format_output(context, **output_options)
 
     async def _build_checkout_context(self, **kwargs: Any) -> str:
         """Dispatch to the local checkout builder, which renders the same payload from git."""
@@ -249,8 +265,13 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
         only_diffs: bool = False,
         lightweight: bool = False,
         baseline_sha: Optional[str] = None,
+        output_options: Optional[Dict[str, bool]] = None,
     ) -> Dict[str, Any]:
-        """Build complete merge request context by fetching all necessary data."""
+        """Build complete merge request context by fetching all necessary data.
+
+        `output_options` are the `_format_output` options the context will be rendered with. The original files
+        budget is what that output leaves.
+        """
         # Fetch MR metadata
         mr_data = await self._fetch_mr_data(validation_result)
 
@@ -290,7 +311,7 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
             validation_result, mr_data, baseline_sha, diffs_and_paths
         )
 
-        mr_context_data = {
+        mr_context_data: Dict[str, Any] = {
             "mr_data": mr_data,
             "diffs_and_paths": diffs_and_paths,
             "custom_instructions": custom_instructions,
@@ -298,18 +319,45 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
             "review_scope": review_scope,
             "changed_lines": changed_lines,
         }
+        # Rendered once here: the output is formatted twice when original files are
+        # fetched, first without them to size their budget.
+        mr_context_data["diff_section"] = self._format_diff_section(mr_context_data)
 
         # If only_diffs is True, skip fetching original files
         if only_diffs:
             return mr_context_data
 
-        files_content = await self._fetch_original_files(
-            validation_result.project_id, target_branch, modified_files
+        # The diff shows a renamed file under its new path, and the original is fetched
+        # from its old one.
+        shown_paths = {
+            old_path: new_path for new_path, old_path in renamed_files.items()
+        }
+        output_without_originals = self._format_output(
+            mr_context_data, **(output_options or {})
+        )
+        files_content, omitted_files = await self._fetch_original_files(
+            validation_result.project_id,
+            target_branch,
+            {path: shown_paths.get(path) or path for path in modified_files},
+            self._original_files_budget(output_without_originals),
         )
 
         mr_context_data["files_content"] = files_content
+        mr_context_data["omitted_files"] = omitted_files
 
         return mr_context_data
+
+    def _original_files_budget(self, output_without_originals: str) -> int:
+        """Return the bytes the `<original_files>` block may take, given the output rendered without it.
+
+        The output is held to `truncated_size`, not to `max_bytes`. Redaction and security scanning run on the event
+        loop for a time that grows with the output, so filling the gap between the two would cost more loop time, and
+        more input tokens, than a result that truncation cuts.
+        """
+        used = len(output_without_originals.encode("utf-8"))
+        used += _ORIGINAL_FILES_HEADROOM_BYTES
+
+        return max(0, self.truncation_config.truncated_size - used)
 
     async def _fetch_mr_data(self, validation_result) -> Dict[str, Any]:
         """Fetch merge request metadata."""
@@ -601,38 +649,115 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
         }
 
     async def _fetch_original_files(
-        self, project_id: int, branch: str, file_paths: List[str]
-    ) -> Dict[str, str]:
-        """Fetch original file content for modified files."""
-        if not file_paths:
-            return {}
+        self, project_id: int, branch: str, file_paths: Dict[str, str], budget: int
+    ) -> tuple[Dict[str, str], List[str]]:
+        """Fetch original file content for modified files, so that the `<original_files>` block fits in `budget` bytes.
 
+        `file_paths` maps each path to fetch to the path the diff shows the file under, which differs after a rename.
+
+        A file whose content is not kept is listed in the block, so the list entries of all files come out of the
+        budget first. A kept file then costs its size and its `<full_file>` wrapper, less its entry.
+
+        The download is bounded as well as the block. It stops at the first file within the per-file limits that does
+        not fit, once the files that cannot be kept at any budget add up to `_MAX_DISCARDED_ORIGINAL_BYTES`, or after
+        `_MAX_ORIGINAL_FILE_REQUESTS` requests. So at most the budget, that allowance and one more file are downloaded.
+        That holds while files are fetched one at a time: with concurrent fetches, every request in flight can
+        overshoot.
+
+        Returns the kept content by path, and the paths of the other files as the diff shows them, so the reviewer can
+        be told to review them from the diff alone.
+        """
         diff_policy = DiffExclusionPolicy(self.project)
-        files_content = {}
+        paths = [path for path in file_paths if diff_policy.is_allowed(path)]
 
-        for file_path in file_paths:
-            if not diff_policy.is_allowed(file_path):
-                continue
+        files_content: Dict[str, str] = {}
+        used_bytes = sum(
+            self._line_bytes(self._omitted_entry(file_paths[path])) for path in paths
+        )
+        kept_bytes = 0
+        discarded_bytes = 0
+        fetched_bytes = 0
+        request_count = 0
+        failed_count = 0
 
+        for path in paths:
+            if (
+                used_bytes >= budget
+                or discarded_bytes >= _MAX_DISCARDED_ORIGINAL_BYTES
+                or request_count >= _MAX_ORIGINAL_FILE_REQUESTS
+            ):
+                break
+
+            request_count += 1
+            size = 0
+            content: Optional[str] = None
             try:
-                content = await self._fetch_file_content(project_id, branch, file_path)
-
-                # Check line count and skip if too large
-                line_count = content.count("\n") + 1
-                if line_count > 10000:
-                    continue
-
-                files_content[file_path] = content
+                file_data = await self._fetch_file_data(project_id, branch, path)
+                size = self._file_size(file_data)
+                content = self._original_text(file_data, size)
             except Exception:
-                # Skip files that can't be fetched
+                # Not fetched, or not UTF-8 text. The file is listed as omitted, and the
+                # log line below carries the count.
+                failed_count += 1
+
+            fetched_bytes += size
+            if content is None:
+                discarded_bytes += size
                 continue
 
-        return files_content
+            cost = size + self._line_bytes(self._full_file(path, ""))
+            cost -= self._line_bytes(self._omitted_entry(file_paths[path]))
+            if used_bytes + cost > budget:
+                break
+
+            files_content[path] = content
+            used_bytes += cost
+            kept_bytes += size
+
+        omitted_files = [
+            file_paths[path] for path in paths if path not in files_content
+        ]
+        if omitted_files:
+            logger.info(
+                "Omitted original files from review context",
+                project_id=project_id,
+                omitted_count=len(omitted_files),
+                kept_count=len(files_content),
+                failed_count=failed_count,
+                request_count=request_count,
+                budget_bytes=budget,
+                fetched_bytes=fetched_bytes,
+                kept_bytes=kept_bytes,
+            )
+
+        return files_content, omitted_files
+
+    def _original_text(self, file_data: Dict[str, Any], size: int) -> Optional[str]:
+        """Return the file's text, or None when the file is over a per-file limit.
+
+        The size is checked first, so the content of an oversized file is never decoded. Raises when the content is not
+        UTF-8 text.
+        """
+        if size > _MAX_ORIGINAL_FILE_BYTES:
+            return None
+
+        content = self._decode_file_content(file_data)
+        if content.count("\n") + 1 > _MAX_ORIGINAL_FILE_LINES:
+            return None
+
+        return content
 
     async def _fetch_file_content(
         self, project_id: int, branch: str, file_path: str
     ) -> str:
         """Fetch a single file's content from the repository."""
+        file_data = await self._fetch_file_data(project_id, branch, file_path)
+        return self._decode_file_content(file_data)
+
+    async def _fetch_file_data(
+        self, project_id: int, branch: str, file_path: str
+    ) -> Dict[str, Any]:
+        """Fetch a single file's metadata and base64 content from the repository."""
         encoded_path = quote(file_path, safe="")
         path = f"/api/v4/projects/{project_id}/repository/files/{encoded_path}"
 
@@ -643,7 +768,20 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
         body = self._process_http_response(
             f"fetch file content for {file_path}", response, logger
         )
-        file_data = json.loads(body)
+        return json.loads(body)
+
+    @staticmethod
+    def _file_size(file_data: Dict[str, Any]) -> int:
+        """Return the file's size in bytes, from the API's `size` when present, without decoding it."""
+        size = file_data.get("size")
+        if isinstance(size, int) and size >= 0:
+            return size
+
+        # Base64 carries 3 bytes in every 4 characters.
+        return len(file_data.get("content") or "") * 3 // 4
+
+    @staticmethod
+    def _decode_file_content(file_data: Dict[str, Any]) -> str:
         return base64.b64decode(file_data["content"]).decode("utf-8")
 
     def _process_filtered_diffs(
@@ -811,15 +949,11 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
             include_format_hint=include_instruction_format_hint,
         )
 
-        file_diffs_section = format_file_diffs(
-            context["diffs_and_paths"], context.get("changed_lines")
-        )
-        renamed_files_section = format_renamed_files(context["renamed_files"])
-        diff_section = "\n\n".join(
-            list(filter(None, [file_diffs_section, renamed_files_section]))
-        )
+        diff_section = context["diff_section"]
 
-        files_section = self._format_original_files(context.get("files_content", {}))
+        files_section = self._format_original_files(
+            context.get("files_content", {}), context.get("omitted_files", [])
+        )
 
         diff_links_section = (
             self._format_diff_links(context["mr_data"], context["diffs_and_paths"])
@@ -887,24 +1021,62 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
 
         return f'<review_scope state="{review_scope}">\n{guidance}\n</review_scope>'
 
-    def _format_original_files(self, files_content: Dict[str, str]) -> str:
+    @staticmethod
+    def _format_diff_section(context: Dict[str, Any]) -> str:
+        file_diffs_section = format_file_diffs(
+            context["diffs_and_paths"], context.get("changed_lines")
+        )
+        renamed_files_section = format_renamed_files(context["renamed_files"])
+
+        return "\n\n".join(filter(None, [file_diffs_section, renamed_files_section]))
+
+    def _format_original_files(
+        self, files_content: Dict[str, str], omitted_files: List[str]
+    ) -> str:
         """Format original files section."""
-        if not files_content:
+        if not files_content and not omitted_files:
             return ""
 
-        lines = [
-            "<original_files>",
-            "Use this context to better understand the changes and identify genuine "
-            "issues in the code. Original file content (before changes):",
-        ]
+        lines = ["<original_files>"]
 
-        for file_path, content in files_content.items():
+        if files_content:
             lines.append(
-                f"<full_file filename='{file_path}'>\n{content}\n</full_file>\n"
+                "Use this context to better understand the changes and identify genuine "
+                "issues in the code. Original file content (before changes):"
             )
+
+        lines.extend(
+            self._full_file(file_path, content)
+            for file_path, content in files_content.items()
+        )
+
+        if omitted_files:
+            lines.append("<omitted_files>")
+            lines.append(
+                "The original content of these files is not included: it is too large "
+                "for the review context, is not text, or could not be fetched. Review "
+                "their changes from the diff alone:"
+            )
+            lines.extend(self._omitted_entry(path) for path in omitted_files)
+            lines.append("</omitted_files>")
 
         lines.append("</original_files>")
         return "\n".join(lines)
+
+    @staticmethod
+    def _full_file(file_path: str, content: str) -> str:
+        return f"<full_file filename='{file_path}'>\n{content}\n</full_file>\n"
+
+    @staticmethod
+    def _omitted_entry(file_path: str) -> str:
+        # Escaped like the <changed_files> list: a path is a legal place to write a
+        # closing tag.
+        return f"- {escape_text(file_path)}"
+
+    @staticmethod
+    def _line_bytes(line: str) -> int:
+        """Return the bytes `line` takes in the `<original_files>` block, with the newline that ends it."""
+        return len(line.encode("utf-8")) + 1
 
     @staticmethod
     def _format_diff_links(
