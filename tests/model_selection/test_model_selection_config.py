@@ -2596,6 +2596,8 @@ _EFFORT_LEVELS_EXEMPT = {
     "gemini_3_7_flash_vertex",
     "gemini_3_7_flash_medium_vertex",
     "gemini_3_7_flash_low_vertex",
+    # The Bedrock model card lists summarized reasoning but no effort or thinking-budget control.
+    "amazon_ergo_1_0_bedrock",
 }
 
 
