@@ -1,6 +1,5 @@
 """Tests for the deterministic bl_write_sast_report tool."""
 
-import asyncio
 import json
 import re
 from unittest.mock import AsyncMock, patch
@@ -1069,7 +1068,10 @@ class TestScanCoverageIsDisclosedInTheReport:
 
         assert warnings == [_TRIAGE_TRUNCATION]
 
-    def test_the_scan_effort_is_named_in_the_warning(self, bl_writer, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_the_scan_effort_is_named_in_the_warning(
+        self, bl_writer, monkeypatch
+    ):
         # The flow wires the scan's effort level into the writer; the warning
         # names it, so a reader can tell which level capped the run.
         captured = {}
@@ -1079,12 +1081,10 @@ class TestScanCoverageIsDisclosedInTheReport:
             return "ok"
 
         monkeypatch.setattr(bl, "_execute_action", fake_action)
-        asyncio.run(
-            bl_writer._execute(
-                [{"file": "a.py"}],
-                review_coverage=_FILE_GROUP_CAP,
-                scan_effort="low",
-            )
+        await bl_writer._execute(
+            [{"file": "a.py"}],
+            review_coverage=_FILE_GROUP_CAP,
+            scan_effort="low",
         )
         warnings = [
             m["value"]
@@ -1097,6 +1097,7 @@ class TestScanCoverageIsDisclosedInTheReport:
         assert "This scan ran at the low effort level." in warning
         assert "Set BL_SCAN_EFFORT to standard or high to review more." in warning
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("scan_effort", "advice"),
         [
@@ -1105,7 +1106,7 @@ class TestScanCoverageIsDisclosedInTheReport:
         ],
         ids=["standard-points-at-high", "case-and-space-read-as-the-level"],
     )
-    def test_each_level_gets_the_advice_for_raising_it(
+    async def test_each_level_gets_the_advice_for_raising_it(
         self, bl_writer, monkeypatch, scan_effort, advice
     ):
         # Each level names the next one up, and a level typed with stray case or
@@ -1117,12 +1118,10 @@ class TestScanCoverageIsDisclosedInTheReport:
             return "ok"
 
         monkeypatch.setattr(bl, "_execute_action", fake_action)
-        asyncio.run(
-            bl_writer._execute(
-                [{"file": "a.py"}],
-                review_coverage=dict(_FILE_GROUP_CAP),
-                scan_effort=scan_effort,
-            )
+        await bl_writer._execute(
+            [{"file": "a.py"}],
+            review_coverage=dict(_FILE_GROUP_CAP),
+            scan_effort=scan_effort,
         )
         (warning,) = [
             m["value"]
@@ -1133,7 +1132,8 @@ class TestScanCoverageIsDisclosedInTheReport:
         assert warning.startswith(_FILE_GROUP_CAP_SENTENCE)
         assert advice in warning
 
-    def test_a_scan_at_the_top_level_is_not_told_to_raise_it(
+    @pytest.mark.asyncio
+    async def test_a_scan_at_the_top_level_is_not_told_to_raise_it(
         self, bl_writer, monkeypatch
     ):
         # High is the top level, so the advice changes rather than pointing at a level above it.
@@ -1144,12 +1144,10 @@ class TestScanCoverageIsDisclosedInTheReport:
             return "ok"
 
         monkeypatch.setattr(bl, "_execute_action", fake_action)
-        asyncio.run(
-            bl_writer._execute(
-                [{"file": "a.py"}],
-                review_coverage=dict(_FILE_GROUP_CAP),
-                scan_effort="high",
-            )
+        await bl_writer._execute(
+            [{"file": "a.py"}],
+            review_coverage=dict(_FILE_GROUP_CAP),
+            scan_effort="high",
         )
         (warning,) = [
             m["value"]
