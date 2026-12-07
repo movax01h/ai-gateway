@@ -2009,6 +2009,48 @@ class TestCodeFlowAcrossFiles:
             for n in flow
         ] == [("source", "routes.js", 1), ("sink", "orders.js", 3)]
 
+    @pytest.mark.asyncio
+    async def test_a_code_flow_does_not_replace_the_model_row(
+        self, monkeypatch, bl_writer
+    ):
+        # Both rows are facts about the same finding: the flow must be added
+        # beside the model, not instead of it.
+        files = {
+            "routes.js": 'router.post("/orders/:id/refund", refund)\n',
+            "orders.js": "function refund(req) {\n"
+            "    const order = Order.find(req.params.id)\n"
+            "    order.refund()\n"
+            "}\n",
+        }
+        writes = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runReadFile"):
+                return files.get(action.runReadFile.filepath, "")
+            writes["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        finding = {
+            "cwe": "CWE-639",
+            "file": "routes.js",
+            "new_line": 1,
+            "code_excerpt": 'router.post("/orders/:id/refund", refund)',
+            "body": "The refund route has no authorization.",
+            "flow": [
+                {"file": "routes.js", "line": 1, "code_excerpt": "refund)"},
+                {"file": "orders.js", "line": 3, "code_excerpt": "order.refund()"},
+            ],
+        }
+
+        current_model_metadata_with_size_context.set(
+            TestModelDetail._by_tag("claude_sonnet_5_5_vertex")
+        )
+        await bl_writer._execute(json.dumps([finding]))
+
+        (vuln,) = json.loads(writes["contents"])["vulnerabilities"]
+        assert set(vuln["details"]) == {"Model", "code_flows"}
+
 
 class TestPostReanchorCollapse:
     """Dedup runs BEFORE re-anchoring, so N re-reports of one site never collapse.

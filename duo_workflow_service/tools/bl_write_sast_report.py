@@ -1309,7 +1309,12 @@ class BlWriteSastReport(DuoBaseTool):
             # Every distinct located path to this finding's sink.
             flows = code_flows_detail(f.raw)
             if flows:
-                vuln["details"] = {"code_flows": flows}
+                # Beside the Model row, never instead of it: `details` is a map of rows.
+                details = vuln.get("details")
+                vuln["details"] = {
+                    **(details if isinstance(details, dict) else {}),
+                    "code_flows": flows,
+                }
             _add_line_note(f, vuln)
             # Whether `location.start_line` was LOCATED or merely CLAIMED, and
             # WHICH triage clause let this finding survive, go to the log, not
