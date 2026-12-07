@@ -115,7 +115,7 @@ class TestModelDetail:
     @pytest.mark.parametrize(
         ("friendly_name", "expected"),
         [
-            ("Claude Sonnet 5.5", "Claude Sonnet 5.5"),
+            ("Sonnet (custom)", "Sonnet (custom)"),
             ("  ", "Claude Sonnet 5.5"),
             (None, "Claude Sonnet 5.5"),
         ],
