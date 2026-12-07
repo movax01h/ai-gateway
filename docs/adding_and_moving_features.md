@@ -295,7 +295,7 @@ Move the whole feature in one merge request:
    API, because custom flows in the AI Catalog include it by the old name. For example,
    `common/branch_naming/1.0.0.jinja` became `developer/common/branch_naming/1.0.0.jinja`.
    Add the old name to `LEGACY_INCLUDE_ALIASES` in `ai_gateway/prompts/feature_roots.py`,
-   so the old name still renders. `make check-include-names INCLUDE_NAMES_BASE=origin/main`
+   so the old name still renders. `make check-include-names INCLUDE_NAMES_BASE="$(git merge-base origin/main HEAD)"`
    lists every include name that stopped resolving. A fragment that you delete on purpose
    goes to `RETIRED_INCLUDE_NAMES` in the same module instead; check first that no AI
    Catalog flow includes it.
