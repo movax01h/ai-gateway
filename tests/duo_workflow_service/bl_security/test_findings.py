@@ -4,10 +4,13 @@ import pytest
 from langchain_core.tools import ToolException
 
 from duo_workflow_service.bl_security.findings import (
+    FLOW_MAX_STEPS,
     Finding,
+    FlowStep,
     coerce_to_list,
     findings_input,
     json_or_none,
+    parse_flow,
 )
 
 
@@ -234,3 +237,54 @@ class TestFinding:
 
         assert f.to_dict() == {"file": "a.py"}
         assert (f.file, f.claimed_file, f.anchor_reason) == ("a.py", "", "")
+
+
+def test_a_flow_parses_to_steps_entry_first():
+    raw = [
+        {"file": "routes.js", "line": 1, "code_excerpt": "router.post(x)"},
+        {"file": "orders.js", "line": "3", "excerpt": "order.refund()"},
+    ]
+
+    assert parse_flow(raw) == (
+        FlowStep("routes.js", 1, "router.post(x)"),
+        FlowStep("orders.js", 3, "order.refund()"),
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "not a list",
+        [],
+        [{"file": "a.js", "line": 1, "code_excerpt": "x"}, "step"],
+        [{"file": "a.js", "line": 1}],
+        [{"file": "", "line": 1, "code_excerpt": "x"}],
+        [{"file": ["a.js"], "line": 1, "code_excerpt": "x"}],
+        [{"line": 1, "code_excerpt": "x"}],
+        [
+            {"file": "a.js", "line": 1, "code_excerpt": "x"},
+            {"line": 2, "code_excerpt": "y"},
+            {"file": "a.js", "line": 3, "code_excerpt": "z"},
+        ],
+        [
+            {"file": "a.js", "line": 1, "code_excerpt": "x"},
+            {"file": "a.js", "line": 2},
+            {"file": "a.js", "line": 3, "code_excerpt": "z"},
+        ],
+    ],
+)
+def test_a_malformed_flow_parses_to_no_steps(raw):
+    assert parse_flow(raw) == ()
+
+
+def test_an_overlong_flow_keeps_its_sink():
+    raw = [
+        {"file": "a.js", "line": n, "code_excerpt": f"step{n}"}
+        for n in range(1, FLOW_MAX_STEPS + 3)
+    ]
+
+    steps = parse_flow(raw)
+
+    assert len(steps) == FLOW_MAX_STEPS
+    assert steps[-1].excerpt == f"step{FLOW_MAX_STEPS + 2}"
