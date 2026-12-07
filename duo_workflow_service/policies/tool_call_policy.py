@@ -31,7 +31,6 @@ ACCEPTED_DECISIONS_AFTER_APPROVAL = ("allow", "ask")
 _VERDICT_REASONS = {
     ("ask", "ask"): "policy_ask",
     ("deny", "deny"): "policy_deny",
-    ("ask", "deny"): "ask_without_prompt_capability",
 }
 
 log = structlog.stdlib.get_logger("tool_call_policy")
@@ -137,12 +136,18 @@ class ToolCallPolicyCheck:
         gitlab_client: GitlabHttpClient,
         project_id: int,
         session_id: str,
+        can_ask_user: bool,
+        tool_call_id: str | None = None,
+        user_approved: bool = False,
         accepted_decisions: tuple[str, ...] = ACCEPTED_DECISIONS,
     ):
         self._gitlab_client = gitlab_client
         self._project_id = project_id
         self._path = f"/api/v4/projects/{project_id}/ai_agent/tool_call_evaluations"
         self._session_id = session_id
+        self._can_ask_user = can_ask_user
+        self._tool_call_id = tool_call_id
+        self._user_approved = user_approved
         self._accepted_decisions = accepted_decisions
         self._concurrent_checks = asyncio.Semaphore(_MAX_CONCURRENT_CHECKS)
 
@@ -215,7 +220,15 @@ class ToolCallPolicyCheck:
         return ToolCallVerdict(decision["decision"], decision.get("message") or "")
 
     async def _decision(self, tool_call: dict[str, Any]) -> dict[str, Any]:
-        body = {"harness": _HARNESS, "session_id": self._session_id, **tool_call}
+        body = {
+            "harness": _HARNESS,
+            "session_id": self._session_id,
+            "can_ask_user": self._can_ask_user,
+            "user_approved": self._user_approved,
+            **tool_call,
+        }
+        if self._tool_call_id:
+            body["tool_call_id"] = self._tool_call_id
 
         try:
             async with self._concurrent_checks:

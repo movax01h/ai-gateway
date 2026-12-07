@@ -4737,3 +4737,32 @@ async def test_configure_passes_web_search_denylist_to_tool_metadata(
 
     metadata = registry._enabled_tools["run_git_command"].metadata
     assert metadata["web_search_blocked_domains"] == ["evil.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_config", "can_ask_user"),
+    [
+        ({"allow_agent_to_request_user": True}, True),
+        ({"allow_agent_to_request_user": False}, False),
+        ({}, False),
+    ],
+    ids=["session_can_ask", "session_cannot_ask", "not_set"],
+)
+async def test_configure_tells_tools_whether_the_session_can_ask_the_user(
+    gl_http_client, project_mock, workflow_config, can_ask_user
+):
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["use_git"],
+            "gitlab_host": "gitlab.example.com",
+            **workflow_config,
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+    )
+
+    metadata = registry._enabled_tools["run_git_command"].metadata
+    assert metadata["can_ask_user"] is can_ask_user

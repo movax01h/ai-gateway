@@ -322,7 +322,9 @@ class ChatAgent:
         self, tool_name: str, tool_args: dict, tool_call_id: str | None
     ) -> ToolCallVerdict:
         try:
-            verdict = await self.toolset.tool_call_policy_verdict(tool_name, tool_args)
+            verdict = await self.toolset.tool_call_policy_verdict(
+                tool_name, tool_args, tool_call_id
+            )
         except ToolCallPolicyUnavailable:
             return ALLOW
         except Exception:
@@ -333,10 +335,7 @@ class ChatAgent:
             )
             return ALLOW
 
-        if verdict.decision == "ask" and not self._allow_agent_to_request_user:
-            log_applied_verdict(tool_name, tool_call_id, "ask", "deny")
-            verdict = ToolCallVerdict("deny", verdict.message)
-        elif verdict.decision != "allow":
+        if verdict.decision != "allow":
             log_applied_verdict(
                 tool_name, tool_call_id, verdict.decision, verdict.decision
             )

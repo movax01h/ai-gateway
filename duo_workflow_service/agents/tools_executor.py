@@ -447,7 +447,7 @@ class ToolsExecutor:
                 duo_workflow_metrics.time_tool_call(
                     tool_name=tool_name, flow_type=self._workflow_type.value
                 ),
-                running_tool_call(tool_call.get("id")),
+                running_tool_call(tool_call.get("id"), tool_name),
             ):
                 if finish_reason == "length":
                     raise IncompleteToolCallDueToMaxTokens(
