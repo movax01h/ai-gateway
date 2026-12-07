@@ -879,6 +879,28 @@ _TRIAGE_TRUNCATION = (
     "282 were never reviewed."
 )
 
+# A file-group stage that hit the cap. The review pass and the sibling pass both
+# use this noun, so a cap on each is one scan-limit fact.
+_FILE_GROUP_CAP = {
+    "emitted": 500,
+    "dispatched": 62,
+    "completed": 62,
+    "errored": 0,
+    "unread": 0,
+    "unit_noun": "file groups",
+}
+_FILE_GROUP_CAP_SENTENCE = (
+    "The scan limit was reached: 62 of 500 file groups were sent for review; "
+    "438 were never reviewed."
+)
+_FILE_GROUP_TRUNCATION = (
+    f"{_FILE_GROUP_CAP_SENTENCE} BL_SCAN_EFFORT (low, standard, high) sets how many "
+    "file groups a scan reviews. Set BL_SCAN_EFFORT higher to review more. "
+    "Coverage per effort level is described in the docs: "
+    "https://docs.gitlab.com/user/application_security/"
+    "business_logic_scanning/#configure-a-scan"
+)
+
 _COMPLETE_COVERAGE = {
     "emitted": 4,
     "dispatched": 4,
@@ -1045,6 +1067,123 @@ class TestScanCoverageIsDisclosedInTheReport:
         warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
 
         assert warnings == [_TRIAGE_TRUNCATION]
+
+    @pytest.mark.asyncio
+    async def test_the_scan_effort_is_named_in_the_warning(
+        self, bl_writer, monkeypatch
+    ):
+        # The flow wires the scan's effort level into the writer; the warning
+        # names it, so a reader can tell which level capped the run.
+        captured = {}
+
+        async def fake_action(metadata, action):
+            captured["report"] = json.loads(action.runWriteFile.contents)
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", fake_action)
+        await bl_writer._execute(
+            [{"file": "a.py"}],
+            review_coverage=_FILE_GROUP_CAP,
+            scan_effort="low",
+        )
+        warnings = [
+            m["value"]
+            for m in captured["report"]["scan"]["messages"]
+            if m["level"] == "warn" and "file groups" in m["value"]
+        ]
+        (warning,) = warnings
+
+        assert warning.startswith(_FILE_GROUP_CAP_SENTENCE)
+        assert "This scan ran at the low effort level." in warning
+        assert "Set BL_SCAN_EFFORT to standard or high to review more." in warning
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("scan_effort", "advice"),
+        [
+            ("standard", "Set BL_SCAN_EFFORT to high to review more."),
+            (" High ", "This scan ran at the high effort level."),
+        ],
+        ids=["standard-points-at-high", "case-and-space-read-as-the-level"],
+    )
+    async def test_each_level_gets_the_advice_for_raising_it(
+        self, bl_writer, monkeypatch, scan_effort, advice
+    ):
+        # Each level names the next one up, and a level typed with stray case or
+        # spaces is read as the level it is.
+        captured = {}
+
+        async def fake_action(metadata, action):
+            captured["report"] = json.loads(action.runWriteFile.contents)
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", fake_action)
+        await bl_writer._execute(
+            [{"file": "a.py"}],
+            review_coverage=dict(_FILE_GROUP_CAP),
+            scan_effort=scan_effort,
+        )
+        (warning,) = [
+            m["value"]
+            for m in captured["report"]["scan"]["messages"]
+            if m["level"] == "warn" and "file groups" in m["value"]
+        ]
+
+        assert warning.startswith(_FILE_GROUP_CAP_SENTENCE)
+        assert advice in warning
+
+    @pytest.mark.asyncio
+    async def test_a_scan_at_the_top_level_is_not_told_to_raise_it(
+        self, bl_writer, monkeypatch
+    ):
+        # High is the top level, so the advice changes rather than pointing at a level above it.
+        captured = {}
+
+        async def fake_action(metadata, action):
+            captured["report"] = json.loads(action.runWriteFile.contents)
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", fake_action)
+        await bl_writer._execute(
+            [{"file": "a.py"}],
+            review_coverage=dict(_FILE_GROUP_CAP),
+            scan_effort="high",
+        )
+        (warning,) = [
+            m["value"]
+            for m in captured["report"]["scan"]["messages"]
+            if m["level"] == "warn" and "file groups" in m["value"]
+        ]
+
+        assert "This scan ran at the high effort level." in warning
+        assert "Set BL_SCAN_EFFORT" not in warning
+
+    def test_a_level_that_is_not_one_is_not_reported_as_the_level_that_ran(self):
+        # A level outside the three the table has is echoed with what happened, rather than
+        # claimed as the level the scan ran at.
+        warning = bl._truncation_sentence("file groups", 500, 62, "turbo")
+
+        assert warning.startswith(_FILE_GROUP_CAP_SENTENCE)
+        assert 'BL_SCAN_EFFORT was set to "turbo", which is not a level' in warning
+
+    def test_the_two_file_group_passes_emit_one_scan_limit_warning(self, bl_writer):
+        # The review pass and the sibling pass cap the same discovered file
+        # groups, so their identical warning is one fact, reported once.
+        report = _build_report(
+            bl_writer, [{"file": "a.py"}], [_FILE_GROUP_CAP, dict(_FILE_GROUP_CAP)]
+        )
+        warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
+
+        assert warnings == [_FILE_GROUP_TRUNCATION]
+
+    def test_a_findings_cap_is_not_folded_into_the_file_group_warning(self, bl_writer):
+        # A triage cap over findings is a different fact and still gets its own.
+        report = _build_report(
+            bl_writer, [{"file": "a.py"}], [_FILE_GROUP_CAP, _TRIAGE_COVERAGE]
+        )
+        warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
+
+        assert warnings == [_FILE_GROUP_TRUNCATION, _TRIAGE_TRUNCATION]
 
     def test_a_run_that_reports_no_coverage_says_so(self, bl_writer):
         # THE failure mode this exists to close: silence is what made a partial
