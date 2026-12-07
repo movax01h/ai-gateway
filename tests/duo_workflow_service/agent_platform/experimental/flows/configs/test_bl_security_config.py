@@ -682,6 +682,8 @@ class TestResponseSchemas:
             assert (
                 _literals(f"{stage}_collect")["unit_noun"] == bl_writer._FILE_GROUP_NOUN
             )
+        # Triage caps findings, so it must not look like a file-group pass to the writer.
+        assert _literals("triage_collect")["unit_noun"] != bl_writer._FILE_GROUP_NOUN
 
     def test_only_triage_collect_merges_verdicts_onto_the_items_triage_judged(self):
         def verdict_items(name):
