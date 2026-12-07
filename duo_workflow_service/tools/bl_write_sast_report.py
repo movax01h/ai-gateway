@@ -846,7 +846,7 @@ def _add_model_row(vuln: dict, model: str) -> None:
 
     Never from the finding's own `details`: that dict is model output, and a value that is not a typed row
     makes the whole report schema-invalid. `_build_report` creates `vuln` without `details`, so this sets
-    it; a stage that adds another row later merges into this one.
+    it; a stage that adds another row later must merge into this one.
     """
     vuln["details"] = {
         _MODEL_DETAIL_NAME: {"type": "text", "name": _MODEL_DETAIL_NAME, "value": model}
