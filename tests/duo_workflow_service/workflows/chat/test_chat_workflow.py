@@ -4862,7 +4862,7 @@ def test_chat_partial_web_search_follows_its_toolset(
 
 @pytest.fixture(name="web_search_client")
 def web_search_client_fixture():
-    """A client that supports web search, with the web search feature flag on."""
+    """A client that supports web search."""
     with (
         patch(
             "duo_workflow_service.components.tools_registry.is_client_capable",
@@ -4873,9 +4873,7 @@ def web_search_client_fixture():
             return_value=True,
         ),
     ):
-        token = current_feature_flag_context.set({FeatureFlag.DAP_WEB_SEARCH.value})
         yield
-        current_feature_flag_context.reset(token)
 
 
 @pytest.mark.usefixtures("web_search_client")

@@ -52,7 +52,6 @@ from duo_workflow_service.entities.server_tool_blocks import source_links
 from duo_workflow_service.entities.state import SourceLink
 from duo_workflow_service.internal_events.events_utils import track_web_tool_invoked
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
-from lib.feature_flags.context import FeatureFlag, is_feature_enabled
 
 log = structlog.stdlib.get_logger("web_search")
 
@@ -172,14 +171,10 @@ class WebSearchState:
             group_allowed: Whether the top-level group allows web search at all.
 
         Returns:
-            A state where `supported` reflects the group setting, the feature flag and
-            the client capability, and `active` additionally requires `user_toggle`.
+            A state where `supported` reflects the group setting and the client
+            capability, and `active` additionally requires `user_toggle`.
         """
-        supported = (
-            group_allowed
-            and is_feature_enabled(FeatureFlag.DAP_WEB_SEARCH)
-            and is_client_capable("web_search")
-        )
+        supported = group_allowed and is_client_capable("web_search")
         return cls(supported=supported, active=supported and user_toggle)
 
 
@@ -336,7 +331,7 @@ class AgentCoreWebSearch(DuoBaseTool):
 
     @classmethod
     def is_available(cls, workflow_config: Mapping[str, Any]) -> bool:
-        """Offered only when this session may search: the user's opt-in, the group setting and the flag.
+        """Offered only when this session may search: the user's opt-in and the group setting.
 
         The client capability is checked by the tools registry via `required_capability`. Whether
         the model then searches natively or calls this tool is decided when the tools are bound

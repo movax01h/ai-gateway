@@ -11,7 +11,6 @@ class FeatureFlag(StrEnum):
     USE_GENERIC_GITLAB_API_TOOLS = "use_generic_gitlab_api_tools"
     AI_PROMPT_SCANNING = "ai_prompt_scanning"
     AI_AGENT_TOOL_CALL_POLICIES = "ai_agent_tool_call_policies"
-    DAP_WEB_SEARCH = "dap_web_search"
     # Gates the experimental `for_each` fan-out, which runs a component's body
     # once per item of a list, see
     # duo_workflow_service/agent_platform/experimental/components/for_each. Not
