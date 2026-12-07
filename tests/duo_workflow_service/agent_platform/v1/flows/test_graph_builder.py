@@ -63,6 +63,7 @@ class _ComponentClassStub:
 
 def _component_stub(name: str) -> MagicMock:
     component = MagicMock(spec=BaseComponent)
+    component.name = name
     component.__entry_hook__.return_value = f"{name}_entry_node"
     component.max_iterations.return_value = 1
     component.graph_steps.side_effect = lambda added_nodes: added_nodes
@@ -113,8 +114,12 @@ class _LoopComponent(_NodeComponent):
 
 
 def _router_stub() -> Mock:
-    """A built router, for the tests that patch ``Router``: the loop check reads its two ends."""
-    return Mock(spec=Router, from_component=Mock(), to_component=Mock())
+    """A built router, for the tests that patch ``Router``: the builder reads its two ends."""
+    return Mock(
+        spec=Router,
+        from_component=_component_stub("agent"),
+        to_component=_component_stub("end"),
+    )
 
 
 def _config(**overrides: Any) -> FlowConfig:

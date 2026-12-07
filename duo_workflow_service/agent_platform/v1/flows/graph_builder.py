@@ -50,7 +50,6 @@ __all__ = [
     "FlowGraph",
     "FlowGraphBuilder",
     "auto_mode_classifier_reviews",
-    "declared_edges",
     "reachable",
 ]
 
@@ -134,7 +133,13 @@ class FlowGraphBuilder:
         graph = StateGraph(FlowState, context_schema=RunInbox)
         self._graph_steps = 0
         components = self._build_components(flow_config, graph)
-        self._build_routers(flow_config, components, graph)
+        routers = self._make_routers(flow_config, components)
+        edges = _edges(routers)
+        self._check_edges(flow_config.flow.entry_point, edges)
+        self._attach_routers(routers, graph)
+        self._loops_without_human_input = _has_loop_without_human_input(
+            edges, components
+        )
 
         entry_component = components[flow_config.flow.entry_point]
         graph.set_entry_point(entry_component.__entry_hook__())
@@ -352,24 +357,22 @@ class FlowGraphBuilder:
             for consumed_name in component.subagent_components:
                 components.pop(consumed_name, None)
 
-    def _build_routers(
+    def _make_routers(
         self,
         flow_config: FlowConfig,
         components: dict[str, BaseComponent],
-        graph: FlowGraph,
-    ) -> None:
-        """Build and attach routers to the graph based on configuration.
+    ) -> list[Router]:
+        """Build the routers that order components in the flow graph, without attaching any.
 
-        Creates routers that orders components in the flow graph.
-        Supports conditional routing based on component outputs.
-
-        Also sets ``_loops_without_human_input`` from the routers it built, so a subclass that overrides this method
-        must call ``super()`` or the flow loses its ``RECURSION_LIMIT`` floor without an error.
+        Creating a router has no effect on the graph, so ``build`` can read every router's edges before it attaches
+        the first one. Supports conditional routing based on component outputs.
 
         Args:
-            flow_config: The flow config whose ``routers`` to attach
+            flow_config: The flow config whose ``routers`` to build
             components: Dictionary of component instances keyed by name
-            graph: The StateGraph instance to attach routers to
+
+        Returns:
+            One router per entry of ``flow_config.routers``, in order.
 
         Example conditional router configuration:
 
@@ -412,16 +415,24 @@ class FlowGraphBuilder:
                 router = Router(from_component=from_comp, to_component=to_comp)
 
             routers.append(router)
-            # `Router.attach` calls `from_comp.attach(graph, router)`, so the node delta
+
+        return routers
+
+    def _check_edges(self, entry_point: str, edges: dict[str, set[str]]) -> None:
+        """Reject a graph before any router attaches.
+
+        This builder accepts every graph; a subclass can override it.
+        """
+
+    def _attach_routers(self, routers: list[Router], graph: FlowGraph) -> None:
+        """Attach each router to the graph and add up the steps its component adds."""
+        for router in routers:
+            # `Router.attach` calls `from_component.attach(graph, router)`, so the node delta
             # is exactly what that component added.
             nodes_before = len(graph.nodes)
             router.attach(graph)
             added_nodes = len(graph.nodes) - nodes_before
-            self._graph_steps += from_comp.graph_steps(added_nodes)
-
-        self._loops_without_human_input = _has_loop_without_human_input(
-            _edges(routers), components
-        )
+            self._graph_steps += router.from_component.graph_steps(added_nodes)
 
     def _parse_toolset(self, toolset_config: list, flow_config: FlowConfig) -> Toolset:
         """Parse toolset configuration and extract tool options.
@@ -485,18 +496,6 @@ class FlowGraphBuilder:
         return {"end": end_component, "abort": abort_component}
 
 
-def declared_edges(routers: list[dict]) -> dict[str, set[str]]:
-    """Return the edges that ``routers`` declare, as a map from source component name to target component names."""
-    edges: dict[str, set[str]] = {}
-    for router in routers:
-        if "condition" in router:
-            targets = set(router["condition"]["routes"].values())
-        else:
-            targets = {router["to"]}
-        edges.setdefault(router["from"], set()).update(targets)
-    return edges
-
-
 def reachable(start: str, edges: dict[str, set[str]]) -> set[str]:
     """Return the component names that ``start`` reaches through ``edges``, ``start`` included.
 
@@ -516,9 +515,8 @@ def reachable(start: str, edges: dict[str, set[str]]) -> set[str]:
 def _edges(routers: list[Router]) -> dict[str, set[str]]:
     """Return the edges that the built ``routers`` declare, as source component name to target component names.
 
-    It reads the routers that ``_build_routers`` made, so a new router form in the flow config reaches the loop check
-    through the one parser that builds them. ``declared_edges`` reads the raw config for ``ChatGraphBuilder``, which
-    needs the edges before any router attaches.
+    It reads the routers that ``_make_routers`` made, so a new router form in the flow config reaches every check on
+    the edges through the one parser that builds the routers.
     """
     edges: dict[str, set[str]] = {}
     for router in routers:

@@ -62,6 +62,9 @@ from duo_workflow_service.gitlab.help_links import (
     gitlab_web_url,
 )
 from duo_workflow_service.gitlab.url_parser import SESSION_URL_PATH
+from duo_workflow_service.status_updater.gitlab_status_updater import (
+    SessionAlreadyStopped,
+)
 from duo_workflow_service.tools import UNTRUSTED_MCP_WARNING
 from duo_workflow_service.tracking import (
     MonitoringContext,
@@ -1860,10 +1863,17 @@ async def test_compile_and_run_graph_flushes_notifier(
     [
         InvalidRequestException("bad input"),
         WorkflowAlreadyFinishedException("already finished"),
+        SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
         Exception(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST),
         Exception("boom"),
     ],
-    ids=["invalid_request", "already_finished", "infra_cancel", "other_error"],
+    ids=[
+        "invalid_request",
+        "already_finished",
+        "already_stopped",
+        "infra_cancel",
+        "other_error",
+    ],
 )
 async def test_handle_compile_and_run_exception_flushes_notifier(workflow, error):
     """Two of these paths return before sending any event, so the flush has to come first."""
@@ -1916,25 +1926,32 @@ async def test_handle_compile_and_run_exception_run_text_is_not_marked_as_notice
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        WorkflowAlreadyFinishedException("already finished"),
+        SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
+    ],
+    ids=["already_finished", "already_stopped"],
+)
 @patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
 @patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
 @patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
-async def test_compile_and_run_graph_with_already_finished_session(
+async def test_compile_and_run_graph_with_already_ended_session(
     mock_tools_registry,
     mock_gitlab_workflow,
     mock_user_interface,
     mock_fetch_workflow_and_container_data,
     workflow,
+    error,
 ):
-    """A session Rails already reports as `finished` ends the run with no side-effects.
+    """A session Rails already reports as `finished` or `stopped` ends the run with no side-effects.
 
-    There is nothing to execute, so the Rails state must stay `finished` (no failure handling, which would drive a
-    `drop`) and the ui_chat_log of a completed session must not gain a spurious error entry.
+    There is nothing to execute, so the Rails state must stay as it is (no failure handling, which would drive a
+    `drop`) and the ui_chat_log of the session must not gain a spurious error entry.
     """
     mock_tools_registry.return_value = MagicMock()
-    mock_gitlab_workflow.return_value.__aenter__.side_effect = (
-        WorkflowAlreadyFinishedException("already finished")
-    )
+    mock_gitlab_workflow.return_value.__aenter__.side_effect = error
     mock_notifier = AsyncMock()
     mock_user_interface.return_value = mock_notifier
 
@@ -1946,13 +1963,11 @@ async def test_compile_and_run_graph_with_already_finished_session(
     ):
         await workflow._compile_and_run_graph("Test goal")
 
-    assert isinstance(
-        exc_info.value.original_exception, WorkflowAlreadyFinishedException
-    )
+    assert exc_info.value.original_exception is error
     mock_handle_failure.assert_not_called()
     mock_notifier.send_event.assert_not_called()
     # The server layer maps last_error to an OK gRPC status.
-    assert isinstance(workflow.last_error, WorkflowAlreadyFinishedException)
+    assert workflow.last_error is error
     assert workflow.is_done
 
 
