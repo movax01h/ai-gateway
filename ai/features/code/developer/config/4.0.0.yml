@@ -39,6 +39,7 @@ components:
       - "mkdir"
       - "todo_write"
       - "run_command"
+      - "notify_me_when"
 
     identical_tool_call_limit: 3
     max_cycles: 2800
