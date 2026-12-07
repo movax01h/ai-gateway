@@ -710,13 +710,18 @@ _LOG_ITEM_CHARS = 200
 _SILENT = structlog.ReturnLogger()
 
 
+def _loggable(text: str) -> str:
+    """``text`` with unencodable characters (lone surrogates) escaped, so writing the log line cannot fail."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _log_dropped(kind: str, item: Any, reason: str, logger: Any = _log) -> None:
     """Log one tuner item that validation discarded, with the list it came from."""
     logger.info(
         "bl_discover extra pattern dropped",
         list=kind,
         reason=reason,
-        item=str(item)[:_LOG_ITEM_CHARS],
+        item=_loggable(str(item)[:_LOG_ITEM_CHARS]),
     )
 
 
@@ -740,7 +745,7 @@ def _extra_items(value: Optional[Any], json_key: str, logger: Any = _log) -> Lis
         "bl_discover tuner answer",
         list=json_key,
         count=len(value),
-        items=[str(v)[:_LOG_ITEM_CHARS] for v in value[:_LOG_ITEM_LIMIT]],
+        items=[_loggable(str(v)[:_LOG_ITEM_CHARS]) for v in value[:_LOG_ITEM_LIMIT]],
     )
     out: List[str] = []
     for item in value:
@@ -871,8 +876,8 @@ def resolve_extra_anchor_patterns(
                 "bl_discover extra anchor pattern does not compile -- dropped",
                 list="anchor_patterns",
                 reason="regex_compile_error",
-                pattern=pattern,
-                err=str(e),
+                pattern=_loggable(pattern),
+                err=_loggable(str(e)),
             )
     return out
 

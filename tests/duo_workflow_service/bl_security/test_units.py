@@ -1142,7 +1142,35 @@ class TestResolveExtraAnchorPatterns:
         ]
 
 
+def _encodable(value) -> bool:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, dict):
+        return all(_encodable(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_encodable(v) for v in value)
+    return True
+
+
 class TestTunerAnswerLogging:
+    @pytest.mark.parametrize(
+        "resolve, answer",
+        [
+            (bl_units.resolve_extra_anchor_patterns, ["api\ud800_x"]),
+            (bl_units.resolve_extra_anchor_patterns, ["a\udcff" * 300]),
+            (bl_units.resolve_extra_globs, ["app/\ud800/*.rb", "\udcff"]),
+        ],
+    )
+    def test_a_lone_surrogate_never_reaches_the_log(self, resolve, answer):
+        with structlog.testing.capture_logs() as logs:
+            resolve(answer)
+        assert logs
+        assert all(_encodable(event) for event in logs), logs
+
     def _drops(self, logs):
         return [
             (e["list"], e["reason"], e["item"])
