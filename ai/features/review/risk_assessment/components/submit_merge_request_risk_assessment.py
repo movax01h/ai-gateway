@@ -32,7 +32,7 @@ class SubmitMergeRequestRiskAssessmentInput(BaseModel):
         description="IID of the merge request being assessed."
     )
     diff_sha: str = Field(
-        description="The full 40-character SHA of the diff revision the assessment describes."
+        description="The full SHA of the diff revision the assessment describes."
     )
     areas: List[RiskAssessmentAreaInput] = Field(
         description="The area assessments, unchanged from the assessment result."
