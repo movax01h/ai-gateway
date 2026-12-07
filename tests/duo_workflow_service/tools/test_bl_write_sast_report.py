@@ -980,8 +980,9 @@ class TestTriageVerdictAudit:
         report = _build_report(bl_writer, out)
         vuln = report["vulnerabilities"][0]
         # The vulnerability object must not grow audit fields: it carries only
-        # the fixed set below. `details` holds only the model row, and is absent here
-        # because no model was set; the anchor state and the triage clause + verdict
+        # the fixed set below. `details` holds only the writer's own rows, the model
+        # and the code flow, and is absent here because no model was set; the anchor
+        # state and the triage clause + verdict
         # are pipeline internals, they go to the log, and the RAW model-authored keys (`verdict` / `clause` /
         # `evidence` / `triage_evidence`) are never emitted at all.
         assert set(vuln) == {
