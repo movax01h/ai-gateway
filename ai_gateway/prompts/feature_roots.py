@@ -38,8 +38,13 @@ LEGACY_INCLUDE_ALIASES: dict[str, str] = {
     "common/code_review_reconciliation/1.0.0.jinja": "code_review/common/code_review_reconciliation/1.0.0.jinja",
     "common/code_review_scope_handling/1.0.0.jinja": "code_review/common/code_review_scope_handling/1.0.0.jinja",
     "common/developer/system/1.0.0.jinja": "developer/common/system/1.0.0.jinja",
+    "common/fix_pipeline_failure_categories/1.0.0.jinja": "fix_pipeline/common/fix_pipeline_failure_categories/1.0.0.jinja",
+    "common/fix_pipeline_failure_categories/1.0.1.jinja": "fix_pipeline/common/fix_pipeline_failure_categories/1.0.1.jinja",
     "common/git_commits/1.0.0.jinja": "developer/common/git_commits/1.0.0.jinja",
     "common/merge_request_guidelines/1.0.0.jinja": "developer/common/merge_request_guidelines/1.0.0.jinja",
+    "fix_pipeline_experiment/system/1.0.0.jinja": "fix_pipeline/experiment/system/1.0.0.jinja",
+    "fix_pipeline_experiment/user/1.0.0.jinja": "fix_pipeline/experiment/user/1.0.0.jinja",
+    "fix_pipeline_fix_types/1.0.0.jinja": "fix_pipeline/common/fix_pipeline_fix_types/1.0.0.jinja",
 }
 
 # Include names deleted on purpose, with no replacement. Only
