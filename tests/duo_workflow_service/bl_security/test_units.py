@@ -1121,6 +1121,20 @@ class TestResolveExtraAnchorPatterns:
         assert rx.search("api/v1/x_ctl.rb")
         assert not rx.search("api/v1/x_ctl.rb.bak")
 
+    def test_an_escaped_backslash_before_z_is_left_alone(self):
+        (lit,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb\\Z"])
+        assert lit.search("api/x_ctl.rb\\Z")
+        assert not lit.search("api/x_ctl.rb")
+        (end,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb\\\Z"])
+        assert end.search("api/x_ctl.rb\\")
+        assert not end.search("api/x_ctl.rb\\x")
+
+    def test_a_dropped_pattern_logs_why_re2_rejected_it(self):
+        with structlog.testing.capture_logs() as logs:
+            assert bl_units.resolve_extra_anchor_patterns([r"(?<=api/)x"]) == []
+        (event,) = [e for e in logs if e.get("reason") == "regex_compile_error"]
+        assert "invalid perl operator" in event["err"]
+
     def test_a_path_with_a_lone_surrogate_is_matched_not_raised_on(self):
         (rx,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb$"])
         assert rx.search("app/x\udcff/x_ctl.rb")

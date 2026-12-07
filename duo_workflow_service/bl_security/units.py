@@ -691,8 +691,13 @@ class TunerPattern:
     def __init__(self, pattern: str):
         self.pattern = pattern
         self._set = re2.Set.SearchSet(_RE2_OPTIONS)
-        # Raises re2.error when RE2 cannot compile it.
-        self._set.Add(_PY_END_OF_STRING.sub(r"\1\\z", pattern))
+        translated = _PY_END_OF_STRING.sub(r"\1\\z", pattern)
+        try:
+            self._set.Add(translated)
+        except re2.error:
+            # `Set.Add` does not say why; `re2.compile` raises with RE2's own message.
+            re2.compile(translated, options=_RE2_OPTIONS)
+            raise
         self._set.Compile()
 
     def search(self, path: str) -> bool:
