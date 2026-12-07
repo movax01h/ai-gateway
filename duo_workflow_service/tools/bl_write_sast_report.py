@@ -43,7 +43,10 @@ from duo_workflow_service.bl_security.findings import (
 )
 from duo_workflow_service.bl_security.model_text import model_impact, model_title
 from duo_workflow_service.bl_security.target_files import resolve_target_files
-from duo_workflow_service.bl_security.units import discovery_fingerprint
+from duo_workflow_service.bl_security.units import (
+    SCAN_EFFORT_TIERS,
+    discovery_fingerprint,
+)
 from duo_workflow_service.executor.action import _execute_action, _read_file_fully
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
 from duo_workflow_service.security.secret_redaction import redact_secrets
@@ -808,6 +811,56 @@ def _coverage_record(raw: Any) -> Optional[dict]:
     return raw if isinstance(raw, dict) else None
 
 
+#: The two passes that fan out over discovered file groups. They cap the same units, so a bound cap
+#: on either is one scan-limit fact.
+_FILE_GROUP_NOUN = "file groups"
+
+#: What raising the level looks like from each level. The top one already reviews the most.
+_EFFORT_ADVICE = {
+    "low": "Set BL_SCAN_EFFORT to standard or high to review more.",
+    "standard": "Set BL_SCAN_EFFORT to high to review more.",
+}
+
+#: Where a reader sees what each effort level reviews.
+_SCAN_EFFORT_DOCS = "https://docs.gitlab.com/user/application_security/business_logic_scanning/#configure-a-scan"
+
+
+def _truncation_sentence(
+    noun: str, emitted: int, dispatched: int, scan_effort: Optional[str] = None
+) -> str:
+    """The warning for a cap that bound.
+
+    A file-group cap names `BL_SCAN_EFFORT` and where its levels are described, so the reader can act on
+    it, and points at the next level up unless the scan already ran at the highest. Any other stage keeps
+    the plain sentence: a cap over findings is not wired to an effort level.
+    """
+    sentence = (
+        f"The scan limit was reached: {dispatched} of {emitted} {noun} were "
+        f"sent for review; {emitted - dispatched} were never reviewed."
+    )
+    if noun != _FILE_GROUP_NOUN:
+        return sentence
+    effort = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
+    if effort in SCAN_EFFORT_TIERS:
+        ran, advice = (
+            f" This scan ran at the {effort} effort level.",
+            _EFFORT_ADVICE.get(effort, ""),
+        )
+    elif effort:
+        ran, advice = (
+            f' BL_SCAN_EFFORT was set to "{effort}", which is not a level, so this scan used the default cap.',
+            "",
+        )
+    else:
+        ran, advice = "", "Set BL_SCAN_EFFORT higher to review more."
+    tail = " ".join(part for part in (ran.strip(), advice) if part)
+    return (
+        f"{sentence} BL_SCAN_EFFORT (low, standard, high) sets how many file groups "
+        f"a scan reviews. {tail} Coverage per effort level is described in the docs: "
+        f"{_SCAN_EFFORT_DOCS}"
+    )
+
+
 def _coverage_sentences(
     *,
     noun: str,
@@ -816,6 +869,7 @@ def _coverage_sentences(
     completed: int,
     errored: int,
     unread: int = 0,
+    scan_effort: Optional[str] = None,
 ) -> dict:
     """Human-readable coverage sentences for the stage: `summary`, and `truncation`/`loss` when they apply.
 
@@ -832,10 +886,7 @@ def _coverage_sentences(
         )
     }
     if emitted is not None and emitted > dispatched:
-        out["truncation"] = (
-            f"The scan limit was reached: {dispatched} of {emitted} {noun} were "
-            f"sent for review; {emitted - dispatched} were never reviewed."
-        )
+        out["truncation"] = _truncation_sentence(noun, emitted, dispatched, scan_effort)
     lost = errored + unread
     if lost:
         parts = []
@@ -850,7 +901,9 @@ def _coverage_sentences(
     return out
 
 
-def _coverage_messages(stages: List[Any]) -> List[dict]:
+def _coverage_messages(
+    stages: List[Any], scan_effort: Optional[str] = None
+) -> List[dict]:
     """``scan.messages`` entries disclosing what each stage actually covered.
 
     One ``info`` entry per stage saying how much of what it was given it
@@ -859,6 +912,7 @@ def _coverage_messages(stages: List[Any]) -> List[dict]:
     findings it could not read.
     """
     messages: List[dict] = []
+    seen_warnings: set[str] = set()
     for raw in stages:
         record = _coverage_record(raw)
         if record is None or not isinstance(record.get("dispatched"), int):
@@ -878,14 +932,20 @@ def _coverage_messages(stages: List[Any]) -> List[dict]:
             completed=record.get("completed") or 0,
             errored=record.get("errored") or 0,
             unread=record.get("unread") or 0,
+            scan_effort=scan_effort,
         )
         messages.append({"level": "info", "value": sentences["summary"]})
         # A cap that bound is a CHOICE; findings the pipeline produced and then
         # threw away because it could not read them is a DEFECT, and a report
         # must not let the two read alike by omitting the second.
-        for key in ("truncation", "loss"):
-            if key in sentences:
-                messages.append({"level": "warn", "value": sentences[key]})
+        # The review pass and the sibling pass cap the same file groups, so their
+        # identical warnings are one fact, reported once. The noun is in the sentence.
+        truncation = sentences.get("truncation")
+        if truncation and truncation not in seen_warnings:
+            messages.append({"level": "warn", "value": truncation})
+            seen_warnings.add(truncation)
+        if "loss" in sentences:
+            messages.append({"level": "warn", "value": sentences["loss"]})
         # Optional info sentence after the summary: free text for humans, not a parse target.
         detail = str(record.get("detail") or "").strip()
         if detail:
