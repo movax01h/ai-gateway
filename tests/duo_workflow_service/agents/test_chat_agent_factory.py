@@ -39,19 +39,16 @@ def mock_toolset_fixture():
 
 
 class TestCreateAgent:
-    @patch("duo_workflow_service.tools.web_search.is_feature_enabled")
     @patch("duo_workflow_service.tools.web_search.is_client_capable")
     def test_create_agent_with_prompt_registry(
         self,
         mock_is_client_capable,
-        mock_is_feature_enabled,
         user,
         mock_tools_registry,
         mock_toolset,
         mock_local_prompt_registry,
         prompt,
     ):
-        mock_is_feature_enabled.return_value = False
         mock_is_client_capable.return_value = False
         tracker = Mock(spec=ToolEventTracker)
 
@@ -85,12 +82,10 @@ class TestCreateAgent:
             },
         )
 
-    @patch("duo_workflow_service.tools.web_search.is_feature_enabled")
     @patch("duo_workflow_service.tools.web_search.is_client_capable")
     def test_create_agent_with_agent_name_override(
         self,
         mock_is_client_capable,
-        mock_is_feature_enabled,
         user,
         mock_tools_registry,
         mock_toolset,
@@ -98,7 +93,6 @@ class TestCreateAgent:
         prompt,
     ):
         """Test that agent_name_override is used for chat-partial foundational agents."""
-        mock_is_feature_enabled.return_value = False
         mock_is_client_capable.return_value = False
 
         agent = create_agent(
@@ -132,19 +126,16 @@ class TestCreateAgent:
             },
         )
 
-    @patch("duo_workflow_service.tools.web_search.is_feature_enabled")
     @patch("duo_workflow_service.tools.web_search.is_client_capable")
     def test_create_agent_without_override_defaults_to_chat(
         self,
         mock_is_client_capable,
-        mock_is_feature_enabled,
         user,
         mock_tools_registry,
         mock_toolset,
         mock_local_prompt_registry,
     ):
         """Test that agent_name defaults to 'chat' when no override is provided."""
-        mock_is_feature_enabled.return_value = False
         mock_is_client_capable.return_value = False
 
         agent = create_agent(
@@ -178,14 +169,10 @@ class TestCreateAgent:
         ],
         ids=["bound", "toggled_on_no_route", "toggled_off", "not_allowed"],
     )
-    @patch(
-        "duo_workflow_service.tools.web_search.is_feature_enabled", return_value=True
-    )
     @patch("duo_workflow_service.tools.web_search.is_client_capable", return_value=True)
     def test_prompt_says_search_is_on_only_when_bound(
         self,
         _mock_is_client_capable,
-        _mock_is_feature_enabled,
         user,
         mock_tools_registry,
         mock_toolset,
@@ -218,12 +205,10 @@ class TestCreateAgent:
         )
         assert agent.web_search == expected_state
 
-    @patch("duo_workflow_service.tools.web_search.is_feature_enabled")
     @patch("duo_workflow_service.tools.web_search.is_client_capable")
     def test_create_agent_with_compaction_default_config(
         self,
         mock_is_client_capable,
-        mock_is_feature_enabled,
         user,
         mock_tools_registry,
         mock_toolset,
@@ -231,7 +216,6 @@ class TestCreateAgent:
     ):
         """When compaction=CompactionConfig() is passed, the pipeline uses a CompactionOptimizer and the manual
         compactor is reused from the pipeline (same object)."""
-        mock_is_feature_enabled.return_value = False
         mock_is_client_capable.return_value = False
 
         cfg = CompactionConfig()
@@ -257,12 +241,10 @@ class TestCreateAgent:
         # The manual compactor is the same object as the pipeline optimizer — no duplicate.
         assert agent._manual_compactor is optimizers[0]
 
-    @patch("duo_workflow_service.tools.web_search.is_feature_enabled")
     @patch("duo_workflow_service.tools.web_search.is_client_capable")
     def test_create_agent_with_custom_compaction_config(
         self,
         mock_is_client_capable,
-        mock_is_feature_enabled,
         user,
         mock_tools_registry,
         mock_toolset,
@@ -270,7 +252,6 @@ class TestCreateAgent:
     ):
         """Custom CompactionConfig flows through to the pipeline optimizer; the manual compactor is reused from the
         pipeline (same object)."""
-        mock_is_feature_enabled.return_value = False
         mock_is_client_capable.return_value = False
 
         custom_config = CompactionConfig(
@@ -297,19 +278,16 @@ class TestCreateAgent:
         # The manual compactor is the same object as the pipeline optimizer — no duplicate.
         assert agent._manual_compactor is optimizers[0]
 
-    @patch("duo_workflow_service.tools.web_search.is_feature_enabled")
     @patch("duo_workflow_service.tools.web_search.is_client_capable")
     def test_create_agent_without_compaction(
         self,
         mock_is_client_capable,
-        mock_is_feature_enabled,
         user,
         mock_tools_registry,
         mock_toolset,
         mock_local_prompt_registry,
     ):
         """When compaction is None, the pipeline falls back to legacy trim and manual compactor is None."""
-        mock_is_feature_enabled.return_value = False
         mock_is_client_capable.return_value = False
 
         agent = create_agent(
