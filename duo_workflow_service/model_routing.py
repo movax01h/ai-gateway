@@ -10,6 +10,7 @@ default.
 import asyncio
 import json
 import time
+from collections.abc import Awaitable
 from enum import StrEnum
 from typing import Optional
 
@@ -19,9 +20,11 @@ from pydantic import BaseModel
 
 from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.prompts.base import BasePromptRegistry
+from ai_gateway.structured_logging import can_log_request_data
 from duo_workflow_service.gitlab.gitlab_api import Project, extract_id_from_global_id
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
+from lib.context import extract_finish_reason
 from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
@@ -35,10 +38,47 @@ from lib.internal_events.event_enum import EventEnum
 log = structlog.stdlib.get_logger("model_routing")
 
 CLASSIFIER_PROMPT_ID = "classify_goal_tier"
-# Long requests take Claude Haiku 5.5 up to 4 s with thinking.
-CLASSIFIER_TIMEOUT_S = 5.0
+# Haiku 5.5 thinks before answering: p90 2.9 s, slowest 4.9 s.
+CLASSIFIER_TIMEOUT_S = 8.0
 CLASSIFIER_MAX_CHARS = 6000
 RESOURCE_PATHS = {"work_item": "issues", "merge_request": "merge_requests"}
+# Cancelled classifier calls that are still unwinding. The set keeps them from being garbage collected.
+_cancelling_calls: set[asyncio.Future] = set()
+
+
+def _forget_cancelled_call(call: asyncio.Future) -> None:
+    _cancelling_calls.discard(call)
+    # Reading the outcome keeps asyncio from logging "exception was never retrieved".
+    if not call.cancelled() and (error := call.exception()) is not None:
+        log.warning(
+            "Cancelled classifier call failed while unwinding", error=str(error)
+        )
+
+
+def _cancel_without_waiting(call: asyncio.Future) -> None:
+    call.cancel()
+    _cancelling_calls.add(call)
+    call.add_done_callback(_forget_cancelled_call)
+
+
+async def _invoke_within[T](awaitable: Awaitable[T], timeout: float) -> T:
+    """Await `awaitable`, raising `asyncio.TimeoutError` after `timeout` seconds.
+
+    Unlike `asyncio.wait_for`, a timeout doesn't wait for the cancelled call to finish unwinding, so a slow cancel
+    can't hold up the session.
+    """
+    call = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({call}, timeout=timeout)
+    except asyncio.CancelledError:
+        # The caller was cancelled: track the call the same way, so a failure while it unwinds is retrieved.
+        _cancel_without_waiting(call)
+        raise
+    if done:
+        return call.result()
+
+    _cancel_without_waiting(call)
+    raise asyncio.TimeoutError
 
 
 class RoutingOutcome(StrEnum):
@@ -57,7 +97,7 @@ class RoutingDecision(BaseModel):
     """The routing decision made for one workflow whose task the classifier assigned to a tag.
 
     Returned by `route_default_model` and emitted by `track_routing_decision`. Requests that take a bypass path
-    (flag off, pinned model, an `unsure` answer, a timeout or an error) have no decision.
+    (flag off, pinned model, an answer that is not a tag, a timeout or an error) have no decision.
 
     Attributes:
         feature_setting: The feature setting whose `models_for_tags` policy was used.
@@ -169,8 +209,8 @@ async def route_default_model_by_classifier(
 ) -> Optional[RoutingDecision]:
     """Ask the classifier (or small) tag's model for a tag.
 
-    The classifier reads `context` after the task, and keyword hints come from the task alone. Unsure, a timeout
-    or an error keeps the default.
+    The classifier reads `context` after the task, and keyword hints come from the task alone. A timeout, an error
+    or an answer that is not a tag keeps the default.
     """
     metadata_by_tag = current_model_metadata_with_size_context.get()
     if metadata_by_tag is None or not metadata_by_tag.feature_setting:
@@ -193,6 +233,7 @@ async def route_default_model_by_classifier(
         f"{task}\n\nFor context only, it was left on:\n{context}" if context else task
     )
     started, answer = time.monotonic(), "error"
+    reasoning, stop_reason = "", None
     try:
         prompt = prompt_registry.get_on_behalf(
             user,
@@ -201,7 +242,7 @@ async def route_default_model_by_classifier(
             model_metadata=classifier_model,
             internal_event_extra={"is_routing_call": True},
         )
-        message = await asyncio.wait_for(
+        message = await _invoke_within(
             prompt.ainvoke(
                 {
                     "goal": text[:CLASSIFIER_MAX_CHARS],
@@ -211,8 +252,13 @@ async def route_default_model_by_classifier(
             ),
             CLASSIFIER_TIMEOUT_S,
         )
-        words = message.text().lower().split()
+        text_answer = message.text()
+        words = text_answer.lower().split()
         answer = words[0].strip(".:*") if words else ""
+        # What follows the tier is the classifier's explanation, which restates the user's task.
+        reasoning = text_answer.strip().partition("\n")[2].strip()
+        finish_reason = extract_finish_reason(message.response_metadata or {})
+        stop_reason = finish_reason.value if finish_reason else None
     except asyncio.TimeoutError:
         answer = "timeout"
 
@@ -233,6 +279,9 @@ async def route_default_model_by_classifier(
         latency_ms=round((time.monotonic() - started) * 1000),
         from_model=metadata_by_tag.default.llm_definition.gitlab_identifier,
         to_model=routed.llm_definition.gitlab_identifier if routed else None,
+        stop_reason=stop_reason,
+        # The reasoning quotes the task, so it is logged only where request data may be logged.
+        **({"reasoning": reasoning} if can_log_request_data() else {}),
     )
     # The answer is model output, so only a tag declared in the policy may reach the event.
     policy = config.get_resolved_unit_primitive_config_map().get(feature_setting)
