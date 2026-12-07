@@ -169,6 +169,19 @@ class Finding:
         return (self.cwe, self.file, self.line // 4, self.norm_excerpt)
 
 
+def verdict_of(finding: FindingDict) -> str:
+    """The adjudicator's verdict, normalized.
+
+    ``""`` when the finding carries none.
+    """
+    return _verdict_of(finding)
+
+
+def audit_clause_of(finding: FindingDict) -> str:
+    """The criterion the adjudicator says it applied (a ``DROP-N`` or ``KEEP-*`` arm)."""
+    return _audit_clause_of(finding)
+
+
 def json_or_none(text: str) -> Any:
     """``text`` decoded as strict JSON; ``None`` when it is not JSON.
 

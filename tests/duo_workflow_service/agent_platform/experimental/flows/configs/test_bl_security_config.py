@@ -346,6 +346,30 @@ class TestCoverageIsReported:
         assert all(i.get("optional") is True for i in wired.values())
 
 
+class TestDiscoveryFingerprintWiring:
+    _SOURCES = {
+        "discovery_units": "context:discover_units.tool_responses",
+        "scan_effort": "context:inputs.agent_platform_bl_security_context.scan_effort",
+        "tuner_answer": "context:tuner.final_answer",
+    }
+
+    def test_the_report_reads_the_three_discovery_inputs(self):
+        wired = {i["as"]: i["from"] for i in _component("write_report")["inputs"]}
+
+        assert {k: wired.get(k) for k in self._SOURCES} == self._SOURCES
+
+    def test_each_is_optional_and_a_report_argument(self):
+        fields = (
+            _registered_tools()["bl_write_sast_report"]
+            .model_fields["args_schema"]
+            .default.model_fields
+        )
+
+        for name in self._SOURCES:
+            assert name in fields
+            assert _input("write_report", name).get("optional") is True
+
+
 class TestDiscoveryDials:
     """The discovery literals, resolved through the tool's own resolvers."""
 

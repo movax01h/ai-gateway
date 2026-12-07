@@ -391,6 +391,16 @@ components:
       - from: "context:triage_collect.tool_responses.coverage"
         as: "triage_coverage"
         optional: true
+      # What discovery chose, fingerprinted into scan.messages.
+      - from: "context:discover_units.tool_responses"
+        as: "discovery_units"
+        optional: true
+      - from: "context:inputs.agent_platform_bl_security_context.scan_effort"
+        as: "scan_effort"
+        optional: true
+      - from: "context:tuner.final_answer"
+        as: "tuner_answer"
+        optional: true
     ui_log_events:
       - "on_tool_execution_success"
       - "on_tool_execution_failed"

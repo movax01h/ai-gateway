@@ -37,6 +37,7 @@ from duo_workflow_service.bl_security.findings import (
 )
 from duo_workflow_service.bl_security.model_text import model_impact, model_title
 from duo_workflow_service.bl_security.target_files import resolve_target_files
+from duo_workflow_service.bl_security.units import discovery_fingerprint
 from duo_workflow_service.executor.action import _execute_action, _read_file_fully
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
 from duo_workflow_service.security.secret_redaction import redact_secrets
@@ -879,6 +880,10 @@ def _coverage_messages(stages: List[Any]) -> List[dict]:
         for key in ("truncation", "loss"):
             if key in sentences:
                 messages.append({"level": "warn", "value": sentences[key]})
+        # Optional info sentence after the summary: free text for humans, not a parse target.
+        detail = str(record.get("detail") or "").strip()
+        if detail:
+            messages.append({"level": "info", "value": detail})
     return messages or [{"level": "warn", "value": _COVERAGE_UNAVAILABLE}]
 
 
@@ -917,6 +922,18 @@ class BlWriteSastReportInput(BaseModel):
         default=None,
         description="Coverage record of the triage fan-out over findings "
         "(context:<map>.coverage), disclosed in the report's scan.messages.",
+    )
+    discovery_units: Optional[Any] = Field(
+        default=None,
+        description="The discovery stage's file groups (context:<discover>.tool_responses), "
+        "fingerprinted in the report's scan.messages.",
+    )
+    scan_effort: Optional[str] = Field(
+        default=None, description="The scan effort tier, for the discovery fingerprint."
+    )
+    tuner_answer: Optional[Any] = Field(
+        default=None,
+        description="The tuner's answer (context:tuner.final_answer), for the discovery fingerprint.",
     )
     known_findings: Optional[Any] = Field(
         default=None,
@@ -1109,6 +1126,7 @@ class BlWriteSastReport(DuoBaseTool):
         partial: bool = False,
         sources: Optional[dict] = None,
         reviewed_files: Optional[List[str]] = None,
+        discovery: str = "",
     ) -> dict:
         """Build the report; `partial` sets `scan.partial_scan` to `{"mode": "differential"}`.
 
@@ -1228,6 +1246,7 @@ class BlWriteSastReport(DuoBaseTool):
             # then how much of what it DID report is anchored at a located line
             # rather than a claimed one (see ANCHOR VERIFICATION).
             "messages": _coverage_messages(coverage or [])
+            + ([{"level": "info", "value": discovery}] if discovery else [])
             + [_anchor_message(findings)],
         }
         if partial:
@@ -1249,6 +1268,9 @@ class BlWriteSastReport(DuoBaseTool):
         target_files: Optional[Any] = None,
         reviewed_units: Optional[Any] = None,
         known_findings: Optional[Any] = None,
+        discovery_units: Optional[Any] = None,
+        scan_effort: Optional[str] = None,
+        tuner_answer: Optional[Any] = None,
     ) -> str:
         known = _usable_known(known_findings)
         # Only the writer's own pinning may set these; the model's copies are not trusted.
@@ -1312,12 +1334,21 @@ class BlWriteSastReport(DuoBaseTool):
                     for f in u.get("files") or []
                 }
             )
+        discovery = (
+            # A scoped scan skips discovery's tuner additions.
+            discovery_fingerprint(
+                discovery_units, scan_effort, None if partial else tuner_answer
+            )
+            if discovery_units is not None
+            else ""
+        )
         report = self._build_report(
             parsed,
             coverage,
             partial=partial,
             sources=sources,
             reviewed_files=reviewed,
+            discovery=discovery,
         )
         contents = json.dumps(report, ensure_ascii=False, indent=2)
 
