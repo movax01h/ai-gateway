@@ -1218,14 +1218,14 @@ word-list = ["pyahocorasick"]
 
 [[package]]
 name = "diff-cover"
-version = "11.0.4"
+version = "11.0.5"
 description = "Run coverage and linting reports on diffs"
 optional = false
 python-versions = ">=3.11"
 groups = ["test"]
 files = [
-    {file = "diff_cover-11.0.4-py3-none-any.whl", hash = "sha256:41555d73bc237dc35e42927feb70729dc2fb0a6d2ece8c14cfb10d5f4a48b551"},
-    {file = "diff_cover-11.0.4.tar.gz", hash = "sha256:595b03ab755c49bce82c0dd9572e3d3466dd25e32bf19856e8d101991a536921"},
+    {file = "diff_cover-11.0.5-py3-none-any.whl", hash = "sha256:8249318eac961dffd034c6ec055b0cd975c4f2f4157430790816a696f19c4cd0"},
+    {file = "diff_cover-11.0.5.tar.gz", hash = "sha256:96713fb087a714c33c9a94ae8821cab3954b45b630e64fb39cca916c73b6da99"},
 ]
 
 [package.dependencies]
