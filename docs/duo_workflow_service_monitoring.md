@@ -173,7 +173,7 @@ billing the user` with the `correlation_id`. The event is not dropped, so this c
 
 - `missing_field`: the event is rejected before it is handed to Snowplow. In `BillingEventService.track_billing`, no
   LLM operations are available or an operation from the request context fails validation. In the client, `quantity` is
-  not positive or the `BillingEventContext` fails validation. The error is still raised to the caller.
+  negative or the `BillingEventContext` fails validation. The error is still raised to the caller.
 - `http_error`: the endpoint returns a status code that Snowplow does not retry (`400`, `401`, `403`, `410`, or `422`).
   Retryable failures (other non-2xx codes and request exceptions) go back into the buffer for another attempt and are
   not counted.
