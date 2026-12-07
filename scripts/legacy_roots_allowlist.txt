@@ -145,7 +145,6 @@ ai_gateway/prompts/definitions/chat/write_tests/mistral
 ai_gateway/prompts/definitions/chat/write_tests/system
 ai_gateway/prompts/definitions/chat/write_tests/user
 ai_gateway/prompts/definitions/classify_goal_tier/base
-ai_gateway/prompts/definitions/common/fix_pipeline_failure_categories
 ai_gateway/prompts/definitions/common/include_urls
 ai_gateway/prompts/definitions/common/package_recommendations
 ai_gateway/prompts/definitions/common/tier_error
@@ -178,8 +177,6 @@ ai_gateway/prompts/definitions/fix_pipeline_decide_fix/user
 ai_gateway/prompts/definitions/fix_pipeline_execution/base
 ai_gateway/prompts/definitions/fix_pipeline_execution/system
 ai_gateway/prompts/definitions/fix_pipeline_execution/user
-ai_gateway/prompts/definitions/fix_pipeline_experiment/system
-ai_gateway/prompts/definitions/fix_pipeline_experiment/user
 ai_gateway/prompts/definitions/fix_pipeline_new_mr_comment/base
 ai_gateway/prompts/definitions/fix_pipeline_new_mr_comment/system
 ai_gateway/prompts/definitions/fix_pipeline_new_mr_comment/user

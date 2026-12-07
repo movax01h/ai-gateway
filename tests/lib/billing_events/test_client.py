@@ -192,6 +192,14 @@ class TestBillingEventsClient:
                 "chat_category",
                 {"global_user_id": "user-789"},
             ),
+            (
+                BillingEvent.AIGW_PROXY_USE,
+                "tokens",
+                0.0,
+                None,
+                None,
+                {},
+            ),
         ],
     )
     def test_track_billing_event(
@@ -1187,7 +1195,7 @@ class TestBillingEventsClientMetrics:
             user=user,
             event=BillingEvent.AIGW_PROXY_USE,
             category=__name__,
-            quantity=0,
+            quantity=-1,
         )
 
         assert tracked is False

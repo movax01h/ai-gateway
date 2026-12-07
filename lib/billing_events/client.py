@@ -263,7 +263,7 @@ class BillingEventsClient:
             category: The location where the billing event occurred, ideally the class name which invoked the event.
             unit_of_measure: The base unit used for measurement and billing (e.g., 'bytes', 'seconds', 'tokens',
                 'request'). Defaults to 'tokens'.
-            quantity: Quantity of usage for this record. Must be greater than 0. Defaults to 1.0.
+            quantity: Quantity of usage for this record. Must be non-negative (>= 0). Defaults to 1.0.
             metadata: Optional dictionary containing additional key-value pairs for the billing event context.
 
         Returns:
@@ -277,7 +277,7 @@ class BillingEventsClient:
 
         self._logger.info("Tracking billing event", event_type=event.value)
 
-        if quantity <= 0:
+        if quantity < 0:
             self._logger.warning("Invalid quantity", quantity=quantity)
             self.record_dropped(BillingEventDropReason.MISSING_FIELD, event)
             return False

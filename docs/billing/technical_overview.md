@@ -17,7 +17,7 @@ Every billing event carries a `BillingEventContext` — a Pydantic model (`lib/b
 Key fields to provide when calling `BillingEventsClient` or `BillingEventService`:
 
 - **`unit_of_measure`** — the base unit for the consumption being reported. Use `"request"` for discrete API or workflow calls, and `"tokens"` when reporting actual LLM token counts.
-- **`quantity`** — the amount consumed in this unit. Typically `1` for per-request events, or the total token count for token-based events. Must be greater than zero.
+- **`quantity`** — the amount consumed in this unit. Typically `1` for per-request events, or the total token count for token-based events. Must be non-negative (>= 0).
 
 ## `BillingEventsClient`
 
@@ -116,6 +116,6 @@ Visit [the UI dashboard](http://localhost:9091/micro/ui) to see the billing even
 1. **Use the correct BillingEvent enum**: Select the appropriate `BillingEvent` enum value that matches your feature (e.g., `BillingEvent.CODE_SUGGESTIONS_CODE_COMPLETIONS` for code completions)
 1. **Include relevant metadata**: Add context that helps with billing analysis (model, feature, language, etc.)
 1. **Track accurately**: Ensure quantity reflects actual usage (tokens consumed, requests made, etc.)
-1. **Validate inputs**: The client automatically rejects negative or zero quantities and handles missing metadata
+1. **Validate inputs**: The client automatically rejects negative quantities and handles missing metadata
 1. **Use appropriate categories**: Pass the class name (e.g., `__name__`) where the event is triggered for better debugging
 1. **Choose the right unit of measure**: Match the unit to what you're tracking ("tokens" for LLM usage, "request" for API calls, etc.)
