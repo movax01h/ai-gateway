@@ -33,6 +33,11 @@ spec:
     timeout_seconds: 10
     period_seconds: 15
     failure_threshold: 10
+  # Temporary: keeps CPU always on in production, as before runwayctl v4.150.2 set cpu_idle on sidecars.
+  # Remove it (one region first, with region_overrides) after event delivery from events-sidecar
+  # with CPU only during requests is checked on staging.
+  # Tracking issue: https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/issues/4353
+  request_based_billing: false
   scalability:
     min_instances: 8
     max_instances: 100

@@ -18,6 +18,11 @@ from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from contract import contract_pb2
+from duo_workflow_service.bl_security.code_flow import (
+    clear_flow_state,
+    code_flows_detail,
+    verify_flow,
+)
 from duo_workflow_service.bl_security.cwe_guidance import SOLUTIONS, owasp_identifiers
 from duo_workflow_service.bl_security.executor_output import (
     EXIT_CODE_HEADER,
@@ -34,6 +39,7 @@ from duo_workflow_service.bl_security.findings import (
     coerce_to_list,
     findings_input,
     json_or_none,
+    parse_flow,
 )
 from duo_workflow_service.bl_security.model_text import model_impact, model_title
 from duo_workflow_service.bl_security.target_files import resolve_target_files
@@ -1039,6 +1045,21 @@ class _AnchorVerifier:
             _log.info("bl_anchor finding skipped", err=str(loop_err))
             return self.record(f, _ANCHOR_UNVERIFIED, _ANCHOR_RAISED)
 
+    def cached_if_allowed(self, path: str) -> Optional[str]:
+        return self.cache.get(path) if self.allowed(path) else None
+
+    async def verify_flows(self, findings: List[Finding]) -> None:
+        """Locate each step of every finding's ``flow``, through the same excerpt search as the anchor."""
+        for f in findings:
+            try:
+                for step in parse_flow(f.raw.get("flow")):
+                    if self.allowed(step.file):
+                        await self.read(step.file)
+                verify_flow(f.raw, self.cached_if_allowed, _find_excerpt_line)
+            except Exception as flow_err:
+                _log.info("bl_flow finding skipped", err=str(flow_err))
+                clear_flow_state(f.raw)
+
 
 class BlWriteSastReport(DuoBaseTool):
     name: str = "bl_write_sast_report"
@@ -1090,6 +1111,7 @@ class BlWriteSastReport(DuoBaseTool):
         verifier = verifier or _AnchorVerifier(self)
         for i, f in enumerate(findings):
             findings[i] = await verifier.check(f)
+        await verifier.verify_flows(findings)
         return verifier.counts
 
     async def _repair_path(self, file: str, listed: dict) -> str:
@@ -1221,6 +1243,10 @@ class BlWriteSastReport(DuoBaseTool):
                 item = {"file": file, "start_line": line, "end_line": line}
                 item["signatures"] = [sig]
                 vuln["tracking"] = {"type": "source", "items": [item]}
+            # Every distinct located path to this finding's sink.
+            flows = code_flows_detail(f.raw)
+            if flows:
+                vuln["details"] = {"code_flows": flows}
             _add_line_note(f, vuln)
             # Whether `location.start_line` was LOCATED or merely CLAIMED, and
             # WHICH triage clause let this finding survive, go to the log, not
@@ -1281,6 +1307,8 @@ class BlWriteSastReport(DuoBaseTool):
             if isinstance(f, dict)
         ]
         sources: dict = {}
+        for f in parsed:
+            clear_flow_state(f.raw)
         try:
             # Built inside the guard: its policy compiles the project's rules.
             verifier = _AnchorVerifier(self)
