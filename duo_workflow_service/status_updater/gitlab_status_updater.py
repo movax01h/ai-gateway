@@ -6,6 +6,7 @@ import structlog
 from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     WorkflowStatusEventEnum,
 )
+from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.gitlab.gitlab_api import Checkpoint
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient, GitLabHttpResponse
 
@@ -34,6 +35,15 @@ class BadStatusEvent(UnsupportedStatusEvent):
         )
         self.status_event = status_event
         self.error_body = error_body
+
+
+class SessionAlreadyStopped(BadStatusEvent):
+    """Raised when Rails rejects a status event because the session is already ``stopped``.
+
+    Rails stops a session on its own, for example when a newer session supersedes it, and does not let a run started
+    from a pipeline revive it. The rejection is the outcome Rails wants, not a failure, so callers end the run without
+    changing the Rails state.
+    """
 
 
 class CreatedWorkflowHasCheckpoints(UnsupportedStatusEvent):
@@ -88,6 +98,20 @@ class GitLabStatusUpdater:
 
         return response.body.get("status")
 
+    async def _is_stopped(self, workflow_id: str) -> bool:
+        """Whether Rails reports the session as ``stopped``; a failed lookup counts as not stopped."""
+        try:
+            status = await self.get_workflow_status(workflow_id)
+        except Exception as error:
+            logger.warning(
+                "Failed to check whether a rejected session is stopped",
+                workflow_id=workflow_id,
+                error=str(error),
+            )
+            return False
+
+        return status == WorkflowStatusEnum.STOPPED
+
     async def _update_workflow_status_in_remote(
         self,
         workflow_id: str,
@@ -110,6 +134,8 @@ class GitLabStatusUpdater:
             )
 
         if result.status_code == 400:
+            if await self._is_stopped(workflow_id):
+                raise SessionAlreadyStopped(status_event, result.body)
             raise BadStatusEvent(status_event, result.body)
 
         if result.status_code == 403:

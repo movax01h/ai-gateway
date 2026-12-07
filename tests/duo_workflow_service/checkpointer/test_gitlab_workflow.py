@@ -66,6 +66,7 @@ from duo_workflow_service.interceptors.authentication_interceptor import current
 from duo_workflow_service.json_encoder.encoder import CustomEncoder
 from duo_workflow_service.status_projection import IDLE_STATUS_EVENT_CAPABILITY
 from duo_workflow_service.status_updater.gitlab_status_updater import (
+    SessionAlreadyStopped,
     UnsupportedStatusEvent,
 )
 from duo_workflow_service.tracking.monitoring_context import (
@@ -1327,6 +1328,28 @@ async def test_session_ended_audit_status_is_unchanged_for_infra_stops(
     ]
     assert len(session_ended_events) == 1
     assert session_ended_events[0].status == expected_audit_status
+
+
+@pytest.mark.parametrize(
+    "exc_value,expected_audit_status",
+    [
+        (SessionAlreadyStopped(WorkflowStatusEventEnum.REQUIRE_INPUT, {}), "stopped"),
+        (RuntimeError("boom"), "failure"),
+    ],
+    ids=["stopped_in_gitlab", "other_error"],
+)
+def test_session_ended_audit_status_for_a_session_stopped_in_gitlab(
+    gitlab_workflow, exc_value, expected_audit_status
+):
+    """A session Rails stopped during the run audits as `stopped`, like a user stop, not as a failure."""
+    collector = Mock()
+    with patch(
+        "duo_workflow_service.checkpointer.gitlab_workflow.get_audit_collector",
+        return_value=collector,
+    ):
+        gitlab_workflow._capture_audit_session_ended(type(exc_value), exc_value)
+
+    assert collector.capture.call_args.args[0].status == expected_audit_status
 
 
 @pytest.mark.asyncio
@@ -4985,6 +5008,13 @@ async def test_track_workflow_completion_fires_summaries_when_exception_ended_se
             "aborted",
             id="task-abort",
         ),
+        pytest.param(
+            SessionAlreadyStopped,
+            SessionAlreadyStopped(WorkflowStatusEventEnum.REQUIRE_INPUT, {}),
+            "stopped",
+            "stopped",
+            id="stopped-in-gitlab",
+        ),
     ],
 )
 async def test_aexit_fires_tool_loop_summary_once_on_terminal_failures(
@@ -7661,6 +7691,107 @@ async def test_workflow_context_manager_already_finished(
     http_client_for_retry.apatch.assert_not_called()
     internal_event_client.track_event.assert_not_called()
     mock_duo_workflow_metrics.count_agent_platform_session_reject.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.log_exception")
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_workflow_context_manager_already_stopped(
+    mock_duo_workflow_metrics,
+    mock_log_exception,
+    http_client,
+    workflow_id,
+    workflow_type,
+    internal_event_client: Mock,
+):
+    """A stopped session whose `retry` Rails rejects ends the run: no `drop`, no rejection tracked, nothing logged as an
+    error."""
+    workflow_config: dict[str, Any] = {
+        "first_checkpoint": None,
+        "latest_checkpoint": None,
+        "workflow_status": WorkflowStatusEnum.STOPPED,
+        "agent_privileges_names": [],
+        "pre_approved_agent_privileges_names": [],
+        "mcp_enabled": False,
+        "allow_agent_to_request_user": True,
+        "archived": False,
+        "stalled": False,
+    }
+    http_client.apatch.return_value = GitLabHttpResponse(
+        status_code=400,
+        body={"message": "Can not retry workflow that has status stopped"},
+    )
+    http_client.aget.return_value = GitLabHttpResponse(
+        status_code=200, body={"id": workflow_id, "status": "stopped"}
+    )
+    gitlab_workflow = GitLabWorkflow(
+        http_client,
+        workflow_id,
+        workflow_type,
+        workflow_config,  # type: ignore[arg-type]
+    )
+    gitlab_workflow._internal_event_client = internal_event_client
+
+    with pytest.raises(SessionAlreadyStopped):
+        async with gitlab_workflow:
+            pytest.fail("Context manager body should not execute")
+
+    http_client.apatch.assert_called_once()
+    assert json.loads(http_client.apatch.call_args.kwargs["body"]) == {
+        "status_event": WorkflowStatusEventEnum.RETRY.value
+    }
+    internal_event_client.track_event.assert_not_called()
+    mock_duo_workflow_metrics.count_agent_platform_session_reject.assert_not_called()
+    mock_log_exception.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deferred_statuses",
+    [{}, {WorkflowStatusEventEnum.FINISH: _DEFERRED_FINISH}],
+)
+async def test_aexit_session_stopped_mid_run_ends_as_stopped(
+    gitlab_workflow, deferred_statuses
+):
+    """A status event Rails rejects mid-run because it stopped the session ends the session as stopped, not dropped, and
+    the exception propagates so the server can end the RPC."""
+    gitlab_workflow._deferred_statuses = dict(deferred_statuses)
+    error = SessionAlreadyStopped(WorkflowStatusEventEnum.REQUIRE_INPUT, {})
+
+    with (
+        patch.object(gitlab_workflow, "_handle_workflow_exception") as mock_exception,
+        patch.object(gitlab_workflow, "_handle_completion") as mock_handle_completion,
+    ):
+        suppressed = await gitlab_workflow.__aexit__(type(error), error, None)
+
+    assert not suppressed
+    mock_exception.assert_not_called()
+    mock_handle_completion.assert_awaited_once_with(
+        type(error),
+        error,
+        reraise_errors=False,
+        exit_status_event=WorkflowStatusEventEnum.STOP,
+    )
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.log_exception")
+async def test_update_workflow_status_safely_skips_a_stopped_session(
+    mock_log_exception, gitlab_workflow
+):
+    status_handler = AsyncMock()
+    status_handler.update_workflow_status.side_effect = SessionAlreadyStopped(
+        WorkflowStatusEventEnum.DROP, {}
+    )
+    gitlab_workflow._status_handler = status_handler
+
+    assert (
+        await gitlab_workflow._update_workflow_status_safely(
+            WorkflowStatusEventEnum.DROP
+        )
+        is False
+    )
+    mock_log_exception.assert_not_called()
 
 
 @pytest.mark.asyncio

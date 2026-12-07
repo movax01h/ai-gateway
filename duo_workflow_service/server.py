@@ -138,6 +138,7 @@ from duo_workflow_service.status_updater.gitlab_status_updater import (
     BadStatusEvent,
     CreatedWorkflowHasCheckpoints,
     ForbiddenStatusEvent,
+    SessionAlreadyStopped,
 )
 from duo_workflow_service.structured_logging import set_workflow_id, setup_logging
 from duo_workflow_service.tools.duo_base_tool import (
@@ -1253,6 +1254,12 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 # nothing went wrong, so the RPC ends cleanly.
                 context.set_code(grpc.StatusCode.OK)
                 context.set_details("workflow already finished")
+            elif isinstance(workflow.last_error, SessionAlreadyStopped):
+                # Rails stopped the session, e.g. a newer session superseded it, and
+                # rejected this run's status event. The session ended the way Rails
+                # wants, so the RPC ends cleanly, like a user stop.
+                context.set_code(grpc.StatusCode.OK)
+                context.set_details("workflow already stopped")
             elif AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST in str(workflow.last_error):
                 # Infrastructure-initiated stop. UNAVAILABLE is the code Workhorse
                 # treats as "the session is resumable": for its own pod drain or run
