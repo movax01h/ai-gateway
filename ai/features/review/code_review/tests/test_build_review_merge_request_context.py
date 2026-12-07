@@ -1,6 +1,7 @@
 import base64
 import json
 from unittest.mock import AsyncMock, _Call, patch
+from urllib.parse import unquote
 
 import pytest
 from langchain_core.tools import ToolException
@@ -11,12 +12,16 @@ from ai.features.review.code_review.components.build_review_merge_request_contex
     BuildReviewMergeRequestContext,
     BuildReviewMergeRequestContextInput,
 )
+from ai.features.review.code_review.components.custom_instructions import (
+    INSTRUCTIONS_FILE_PATH,
+)
 from ai.features.review.code_review.components.diff_format import walk_diff_lines
 from duo_workflow_service.agent_platform.v1.components.deterministic_step.validation import (
     validate_against_schema,
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.security.prompt_security import PromptSecurity
+from duo_workflow_service.tools.tool_output_manager import TruncationConfig
 
 
 @pytest.fixture(name="mr_data")
@@ -373,8 +378,313 @@ async def test_build_review_context_skips_large_files(
     tool = BuildReviewMergeRequestContext(metadata=metadata)
     response = await tool._arun(project_id="test%2Fproject", merge_request_iid=123)
 
-    assert "<original_files>" not in response
+    assert "<full_file" not in response
+    assert "<omitted_files>" in response
+    assert "- calculator.rb\n</omitted_files>" in response
     assert '<file_diff filename="calculator.rb">' in response
+
+
+def _modified_file_diff(path: str, old_path: str | None = None) -> dict:
+    return {
+        "old_path": old_path or path,
+        "new_path": path,
+        "new_file": False,
+        "generated_file": False,
+        "renamed_file": old_path is not None,
+        "diff": "@@ -1 +1 @@\n-old\n+new",
+    }
+
+
+def _file_response(size: int, content: str | None = None) -> GitLabHttpResponse:
+    body = {
+        "size": size,
+        "content": content
+        if content is not None
+        else base64.b64encode(b"x" * size).decode("utf-8"),
+    }
+    return GitLabHttpResponse(status_code=200, body=json.dumps(body))
+
+
+def _review_responses(mr_data: dict, diffs: list[dict], file_responses: list) -> list:
+    return [
+        GitLabHttpResponse(status_code=200, body=json.dumps(mr_data)),
+        GitLabHttpResponse(status_code=200, body=json.dumps(diffs)),
+        Exception("Custom instructions not found"),
+        *file_responses,
+    ]
+
+
+def _file_fetches(gitlab_client_mock) -> list[str]:
+    """Return the repository files that were requested, apart from the custom instructions file."""
+    fetched = [
+        unquote(_aget_path(call).partition("/repository/files/")[2])
+        for call in gitlab_client_mock.aget.call_args_list
+    ]
+    return [path for path in fetched if path and path != INSTRUCTIONS_FILE_PATH]
+
+
+def _omitted_paths(response: str) -> list[str]:
+    block = response.partition("<omitted_files>")[2].partition("</omitted_files>")[0]
+    return [line[2:] for line in block.splitlines() if line.startswith("- ")]
+
+
+# What a file takes in the <original_files> block: a list entry while its content is
+# left out, and a <full_file> wrapper around its content once that is kept.
+_ENTRY_BYTES = len("- a.rb\n")
+_KEPT_BYTES = len("<full_file filename='a.rb'>\n" + "x" * 10 + "\n</full_file>\n\n")
+_OVERSIZED = 256 * 1024 + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "budget,file_sizes,expected_kept,expected_omitted,expected_fetches",
+    [
+        # Everything fits, to the byte.
+        (3 * _KEPT_BYTES, [10, 10, 10], ["a.rb", "b.rb", "c.rb"], [], 3),
+        # The budget is still open after two files, so the third is fetched, but it
+        # doesn't fit.
+        (3 * _KEPT_BYTES - 1, [10, 10, 10], ["a.rb", "b.rb"], ["c.rb"], 3),
+        # Two files and the entry for the third spend the budget, so the third is
+        # never fetched.
+        (2 * _KEPT_BYTES + _ENTRY_BYTES, [10, 10, 10], ["a.rb", "b.rb"], ["c.rb"], 2),
+        # A file over the per-file cap is left out, and later files still fit.
+        (10_000_000, [10, _OVERSIZED, 10], ["a.rb", "c.rb"], ["b.rb"], 3),
+        # Its bytes don't count against the budget, so even one larger than the whole
+        # budget doesn't starve the files after it.
+        (1000, [_OVERSIZED, 10, 10], ["b.rb", "c.rb"], ["a.rb"], 3),
+        # Only the list of omitted files fits, so nothing is fetched.
+        (3 * _ENTRY_BYTES, [10, 10, 10], [], ["a.rb", "b.rb", "c.rb"], 0),
+    ],
+)
+async def test_build_review_context_bounds_original_files_fetch(
+    gitlab_client_mock,
+    metadata,
+    mr_data,
+    budget,
+    file_sizes,
+    expected_kept,
+    expected_omitted,
+    expected_fetches,
+):
+    paths = ["a.rb", "b.rb", "c.rb"]
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=_review_responses(
+            mr_data,
+            [_modified_file_diff(path) for path in paths],
+            [_file_response(size) for size in file_sizes],
+        )
+    )
+    tool = BuildReviewMergeRequestContext(metadata=metadata)
+
+    with patch.object(
+        BuildReviewMergeRequestContext, "_original_files_budget", return_value=budget
+    ):
+        response = await tool._arun(project_id="test%2Fproject", merge_request_iid=123)
+
+    assert len(_file_fetches(gitlab_client_mock)) == expected_fetches
+
+    for path in paths:
+        assert (f"<full_file filename='{path}'>" in response) is (path in expected_kept)
+
+    assert _omitted_paths(response) == expected_omitted
+
+
+@pytest.mark.asyncio
+async def test_build_review_context_lists_original_files_it_could_not_read(
+    gitlab_client_mock,
+    metadata,
+    mr_data,
+):
+    """A file that fails to download, or is not UTF-8 text, is listed rather than dropped silently."""
+    latin1 = base64.b64encode("naïve".encode("latin-1")).decode("utf-8")
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=_review_responses(
+            mr_data,
+            [_modified_file_diff(path) for path in ["ok.rb", "latin1.rb", "gone.rb"]],
+            [
+                _file_response(10),
+                _file_response(5, content=latin1),
+                GitLabHttpResponse(status_code=500, body="{}"),
+            ],
+        )
+    )
+    tool = BuildReviewMergeRequestContext(metadata=metadata)
+
+    with capture_logs() as logs:
+        response = await tool._arun(project_id="test%2Fproject", merge_request_iid=123)
+
+    assert "<full_file filename='ok.rb'>" in response
+    assert _omitted_paths(response) == ["latin1.rb", "gone.rb"]
+
+    omitted_log = next(
+        log
+        for log in logs
+        if log["event"] == "Omitted original files from review context"
+    )
+    assert omitted_log["omitted_count"] == 2
+    assert omitted_log["kept_count"] == 1
+    assert omitted_log["failed_count"] == 2
+    assert omitted_log["request_count"] == 3
+    assert omitted_log["fetched_bytes"] == 15
+    assert omitted_log["kept_bytes"] == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cap,value,file_responses,expected_fetches,expected_kept",
+    [
+        # A failed request downloads nothing, so only the request cap bounds a run
+        # of them.
+        (
+            "_MAX_ORIGINAL_FILE_REQUESTS",
+            2,
+            [GitLabHttpResponse(status_code=500, body="{}"), _file_response(10)],
+            ["a.rb", "b.rb"],
+            ["b.rb"],
+        ),
+        # Files that can't be kept at any budget have an allowance of their own.
+        (
+            "_MAX_DISCARDED_ORIGINAL_BYTES",
+            _OVERSIZED,
+            [_file_response(_OVERSIZED)],
+            ["a.rb"],
+            [],
+        ),
+    ],
+)
+async def test_build_review_context_caps_original_files_download(
+    gitlab_client_mock,
+    metadata,
+    mr_data,
+    cap,
+    value,
+    file_responses,
+    expected_fetches,
+    expected_kept,
+):
+    paths = ["a.rb", "b.rb", "c.rb"]
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=_review_responses(
+            mr_data, [_modified_file_diff(path) for path in paths], file_responses
+        )
+    )
+    tool = BuildReviewMergeRequestContext(metadata=metadata)
+
+    with patch(
+        f"ai.features.review.code_review.components.build_review_merge_request_context.{cap}",
+        value,
+    ):
+        response = await tool._arun(project_id="test%2Fproject", merge_request_iid=123)
+
+    assert _file_fetches(gitlab_client_mock) == expected_fetches
+    assert _omitted_paths(response) == [
+        path for path in paths if path not in expected_kept
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,old_path",
+    [
+        ("big.min.js", None),
+        # The original is fetched from the old path, and listed under the path that
+        # the diff shows.
+        ("renamed.min.js", "big.min.js"),
+    ],
+)
+async def test_build_review_context_checks_file_size_before_decoding(
+    gitlab_client_mock,
+    metadata,
+    mr_data,
+    path,
+    old_path,
+):
+    """An oversized file is left out on the API's size, so its content is never decoded."""
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=_review_responses(
+            mr_data,
+            [_modified_file_diff(path, old_path)],
+            # Not valid base64: decoding it would raise.
+            [_file_response(_OVERSIZED, content="not base64!")],
+        )
+    )
+    tool = BuildReviewMergeRequestContext(metadata=metadata)
+
+    with capture_logs() as logs:
+        response = await tool._arun(project_id="test%2Fproject", merge_request_iid=123)
+
+    assert _file_fetches(gitlab_client_mock) == ["big.min.js"]
+    assert _omitted_paths(response) == [path]
+    assert [log["failed_count"] for log in logs if "failed_count" in log] == [0]
+
+
+@pytest.mark.parametrize(
+    "output,expected",
+    [
+        # The output without original files, and the fixed headroom.
+        ("x" * 1000, 100_000 - 1000 - 1024),
+        # Measured in bytes, as truncation measures it.
+        ("é" * 1000, 100_000 - 2000 - 1024),
+        # Never negative.
+        ("x" * 100_000, 0),
+    ],
+)
+def test_build_review_context_original_files_budget(metadata, output, expected):
+    tool = BuildReviewMergeRequestContext(
+        metadata=metadata,
+        truncation_config=TruncationConfig(max_bytes=200_000, truncated_size=100_000),
+    )
+
+    assert tool._original_files_budget(output) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output_options",
+    [
+        {},
+        {"include_diff_links": True, "include_changed_files_list": True},
+    ],
+)
+async def test_build_review_context_fills_truncated_size_without_passing_it(
+    gitlab_client_mock,
+    metadata,
+    mr_data,
+    output_options,
+):
+    """Whatever else is rendered, original files take what is left of `truncated_size` and no more."""
+    truncated_size = 100 * 1024
+    # Each of these grows when rendered: the title is escaped, and a non-ASCII path
+    # is percent-encoded in its diff link.
+    paths = [f"src/módulo/arquivo_{index:03d}.rb" for index in range(100)]
+    mr_data = {
+        **mr_data,
+        "title": '"' * 200,
+        "web_url": f"https://gitlab.example.com/{'group/' * 12}project/-/merge_requests/123",
+        "diff_refs": {"head_sha": "a" * 64},
+    }
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=_review_responses(
+            mr_data,
+            [_modified_file_diff(path) for path in paths],
+            [_file_response(1000) for _ in paths],
+        )
+    )
+    tool = BuildReviewMergeRequestContext(
+        metadata=metadata,
+        truncation_config=TruncationConfig(
+            max_bytes=2 * truncated_size, truncated_size=truncated_size
+        ),
+    )
+
+    response = await tool._arun(
+        project_id="test%2Fproject", merge_request_iid=123, **output_options
+    )
+
+    assert "<full_file" in response
+    assert _omitted_paths(response)
+    # The slack is the headroom and the part of a file that no longer fit.
+    assert truncated_size - 2048 < len(response.encode("utf-8")) <= truncated_size
 
 
 @pytest.mark.asyncio
