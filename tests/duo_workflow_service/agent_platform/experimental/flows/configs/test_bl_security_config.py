@@ -24,6 +24,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 import duo_workflow_service.tools.bl_discovery as bl
 import duo_workflow_service.tools.bl_report as report
+import duo_workflow_service.tools.bl_write_sast_report as bl_writer
 from ai_gateway.prompts import InMemoryPromptRegistry
 from ai_gateway.prompts.registry import LocalPromptRegistry
 from ai_gateway.response_schemas import InlineResponseSchemaRegistry
@@ -673,6 +674,14 @@ class TestResponseSchemas:
             assert inputs["failed"] == f"context:{stage}.failed"
             assert not declared["succeeded"].get("optional")
             assert not declared["failed"].get("optional")
+
+    def test_the_file_group_collect_steps_say_the_noun_the_warning_checks_for(self):
+        # The scan-limit warning fires only for this noun, so renaming either
+        # literal here would quietly leave a capped scan with the plain sentence.
+        for stage in SCAN_STAGES:
+            assert (
+                _literals(f"{stage}_collect")["unit_noun"] == bl_writer._FILE_GROUP_NOUN
+            )
 
     def test_only_triage_collect_merges_verdicts_onto_the_items_triage_judged(self):
         def verdict_items(name):
