@@ -2,7 +2,7 @@ from enum import StrEnum
 from typing import ClassVar, Self, TypedDict
 
 from langchain_core.messages import AIMessage
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
 __all__ = [
     "DelegateTask",
@@ -113,6 +113,16 @@ class DelegateTask(BaseModel):
     prompt: str = Field(
         description="Detailed instructions and context for the subagent."
     )
+
+    @field_validator("prompt")
+    @classmethod
+    def _prompt_is_not_blank(cls, prompt: str) -> str:
+        # A subagent has nothing to act on, and providers reject a blank message.
+        if not prompt.strip():
+            raise ValueError(
+                "The prompt must not be blank. Give the subagent its instructions."
+            )
+        return prompt
 
     @classmethod
     def from_ai_message(cls, ai_message: AIMessage) -> Self:

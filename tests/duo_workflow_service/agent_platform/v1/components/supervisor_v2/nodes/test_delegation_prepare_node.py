@@ -233,6 +233,12 @@ class TestDelegationPrepareNodeValidationErrors:
                 "Invalid delegate_task arguments",
                 id="invalid-arguments",
             ),
+            pytest.param(
+                _delegate_call("c1", "developer", " \n"),
+                0,
+                "prompt must not be blank",
+                id="blank-prompt",
+            ),
         ],
     )
     async def test_rejected_call_is_answered_here_and_never_dispatched(

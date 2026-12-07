@@ -522,8 +522,7 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
         """Say whether a delegation goes to its subagent as a message, and put it in the run's inbox when it does.
 
         Only a run with an inbox delivers one, and only to a subagent whose prompt renders messages. The message's ID
-        is the ``delegate_task`` call's. A blank prompt isn't delivered, because a message needs a part and a text part
-        can't be blank.
+        is the ``delegate_task`` call's.
 
         A run that is recovering a turn puts nothing. The subagent steps aside there without claiming, so the message
         would stay in the inbox and the agent would claim it with the next delegation.
@@ -534,7 +533,7 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
         """
         if not uses_inbox(runtime):
             return False
-        if not self._delivers_as_message(subagent_name) or not prompt.strip():
+        if not self._delivers_as_message(subagent_name):
             return False
         if is_recovering(state):
             return True

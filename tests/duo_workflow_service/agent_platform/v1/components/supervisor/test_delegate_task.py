@@ -2,6 +2,7 @@
 
 import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import ValidationError
 
 from duo_workflow_service.agent_platform.v1.components.supervisor.delegate_task import (
     DelegateTask,
@@ -60,3 +61,11 @@ class TestSubagentNames:
     )
     def test_lists_the_names_subagent_name_accepts(self, model, expected):
         assert model.subagent_names() == expected
+
+
+class TestPrompt:
+    @pytest.mark.parametrize("prompt", ["", " \n\t"], ids=["empty", "whitespace"])
+    def test_a_blank_prompt_is_rejected(self, prompt):
+        """A subagent that is given no instructions has nothing to act on."""
+        with pytest.raises(ValidationError, match="prompt must not be blank"):
+            DelegateTask(subagent_name="developer", prompt=prompt)
