@@ -277,21 +277,21 @@ include:
     inputs:
       runway_service_id: ai-gateway
       image: "$CI_REGISTRY_IMAGE/model-gateway:${CI_COMMIT_SHORT_SHA}"
-      runway_version: v4.143.0
+      runway_version: v4.150.2
     rules: *skip-if-not-security-or-sync-schedule
   - project: "gitlab-com/gl-infra/platform/runway/runwayctl"
     file: "ci-tasks/service-project/runway.yml"
     inputs:
       runway_service_id: duo-workflow-svc
       image: "$CI_REGISTRY_IMAGE/model-gateway:${CI_COMMIT_SHORT_SHA}"
-      runway_version: v4.143.0
+      runway_version: v4.150.2
     rules: *skip-if-not-security-or-sync-schedule
   - project: "gitlab-com/gl-infra/platform/runway/runwayctl"
     file: "ci-tasks/service-project/runway.yml"
     inputs:
       runway_service_id: ai-gateway-custom
       image: "$SELF_HOSTED_TARGET_IMAGE"
-      runway_version: v4.143.0
+      runway_version: v4.150.2
     rules: *skip-if-not-security-or-sync-schedule
 
   # Runway (Kubernetes)
@@ -300,7 +300,7 @@ include:
     ref: v4.149.0
     inputs:
       runway_service_id: ai-gateway-eks
-      runway_version: v4.143.0
+      runway_version: v4.150.2
       runtime: eks
       app_version: "${CI_COMMIT_SHORT_SHA}"
       dry_run_changes: [".runway/**/*", ".gitlab-ci.yml"]
@@ -310,7 +310,7 @@ include:
     ref: v4.149.0
     inputs:
       runway_service_id: duo-workflow-svc-eks
-      runway_version: v4.143.0
+      runway_version: v4.150.2
       runtime: eks
       app_version: "${CI_COMMIT_SHORT_SHA}"
       dry_run_changes: [".runway/**/*", ".gitlab-ci.yml"]
