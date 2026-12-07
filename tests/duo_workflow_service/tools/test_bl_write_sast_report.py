@@ -1097,6 +1097,42 @@ class TestScanCoverageIsDisclosedInTheReport:
         assert "This scan ran at the low effort level." in warning
         assert "Set BL_SCAN_EFFORT to standard or high to review more." in warning
 
+    @pytest.mark.parametrize(
+        ("scan_effort", "advice"),
+        [
+            ("standard", "Set BL_SCAN_EFFORT to high to review more."),
+            (" High ", "This scan ran at the high effort level."),
+        ],
+        ids=["standard-points-at-high", "case-and-space-read-as-the-level"],
+    )
+    def test_each_level_gets_the_advice_for_raising_it(
+        self, bl_writer, monkeypatch, scan_effort, advice
+    ):
+        # Each level names the next one up, and a level typed with stray case or
+        # spaces is read as the level it is.
+        captured = {}
+
+        async def fake_action(metadata, action):
+            captured["report"] = json.loads(action.runWriteFile.contents)
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", fake_action)
+        asyncio.run(
+            bl_writer._execute(
+                [{"file": "a.py"}],
+                review_coverage=dict(_FILE_GROUP_CAP),
+                scan_effort=scan_effort,
+            )
+        )
+        (warning,) = [
+            m["value"]
+            for m in captured["report"]["scan"]["messages"]
+            if m["level"] == "warn" and "file groups" in m["value"]
+        ]
+
+        assert warning.startswith(_FILE_GROUP_CAP_SENTENCE)
+        assert advice in warning
+
     def test_a_scan_at_the_top_level_is_not_told_to_raise_it(
         self, bl_writer, monkeypatch
     ):

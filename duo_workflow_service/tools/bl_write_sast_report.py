@@ -908,9 +908,11 @@ def _coverage_messages(
     """``scan.messages`` entries disclosing what each stage actually covered.
 
     One ``info`` entry per stage saying how much of what it was given it
-    reviewed, a ``warn`` entry whenever that stage's cap actually bound, and a
+    reviewed, a ``warn`` entry when that stage's cap actually bound, and a
     ``warn`` entry whenever that stage's results are missing units whose
-    findings it could not read.
+    findings it could not read. A scan-limit sentence identical to one already
+    written is dropped: the two file-group passes cap the same units, and that
+    is one fact.
     """
     messages: List[dict] = []
     seen_warnings: set[str] = set()
