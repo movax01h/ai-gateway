@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     set_fallback_generalizations,
 )
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
+from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.utils import supports_tool_choice
 
 from ai_gateway.model_selection.model_selection_config import (
@@ -146,6 +147,52 @@ class TestHaiku55BedrockMetadata:
         model_name = "bedrock/global.anthropic.claude-haiku-5-5"
         assert registered[model_name]["max_input_tokens"] == 1_000_000
         assert registered[model_name]["max_output_tokens"] == 128_000
+
+
+class TestErgo10BedrockMetadata:
+    """Tests for the manually-registered Amazon Ergo 1.0 Bedrock metadata."""
+
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            "global.amazon.ergo-1.0",
+            "us.amazon.ergo-1.0",
+            "bedrock/global.amazon.ergo-1.0",
+        ],
+    )
+    def test_builtin_metadata_has_ergo_bedrock_keys(self, model_name: str) -> None:
+        """Every Ergo 1.0 Bedrock cross-region inference profile is registered."""
+        assert model_name in BUILTIN_MODEL_METADATA
+        assert (
+            BUILTIN_MODEL_METADATA[model_name]["litellm_provider"] == "bedrock_converse"
+        )
+        assert BUILTIN_MODEL_METADATA[model_name]["supports_tool_choice"] is True
+
+    def test_registered_with_litellm(self, mock_register) -> None:
+        """register_builtin_models passes the Ergo 1.0 Bedrock model string used in models.yml to LiteLLM."""
+        register_builtin_models()
+
+        registered = mock_register.call_args.args[0]
+        model_name = "bedrock/global.amazon.ergo-1.0"
+        assert registered[model_name]["supports_function_calling"] is True
+        assert registered[model_name]["supports_vision"] is False
+        assert registered[model_name]["max_input_tokens"] == 1_000_000
+        assert registered[model_name]["max_output_tokens"] == 131_072
+
+    def test_routed_to_converse(self, mock_register) -> None:
+        """Ergo goes to Converse, not to InvokeModel, which is what LiteLLM picks for an unlisted Bedrock model."""
+        with patch.object(litellm, "bedrock_converse_models", set()):
+            assert (
+                BedrockModelInfo.get_bedrock_route("bedrock/global.amazon.ergo-1.0")
+                == "invoke"
+            )
+
+            register_builtin_models()
+
+            assert (
+                BedrockModelInfo.get_bedrock_route("bedrock/global.amazon.ergo-1.0")
+                == "converse"
+            )
 
 
 class TestLoadExternalModelMetadata:
