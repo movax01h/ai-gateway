@@ -1,8 +1,8 @@
 """Guards for running ``standard_code_review/1.1.0-dev.yml`` on a merge request and on a local checkout.
 
 ``1.1.0-dev`` is ``1.0.0`` plus what a checkout needs. These tests hold the two versions together while both are served,
-drive the shipped router table through the real ``FlowGraphBuilder._build_routers`` over stub steps, and resolve
-every step's inputs from a state that has no merge request.
+drive the shipped router table through the real ``FlowGraphBuilder._make_routers`` and ``_attach_routers`` over stub
+steps, and resolve every step's inputs from a state that has no merge request.
 """
 
 import asyncio
@@ -147,7 +147,8 @@ def _run(
         _graph_steps=0,
     )
     # A stand-in builder and stub steps: only what the routers read.
-    FlowGraphBuilder._build_routers(builder, config, components, graph)  # type: ignore[arg-type]
+    routers = FlowGraphBuilder._make_routers(builder, config, components)  # type: ignore[arg-type]
+    FlowGraphBuilder._attach_routers(builder, routers, graph)  # type: ignore[arg-type]
     assert config.flow.entry_point
     graph.set_entry_point(config.flow.entry_point)
 

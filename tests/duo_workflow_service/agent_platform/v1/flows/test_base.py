@@ -169,6 +169,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
 
     def mock_component(self, name: str):
         mock_component = MagicMock(spec=BaseComponent)
+        mock_component.name = name
         mock_component.__entry_hook__.return_value = f"{name}_entry_node"
         mock_component.max_iterations.return_value = 1
         mock_component.graph_steps.side_effect = lambda added_nodes: added_nodes
@@ -1273,17 +1274,22 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         mock_agent_component = self.mock_component("agent_entry")
         mock_human_input_component = self.mock_component("human_input_entry")
         mock_end_component = Mock(spec=EndComponent)
+        mock_end_component.name = "end"
 
         # Create mock component classes
         mock_agent_class = Mock(return_value=mock_agent_component)
         mock_human_input_class = Mock(return_value=mock_human_input_component)
 
-        # Create mock router instances. The builder reads the two ends of each for its loop check.
+        # Create mock router instances. The builder reads the two ends of each.
         mock_simple_router = Mock(
-            spec=Router, from_component=Mock(), to_component=Mock()
+            spec=Router,
+            from_component=mock_agent_component,
+            to_component=mock_human_input_component,
         )
         mock_conditional_router = Mock(
-            spec=Router, from_component=Mock(), to_component=Mock()
+            spec=Router,
+            from_component=mock_human_input_component,
+            to_component={"done": mock_end_component},
         )
 
         # Setup tools registry mocks
