@@ -1,6 +1,7 @@
 """Tests for the deterministic bl_write_sast_report tool."""
 
 import json
+import re
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1079,6 +1080,79 @@ class TestScanCoverageIsDisclosedInTheReport:
             _TRIAGE_SUMMARY,
             _TRIAGE_TRUNCATION,
         ]
+
+    def test_a_stage_detail_is_an_info_message_after_its_summary(self, bl_writer):
+        record = {
+            "dispatched": 3,
+            "completed": 3,
+            "unit_noun": "findings",
+            "detail": "Triage dropped 1.",
+        }
+
+        report = _build_report(bl_writer, [{"file": "a.py"}], [record])
+
+        assert [m["value"] for m in _messages(report)] == [
+            "Reviewed 3 of 3 findings.",
+            "Triage dropped 1.",
+        ]
+
+    @staticmethod
+    async def _written_values(bl_writer, **kwargs):
+        written = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runWriteFile"):
+                written["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+            execute.side_effect = _fake
+            await bl_writer._execute(
+                [{"file": "a.rb", "body": "x", "line": 5}], **kwargs
+            )
+        scan = json.loads(written["contents"])["scan"]
+        return [m["value"] for m in scan["messages"]]
+
+    _UNITS = [
+        {"name": "a", "files": ["b.rb", "a.rb"]},
+        {"name": "c", "files": ["c.rb"]},
+    ]
+    _TUNER = {"globs": ["core/gate.ext"], "anchor_patterns": ["x"]}
+
+    @pytest.mark.asyncio
+    async def test_the_discovery_fingerprint_sits_before_the_anchor_message(
+        self, bl_writer
+    ):
+        values = await self._written_values(
+            bl_writer,
+            discovery_units=json.dumps(self._UNITS),
+            scan_effort="High",
+            tuner_answer=self._TUNER,
+        )
+
+        line = values[-2]
+        assert line.startswith(
+            "Discovery: effort high, 2 file groups discovered, "
+            "2 tuner-accepted globs/anchors, groups hash "
+        )
+        assert re.fullmatch(r"[0-9a-f]{12}", line.rsplit(" ", 1)[1])
+
+    @pytest.mark.asyncio
+    async def test_a_scoped_scan_reports_no_accepted_tuner_additions(self, bl_writer):
+        values = await self._written_values(
+            bl_writer,
+            discovery_units=self._UNITS,
+            tuner_answer=self._TUNER,
+            target_files="a.rb",
+        )
+
+        assert ", 0 tuner-accepted globs/anchors, " in values[-2]
+
+    @pytest.mark.asyncio
+    async def test_no_discovery_units_means_no_discovery_line(self, bl_writer):
+        values = await self._written_values(bl_writer, tuner_answer=self._TUNER)
+
+        assert not any(v.startswith("Discovery:") for v in values)
 
     def test_the_tool_declares_an_argument_for_every_stage(self):
         fields = bl.BlWriteSastReportInput.model_fields
