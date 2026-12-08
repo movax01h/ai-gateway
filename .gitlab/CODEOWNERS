@@ -2,9 +2,6 @@
 
 # Fix Pipeline flows can be approved by all Verify maintainers
 /docs/workflows/fix_pipeline.md @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
-/duo_workflow_service/agent_platform/v1/flows/configs/fix_pipeline*/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
-/ai_gateway/prompts/definitions/fix_pipeline_*/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
-/ai_gateway/response_schemas/definitions/fix_pipeline_*/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
 
 # Duo Developer flows and prompts (including the shared system prompt) are
 # co-owned by the Agent Developer team
@@ -118,9 +115,6 @@
 # https://gitlab.com/groups/gitlab-org/maintainers/duo-workflow-service/-/group_members?with_inherited_permissions=exclude
 * @gitlab-org/maintainers/duo-workflow-service
 
-# Fix Pipeline flow configs
-/duo_workflow_service/agent_platform/v1/flows/configs/fix_pipeline*/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
-
 # Duo Developer flow configs and prompts (including the shared system prompt)
 /ai/features/code/developer/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/developer_agent_prompt/ @gitlab-org/ai-powered/agent-foundations/agent-developer
@@ -218,10 +212,6 @@
 # Secret false positive detection flow, tool, and prompts
 /ai/features/security/secrets_fp_detection/ @mbenayoun @gitlab-org/govern/agentic-security-flows @gitlab-org/secure/secret-detection
 /ai/features/security/secret_*/ @mbenayoun @gitlab-org/govern/agentic-security-flows @gitlab-org/secure/secret-detection
-
-# Fix Pipeline prompts and response schemas
-/ai_gateway/prompts/definitions/fix_pipeline_*/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
-/ai_gateway/response_schemas/definitions/fix_pipeline_*/ @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
 
 # Duo Code Review shared definitions. Keep below any /ai/shared/ rule,
 # because the last matching rule in a section wins.
