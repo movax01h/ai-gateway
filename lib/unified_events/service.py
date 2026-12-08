@@ -3,14 +3,17 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, Iterable, Optional, cast
 
 import requests
 import structlog
 from pydantic import ValidationError
 
-from lib.internal_events.ai_context import AIContext
-from lib.internal_events.client import InternalEventsClient
+from lib.internal_events.ai_context import (
+    AI_CONTEXT_SCHEMA,
+    MAX_VALUE_LENGTH,
+    AIContext,
+)
 from lib.internal_events.context import (
     EventContext,
     InternalEventAdditionalProperties,
@@ -20,7 +23,13 @@ from lib.internal_events.context import (
     tracked_internal_events,
 )
 from lib.unified_events.context import DeploymentType, EventConstructContext, Realm
-from lib.unified_events.metrics import ProxyRoutedFallbackReason
+from lib.unified_events.metrics import (
+    NO_REASON,
+    UNIFIED_EVENTS_COUNTER,
+    ProxyRoutedFallbackReason,
+    UnifiedEventOutcome,
+    initialize_series,
+)
 
 __all__ = ["UnifiedEventService"]
 
@@ -38,7 +47,6 @@ _DEPLOYMENT_TYPE_BY_REALM: Dict[str, DeploymentType] = {
 class UnifiedEventService:
     """Sends events with the unified event construct to the events sidecar."""
 
-    AI_CONTEXT_SCHEMA = InternalEventsClient.AI_CONTEXT_SCHEMA
     DEFAULT_SIDECAR_URL = "http://localhost:8130"
     ENDPOINT_PATH = "/v1/events"
     REQUEST_TIMEOUT = (5.0, 10.0)  # requests' (connect, read) timeouts, in seconds
@@ -49,10 +57,23 @@ class UnifiedEventService:
     )
 
     def __init__(
-        self, sidecar_url: str = DEFAULT_SIDECAR_URL, enabled: bool = False
+        self,
+        sidecar_url: str = DEFAULT_SIDECAR_URL,
+        enabled: bool = False,
+        event_names: Iterable[str] = (),
     ) -> None:
+        """Create the service.
+
+        Args:
+            sidecar_url: Base URL of the events sidecar.
+            enabled: Whether the events sidecar is enabled.
+            event_names: Events whose ``unified_events_total`` series start at 0, so their first failure shows as an
+                increase.
+        """
         self._sidecar_url = sidecar_url
         self._enabled = enabled
+        if enabled:
+            initialize_series(event_names)
         self._logger = structlog.stdlib.get_logger("unified_event_service")
         self._session = requests.Session()
         self._executor = ThreadPoolExecutor(
@@ -65,21 +86,23 @@ class UnifiedEventService:
         """Whether the events sidecar is enabled."""
         return self._enabled
 
+    def record_fallback(
+        self, event_name: str, reason: ProxyRoutedFallbackReason
+    ) -> None:
+        """Count a routed event that was not queued and went through the SDK."""
+        self._count(event_name, UnifiedEventOutcome.FALLBACK, reason)
+
     def track(
         self,
         event_name: str,
         additional_properties: Optional[InternalEventAdditionalProperties] = None,
         category: Optional[str] = "default_category",
-        routed: bool = False,
         **kwargs: Any,
     ) -> Optional[ProxyRoutedFallbackReason]:
         """Track an event by POSTing it to the events sidecar.
 
-        Never raises: a failure here must not fail the request being tracked.
-
-        Args:
-            routed: The event is routed only through the proxy. Taken here so
-                it is not passed on as an extra event property.
+        Never raises: a failure here must not fail the request being tracked. The send outcome of every submitted
+        event is counted in ``unified_events_total``.
 
         Returns:
             None if the event was submitted to the executor. Otherwise why it
@@ -178,7 +201,7 @@ class UnifiedEventService:
         if additional_properties.value is not None:
             body["value"] = additional_properties.value
         body["contexts"] = [
-            {"schema": self.AI_CONTEXT_SCHEMA, "data": asdict(ai_context)},
+            {"schema": AI_CONTEXT_SCHEMA, "data": asdict(ai_context)},
         ]
 
         if not self._pending.acquire(blocking=False):
@@ -206,8 +229,28 @@ class UnifiedEventService:
                 event_name=event_name,
                 error=str(e),
             )
+            self._count(event_name, UnifiedEventOutcome.DROPPED)
         finally:
             self._pending.release()
+
+    @staticmethod
+    def _count(
+        event_name: str,
+        outcome: UnifiedEventOutcome,
+        reason: str = NO_REASON,
+    ) -> None:
+        try:
+            UNIFIED_EVENTS_COUNTER.labels(
+                event_name=event_name, outcome=outcome, reason=reason
+            ).inc()
+        except Exception as e:
+            structlog.stdlib.get_logger("unified_event_service").warning(
+                "Failed to record unified event metric",
+                event_name=event_name,
+                outcome=str(outcome),
+                reason=str(reason),
+                error=str(e),
+            )
 
     def _send(self, event_name: str, body: Dict[str, Any]) -> None:
         url = f"{self._sidecar_url}{self.ENDPOINT_PATH}"
@@ -219,6 +262,7 @@ class UnifiedEventService:
                 event_name=event_name,
                 event_id=body.get("event_id"),
             )
+            self._count(event_name, UnifiedEventOutcome.ACCEPTED)
         else:
             self._logger.error(
                 "Unified event rejected by sidecar",
@@ -227,6 +271,7 @@ class UnifiedEventService:
                 status_code=response.status_code,
                 response_body=_truncate(response.text),
             )
+            self._count(event_name, UnifiedEventOutcome.REJECTED)
 
     def _build_event_construct(
         self,
@@ -285,9 +330,7 @@ class UnifiedEventService:
             return None
 
 
-def _truncate(
-    value: str | None, max_length: int = InternalEventsClient.MAX_VALUE_LENGTH
-) -> str | None:
+def _truncate(value: str | None, max_length: int = MAX_VALUE_LENGTH) -> str | None:
     if value and len(value) > max_length:
         return value[: max_length - 3] + "..."
     return value

@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import pytest
+from prometheus_client import REGISTRY
 
 from lib.internal_events import ContainerInternalEvent
 
@@ -70,3 +71,25 @@ def test_routing_is_inactive_when_internal_events_are_disabled():
     container = _container()
 
     assert not container.client().routes_to_proxy("request_duo_classic_chat")
+
+
+def test_routed_event_series_start_at_zero_when_the_service_is_built():
+    routed = {"staging": frozenset({"container_zero_event"})}
+    with patch.dict(
+        "lib.internal_events.proxy_routed_events.PROXY_ROUTED_EVENTS",
+        routed,
+        clear=True,
+    ):
+        _container().unified_event_service()
+
+    assert (
+        REGISTRY.get_sample_value(
+            "unified_events_total",
+            {
+                "event_name": "container_zero_event",
+                "outcome": "dropped",
+                "reason": "none",
+            },
+        )
+        == 0
+    )
