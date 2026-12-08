@@ -6,6 +6,7 @@ __all__ = [
     "AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST",
     "AIO_CANCEL_STOP_WORKFLOW_REQUEST",
     "DWS_SERVER_SHUTDOWN_STOP_REASON",
+    "DWS_STREAM_LIMIT_STOP_REASON",
     "INFRA_STOP_REASONS",
     "MAX_MESSAGE_SIZE",
     "OUTGOING_MESSAGE_TOO_LARGE",
@@ -52,8 +53,11 @@ INFRA_STOP_REASONS = frozenset(
 
 # Recorded by DWS itself when SIGTERM drains in-flight workflows, so it never arrives in a stopWorkflow request.
 DWS_SERVER_SHUTDOWN_STOP_REASON = "DWS_SERVER_SHUTDOWN"
+# Recorded by DWS itself when a stream reaches DUO_WORKFLOW_STREAM_LIMIT_S, so the session ends resumably
+# before the platform's request timeout cuts it.
+DWS_STREAM_LIMIT_STOP_REASON = "DWS_STREAM_LIMIT"
 
-# Stop reasons for which the RPC returns UNAVAILABLE so Workhorse retries the session on another instance.
+# Stop reasons for which the RPC returns UNAVAILABLE so the client reconnects and resumes the session.
 # WORKHORSE_RUN_LIMIT is here for the acknowledgment alone: Workhorse's stop handshake only treats
 # UNAVAILABLE as the ack, and would otherwise wait out its stop timeout.
 SERVER_SHUTDOWN_STOP_REASONS = frozenset(
@@ -61,6 +65,7 @@ SERVER_SHUTDOWN_STOP_REASONS = frozenset(
         "WORKHORSE_SERVER_SHUTDOWN",
         "WORKHORSE_RUN_LIMIT",
         DWS_SERVER_SHUTDOWN_STOP_REASON,
+        DWS_STREAM_LIMIT_STOP_REASON,
     }
 )
 

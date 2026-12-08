@@ -383,6 +383,8 @@ class AbstractWorkflow(ABC):
     _http_client: GitlabHttpClient
     _workflow_metadata: dict[str, Any]
     is_done: bool = False
+    # True once the graph stream has ended, however it ended; only teardown remains.
+    graph_ended: bool = False
     last_error: BaseException | None = None
     # Set by the server when the token does not authorize this workflow; the run
     # then fails loudly instead of the stream aborting before Rails hears of it.
@@ -1289,25 +1291,9 @@ class AbstractWorkflow(ABC):
                 # The failure handlers write through the config the graph ran with.
                 graph_config = invocation.graph_config
 
-                async for type, state in compiled_graph.astream(
-                    input=invocation.graph_input,
-                    config=graph_config,
-                    stream_mode=["values", "messages", "updates"],
-                    durability=self._checkpoint_durability(),
-                    **invocation.context_kwargs,
-                ):
-                    if type == "values":
-                        self._record_first_response_metric()
-                        last_state = state
-                        assert self.checkpoint_notifier is not None
-                        await self.checkpoint_notifier.send_event(
-                            type=type,
-                            state=state,
-                            stream=self._stream,
-                            allow_defer=True,
-                        )
-                    else:
-                        await self._handle_non_values_stream_event(type, state)
+                last_state = await self._stream_graph(
+                    compiled_graph, invocation, graph_config
+                )
 
                 # No further graph event can supersede a deferred checkpoint.
                 await self.checkpoint_notifier.flush_deferred_checkpoint()
@@ -1329,6 +1315,41 @@ class AbstractWorkflow(ABC):
             self.is_done = True
             if audit_collector:
                 await audit_collector.close()
+
+    async def _stream_graph(
+        self,
+        compiled_graph: Any,
+        invocation: GraphInvocation,
+        graph_config: RunnableConfig,
+    ) -> Any:
+        """Stream the compiled graph to the client and return its last `values` state.
+
+        `graph_ended` is set however the stream ends, so only teardown remains afterwards.
+        """
+        last_state = None
+        try:
+            async for type, state in compiled_graph.astream(
+                input=invocation.graph_input,
+                config=graph_config,
+                stream_mode=["values", "messages", "updates"],
+                durability=self._checkpoint_durability(),
+                **invocation.context_kwargs,
+            ):
+                if type == "values":
+                    self._record_first_response_metric()
+                    last_state = state
+                    assert self.checkpoint_notifier is not None
+                    await self.checkpoint_notifier.send_event(
+                        type=type,
+                        state=state,
+                        stream=self._stream,
+                        allow_defer=True,
+                    )
+                else:
+                    await self._handle_non_values_stream_event(type, state)
+        finally:
+            self.graph_ended = True
+        return last_state
 
     async def _handle_graph_recursion_limit(self, e: GraphRecursionError) -> None:
         """Log and tag the hard recursion limit being hit."""
