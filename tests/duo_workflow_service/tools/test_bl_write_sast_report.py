@@ -169,6 +169,7 @@ class TestModelDetail:
         assert report["vulnerabilities"][0]["details"]["Model"]["value"] == (
             "Claude Sonnet 5.5 (standard scan effort)"
         )
+        # No discovery line here and no bound cap, so the message still names the effort.
         assert "Model: Claude Sonnet 5.5 (standard scan effort)" in [
             m["value"] for m in report["scan"]["messages"]
         ]
@@ -327,9 +328,23 @@ class TestBuildReport:
             }
         }
 
+    def test_the_model_line_leaves_the_effort_to_the_discovery_line(self, bl_writer):
+        # Luke's point: a capped scan said the tier three times. With a discovery line
+        # naming the effort, the model line names only the model.
+        scan = bl_writer._build_report(
+            _parsed([{"file": "a.py"}]),
+            discovery="Discovery: effort low, 2 file groups discovered",
+            model="Claude Sonnet 5.5 (low scan effort)",
+            model_line="Claude Sonnet 5.5",
+        )["scan"]
+        values = [m["value"] for m in scan["messages"]]
+
+        assert "Model: Claude Sonnet 5.5" in values
+        assert "Model: Claude Sonnet 5.5 (low scan effort)" not in values
+
     def test_the_model_message_sits_with_the_scan_disclosure(self, bl_writer):
         scan = bl_writer._build_report(
-            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low scan effort)"
+            _parsed([{"file": "a.py"}]), model_line="Claude Sonnet 5.5 (low scan effort)"
         )["scan"]
         values = [m["value"] for m in scan["messages"]]
 

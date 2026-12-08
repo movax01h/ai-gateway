@@ -1287,13 +1287,15 @@ class BlWriteSastReport(DuoBaseTool):
         discovery: str = "",
         scan_effort: Optional[str] = None,
         model: str = "",
+        model_line: Optional[str] = None,
     ) -> dict:
         """Build the report; `partial` sets `scan.partial_scan` to `{"mode": "differential"}`.
 
         Only a `target_files` scan is partial, as with diff-based GitLab Advanced SAST. Any scan with a known
         reviewed set lists it in `scan.reviewed_files` (GitLab honors it for BLSA only); `[]` means nothing was
         reviewed and the field is omitted when the set is unknown. `model` is the `Model` value written on
-        every finding and in `scan.messages`; empty writes neither.
+        every finding; empty writes none. `model_line` is the separate `scan.messages` line, defaulting to
+        `model` so a caller that knows nothing else still names the effort somewhere.
         """
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
         identity = {
@@ -1420,8 +1422,13 @@ class BlWriteSastReport(DuoBaseTool):
             "messages": _coverage_messages(coverage or [], scan_effort)
             + ([{"level": "info", "value": discovery}] if discovery else [])
             + (
-                [{"level": "info", "value": f"{_MODEL_MESSAGE_PREFIX}{model}"}]
-                if model
+                [
+                    {
+                        "level": "info",
+                        "value": f"{_MODEL_MESSAGE_PREFIX}{model_line}",
+                    }
+                ]
+                if model_line
                 else []
             )
             + [_anchor_message(findings)],
@@ -1527,6 +1534,10 @@ class BlWriteSastReport(DuoBaseTool):
                 "bl_write_sast_report discovery line skipped",
                 reason="missing" if discovery_units is None else "unreadable",
             )
+        model_name = _model_name()
+        # The discovery line and a bound-cap warning already state the effort. Only when
+        # neither is here does the model line carry it, so a scan never loses the fact.
+        model_line = model_name if discovery else _model_detail(model_name, scan_effort)
         report = self._build_report(
             parsed,
             coverage,
@@ -1535,7 +1546,8 @@ class BlWriteSastReport(DuoBaseTool):
             reviewed_files=reviewed,
             discovery=discovery,
             scan_effort=scan_effort,
-            model=_model_detail(_model_name(), scan_effort),
+            model=_model_detail(model_name, scan_effort),
+            model_line=model_line,
         )
         contents = json.dumps(report, ensure_ascii=False, indent=2)
 
