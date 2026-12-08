@@ -1,0 +1,9 @@
+fix_pipeline_add_comment: add_comment
+fix_pipeline_checkout_existing_branch: checkout_existing_branch
+fix_pipeline_code_suggestions: code_suggestions
+fix_pipeline_context: context
+fix_pipeline_create_branch: create_branch
+fix_pipeline_create_new_mr: create_new_mr
+fix_pipeline_decide_fix: decide_fix
+fix_pipeline_execution: execution
+fix_pipeline_new_mr_comment: new_mr_comment

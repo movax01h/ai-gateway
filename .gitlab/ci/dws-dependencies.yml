@@ -15,6 +15,7 @@
     - ai/features/code/local_code_review/**/*
     - ai/features/code/tool_approval_decision/**/*
     - ai/features/code/tool_approval_review/**/*
+    - ai/features/pipeline/fix_pipeline/**/*
     - ai_gateway/*.py
     - ai_gateway/config.py
     - ai_gateway/container.py

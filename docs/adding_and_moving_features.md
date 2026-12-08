@@ -47,17 +47,17 @@ lists it in `prompts/subprompts_index.yml`. Each line maps a prompt ID to its di
 
 ```yaml
 # ai/features/pipeline/fix_pipeline/prompts/subprompts_index.yml
-fix_pipeline_create_plan: create_plan
+fix_pipeline_decide_fix: decide_fix
 fix_pipeline_execution: execution
 ```
 
 ```plaintext
 ai/features/pipeline/fix_pipeline/
-  config/1.0.0.yml                # prompt_id: "fix_pipeline_create_plan", ...
+  config/1.0.0.yml                # prompt_id: "fix_pipeline_decide_fix", ...
   prompts/
     subprompts_index.yml
-    common/job_log/1.0.0.jinja    # include-only, not in the index
-    create_plan/
+    common/fix_pipeline_failure_categories/1.0.0.jinja  # include-only, not in the index
+    decide_fix/
       base/1.0.0.yml
       system/1.0.0.jinja
     execution/
@@ -73,10 +73,10 @@ Follow these rules:
 - The prompt ID namespace is flat, so start a new ID with the feature name. A prompt that
   moves from a legacy root keeps its ID.
 - An include starts with the listed ID, for example
-  `fix_pipeline_create_plan/system/1.0.0.jinja`. A file in a listed directory resolves only
-  under the listed ID, so `fix_pipeline/create_plan/system/1.0.0.jinja` does not resolve.
+  `fix_pipeline_decide_fix/system/1.0.0.jinja`. A file in a listed directory resolves only
+  under the listed ID, so `fix_pipeline/decide_fix/system/1.0.0.jinja` does not resolve.
   A file outside the listed directories resolves under the feature ID, for example
-  `fix_pipeline/common/job_log/1.0.0.jinja`.
+  `fix_pipeline/common/fix_pipeline_failure_categories/1.0.0.jinja`.
 - Write one `<prompt_id>: <directory>` entry on each line, with letters, digits, and
   underscores only, and one space or more after the colon. Comments, blank lines, and a
   `---` before the first entry are allowed. The AI Gateway and the scripts read the file
