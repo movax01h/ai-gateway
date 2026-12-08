@@ -2,6 +2,7 @@ import json
 from abc import abstractmethod
 from typing import (
     Any,
+    Callable,
     ClassVar,
     List,
     NamedTuple,
@@ -564,22 +565,27 @@ class DuoBaseTool(BaseTool):
         per_page: int = 100,
         max_pages: int = 100,
         extra_params: Optional[dict[str, Any]] = None,
+        stop_when: Optional[Callable[[list[Any]], bool]] = None,
     ) -> list[Any]:
-        """Fetch all pages from a paginated GitLab REST endpoint.
+        """Fetch pages from a paginated GitLab REST endpoint, optionally stopping early.
 
         Iterates through pages using the `X-Next-Page` response header until
-        no further pages are available or `max_pages` is reached.  The safety
-        cap on `max_pages` guards against infinite loops caused by a
-        misbehaving server that keeps returning a next-page header.
+        no further pages are available, `max_pages` is reached, or `stop_when`
+        returns True for a page.  The safety cap on `max_pages` guards against
+        infinite loops caused by a misbehaving server that keeps returning a
+        next-page header.  Without `stop_when`, every page is read.
 
         Args:
             endpoint: The API path to GET (e.g. `/api/v4/projects/1/issues/2/notes`).
             per_page: Number of items to request per page (default 100, GitLab max).
             max_pages: Maximum number of pages to fetch before stopping (default 100).
             extra_params: Additional query parameters merged into every request.
+            stop_when: Optional predicate called once with each page's items after they are collected,
+                one call per request. When it returns True, pagination stops and the items read so far
+                are returned. Defaults to None (read every page).
 
         Returns:
-            A flat list of all items collected across all pages.
+            A flat list of all items collected across the pages read.
 
         Raises:
             ToolException: If any page request returns a non-success HTTP status,
@@ -643,6 +649,9 @@ class DuoBaseTool(BaseTool):
                 )
             items.extend(page_items)
 
+            if stop_when is not None and stop_when(page_items):
+                return items
+
             next_page = response.headers.get("X-Next-Page", "")
 
         return items
@@ -672,12 +681,43 @@ class DuoBaseTool(BaseTool):
             f"/api/v4/projects/{project_id}/{resource_type}/{resource_iid}/discussions"
         )
         try:
-            discussions = await self._paginate_get(endpoint)
+            early_stop = is_feature_enabled(
+                FeatureFlag.DAP_DISCUSSION_LOOKUP_EARLY_STOP
+            )
+            pages_read = 0
 
+            def stop_when(page: list[Any]) -> bool:
+                # Called once per request, so it also counts the pages read.
+                nonlocal pages_read
+                pages_read += 1
+                return early_stop and any(
+                    note.get("id") == note_id
+                    for discussion in page
+                    for note in discussion.get("notes", [])
+                )
+
+            discussions = await self._paginate_get(endpoint, stop_when=stop_when)
+
+            discussion_id = None
             for discussion in discussions:
                 for note in discussion.get("notes", []):
                     if note.get("id") == note_id:
-                        return {"discussionId": discussion["id"]}
+                        discussion_id = discussion["id"]
+                        break
+                if discussion_id is not None:
+                    break
+
+            log.info(
+                "Discussion lookup by note_id",
+                pages_read=pages_read,
+                found=discussion_id is not None,
+                early_stop=early_stop,
+                resource_type=resource_type,
+                note_id=note_id,
+            )
+
+            if discussion_id is not None:
+                return {"discussionId": discussion_id}
 
             resource_name = (
                 "merge request" if resource_type == "merge_requests" else "issue"
