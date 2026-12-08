@@ -86,7 +86,12 @@ pre-commit:
         # exit status is that of its last command, so record each status.
         status=0
 
-        export STAGED_FILES="$(echo '{staged_files}')"
+        # Lefthook quotes names with spaces (such as "Remote Flows.md") only when
+        # {staged_files} is unquoted. Quote each name again for make's shell.
+        set -- {staged_files}
+        STAGED_FILES=""
+        for file in "$@"; do STAGED_FILES="$STAGED_FILES '$file'"; done
+        export STAGED_FILES
         make check-codespell CODESPELL_LINT_WORKING_DIR="$STAGED_FILES" || status=1
         make check-editorconfig EDITORCONFIG_LINT_WORKING_DIR="$STAGED_FILES" || status=1
 

@@ -280,7 +280,6 @@ class TestToolApprovalTelemetry:
             outcome=ToolApprovalOutcome.ALLOW,
             latency_ms=1200,
             fallback=True,
-            truncated=True,
         )
 
         with patch(f"{_COMPONENT_MODULE}.track_tool_approval_classification") as track:
@@ -296,7 +295,6 @@ class TestToolApprovalTelemetry:
             "outcome": "allow",
             "latency_ms": 1200,
             "fallback": True,
-            "truncated": True,
         }
 
     def test_the_reviewer_reports_its_model(self, make_developer):
