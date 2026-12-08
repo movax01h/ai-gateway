@@ -993,7 +993,6 @@ class AgentComponentBase(PromptReference, BaseComponent):
             outcome=attempt.outcome.value,
             latency_ms=attempt.latency_ms,
             fallback=attempt.fallback,
-            truncated=attempt.truncated,
         )
 
     def _goal_input_key(self) -> BaseIOKey:

@@ -176,6 +176,29 @@ if [[ -f "$DUO_SETUP_MARKER" && "${CAPRONI_DUO_SETUP_FORCE:-0}" != "1" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Sign in to 1Password before the slow steps below.
+#
+# The EE license step (gitlab's activate-license.sh) signs in with stdin
+# closed, so it can only show the 1Password app's approval prompt. Minutes
+# into the run nobody is watching, the prompt times out, and the run stops.
+# Prompting here instead lets that step reuse this terminal's authorization.
+# ---------------------------------------------------------------------------
+
+ONEPASSWORD_ACCOUNT="gitlab.1password.com" # Same account as activate-license.sh.
+
+if command -v op >/dev/null 2>&1 && ! op whoami --account "$ONEPASSWORD_ACCOUNT" </dev/null &>/dev/null; then
+  echo ""
+  echo "==> Signing in to 1Password for the EE license – approve the prompt in the 1Password app..."
+  # The app holds the authorization, so nothing is exported to the steps below.
+  if op signin --account "$ONEPASSWORD_ACCOUNT" </dev/null >/dev/null; then
+    success "  ✓ Signed in to 1Password."
+  else
+    warn "1Password sign-in failed. Turn on CLI integration in the 1Password app (Settings > Developer), then run"
+    warn "'op signin --account $ONEPASSWORD_ACCOUNT' and re-run 'caproni run', or activate the license manually later."
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # Locate a running toolbox pod.
 # ---------------------------------------------------------------------------
 
