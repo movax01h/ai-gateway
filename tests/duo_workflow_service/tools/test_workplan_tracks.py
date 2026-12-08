@@ -13,6 +13,7 @@ from duo_workflow_service.tools.workplan_tracks import (
     WorkplanTrack,
     _child_description,
     _marker_key,
+    _outcome_note,
     plan_tracks,
 )
 
@@ -411,6 +412,7 @@ class FakeGitLab:
         parent_type="Issue",
         fail_titles=(),
         saved_but_failed_titles=(),
+        invalid_titles=(),
         drop_links_for=(),
         links_query_raises=False,
         notes_raise=False,
@@ -421,13 +423,19 @@ class FakeGitLab:
         hierarchy_widget=True,
         parent_reads_before_failure=None,
         confidential=False,
+        failed_parent_reads=(),
+        page_size=100,
     ):
         self.confidential = confidential
         self.parent_id = parent_id
         self.hierarchy_widget = hierarchy_widget
         # Raise on every read of the parent after this many.
         self.parent_reads_before_failure = parent_reads_before_failure
+        # Raise only on these reads of the parent, counted from 1.
+        self.failed_parent_reads = set(failed_parent_reads)
         self.parent_reads = 0
+        # The parent query reads one page of children, like `children(first: 100)`.
+        self.page_size = page_size
         self.note_rejected = note_rejected
         self.parent_web_url = parent_web_url
         self.count = count
@@ -435,6 +443,7 @@ class FakeGitLab:
         self.parent_type = parent_type
         self.fail_titles = set(fail_titles)
         self.saved_but_failed_titles = set(saved_but_failed_titles)
+        self.invalid_titles = set(invalid_titles)
         self.drop_links_for = set(drop_links_for)
         self.links_query_raises = links_query_raises
         self.notes_raise = notes_raise
@@ -450,7 +459,9 @@ class FakeGitLab:
         iid = str(self.next_id - 900)
         self.creates.append({**fields, "created_id": gid})
         widget = fields.get("linkedItemsWidget")
-        if widget and fields["title"] not in self.drop_links_for:
+        # A save with an error has no links, as when its BLOCKED_BY link fails.
+        no_links = self.drop_links_for | self.saved_but_failed_titles
+        if widget and fields["title"] not in no_links:
             self.links[gid] = list(widget["workItemsIds"])
         self.children.append(
             {
@@ -468,7 +479,9 @@ class FakeGitLab:
         if "getWorkplanTracksParent" in query:
             self.parent_reads += 1
             limit = self.parent_reads_before_failure
-            if limit is not None and self.parent_reads > limit:
+            if (
+                limit is not None and self.parent_reads > limit
+            ) or self.parent_reads in self.failed_parent_reads:
                 raise Exception("GraphQL request timed out after 30 seconds")
             widgets = [{}]
             if self.hierarchy_widget:
@@ -476,7 +489,7 @@ class FakeGitLab:
                     {
                         "children": {
                             "count": self.count or len(self.children),
-                            "nodes": list(self.children),
+                            "nodes": self.children[: self.page_size],
                         }
                     }
                 )
@@ -521,8 +534,29 @@ class FakeGitLab:
                     }
                 }
             if fields["title"] in self.saved_but_failed_titles:
+                # GitLab saves the item, then a callback fails, for example
+                # the BLOCKED_BY link. The mutation returns no work item and
+                # the error of the callback.
                 self._save(fields)
-                raise GitLabGraphQLError([{"message": "link callback failed"}])
+                return {
+                    "workItemCreate": {
+                        "workItem": None,
+                        "errors": ["No matching work item found."],
+                    }
+                }
+            if fields["title"] in self.invalid_titles:
+                # GitLab refuses the input and saves nothing. The text is the
+                # error of the production run on a confidential parent.
+                return {
+                    "workItemCreate": {
+                        "workItem": None,
+                        "errors": [
+                            "#43 cannot be added: cannot assign a non-confidential "
+                            "task to a confidential parent. Make the task "
+                            "confidential and try again."
+                        ],
+                    }
+                }
             return {"workItemCreate": {"workItem": self._save(fields), "errors": []}}
         if "getWorkplanTracksLinks" in query:
             self.link_queries.append(variables["iids"])
@@ -940,6 +974,82 @@ class TestFailures:
         assert "Run Generate Workplan again" in fake.notes[0]["body"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failing_title,status,opener",
+        [
+            (
+                "Go",
+                "failed",
+                "Generate Workplan did not split the plan into child work items. "
+                "The result is `failed`.",
+            ),
+            (
+                "Guards",
+                "partial",
+                "Check the child work items of this plan. Generate Workplan split "
+                "the plan with this result: `partial`.",
+            ),
+        ],
+        ids=["first track", "later track"],
+    )
+    @pytest.mark.parametrize(
+        "error_kind,validation_error,advice,other_advice",
+        [
+            (
+                "fail_titles",
+                None,
+                "Run Generate Workplan again to create",
+                "GitLab refused the input",
+            ),
+            (
+                "invalid_titles",
+                True,
+                "GitLab refused the input of a child work item. Fix the cause",
+                "Run Generate Workplan again to create",
+            ),
+        ],
+        ids=["request error", "validation error"],
+    )
+    async def test_the_note_matches_the_failed_create(
+        self,
+        failing_title,
+        status,
+        opener,
+        error_kind,
+        validation_error,
+        advice,
+        other_advice,
+    ):
+        # A validation error on the first track is the production case: the
+        # parent was confidential, and no child was created.
+        fake = FakeGitLab(**{error_kind: {failing_title}})
+
+        result = await _run(fake, SERVERS)
+
+        assert result["status"] == status
+        failed = _entry(result, failing_title.lower())
+        assert failed["result"] == "failed"
+        assert failed.get("validation_error") is validation_error
+        body = fake.notes[0]["body"]
+        assert body.startswith(opener)
+        assert advice in body
+        assert other_advice not in body
+
+    @pytest.mark.asyncio
+    async def test_a_link_error_after_the_save_is_a_missing_link(self):
+        # The production case: GitLab saves the child, then its BLOCKED_BY
+        # link fails.
+        fake = FakeGitLab(saved_but_failed_titles={"Ci"})
+
+        result = await _run(fake, SERVERS)
+
+        ci = _entry(result, "ci")
+        assert ci["result"] == "created"
+        assert ci["links_missing"] == ["go", "rust"]
+        assert result["status"] == "incomplete"
+        assert "Add the link by hand." in fake.notes[0]["body"]
+
+    @pytest.mark.asyncio
     async def test_an_item_saved_despite_an_error_is_reported_as_created(self):
         fake = FakeGitLab(saved_but_failed_titles={"Go"})
 
@@ -1035,17 +1145,126 @@ class TestFailures:
         assert "is not a work item global id" in result["problems"][0]
 
     @pytest.mark.asyncio
-    async def test_a_failed_read_after_a_failed_create_is_a_warning(self):
-        fake = FakeGitLab(fail_titles={"Go"}, parent_reads_before_failure=1)
+    @pytest.mark.parametrize(
+        "error_kind",
+        ["fail_titles", "saved_but_failed_titles", "invalid_titles"],
+        ids=["request error", "saved with an error", "validation error"],
+    )
+    async def test_a_failed_read_after_a_failed_create_reports_a_child_that_can_exist(
+        self, error_kind
+    ):
+        # The tool cannot see if GitLab saved the child, so the note must not
+        # say that GitLab refused it, or that no child item exists.
+        fake = FakeGitLab(**{error_kind: {"Go"}}, parent_reads_before_failure=1)
 
         result = await _run(fake, SERVERS)
 
         assert result["status"] == "partial"
-        assert _entry(result, "go")["result"] == "failed"
+        go = _entry(result, "go")
+        assert go["result"] == "failed"
+        assert go["may_exist"] is True
+        assert "validation_error" not in go
         assert any(
             "go: could not read the child items again after the failure" in w
             for w in result["warnings"]
         )
+        body = fake.notes[0]["body"]
+        assert body.startswith(
+            "Check the child work items of this plan. Generate Workplan could not "
+            "check if it created a child work item. The result is `partial`."
+        )
+        assert "split the plan" not in body
+        assert (
+            "- `go`: the request failed. Generate Workplan could not check if "
+            "GitLab created this child item." in body
+        )
+        assert "- `go`: not created." not in body
+        assert "Run Generate Workplan again to create" in body
+        assert "GitLab refused the input" not in body
+
+    @pytest.mark.asyncio
+    async def test_a_read_of_one_page_after_a_failed_create_reports_a_child_that_can_exist(
+        self,
+    ):
+        # The children of this run push the count past one page, so the page
+        # that the tool reads again does not hold the saved child.
+        humans = [_child(600 + i, 60 + i, f"Human task {i}") for i in range(2)]
+        fake = FakeGitLab(
+            children=humans, page_size=3, saved_but_failed_titles={"Readme"}
+        )
+
+        result = await _run(fake, SERVERS)
+
+        assert result["status"] == "partial"
+        readme = _entry(result, "readme")
+        assert readme["result"] == "failed"
+        assert readme["may_exist"] is True
+        assert "validation_error" not in readme
+        assert any(
+            "readme: could not read the child items again after the failure: The "
+            "work item has 7 child items, and Generate Workplan reads only the "
+            "first 3." in w
+            for w in result["warnings"]
+        )
+        body = fake.notes[0]["body"]
+        assert body.startswith(
+            "Check the child work items of this plan. Generate Workplan split the "
+            "plan with this result: `partial`."
+        )
+        # A second run reads the same page, and `_plan` refuses it.
+        assert (result["children_total"], result["children_read"]) == (7, 3)
+        assert (
+            "The work item has 7 child items, and Generate Workplan reads only the "
+            "first 3. So a second run creates nothing. Create the missing child "
+            "work items and their BLOCKED_BY links by hand." in body
+        )
+        assert "Run Generate Workplan again" not in body
+        assert "GitLab refused the input" not in body
+
+    @pytest.mark.asyncio
+    async def test_the_last_read_finds_a_full_page_after_a_failed_read(self):
+        # The read after the failed create times out, so only the last read can
+        # see that the children do not fit on one page.
+        humans = [_child(600 + i, 60 + i, f"Human task {i}") for i in range(2)]
+        fake = FakeGitLab(
+            children=humans,
+            page_size=3,
+            fail_titles={"Ci"},
+            failed_parent_reads={2},
+        )
+
+        result = await _run(fake, SERVERS)
+
+        assert _entry(result, "ci")["may_exist"] is True
+        assert (result["children_total"], result["children_read"]) == (5, 3)
+        body = fake.notes[0]["body"]
+        assert "So a second run creates nothing." in body
+        assert "Run Generate Workplan again" not in body
+
+    def test_the_advice_for_a_full_page_comes_before_the_advice_for_a_refusal(
+        self,
+    ):
+        # A second run cannot fix the cause of a refusal, because `_plan`
+        # refuses the run.
+        body = _outcome_note(
+            {
+                "status": "partial",
+                "tracks": [
+                    {"key": "go", "result": "created", "iid": "1"},
+                    {
+                        "key": "ci",
+                        "result": "failed",
+                        "error": "refused",
+                        "validation_error": True,
+                    },
+                ],
+                "children_total": 101,
+                "children_read": 100,
+            }
+        )
+
+        assert "So a second run creates nothing." in body
+        assert "GitLab refused the input" not in body
 
     @pytest.mark.asyncio
     async def test_a_note_that_fails_keeps_the_result(self):
