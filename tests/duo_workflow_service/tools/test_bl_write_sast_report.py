@@ -232,6 +232,32 @@ class TestModelDetail:
         assert not any("(low scan effort)" in v for v in values)
 
     @pytest.mark.asyncio
+    async def test_the_model_message_keeps_the_level_when_the_stage_is_turned_off(
+        self, bl_writer
+    ):
+        # A stage that dispatched nothing emits a warning that names no level, so the
+        # model line has to keep it.
+        self._set_model()
+        report = json.loads(
+            await self._written_report(
+                bl_writer,
+                scan_effort="low",
+                review_coverage={
+                    "emitted": 10,
+                    "dispatched": 0,
+                    "completed": 0,
+                    "errored": 0,
+                    "unread": 0,
+                    "unit_noun": "file groups",
+                },
+            )
+        )
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert not any("This scan ran at the low effort level." in v for v in values)
+        assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
+
+    @pytest.mark.asyncio
     async def test_the_model_message_leaves_the_level_to_a_bound_cap_warning(
         self, bl_writer
     ):

@@ -937,9 +937,11 @@ def _file_group_cap_bound(
         if not record or record.get("unit_noun") != _FILE_GROUP_NOUN:
             continue
         emitted, dispatched = record.get("emitted"), record.get("dispatched")
+        # A stage turned off dispatched nothing and its warning says so, without the level.
         if (
             isinstance(emitted, int)
             and isinstance(dispatched, int)
+            and dispatched > 0
             and emitted > dispatched
         ):
             return True
