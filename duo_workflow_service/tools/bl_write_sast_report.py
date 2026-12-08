@@ -921,6 +921,38 @@ def _truncation_sentence(
     )
 
 
+def _file_group_cap_bound(
+    coverage: Optional[List[Any]], scan_effort: Optional[str]
+) -> bool:
+    """Whether a file-group cap bound at a declared effort, so its warning names the level.
+
+    Read from the same facts `_truncation_sentence` uses, never from its wording: a cap that bound
+    on a file-group stage, at an effort level the table declares.
+    """
+    effort = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
+    if effort not in SCAN_EFFORT_TIERS:
+        return False
+    for raw in coverage or []:
+        record = _coverage_record(raw)
+        if not record or record.get("unit_noun") != _FILE_GROUP_NOUN:
+            continue
+        emitted, dispatched = record.get("emitted"), record.get("dispatched")
+        if (
+            isinstance(emitted, int)
+            and isinstance(dispatched, int)
+            and emitted > dispatched
+        ):
+            return True
+    return False
+
+
+def _model_line(
+    model: str, scan_effort: Optional[str], *, states_the_level: bool
+) -> str:
+    """The `scan.messages` value: the model alone when another line names the level, else model and level."""
+    return model if states_the_level else _model_detail(model, scan_effort)
+
+
 def _coverage_sentences(
     *,
     noun: str,
@@ -1287,17 +1319,24 @@ class BlWriteSastReport(DuoBaseTool):
         discovery: str = "",
         scan_effort: Optional[str] = None,
         model: str = "",
-        model_line: Optional[str] = None,
     ) -> dict:
         """Build the report; `partial` sets `scan.partial_scan` to `{"mode": "differential"}`.
 
         Only a `target_files` scan is partial, as with diff-based GitLab Advanced SAST. Any scan with a known
         reviewed set lists it in `scan.reviewed_files` (GitLab honors it for BLSA only); `[]` means nothing was
         reviewed and the field is omitted when the set is unknown. `model` is the `Model` value written on
-        every finding; empty writes none. `model_line` is the separate `scan.messages` line, defaulting to
-        `model` so a caller that knows nothing else still names the effort somewhere.
+        every finding, with the effort from `scan_effort`. The `scan.messages` line names the model alone when
+        the discovery line or a bound file-group warning already states the level: the same fact is reported
+        once.
         """
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        model_row = _model_detail(model, scan_effort)
+        model_line = _model_line(
+            model,
+            scan_effort,
+            states_the_level=bool(discovery)
+            or _file_group_cap_bound(coverage, scan_effort),
+        )
         identity = {
             "id": _ANALYZER_ID,
             "name": _ANALYZER_NAME,
@@ -1378,7 +1417,7 @@ class BlWriteSastReport(DuoBaseTool):
             if title:
                 vuln["name"] = title
             if model:
-                _add_model_row(vuln, model)
+                _add_model_row(vuln, model_row)
             # Only a scope_offset signature: GitLab matches on the highest-priority
             # algorithm present, and that ranks above hash and location.
             if signature:
@@ -1422,12 +1461,7 @@ class BlWriteSastReport(DuoBaseTool):
             "messages": _coverage_messages(coverage or [], scan_effort)
             + ([{"level": "info", "value": discovery}] if discovery else [])
             + (
-                [
-                    {
-                        "level": "info",
-                        "value": f"{_MODEL_MESSAGE_PREFIX}{model_line}",
-                    }
-                ]
+                [{"level": "info", "value": f"{_MODEL_MESSAGE_PREFIX}{model_line}"}]
                 if model_line
                 else []
             )
@@ -1534,15 +1568,6 @@ class BlWriteSastReport(DuoBaseTool):
                 "bl_write_sast_report discovery line skipped",
                 reason="missing" if discovery_units is None else "unreadable",
             )
-        model_name = _model_name()
-        # The discovery line and a bound-cap warning already state the effort. Only when
-        # neither is here does the model line carry it, so a scan never loses the fact.
-        stated = bool(discovery) or any(
-            "This scan ran at the" in message["value"]
-            for message in _coverage_messages(coverage or [], scan_effort)
-            if message["level"] == "warn"
-        )
-        model_line = model_name if stated else _model_detail(model_name, scan_effort)
         report = self._build_report(
             parsed,
             coverage,
@@ -1551,8 +1576,7 @@ class BlWriteSastReport(DuoBaseTool):
             reviewed_files=reviewed,
             discovery=discovery,
             scan_effort=scan_effort,
-            model=_model_detail(model_name, scan_effort),
-            model_line=model_line,
+            model=_model_name(),
         )
         contents = json.dumps(report, ensure_ascii=False, indent=2)
 
