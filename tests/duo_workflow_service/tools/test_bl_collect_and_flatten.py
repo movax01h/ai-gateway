@@ -128,12 +128,13 @@ class TestADictFinalAnswer:
 
 
 @pytest.mark.asyncio
-async def test_coverage_is_the_stage_s_counts_and_unit_noun():
+async def test_coverage_is_the_stage_s_counts_unit_noun_and_stage_label():
     """The report words the coverage; the tool publishes only the numbers."""
     out = await _collect(
         [{"final_answer": _unit()}, {}, _failed()],
         emitted_count=5,
         unit_noun="findings",
+        stage_label="per-finding check",
     )
 
     assert out["coverage"] == {
@@ -143,6 +144,7 @@ async def test_coverage_is_the_stage_s_counts_and_unit_noun():
         "errored": 1,
         "unread": 1,
         "unit_noun": "findings",
+        "stage_label": "per-finding check",
         "reviewed_indexes": [0],
     }
 
@@ -490,5 +492,6 @@ async def test_a_completed_unit_with_no_readable_answer_is_counted_unread(
         "errored": 0,
         "unread": 1,
         "unit_noun": None,
+        "stage_label": None,
         "reviewed_indexes": [],
     }

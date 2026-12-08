@@ -535,10 +535,24 @@ class TestResolveScanEffort:
         for name, row in bl_units.SCAN_EFFORT_TIERS.items():
             assert bl_units.resolve_scan_effort(f"  {name.upper()} ", 8, 150) == row
 
-    def test_standard_tier_is_the_default_budget(self):
+    def test_tiers_ship_their_rows(self):
+        assert bl_units.SCAN_EFFORT_TIERS == {
+            "low": (8, 24, 1, 1),
+            "standard": (8, 62, 4, 4),
+            "high": (8, 150, 2, 1),
+        }
+
+    def test_high_tier_is_the_default_budget(self):
         # Raising the default pool is a cost decision, not a side effect of
         # naming the default tier.
-        assert bl_units.SCAN_EFFORT_TIERS["standard"][1] == bl_units.DEFAULT_MAX_UNITS
+        assert bl_units.SCAN_EFFORT_TIERS["high"][1] == bl_units.DEFAULT_MAX_UNITS
+
+    def test_low_tier_is_the_neutral_context_setting(self):
+        # Low spends nothing on context depth: the same dials as an omitted tier.
+        assert (
+            bl_units.SCAN_EFFORT_TIERS["low"][2:]
+            == bl_units.resolve_scan_effort(None, 8, 150)[2:]
+        )
 
     def test_tiers_are_monotone_in_both_knobs(self):
         low, standard, high = (

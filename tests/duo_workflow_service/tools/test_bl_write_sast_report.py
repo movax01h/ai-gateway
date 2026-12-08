@@ -1365,6 +1365,16 @@ class TestCoverageSentences:
             ),
             pytest.param(
                 "review units",
+                {"emitted": 5, "dispatched": 0, "completed": 0, "errored": 0},
+                {
+                    "summary": "No review units were dispatched for this stage.",
+                    "truncation": "This stage does not run at this scan effort level: "
+                    "none of the 5 review units were sent for review.",
+                },
+                id="stage-off",
+            ),
+            pytest.param(
+                "review units",
                 {
                     "emitted": 40,
                     "dispatched": 40,
@@ -1407,6 +1417,44 @@ class TestCoverageSentences:
         # The whole dict is asserted, so a sentence that should not apply fails
         # the case: a cap must never read as a loss, nor a loss as a cap.
         assert bl._coverage_sentences(noun=noun, **counts) == expected
+
+    def test_a_stage_label_names_the_stage_that_is_off(self):
+        counts = {"emitted": 101, "dispatched": 0, "completed": 0, "errored": 0}
+
+        assert bl._coverage_sentences(
+            noun="file groups", stage_label="sibling comparison pass", **counts
+        ) == {
+            "summary": "No file groups were dispatched for the sibling comparison "
+            "pass.",
+            "truncation": "The sibling comparison pass does not run at this scan "
+            "effort level: none of the 101 file groups were sent for review.",
+        }
+
+    def test_a_stage_label_reaches_the_report_message_of_a_stage_that_is_off(
+        self, bl_writer
+    ):
+        record = {
+            "emitted": 101,
+            "dispatched": 0,
+            "completed": 0,
+            "errored": 0,
+            "unread": 0,
+            "unit_noun": "file groups",
+            "stage_label": "sibling comparison pass",
+        }
+        report = _build_report(bl_writer, [{"file": "a.py"}], [record])
+
+        assert [(m["level"], m["value"]) for m in _messages(report)] == [
+            (
+                "info",
+                "No file groups were dispatched for the sibling comparison pass.",
+            ),
+            (
+                "warn",
+                "The sibling comparison pass does not run at this scan effort "
+                "level: none of the 101 file groups were sent for review.",
+            ),
+        ]
 
 
 class TestDiscardedUnitsAreDisclosedInTheReport:
