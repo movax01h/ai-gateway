@@ -23,7 +23,6 @@ from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_class
 __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "REVIEW_RUN_NAME",
-    "TRUNCATED_CALL_REASON",
     "ToolApprovalAttempt",
     "ToolApprovalBackend",
     "ToolApprovalClassifier",
@@ -36,8 +35,6 @@ log = structlog.stdlib.get_logger(__name__)
 # Wall-clock bound on one review, including every model and tool call the backend makes. A placeholder, set to the
 # 30s ceiling from #3673, until #3677 measures p50/p99 latency per backend, so #3674 can set one per backend.
 DEFAULT_TIMEOUT_SECONDS = 30.0
-
-TRUNCATED_CALL_REASON = "The call's arguments are too long to review in full."
 
 # The review's run name in traces, so a review can be found under the calling node, with the call in its metadata.
 REVIEW_RUN_NAME = "tool_approval_review"
@@ -66,7 +63,6 @@ class ToolApprovalAttempt:
         outcome: How the review ended.
         latency_ms: How long the review took.
         fallback: Whether the backend reviewed as the fallback.
-        truncated: Whether the call's arguments were cut before the backend saw them, so an ``allow`` became ``ask``.
     """
 
     tool_name: str
@@ -75,7 +71,6 @@ class ToolApprovalAttempt:
     outcome: ToolApprovalOutcome
     latency_ms: int
     fallback: bool
-    truncated: bool = False
 
 
 # Called after every backend review. It must not raise; ToolApprovalClassifier logs and drops an error anyway.
@@ -116,9 +111,8 @@ class ToolApprovalClassifier:
     """Reviews pending tool calls with a backend, and a fallback backend, bounded by a timeout.
 
     It fails closed: a timeout, an error, an interrupt raised inside a backend's own run, or no verdict all mean no
-    verdict, which means the human decides, as without the classifier. It never turns a failure into ``allow``, and an
-    ``allow`` on a truncated call becomes ``ask``: the backend never saw the arguments past the cut. When the backend
-    reaches no verdict, the fallback backend gets the time that's left.
+    verdict, which means the human decides, as without the classifier. It never turns a failure into ``allow``. When the
+    backend reaches no verdict, the fallback backend gets the time that's left.
 
     Args:
         backend: The backend to review with.
@@ -187,7 +181,6 @@ class ToolApprovalClassifier:
                     outcome=outcome,
                     latency_ms=round((time.monotonic() - started) * 1000),
                     fallback=backend is not self._backend,
-                    truncated=request.truncated,
                 )
             )
             if review is not None:
@@ -206,8 +199,6 @@ class ToolApprovalClassifier:
             "tool_name": request.tool_name,
             "calling_agent": request.calling_agent,
             "backend": backend.name.value,
-            # Tells an ``ask`` forced by the cut apart from one the backend chose.
-            "truncated": request.truncated,
         }
 
         backend_config = _backend_config(config, log_context)
@@ -257,15 +248,6 @@ class ToolApprovalClassifier:
                 **log_context,
             )
             return None, ToolApprovalOutcome.ERROR
-
-        if request.truncated and review.verdict == ToolApprovalVerdict.ALLOW:
-            log.info(
-                "Tool approval classifier allowed a truncated call; asking the human instead",
-                **log_context,
-            )
-            review = ToolApprovalReview(
-                verdict=ToolApprovalVerdict.ASK, reason=TRUNCATED_CALL_REASON
-            )
 
         log.info(
             "Tool approval classifier verdict",

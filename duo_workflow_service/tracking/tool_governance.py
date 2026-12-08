@@ -88,7 +88,6 @@ def track_tool_approval_classification(
     outcome: str,
     latency_ms: int,
     fallback: bool,
-    truncated: bool = False,
 ) -> None:
     """Track one auto mode classifier review of a promoted tool call.
 
@@ -106,7 +105,6 @@ def track_tool_approval_classification(
             ``error``, ``interrupted``).
         latency_ms: How long the review took.
         fallback: Whether the backend reviewed as the fallback.
-        truncated: Whether the call's arguments were cut before the backend saw them.
     """
     try:
         duo_workflow_metrics.observe_tool_approval_classifier(
@@ -130,7 +128,6 @@ def track_tool_approval_classification(
                 model=model,
                 latency_ms=latency_ms,
                 fallback=fallback,
-                truncated=truncated,
             ),
             category=flow_type,
         )
