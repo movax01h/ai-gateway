@@ -5,7 +5,7 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Literal, NoReturn, Optional, get_args
+from typing import Any, Callable, Dict, Literal, NoReturn, Optional, get_args
 from uuid import uuid4
 
 import structlog
@@ -87,6 +87,7 @@ from duo_workflow_service.entities.state import (
 )
 from duo_workflow_service.errors.typing import (
     GENERIC_WORKFLOW_ERROR_MESSAGE,
+    CheckpointRefusedError,
     InvalidRequestException,
     NamespaceLevelWorkflowNotSupportedException,
     NotifiableException,
@@ -141,6 +142,7 @@ from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     AdditionalContext,
+    cancel_message,
 )
 from lib.context import agent_mode, client_type
 from lib.context.model import current_model_metadata_context
@@ -386,6 +388,8 @@ class AbstractWorkflow(ABC):
     # True once the graph stream has ended, however it ended; only teardown remains.
     graph_ended: bool = False
     last_error: BaseException | None = None
+    # GitLab stopped the session while the run was going: a save that names a handed-back message was refused.
+    _stopped_by_gitlab: bool = False
     # Set by the server when the token does not authorize this workflow; the run
     # then fails loudly instead of the stream aborting before Rails hears of it.
     token_rejection: WorkflowTokenRejectedError | None = None
@@ -1200,6 +1204,9 @@ class AbstractWorkflow(ABC):
                 self._workflow_type,
                 self._workflow_config,
                 gitlab_status_update_callback=on_gitlab_status_update,
+                on_session_stopped=self._cancel_as_a_stop_request(
+                    asyncio.current_task()
+                ),
             ) as checkpointer:
                 status_event = getattr(checkpointer, "initial_status_event", None)
                 checkpoint_tuple = (
@@ -1359,6 +1366,22 @@ class AbstractWorkflow(ABC):
         )
         await self._tag_langsmith_hard_limit()
 
+    def _cancel_as_a_stop_request(
+        self, cancellable: Optional[asyncio.Task[Any]]
+    ) -> Callable[[], None]:
+        """What the run does when the saver reports that the session was stopped: it ends as a stop request ends it.
+
+        ``cancellable`` is the task running this coroutine, not the ``workflow_task`` ``server.py`` cancels:
+        ``@traceable`` runs the body in a LangSmith child task. Cancelling it raises into this run either way.
+        """
+
+        def on_session_stopped() -> None:
+            self._stopped_by_gitlab = True
+            if cancellable is not None:
+                cancellable.cancel(AIO_CANCEL_STOP_WORKFLOW_REQUEST)
+
+        return on_session_stopped
+
     async def _handle_compile_and_run_exception(
         self,
         e: BaseException,
@@ -1367,13 +1390,26 @@ class AbstractWorkflow(ABC):
     ) -> NoReturn:
         is_notifiable = isinstance(e, NotifiableException)
         is_notifiable_agent = isinstance(e, NotifiableAgentException)
-        is_cancel = str(e) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
-        is_infra_cancel = str(e) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
+        # GitLab stopped the session, so a cancel that came after it doesn't change how the run ends. Under "sync"
+        # durability the run gets the refusal itself instead of the cancel.
+        stopped_by_gitlab = self._stopped_by_gitlab and isinstance(
+            e, (asyncio.CancelledError, CheckpointRefusedError)
+        )
+        is_cancel = (
+            stopped_by_gitlab or cancel_message(e) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+        )
+        is_infra_cancel = (
+            not stopped_by_gitlab
+            and cancel_message(e) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
+        )
         is_invalid_request = isinstance(e, InvalidRequestException)
         is_already_finished = isinstance(e, WorkflowAlreadyFinishedException)
         is_already_stopped = isinstance(e, SessionAlreadyStopped)
 
         self.last_error = e.__cause__ if (is_notifiable or is_notifiable_agent) else e
+        if stopped_by_gitlab:
+            # The server answers from this, so a later infrastructure stop must not make it a resumable end.
+            self.last_error = asyncio.CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST)
 
         # The run is ending, so any deferred checkpoint must be sent now.
         if self.checkpoint_notifier:

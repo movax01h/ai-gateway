@@ -11,6 +11,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from enum import StrEnum
+from http import HTTPStatus
 from typing import (
     Any,
     AsyncIterator,
@@ -75,6 +76,7 @@ from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.errors.typing import (
     CheckpointAccessDeniedError,
     CheckpointFetchError,
+    CheckpointRefusedError,
     CheckpointSaveError,
     InvalidRequestException,
     UnrecoverableWorkflowException,
@@ -113,6 +115,7 @@ from duo_workflow_service.tracking.response_schema_tracking_context import (
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+    cancel_message,
 )
 from lib.billing_events import BillingEvent, BillingEventService, ExecutionEnvironment
 from lib.context import (
@@ -504,6 +507,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             Callable[[WorkflowStatusEventEnum], NoReturn] | None
         ) = None,
         initial_entry_dispatch: InitialEntryDispatch = rails_status_dispatch,
+        on_session_stopped: Optional[Callable[[], None]] = None,
         internal_event_client: InternalEventsClient = Provide[
             ContainerApplication.internal_event.client
         ],
@@ -556,6 +560,10 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         # lost after the commit), and then its rows are consumed, so the latest checkpoint is the newest one it holds.
         self._unconfirmed_carrying_saves: list[str] = []
         self._mailbox_ledger = MailboxLedger()
+        # Told when GitLab refuses a save that names a row, which it does when the session was stopped.
+        self._on_session_stopped = on_session_stopped
+        # GitLab refused a save because the session was stopped. The run ends as stopped then, whatever cancelled it.
+        self._stopped_by_gitlab = False
 
     def report_consumed_rows(
         self, rows_claimed_by: Callable[[str], Sequence[str]]
@@ -867,18 +875,22 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             if isinstance(exc_value, SessionAlreadyStopped):
                 # Rails stopped the session during the run, so it ended as a stop.
                 audit_status = "stopped"
-            elif isinstance(exc_value, asyncio.exceptions.CancelledError):
-                # Both stop kinds audit as "stopped". An infra stop used to arrive as
-                # AIO_CANCEL_STOP_WORKFLOW_REQUEST, so this preserves the exact
-                # pre-existing audit value: `ai_agent_session_ended.details.status` is a
-                # documented compliance field (GA since 19.0) that customers can stream
-                # externally, so this MR deliberately makes no compliance-visible change.
-                if str(exc_value) in (
+            elif isinstance(
+                exc_value, (asyncio.exceptions.CancelledError, CheckpointRefusedError)
+            ):
+                # Both stop kinds audit as "stopped": an infra stop used to arrive as
+                # AIO_CANCEL_STOP_WORKFLOW_REQUEST, and
+                # `ai_agent_session_ended.details.status` is a documented compliance field
+                # (GA since 19.0) that customers can stream externally. A stop that arrives
+                # while LangGraph unwinds, or a save refused because GitLab stopped the
+                # session, audits as "stopped" too; before `_stop_kind` it audited as
+                # "aborted" or "failure".
+                if self._stop_kind(exc_value) in (
                     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
                     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
                 ):
                     audit_status = "stopped"
-                else:
+                elif isinstance(exc_value, asyncio.exceptions.CancelledError):
                     audit_status = "aborted"
         duration = None
         start = getattr(self, "_session_start_time", None)
@@ -893,13 +905,18 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             )
         )
 
-    @staticmethod
-    def _session_ending(exc_type, exc_value, status: Optional[str] = None) -> str:
+    def _session_ending(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_value: Optional[BaseException],
+        status: Optional[str] = None,
+    ) -> str:
         """Classify how a session ended, from the exception reaching ``__aexit__``.
 
-        Mirrors ``_capture_audit_session_ended``'s classification rather than
-        sharing it: that value is a documented compliance field, so the two are
-        kept independent to avoid coupling telemetry changes to it.
+        Mirrors ``_capture_audit_session_ended``'s classification. Only the stop
+        detection is shared, on purpose, through ``_stop_kind``: a stop must read
+        the same in telemetry and in the compliance field. The rest stays separate,
+        so other telemetry changes don't touch that documented field.
 
         ``status`` is the Rails status, passed on the clean path only. A user stop
         that the graph handles gracefully raises nothing, so it arrives here with
@@ -913,15 +930,15 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             if status == WorkflowStatusEnum.IDLE:
                 return "idle"
             return "success"
-        is_cancel = isinstance(exc_value, asyncio.exceptions.CancelledError)
-        is_stop_request = is_cancel and str(exc_value) in (
+        # A refused save of a session GitLab stopped ends it as a stop, under sync durability too.
+        is_stop_request = self._stop_kind(exc_value) in (
             AIO_CANCEL_STOP_WORKFLOW_REQUEST,
             AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
         )
         # Rails stopping the session during the run ends it as a stop, like a stop request.
         if is_stop_request or isinstance(exc_value, SessionAlreadyStopped):
             return "stopped"
-        if is_cancel:
+        if isinstance(exc_value, asyncio.exceptions.CancelledError):
             return "aborted"
         return "failure"
 
@@ -976,9 +993,12 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         # is the answer checkpoint that failed to save, so drop rather than finish
         # a session whose answer is gone (issue 627533).
         # SessionAlreadyStopped means Rails ended the session, so FINISH cannot land.
+        # A save GitLab refused because it stopped the session holds the answer, so
+        # nothing finished: the run ends as the stop.
         if (
             self._is_status_deferred(WorkflowStatusEventEnum.FINISH)
             and exc_type is not None
+            and not self._stopped_by_gitlab
             and not isinstance(
                 exc_value,
                 (
@@ -1036,9 +1056,8 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                     await self._reconcile_session_status()
                 return False
 
-            infra_stop_exception = (
-                str(exc_value) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
-            )
+            stop_kind = self._stop_kind(exc_value)
+            infra_stop_exception = stop_kind == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
 
             # Detect infrastructure-initiated stops (e.g. Workhorse pod rotation,
             # WebSocket ping failures).  These must NOT persist a `stopped` status to
@@ -1062,7 +1081,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                     self._track_billing_event()
                 return False
 
-            if str(exc_value) == AIO_CANCEL_STOP_WORKFLOW_REQUEST:
+            if stop_kind == AIO_CANCEL_STOP_WORKFLOW_REQUEST:
                 status = WorkflowStatusEventEnum.STOP
             elif isinstance(exc_value, SessionAlreadyStopped):
                 # Rails stopped the session mid-run, so end it as a stop, not a failure.
@@ -1119,6 +1138,48 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             if checkpoint_ns == TOP_LEVEL_CHECKPOINT_NS:
                 self._unconfirmed_carrying_saves.append(payload["thread_ts"])
         return consumed_message_ids
+
+    def _stop_kind(self, exc_value: Optional[BaseException]) -> Optional[str]:
+        """The cancel message the run ended with, or a stop request's once GitLab stopped the session.
+
+        A later cancel, such as an infrastructure stop that arrives while the run unwinds, replaces the message of the
+        cancel it follows, but can't undo a stop that GitLab has already made. Under ``"sync"`` durability the run gets
+        the refusal itself instead of the cancel, because the cancel reaches the save it waits for.
+        """
+        if self._stopped_by_gitlab and isinstance(
+            exc_value, (asyncio.CancelledError, CheckpointRefusedError)
+        ):
+            return AIO_CANCEL_STOP_WORKFLOW_REQUEST
+        return cancel_message(exc_value)
+
+    def _refuse_save(
+        self,
+        checkpoint_id: str,
+        consumed_message_ids: Sequence[str],
+        response: GitLabHttpResponse,
+    ) -> CheckpointRefusedError:
+        """Record a 409 to a save that names mailbox messages (the session was stopped), and make the error."""
+        self._logger.warning(
+            "Checkpoint save refused: a mailbox message it names was handed back",
+            workflow_id=self._workflow_id,
+            thread_ts=checkpoint_id,
+            consumed_message_ids=consumed_message_ids,
+            status_code=response.status_code,
+            # A stable value, so a stop that arrives as a refused save can be told from a failed save in the logs.
+            reason="mailbox_message_handed_back",
+            response_body=response.body,
+        )
+        if checkpoint_id in self._unconfirmed_carrying_saves:
+            # A 409 is an answer: GitLab stored nothing, so this save is not one it may hold.
+            self._unconfirmed_carrying_saves.remove(checkpoint_id)
+        self._stopped_by_gitlab = True
+        if self._on_session_stopped is not None:
+            # The rows stay due, so a later save of the run is refused too.
+            self._on_session_stopped()
+        # GitLab's answer stays in the log: the error's text reaches the audit event of the session's end.
+        return CheckpointRefusedError(
+            "Checkpoint refused: a mailbox message it names was handed back."
+        )
 
     def _defer_status(
         self,
@@ -2356,6 +2417,13 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             )
 
         if not response.is_success():
+            # GitLab answers 409 when a named message is not a queued or consumed message of the session. The saver
+            # names only rows it listed for this session, so a stop handed one back. Any other cause would be a bug,
+            # and the end of the session's pipeline then reconciles its status.
+            if response.status_code == HTTPStatus.CONFLICT and consumed_message_ids:
+                raise self._refuse_save(
+                    checkpoint["id"], consumed_message_ids, response
+                )
             log_method = (
                 self._logger.warning
                 if response.status_code in CHECKPOINT_SAVE_EXPECTED_FAILURE_STATUSES
