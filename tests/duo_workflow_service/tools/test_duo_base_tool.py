@@ -3,6 +3,7 @@
 # Splitting it would scatter related tests across multiple files and reduce
 # cohesion. The line count is expected to grow as new base-tool features are added.
 import json
+from contextlib import nullcontext
 from typing import Any, Type
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -19,6 +20,7 @@ from duo_workflow_service.tools.duo_base_tool import (
     format_tool_display_message,
     log_failed_request,
 )
+from lib.feature_flags.context import FeatureFlag
 
 
 class DummyTool(DuoBaseTool):
@@ -690,6 +692,238 @@ async def test_get_discussion_id_from_note_rest_api_exception(
             resource_iid=42,
             note_id=1,
         )
+
+
+def _discussions_page(
+    first_id: int, count: int = 2, next_page: str = ""
+) -> GitLabHttpResponse:
+    """Build a /discussions page whose discussion N holds a single note with id N."""
+    discussions = [
+        {"id": f"discussion{note_id}", "notes": [{"id": note_id}]}
+        for note_id in range(first_id, first_id + count)
+    ]
+    return GitLabHttpResponse(
+        status_code=200,
+        body=json.dumps(discussions),
+        headers={"X-Next-Page": next_page},
+    )
+
+
+def _lookup_log_entries(cap_logs):
+    return [
+        entry for entry in cap_logs if entry["event"] == "Discussion lookup by note_id"
+    ]
+
+
+@pytest.mark.parametrize(
+    "resource_type,note_id,expected_discussion,expected_calls",
+    [
+        ("merge_requests", 2, "discussion2", 1),
+        ("merge_requests", 5, "discussion5", 2),
+        ("issues", 1, "discussion1", 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_discussion_id_from_note_rest_early_stop_enabled(
+    enable_feature_flags,
+    tool_with_client,
+    gitlab_client_mock,
+    resource_type,
+    note_id,
+    expected_discussion,
+    expected_calls,
+):
+    """With the flag on, pagination stops on the page that holds the note."""
+    gitlab_client_mock.aget.side_effect = [
+        _discussions_page(1, next_page="2"),
+        _discussions_page(4, next_page="3"),
+        _discussions_page(7),
+    ]
+
+    with enable_feature_flags(FeatureFlag.DAP_DISCUSSION_LOOKUP_EARLY_STOP):
+        result = await tool_with_client._get_discussion_id_from_note_rest(
+            project_id="123",
+            resource_type=resource_type,
+            resource_iid=42,
+            note_id=note_id,
+        )
+
+    assert result == {"discussionId": expected_discussion}
+    assert gitlab_client_mock.aget.call_count == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_get_discussion_id_from_note_rest_early_stop_disabled_reads_all_pages(
+    tool_with_client, gitlab_client_mock
+):
+    """With the flag off, every page is read even when the note is on page 1."""
+    gitlab_client_mock.aget.side_effect = [
+        _discussions_page(1, next_page="2"),
+        _discussions_page(4),
+    ]
+
+    result = await tool_with_client._get_discussion_id_from_note_rest(
+        project_id="123",
+        resource_type="merge_requests",
+        resource_iid=42,
+        note_id=2,
+    )
+
+    assert result == {"discussionId": "discussion2"}
+    assert gitlab_client_mock.aget.call_count == 2
+
+
+@pytest.mark.parametrize("flag_on", [True, False])
+@pytest.mark.asyncio
+async def test_get_discussion_id_from_note_rest_not_found_reads_all_pages(
+    enable_feature_flags,
+    tool_with_client,
+    gitlab_client_mock,
+    flag_on,
+):
+    """A note that is never found reads every page, whatever the flag state.
+
+    Pages are short but carry X-Next-Page, so pages_read counts requests, not items.
+    """
+    gitlab_client_mock.aget.side_effect = [
+        _discussions_page(1, next_page="2"),
+        _discussions_page(4, next_page="3"),
+        _discussions_page(7),
+    ]
+    flag_context = (
+        enable_feature_flags(FeatureFlag.DAP_DISCUSSION_LOOKUP_EARLY_STOP)
+        if flag_on
+        else nullcontext()
+    )
+
+    with flag_context, capture_logs() as cap_logs:
+        with pytest.raises(
+            ToolException, match="Note 999 not found in this merge request."
+        ):
+            await tool_with_client._get_discussion_id_from_note_rest(
+                project_id="123",
+                resource_type="merge_requests",
+                resource_iid=42,
+                note_id=999,
+            )
+
+    assert gitlab_client_mock.aget.call_count == 3
+    entries = _lookup_log_entries(cap_logs)
+    assert len(entries) == 1
+    assert entries[0]["pages_read"] == 3
+    assert entries[0]["found"] is False
+    assert entries[0]["early_stop"] is flag_on
+
+
+@pytest.mark.parametrize(
+    "flag_on,expected_pages_read",
+    [(True, 1), (False, 2)],
+)
+@pytest.mark.asyncio
+async def test_get_discussion_id_from_note_rest_logs_lookup(
+    enable_feature_flags,
+    tool_with_client,
+    gitlab_client_mock,
+    flag_on,
+    expected_pages_read,
+):
+    """One log line per lookup reports the pages read and the flag state."""
+    gitlab_client_mock.aget.side_effect = [
+        _discussions_page(1, next_page="2"),
+        _discussions_page(4),
+    ]
+    flag_context = (
+        enable_feature_flags(FeatureFlag.DAP_DISCUSSION_LOOKUP_EARLY_STOP)
+        if flag_on
+        else nullcontext()
+    )
+
+    with flag_context, capture_logs() as cap_logs:
+        await tool_with_client._get_discussion_id_from_note_rest(
+            project_id="123",
+            resource_type="merge_requests",
+            resource_iid=42,
+            note_id=2,
+        )
+
+    entries = _lookup_log_entries(cap_logs)
+    assert len(entries) == 1
+    assert entries[0]["pages_read"] == expected_pages_read
+    assert entries[0]["found"] is True
+    assert entries[0]["early_stop"] is flag_on
+    assert entries[0]["resource_type"] == "merge_requests"
+    assert entries[0]["note_id"] == 2
+
+
+@pytest.mark.parametrize("body", ["", "[]"])
+@pytest.mark.asyncio
+async def test_get_discussion_id_from_note_rest_empty_body_logs_one_page(
+    tool_with_client, gitlab_client_mock, body
+):
+    """An empty response is one request, so pages_read is 1."""
+    gitlab_client_mock.aget.return_value = GitLabHttpResponse(
+        status_code=200, body=body, headers={}
+    )
+
+    with capture_logs() as cap_logs:
+        with pytest.raises(ToolException, match="not found in this issue"):
+            await tool_with_client._get_discussion_id_from_note_rest(
+                project_id="123",
+                resource_type="issues",
+                resource_iid=42,
+                note_id=1,
+            )
+
+    entries = _lookup_log_entries(cap_logs)
+    assert len(entries) == 1
+    assert entries[0]["pages_read"] == 1
+    assert entries[0]["found"] is False
+
+
+@pytest.mark.asyncio
+async def test_paginate_get_stop_when_matches_page(
+    tool_with_client, gitlab_client_mock
+):
+    """Pagination stops after the page for which stop_when returns True."""
+    gitlab_client_mock.aget.side_effect = [
+        _discussions_page(1, next_page="2"),
+        _discussions_page(3, next_page="3"),
+        _discussions_page(5),
+    ]
+
+    result = await tool_with_client._paginate_get(
+        "/api/v4/projects/1/issues/2/discussions",
+        stop_when=lambda page: any(item["id"] == "discussion3" for item in page),
+    )
+
+    assert [item["id"] for item in result] == [
+        "discussion1",
+        "discussion2",
+        "discussion3",
+        "discussion4",
+    ]
+    assert gitlab_client_mock.aget.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_paginate_get_stop_when_never_matches(
+    tool_with_client, gitlab_client_mock
+):
+    """A predicate that never matches reads every page and is called once per request."""
+    gitlab_client_mock.aget.side_effect = [
+        _discussions_page(1, next_page="2"),
+        _discussions_page(3, next_page="3"),
+        _discussions_page(5),
+    ]
+    stop_when = Mock(return_value=False)
+
+    result = await tool_with_client._paginate_get(
+        "/api/v4/projects/1/issues/2/discussions", stop_when=stop_when
+    )
+
+    assert len(result) == 6
+    assert gitlab_client_mock.aget.call_count == 3
+    assert stop_when.call_count == 3
 
 
 class ToolOptionsTestTool(DuoBaseTool):
