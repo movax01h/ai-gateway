@@ -701,7 +701,10 @@ class TunerPattern:
         self._set.Compile()
 
     def search(self, path: str) -> bool:
-        """Whether the pattern matches anywhere in ``path``, like ``re.search`` but returning a bool."""
+        """Whether the pattern matches anywhere in ``path``, like ``re.search`` but returning a bool.
+
+        Unlike ``re``, ``$`` matches only at the very end of the path, not before a final newline.
+        """
         # surrogatepass: a path with a lone surrogate is matched, not raised on.
         return self._set.Match(path.encode("utf-8", "surrogatepass")) is not None
 
@@ -828,7 +831,7 @@ def resolve_extra_globs(value: Optional[Any], *, log: bool = True) -> List[str]:
 
 def resolve_extra_anchor_patterns(
     value: Optional[Any], *, log: bool = True
-) -> List[Any]:
+) -> List[TunerPattern | re.Pattern]:
     """The additional entry-point path patterns, compiled with RE2; unioned onto ``ANCHOR_RES`` by the caller.
 
     Args:
@@ -861,7 +864,7 @@ def resolve_extra_anchor_patterns(
             cap=MAX_EXTRA_ANCHOR_PATTERNS,
         )
         return []
-    out: List[Any] = []
+    out: List[TunerPattern | re.Pattern] = []
     seen = set()
     for pattern in items:
         if pattern in seen:
