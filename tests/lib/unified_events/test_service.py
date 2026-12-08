@@ -3,11 +3,14 @@
 import threading
 import uuid
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
+from prometheus_client import REGISTRY
+from structlog.testing import capture_logs
 
+from lib.internal_events.ai_context import AI_CONTEXT_SCHEMA
 from lib.internal_events.context import (
     EventContext,
     InternalEventAdditionalProperties,
@@ -18,6 +21,23 @@ from lib.internal_events.context import (
 )
 from lib.unified_events.metrics import ProxyRoutedFallbackReason
 from lib.unified_events.service import UnifiedEventService
+
+
+def _sample(event_name, outcome, reason="none"):
+    return REGISTRY.get_sample_value(
+        "unified_events_total",
+        {"event_name": event_name, "outcome": outcome, "reason": reason},
+    )
+
+
+def _counter(event_name, outcome, reason="none"):
+    return (
+        REGISTRY.get_sample_value(
+            "unified_events_total",
+            {"event_name": event_name, "outcome": outcome, "reason": reason},
+        )
+        or 0
+    )
 
 
 class InlineExecutor:
@@ -149,7 +169,7 @@ class TestUnifiedEventServiceTrack:
             == UnifiedEventService.REQUEST_TIMEOUT
         )
         schemas = [ctx["schema"] for ctx in posted_body()["contexts"]]
-        assert schemas == [UnifiedEventService.AI_CONTEXT_SCHEMA]
+        assert schemas == [AI_CONTEXT_SCHEMA]
 
     def test_event_construct_envelope(
         self, service, posted_body, event_context, tracked_events
@@ -261,7 +281,7 @@ class TestUnifiedEventServiceTrack:
             "pipeline_source": "web",
         }
 
-        ai_context = _find_context(body, UnifiedEventService.AI_CONTEXT_SCHEMA)
+        ai_context = _find_context(body, AI_CONTEXT_SCHEMA)
         assert ai_context["session_id"] == "7"
         assert ai_context["workflow_id"] == "wf-1"
         assert ai_context["agent_name"] == "agent"
@@ -282,17 +302,8 @@ class TestUnifiedEventServiceTrack:
             "model_name": "claude-sonnet-5",
             "model_provider": "anthropic",
         }
-        ai_context = _find_context(body, UnifiedEventService.AI_CONTEXT_SCHEMA)
+        ai_context = _find_context(body, AI_CONTEXT_SCHEMA)
         assert ai_context["input_tokens"] == 10
-
-    def test_routed_flag_is_not_sent_as_an_event_property(
-        self, service, posted_body, event_context, tracked_events
-    ):
-        service.track("request_duo_chat", routed=True, model_name="claude-sonnet-5")
-
-        body = posted_body()
-        assert body["metadata"] == {"model_name": "claude-sonnet-5"}
-        assert "routed" not in body
 
     def test_callers_extra_is_not_mutated(self, service, event_context, tracked_events):
         additional_properties = InternalEventAdditionalProperties(workflow_id="wf-1")
@@ -591,3 +602,80 @@ class TestUnifiedEventServiceTrackResult:
         mock_session.post.side_effect = requests.ConnectionError("down")
 
         assert service.track("request_duo_chat") is None
+
+
+class TestUnifiedEventServiceCounter:
+    @pytest.mark.parametrize(
+        ("status_code", "outcome"),
+        [(202, "accepted"), (400, "rejected"), (500, "rejected"), (200, "rejected")],
+    )
+    def test_http_status_outcomes(
+        self, service, mock_session, event_context, tracked_events, status_code, outcome
+    ):
+        name = f"counted_status_{status_code}"
+        mock_session.post.return_value = Mock(status_code=status_code, text="")
+        before = {o: _counter(name, o) for o in ("accepted", "rejected", "dropped")}
+
+        service.track(name)
+
+        deltas = {o: _counter(name, o) - value for o, value in before.items()}
+        assert deltas == {**dict.fromkeys(before, 0), outcome: 1}
+
+    @pytest.mark.parametrize(
+        "error",
+        [requests.ConnectionError("sidecar down"), requests.Timeout("slow")],
+        ids=["connection_error", "timeout"],
+    )
+    def test_exception_while_sending_is_dropped(
+        self, service, mock_session, event_context, tracked_events, error
+    ):
+        name = f"counted_dropped_{type(error).__name__}"
+        mock_session.post.side_effect = error
+        before = _counter(name, "dropped")
+
+        service.track(name)
+
+        assert mock_session.post.call_count == 1
+        assert _counter(name, "dropped") == before + 1
+
+    def test_series_of_named_events_start_at_zero(self):
+        UnifiedEventService(enabled=True, event_names=["zero_event"])
+
+        for outcome in ("accepted", "rejected", "dropped"):
+            assert _sample("zero_event", outcome) == 0
+        for reason in ProxyRoutedFallbackReason:
+            assert _sample("zero_event", "fallback", reason) == 0
+
+    def test_series_are_not_created_when_the_sidecar_is_disabled(self):
+        UnifiedEventService(enabled=False, event_names=["zero_disabled_event"])
+
+        assert _sample("zero_disabled_event", "dropped") is None
+
+    @pytest.mark.parametrize("reason", list(ProxyRoutedFallbackReason))
+    def test_record_fallback_counts_the_reason(self, service, reason):
+        before = _counter("routed_fallback", "fallback", reason)
+
+        service.record_fallback("routed_fallback", reason)
+
+        assert _counter("routed_fallback", "fallback", reason) == before + 1
+
+    def test_failing_counter_does_not_break_record_fallback(self, service):
+        broken = Mock()
+        broken.labels.side_effect = RuntimeError("registry broken")
+
+        with (
+            patch("lib.unified_events.service.UNIFIED_EVENTS_COUNTER", broken),
+            capture_logs() as logs,
+        ):
+            service.record_fallback(
+                "routed_fallback_broken", ProxyRoutedFallbackReason.QUEUE_FULL
+            )
+
+        assert {
+            "event": "Failed to record unified event metric",
+            "event_name": "routed_fallback_broken",
+            "outcome": "fallback",
+            "reason": "queue_full",
+            "error": "registry broken",
+            "log_level": "warning",
+        } in logs

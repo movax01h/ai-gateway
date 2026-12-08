@@ -3,7 +3,10 @@
 from dataclasses import dataclass
 from typing import Optional
 
-__all__ = ["AIContext"]
+__all__ = ["AI_CONTEXT_SCHEMA", "MAX_VALUE_LENGTH", "AIContext"]
+
+AI_CONTEXT_SCHEMA = "iglu:com.gitlab/ai_context/jsonschema/1-0-2"
+MAX_VALUE_LENGTH = 1000
 
 
 @dataclass
