@@ -1,7 +1,8 @@
 # Agent environment config, see: https://docs.gitlab.com/user/duo_agent_platform/flows/execution/
 # All dependencies are installed in setup_script for reliability
 
-# Use minimal Python base image
+# Use minimal Python base image. #4330 switches this to the prebuilt duo-agent
+# image and replaces the install steps below with docker/agent/setup.sh.
 image: python:3.12.15-slim
 
 setup_script:

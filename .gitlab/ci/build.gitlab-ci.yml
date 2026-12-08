@@ -122,6 +122,91 @@ sign:model-gateway:
       when: never
     - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
+# Files that change the Duo agent image (docker/agent/Dockerfile).
+.duo-agent-image-changes:
+  changes:
+    - docker/agent/**/*
+    - .tool-versions
+    - Makefile
+    - poetry.lock
+    - pyproject.toml
+    - vendor/**/*
+    - .gitlab/ci/build.gitlab-ci.yml
+
+# Publishes duo-agent:main, the image .gitlab/duo/agent-config.yml starts from
+# (from #4330 on).
+# It runs on the default branch only, so an MR can never replace the image that
+# other sessions use. An MR does not need its own image: agent-config.yml runs
+# docker/agent/setup.sh in the checkout, which installs the MR's dependency
+# changes on top of the main image. The content tag points at the newest build
+# of the current files. Schedules rebuild the same files with new base image and
+# OS packages, so each build also gets a tag with the pipeline ID, which keeps
+# every earlier build available to roll back to.
+#
+# Main pipelines are not auto-cancelled and often overlap, so two builds can run
+# for different commits. The resource group runs them one at a time, and a build
+# moves duo-agent:main only when its image files still match the head of main.
+# A build for an older commit therefore can't replace a newer image on :main.
+build:duo-agent-image:
+  stage: build
+  extends:
+    - .docker
+  needs: []
+  resource_group: duo-agent-image
+  variables:
+    # The files the Dockerfile copies: they make up the content hash, and a
+    # build moves :main only when they match the head of main.
+    IMAGE_FILES: docker/agent vendor .tool-versions Makefile poetry.lock pyproject.toml
+  script:
+    - |
+      IMAGE_HASH="$(
+        find $IMAGE_FILES -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d ' ' -f 1
+      )"
+      BUILD_IMAGE="${CI_REGISTRY_IMAGE}/duo-agent:${IMAGE_HASH}-${CI_PIPELINE_ID}"
+      docker buildx build \
+        --pull \
+        --file docker/agent/Dockerfile \
+        --tag "${CI_REGISTRY_IMAGE}/duo-agent:${IMAGE_HASH}" \
+        --tag "${BUILD_IMAGE}" \
+        --push \
+        .
+      git fetch --depth=1 origin "$CI_DEFAULT_BRANCH"
+      if git diff --quiet "$CI_COMMIT_SHA" FETCH_HEAD -- $IMAGE_FILES; then
+        docker buildx imagetools create --tag "${CI_REGISTRY_IMAGE}/duo-agent:main" "${BUILD_IMAGE}"
+      else
+        echo "The image files changed on ${CI_DEFAULT_BRANCH} after this commit, so duo-agent:main stays as it is."
+      fi
+  rules:
+    - if: $CI_PROJECT_ID != $CANONICAL_PROJECT_ID
+      when: never
+    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "push"
+      changes: !reference [.duo-agent-image-changes, changes]
+    # Rebuild on schedules to pick up base image and OS security updates, and
+    # from a manually run main pipeline to publish the first image.
+    - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"
+
+# Builds the image in MRs that change it, without pushing, so a broken
+# Dockerfile or setup.sh fails the MR instead of the main build. Then runs
+# setup.sh in a copy of the checkout inside the image, as agent-config.yml
+# does, to check that the run on top of the image works and to show its time.
+test:duo-agent-image:
+  stage: build
+  extends:
+    - .docker
+  needs: []
+  script:
+    - docker buildx build --pull --load --tag duo-agent:test --file docker/agent/Dockerfile .
+    - CONTAINER="$(docker create --workdir /checkout duo-agent:test docker/agent/setup.sh)"
+    - docker cp . "$CONTAINER:/checkout"
+    - docker start --attach "$CONTAINER"
+  rules:
+    - if: $CI_PROJECT_ID != $CANONICAL_PROJECT_ID
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: !reference [.duo-agent-image-changes, changes]
+
 # Files that can change the ingest image or the ingest jobs. This file is always
 # included, so the ingest jobs in ingest.gitlab-ci.yml can reference the list too.
 .ingest-changes:
