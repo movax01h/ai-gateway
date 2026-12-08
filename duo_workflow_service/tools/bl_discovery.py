@@ -429,6 +429,13 @@ class BlDiscoverAndCluster(DuoBaseTool):
             extra_anchor_patterns=extra_anchors,
         )
 
+        if want_filter:
+            # The unit list is all later steps see, so the filter status rides on
+            # the units (the report's Discovery line reads it).
+            status = "ran" if content_hits else "skipped"
+            for unit in selected:
+                unit["content_filter"] = status
+
         reviewed = sorted({f for u in selected for f in u["files"]})
         anchors_total = sum(1 for c in candidates if is_anchor(c, extra_anchors))
         anchors_reviewed = sum(1 for f in reviewed if is_anchor(f, extra_anchors))
