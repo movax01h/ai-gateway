@@ -669,6 +669,7 @@ async def test_compile_and_run_graph(
 
     # Assertions
     assert workflow.is_done
+    assert workflow.graph_ended
     assert (
         workflow._session_url
         == "https://gitlab.com/test/repo/-/automate/agent-sessions/id"
@@ -2176,6 +2177,40 @@ async def test_compile_and_run_graph_with_exception(
     assert workflow.is_done
     assert isinstance(exc_info.value.original_exception, Exception)
     assert str(exc_info.value.original_exception) == "Test exception"
+
+
+class RaisingMockGraph:
+    async def astream(  # pylint: disable=unused-argument  # astream() signature
+        self, input, config, stream_mode, durability=None
+    ):
+        yield "updates", {"step1": {"key": "value"}}
+        raise RuntimeError("astream failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+@patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+async def test_compile_and_run_graph_sets_graph_ended_when_astream_raises(
+    mock_tools_registry,
+    mock_gitlab_workflow,
+    workflow,
+):
+    mock_tools_registry.return_value = MagicMock()
+    mock_checkpointer = AsyncMock()
+    mock_checkpointer.aget_tuple = AsyncMock(return_value=None)
+    mock_checkpointer.initial_status_event = "START"
+    mock_gitlab_workflow.return_value.__aenter__.return_value = mock_checkpointer
+    assert not workflow.graph_ended
+
+    with (
+        patch.object(workflow, "_compile", return_value=RaisingMockGraph()),
+        pytest.raises(TraceableException),
+    ):
+        await workflow._compile_and_run_graph("Test goal")
+
+    assert workflow.graph_ended
+    assert workflow.is_done
 
 
 @pytest.mark.asyncio

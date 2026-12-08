@@ -46,6 +46,10 @@ METADATA_ONLY_FLOWS: frozenset[str] = frozenset({"bl_security"})
 # the graph exits.
 SYNC_CHECKPOINT_FLOWS: frozenset[str] = frozenset({"bl_security"})
 
+# Registry flows whose streams end resumably at DUO_WORKFLOW_STREAM_LIMIT_S. A resume
+# re-runs the tool batch in progress, so only flows whose tools are safe to re-run belong here.
+RESUMABLE_STREAM_FLOWS: frozenset[str] = frozenset({"bl_security"})
+
 # Registry flows, by id and concrete version, that review the tool calls auto mode
 # promotes with the tool-approval classifier while `duo_auto_mode_classifier` is on.
 # Every `AgentComponent` in them with `require_tool_approval` gets it, subagents
