@@ -1422,6 +1422,29 @@ class TestDiscoveryFingerprint:
         assert not [e for e in logs if e["event"].startswith("bl_discover")]
 
     @pytest.mark.parametrize(
+        ("statuses", "suffix"),
+        [
+            (["ran", "skipped"], ", content filter skipped"),
+            (["ran", "ran"], ", content filter ran"),
+            ([None, "ran"], ", content filter ran"),
+            ([None, "other"], ""),
+            ([["skipped"]], ""),
+            ([{"skipped": True}], ""),
+            ([["skipped"], {"ran": 1}, "ran"], ", content filter ran"),
+        ],
+    )
+    def test_the_content_filter_status_is_read_from_the_units(self, statuses, suffix):
+        units = [
+            {"files": [str(i)], "content_filter": s} for i, s in enumerate(statuses)
+        ]
+        units = [{k: v for k, v in u.items() if v is not None} for u in units]
+        plain = [{"files": u["files"]} for u in units]
+
+        line = bl_units.discovery_fingerprint(units, None, None)
+
+        assert line.endswith(f"groups hash {bl_units.groups_hash(plain)}{suffix}")
+
+    @pytest.mark.parametrize(
         ("effort", "tier"),
         [(None, "default"), ("  HIGH ", "high"), ("turbo", "default")],
     )
