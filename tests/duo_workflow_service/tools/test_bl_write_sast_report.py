@@ -344,7 +344,8 @@ class TestBuildReport:
 
     def test_the_model_message_sits_with_the_scan_disclosure(self, bl_writer):
         scan = bl_writer._build_report(
-            _parsed([{"file": "a.py"}]), model_line="Claude Sonnet 5.5 (low scan effort)"
+            _parsed([{"file": "a.py"}]),
+            model_line="Claude Sonnet 5.5 (low scan effort)",
         )["scan"]
         values = [m["value"] for m in scan["messages"]]
 
@@ -1179,6 +1180,21 @@ class TestScanCoverageIsDisclosedInTheReport:
         warnings = [m["value"] for m in _messages(report) if m["level"] == "warn"]
 
         assert warnings == [_TRIAGE_TRUNCATION]
+
+    def test_the_model_line_leaves_the_effort_to_a_bound_cap_warning(self, bl_writer):
+        # No discovery line, but the cap bound and its warning names the level, so the
+        # model line adds only the model.
+        scan = bl_writer._build_report(
+            _parsed([{"file": "a.py"}]),
+            [_FILE_GROUP_CAP],
+            scan_effort="low",
+            model="Claude Sonnet 5.5 (low scan effort)",
+            model_line="Claude Sonnet 5.5",
+        )["scan"]
+        values = [m["value"] for m in scan["messages"]]
+
+        assert any("This scan ran at the low effort level." in v for v in values)
+        assert "Model: Claude Sonnet 5.5" in values
 
     @pytest.mark.asyncio
     async def test_the_scan_effort_is_named_in_the_warning(

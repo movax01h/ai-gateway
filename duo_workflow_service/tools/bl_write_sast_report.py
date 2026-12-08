@@ -1537,7 +1537,12 @@ class BlWriteSastReport(DuoBaseTool):
         model_name = _model_name()
         # The discovery line and a bound-cap warning already state the effort. Only when
         # neither is here does the model line carry it, so a scan never loses the fact.
-        model_line = model_name if discovery else _model_detail(model_name, scan_effort)
+        stated = bool(discovery) or any(
+            "This scan ran at the" in message["value"]
+            for message in _coverage_messages(coverage or [], scan_effort)
+            if message["level"] == "warn"
+        )
+        model_line = model_name if stated else _model_detail(model_name, scan_effort)
         report = self._build_report(
             parsed,
             coverage,
