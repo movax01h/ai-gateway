@@ -100,6 +100,13 @@ class CheckpointAccessDeniedError(CheckpointSaveError):
     """
 
 
+class CheckpointRefusedError(CheckpointSaveError):
+    """Raised when GitLab answers 409 to a checkpoint POST that names mailbox messages.
+
+    A message was handed back because the session was stopped, so the saver stops the run as a stop request does.
+    """
+
+
 class EnvelopeVersionMismatchException(Exception):
     """Raised when an additional context envelope version does not satisfy the flow's constraint.
 
