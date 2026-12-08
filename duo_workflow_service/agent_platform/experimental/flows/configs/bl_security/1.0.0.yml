@@ -405,6 +405,8 @@ components:
       - from: "context:discover_units.tool_responses"
         as: "discovery_units"
         optional: true
+      # The scan's effort level: named beside the model on every finding, and part of the
+      # discovery fingerprint.
       - from: "context:inputs.agent_platform_bl_security_context.scan_effort"
         as: "scan_effort"
         optional: true

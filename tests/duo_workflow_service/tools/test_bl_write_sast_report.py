@@ -2,6 +2,7 @@
 
 import json
 import re
+from typing import Optional
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -10,6 +11,8 @@ from structlog.testing import capture_logs
 
 import duo_workflow_service.tools.bl_report as dedup_mod
 import duo_workflow_service.tools.bl_write_sast_report as bl
+from ai_gateway.model_metadata import ModelMetadata, ModelMetadataByTag
+from ai_gateway.model_selection import ModelSelectionConfig
 from contract import contract_pb2
 from duo_workflow_service.bl_security.findings import TRIAGE_CLAUSE_MAX, Finding
 from duo_workflow_service.tools.bl_write_sast_report import (
@@ -17,6 +20,7 @@ from duo_workflow_service.tools.bl_write_sast_report import (
     BlWriteSastReportInput,
 )
 from duo_workflow_service.tools.duo_base_tool import STABLE_VERSION_THRESHOLD
+from lib.context import current_model_metadata_with_size_context
 
 
 # The writer's helpers take parsed findings. These run them on the dicts the
@@ -65,6 +69,134 @@ def _sent(execute: AsyncMock, field: str) -> list:
 def test_the_bl_tools_are_hidden_from_list_tools():
     # ListTools publishes only tools at or above STABLE_VERSION_THRESHOLD.
     assert BlWriteSastReport.tool_version < STABLE_VERSION_THRESHOLD
+
+
+class TestModelDetail:
+    """The `Model` value: which model reviewed, which effort level capped it, and nothing invented."""
+
+    @pytest.mark.parametrize(
+        ("name", "scan_effort", "expected"),
+        [
+            ("Claude Sonnet 5.5", "low", "Claude Sonnet 5.5 (low scan effort)"),
+            ("Claude Sonnet 5.5", "  HIGH ", "Claude Sonnet 5.5 (high scan effort)"),
+            ("Claude Sonnet 5.5", None, "Claude Sonnet 5.5"),
+            ("Claude Sonnet 5.5", "turbo", "Claude Sonnet 5.5"),
+            ("Claude Sonnet 5.5", 7, "Claude Sonnet 5.5"),
+            ("", "low", ""),
+        ],
+    )
+    def test_the_effort_is_named_beside_the_model(self, name, scan_effort, expected):
+        # A declared level is named after the model; anything else leaves the bare
+        # name, never echoed back to the customer.
+        assert bl._model_detail(name, scan_effort) == expected
+
+    @staticmethod
+    def _by_tag(identifier: str, friendly_name: Optional[str] = None):
+        """A real by-tag metadata whose default is the model `identifier` names.
+
+        `friendly_name` is set explicitly, because the real builder always fills it: leaving it out
+        would test a metadata this service never receives.
+        """
+        definition = ModelSelectionConfig.instance().get_model(identifier)
+        return ModelMetadataByTag(
+            default=ModelMetadata(
+                llm_definition=definition,
+                name=identifier,
+                provider="gitlab",
+                friendly_name=friendly_name,
+            ),
+            by_tag={},
+        )
+
+    def _name_with(self, metadata) -> str:
+        # `reset_context` clears the context var after each test.
+        current_model_metadata_with_size_context.set(metadata)
+        return bl._model_name()
+
+    def test_the_name_is_the_routed_default_model(self):
+        # Routing swaps `default` to the model it picked, so the row names the model
+        # that actually ran the prompts, not the one the by-tag table lists first.
+        asked = self._by_tag("claude_haiku_4_5_20251001_vertex")
+        routed = asked.model_copy(
+            update={"default": self._by_tag("claude_sonnet_5_5_vertex").default}
+        )
+
+        assert self._name_with(asked) == "Claude Haiku 4.5"
+        assert self._name_with(routed) == "Claude Sonnet 5.5"
+
+    def test_no_metadata_names_no_model(self):
+        assert self._name_with(None) == ""
+
+    @pytest.mark.parametrize(
+        ("friendly_name", "expected"),
+        [
+            ("Sonnet (custom)", "Sonnet (custom)"),
+            ("  ", "Claude Sonnet 5.5"),
+            (None, "Claude Sonnet 5.5"),
+        ],
+        ids=["friendly-name-wins", "blank-falls-back", "missing-falls-back"],
+    )
+    def test_the_friendly_name_wins_and_a_blank_one_falls_back(
+        self, friendly_name, expected
+    ):
+        # A blank or missing friendly name is not a name: it falls back rather than erasing the row.
+        metadata = self._by_tag("claude_sonnet_5_5_vertex", friendly_name)
+
+        assert self._name_with(metadata) == expected
+
+    @pytest.mark.asyncio
+    async def test_execute_writes_the_row_from_the_run_s_metadata(self, bl_writer):
+        # The entry point: the row comes from the context, never from the tool's
+        # arguments, so this is the spec that fails if the join is dropped.
+        written = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runWriteFile"):
+                written["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        # `reset_context` resets the context var after each test.
+        current_model_metadata_with_size_context.set(
+            self._by_tag("claude_sonnet_5_5_vertex")
+        )
+        with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+            execute.side_effect = _fake
+            await bl_writer._execute(
+                [{"file": "a.rb", "body": "x"}], scan_effort="standard"
+            )
+
+        report = json.loads(written["contents"])
+        assert report["vulnerabilities"][0]["details"]["Model"]["value"] == (
+            "Claude Sonnet 5.5 (standard scan effort)"
+        )
+        assert "Model: Claude Sonnet 5.5 (standard scan effort)" in [
+            m["value"] for m in report["scan"]["messages"]
+        ]
+
+    @pytest.mark.asyncio
+    async def test_execute_writes_no_row_when_no_metadata_reached_the_run(
+        self, bl_writer
+    ):
+        # The path the approved rule names: no metadata, no row, even with an effort set.
+        written = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runWriteFile"):
+                written["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        # The explicit set says what this test is about; `reset_context` clears it after.
+        current_model_metadata_with_size_context.set(None)
+        with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+            execute.side_effect = _fake
+            await bl_writer._execute([{"file": "a.rb", "body": "x"}], scan_effort="low")
+
+        assert written["contents"]
+        report = json.loads(written["contents"])
+        assert "details" not in report["vulnerabilities"][0]
+        assert not any(
+            m["value"].startswith("Model:") for m in report["scan"]["messages"]
+        )
 
 
 def test_the_report_writer_takes_no_project_id():
@@ -181,6 +313,28 @@ class TestBuildReport:
     def test_reviewed_files_omitted_when_unknown(self, bl_writer):
         scan = bl_writer._build_report(_parsed([{"file": "a.py"}]))["scan"]
         assert "reviewed_files" not in scan
+
+    def test_the_model_row_names_the_model_and_effort(self, bl_writer):
+        report = bl_writer._build_report(
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low scan effort)"
+        )
+
+        assert report["vulnerabilities"][0]["details"] == {
+            "Model": {
+                "type": "text",
+                "name": "Model",
+                "value": "Claude Sonnet 5.5 (low scan effort)",
+            }
+        }
+
+    def test_the_model_message_sits_with_the_scan_disclosure(self, bl_writer):
+        scan = bl_writer._build_report(
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low scan effort)"
+        )["scan"]
+        values = [m["value"] for m in scan["messages"]]
+
+        assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
+        assert values[-1].startswith(bl._ANCHOR_MESSAGE_PREFIX)
 
     def test_empty_body_defaults_to_finding_name(self, bl_writer):
         report = _build_report(bl_writer, [{"file": "a.py"}])
@@ -767,10 +921,11 @@ class TestTriageVerdictAudit:
         report = _build_report(bl_writer, out)
         vuln = report["vulnerabilities"][0]
         # The vulnerability object must not grow audit fields: it carries only
-        # the fixed set below. The anchor state and the triage clause + verdict
-        # are pipeline internals: they go to the log, never into `details`, and
-        # the RAW model-authored keys (`verdict` / `clause` / `evidence` /
-        # `triage_evidence`) are never emitted at all.
+        # the fixed set below. `details` holds only the writer's own rows, the model
+        # and the code flow, and is absent here because no model was set; the anchor
+        # state and the triage clause + verdict
+        # are pipeline internals, they go to the log, and the RAW model-authored keys (`verdict` / `clause` /
+        # `evidence` / `triage_evidence`) are never emitted at all.
         assert set(vuln) == {
             "id",
             "name",
@@ -781,6 +936,7 @@ class TestTriageVerdictAudit:
             "raw_source_code_extract",
             "solution",
         }
+        assert "details" not in vuln
         assert not {"verdict", "clause", "evidence", "triage_evidence"} & set(vuln)
 
 
@@ -1986,6 +2142,47 @@ class TestCodeFlowAcrossFiles:
             )
             for n in flow
         ] == [("source", "routes.js", 1), ("sink", "orders.js", 3)]
+
+    @pytest.mark.asyncio
+    async def test_a_code_flow_does_not_replace_the_model_row(self, bl_writer):
+        # Both rows are facts about the same finding: the flow must be added
+        # beside the model, not instead of it.
+        files = {
+            "routes.js": 'router.post("/orders/:id/refund", refund)\n',
+            "orders.js": "function refund(req) {\n"
+            "    const order = Order.find(req.params.id)\n"
+            "    order.refund()\n"
+            "}\n",
+        }
+        finding = {
+            "cwe": "CWE-639",
+            "file": "routes.js",
+            "new_line": 1,
+            "code_excerpt": 'router.post("/orders/:id/refund", refund)',
+            "body": "The refund route has no authorization.",
+            "flow": [
+                {"file": "routes.js", "line": 1, "code_excerpt": "refund)"},
+                {"file": "orders.js", "line": 3, "code_excerpt": "order.refund()"},
+            ],
+        }
+
+        async def _fake(metadata, action):
+            if action.HasField("runReadFile"):
+                return files.get(action.runReadFile.filepath, "")
+            return "ok"
+
+        current_model_metadata_with_size_context.set(
+            TestModelDetail._by_tag("claude_sonnet_5_5_vertex")
+        )
+        with patch.object(
+            bl, "_execute_action", new_callable=AsyncMock, side_effect=_fake
+        ) as write:
+            await bl_writer._execute(json.dumps([finding]))
+
+        (vuln,) = json.loads(write.call_args.args[1].runWriteFile.contents)[
+            "vulnerabilities"
+        ]
+        assert set(vuln["details"]) == {"Model", "code_flows"}
 
 
 class TestPostReanchorCollapse:
