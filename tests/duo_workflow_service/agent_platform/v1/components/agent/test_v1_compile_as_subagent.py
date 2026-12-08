@@ -269,6 +269,48 @@ class TestCompileAsSubagentClaimant:
         assert final_response_node_cls.return_value.is_subagent is True
 
 
+class TestCompileAsSubagentOutcome:
+    """A dispatched run that renders messages writes how its delegation ended, in its own state."""
+
+    @staticmethod
+    def _nodes(component, renders_messages: bool) -> tuple[Mock, Mock]:
+        with (
+            patch(
+                "duo_workflow_service.agent_platform.v1.components.agent.component.AgentNode"
+            ) as agent_node_cls,
+            patch(
+                "duo_workflow_service.agent_platform.v1.components.agent.component.FinalResponseNode"
+            ) as final_response_node_cls,
+            patch.object(
+                type(component),
+                "_build_prompt",
+                return_value=Mock(message_tpl=Mock() if renders_messages else None),
+            ),
+        ):
+            agent_node_cls.return_value.name = f"{component.name}#agent"
+            final_response_node_cls.return_value.name = (
+                f"{component.name}#final_response"
+            )
+            component.compile_as_subagent(address=_run_address)
+        return agent_node_cls.return_value, final_response_node_cls.return_value
+
+    def test_both_nodes_get_an_outcome_key_under_the_components_own_name(
+        self, subagent_component, component_name
+    ):
+        nodes = self._nodes(subagent_component, renders_messages=True)
+
+        for node in nodes:
+            key = node.outcome_key.to_iokey({"context": {}})
+            assert (key.target, key.subkeys) == ("context", [component_name, "outcome"])
+
+    def test_a_run_on_the_old_prompt_format_gets_no_outcome_key(
+        self, subagent_component
+    ):
+        nodes = self._nodes(subagent_component, renders_messages=False)
+
+        assert [node.outcome_key for node in nodes] == [None, None]
+
+
 class TestCompileAsSubagentAddress:
     """A subagent's approval gate asks under the address of the run it's in, which only its dispatcher knows."""
 

@@ -1092,7 +1092,8 @@ class AgentComponent(AgentComponentBase):
     _session_id_key: BaseIOKey = PrivateAttr()
     _tool_approval_decision_key: RuntimeIOKey = PrivateAttr()
     _is_bound_to_supervisor: bool = PrivateAttr(default=False)
-    # Where this component writes how a delegation ended, next to its final answer. Set by bind_to_supervisor.
+    # Where this component writes how a delegation ended, next to its final answer. Set by bind_to_supervisor or
+    # compile_as_subagent.
     _outcome_key: Optional[RuntimeIOKey] = PrivateAttr(default=None)
     # The prompt the component's agent runs with, known once the component is attached.
     _attached_prompt: Optional[Prompt] = PrivateAttr(default=None)
@@ -1198,9 +1199,10 @@ class AgentComponent(AgentComponentBase):
     def renders_messages(self) -> bool:
         """Whether this component's agent renders messages through its prompt's ``message`` block.
 
-        A supervisor asks when it delegates, to send the delegation as a message to a subagent that renders one. It's
-        read then and not when the component is attached, because a dry-run compile attaches a prompt that is never
-        invoked and has no blocks to ask about.
+        ``attach`` reads it once the prompt is built, to give the nodes an outcome key only when the agent renders
+        messages. A supervisor reads it when it delegates, to send the delegation as a message to a subagent that
+        renders one. It's ``False`` before the component is attached, and in a dry-run compile, whose stand-in prompt
+        has no blocks.
         """
         return (
             self._attached_prompt is not None
@@ -1243,6 +1245,15 @@ class AgentComponent(AgentComponentBase):
         A per-invocation subsession ID — used only for tagging ``UiChatLog``
         entries so the UI can attribute them to the right subsession — is read
         from ``context[SUBSESSION_ID_CONTEXT_KEY]`` when the caller sets it.
+
+        On a run with an inbox, a component that renders messages (see
+        ``renders_messages``) claims its delegation at ``address`` and renders
+        it through its prompt's ``message`` block. Each invocation is one
+        delegation, so it starts with an empty history, and an agent with
+        nothing to claim then reads its task from its ``goal`` input, which
+        is ``context["goal"]`` unless the component declares another. How the
+        delegation ended is written next to the final answer, in the
+        invocation's own state.
 
         The subgraph is terminated by its own ``EndComponent``, exactly as a
         flow is (``GraphBuilder._build_components``), so a subsession that ran
@@ -1298,6 +1309,12 @@ class AgentComponent(AgentComponentBase):
             )
 
         self._run_address = address
+        run_outcome_key = IOKey(
+            target="context", subkeys=[self.name, "outcome"], optional=True
+        )
+        self._outcome_key = RuntimeIOKey(
+            alias="outcome", factory=lambda _: run_outcome_key
+        )
         return self._compile_standalone()
 
     def _compile_standalone(self) -> CompiledStateGraph:

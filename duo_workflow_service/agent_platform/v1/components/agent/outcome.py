@@ -2,7 +2,8 @@
 
 A subagent bound to a supervisor writes it next to its ``final_answer``, and its supervisor reads it when the subagent
 hands back. The agent clears it when it renders a delegation, so an outcome in state means the delegation that wrote it
-is over and the next entry into the agent starts a new one.
+is over and the next entry into the agent starts a new one. A subagent a supervisor dispatches as a run of its own
+writes it in that run's state. Each run is one delegation, so nothing outside the run reads it there.
 
 Only a subagent whose prompt renders messages writes it, and only in a run with an inbox, so a session that delivers its
 input as it did before the inbox never stores one.

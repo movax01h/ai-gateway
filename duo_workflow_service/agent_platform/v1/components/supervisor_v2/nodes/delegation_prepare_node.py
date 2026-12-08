@@ -1,4 +1,4 @@
-from typing import Any, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 import structlog
 from langchain_core.messages import (
@@ -8,10 +8,19 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.runnables import RunnableConfig
+from langgraph.runtime import Runtime
 from langgraph.types import Command, Send
 from pydantic import ValidationError
 
 from duo_workflow_service.agent_platform.constants import NODE_ROLE_SEPARATOR
+from duo_workflow_service.agent_platform.core.inbox import (
+    Address,
+    Component,
+    Message,
+    RunInbox,
+    TextPart,
+    uses_inbox,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.component import (
     SUBSESSION_ID_CONTEXT_KEY,
 )
@@ -127,6 +136,8 @@ class DelegationPrepareNode:  # pylint: disable=too-many-instance-attributes
         ``delegate_task`` call ID. A dispatched subagent starts from nothing
         but its prompt — no call can address a subsession an earlier one
         started, so there is no prior state to carry in.
+    4. Puts each dispatched call's prompt in the run's inbox as a message, for
+        a subagent whose prompt renders one (see ``_deliver``).
 
     Unlike a manual ``asyncio.gather``-based dispatch, ``run`` returns a
     ``Command`` whose ``goto`` holds one ``Send(subagent_name, initial_state)``
@@ -165,6 +176,10 @@ class DelegationPrepareNode:  # pylint: disable=too-many-instance-attributes
         delegation_count_key: IOKey,
         max_subsession_id_key: IOKey,
         supervisor_history_key: RuntimeIOKey,
+        # Whether a delegation to the named subagent is sent as a message in
+        # the run's inbox. Asked when a delegation is dispatched, once every
+        # subagent is compiled.
+        delivers_as_message: Callable[[str], bool],
         ui_history: UIHistory,
         tracker: SubagentDelegationTracker,
         max_batch_size: Optional[int] = None,
@@ -177,6 +192,7 @@ class DelegationPrepareNode:  # pylint: disable=too-many-instance-attributes
         self._delegation_count_key = delegation_count_key
         self._max_subsession_id_key = max_subsession_id_key
         self._supervisor_history_key = supervisor_history_key
+        self._delivers_as_message = delivers_as_message
         self._ui_history = ui_history
         self._tracker = tracker
         # Hard cap on delegate_task calls accepted per turn. Bounds the per-turn
@@ -189,6 +205,7 @@ class DelegationPrepareNode:  # pylint: disable=too-many-instance-attributes
         self,
         state: FlowState,
         config: RunnableConfig,  # pylint: disable=unused-argument
+        runtime: Optional[Runtime[Optional[RunInbox]]] = None,
     ) -> Command:
         """Validate every delegate_task tool call from the supervisor's last turn, and dispatch it.
 
@@ -196,7 +213,9 @@ class DelegationPrepareNode:  # pylint: disable=too-many-instance-attributes
         this turn's delegation bookkeeping, error answers and UI entries, and
         ``goto`` with one ``Send(subagent_name, initial_state)`` per call ready
         to dispatch (see ``_build_initial_state``), so LangGraph's own Pregel
-        scheduler runs every one of them concurrently.
+        scheduler runs every one of them concurrently. A subagent that renders
+        messages also gets its call's prompt in the run's inbox (see
+        ``_deliver``).
 
         When there is nothing left to dispatch — every call failed validation,
         or ``delegate_task`` was mixed with other tool calls in one turn (which
@@ -231,6 +250,9 @@ class DelegationPrepareNode:  # pylint: disable=too-many-instance-attributes
         )
 
         self._log_prepared(supervisor_history_key, dispatches, errors)
+
+        for dispatch in dispatches:
+            self._deliver(runtime, dispatch)
 
         # Built from `state` as it is *now*, before this node's own update is
         # applied: no subagent is handed (or checkpoints) a copy of the answers
@@ -440,6 +462,38 @@ class DelegationPrepareNode:  # pylint: disable=too-many-instance-attributes
             },
             "agent_context_limits": {},
         }
+
+    def _deliver(
+        self, runtime: Optional[Runtime[Optional[RunInbox]]], dispatch: _Dispatch
+    ) -> None:
+        """Put a dispatched delegation in the run's inbox as a message, for a subagent whose prompt renders one.
+
+        Only a run with an inbox delivers one. The message's ID is the ``delegate_task`` call's, and its recipient is
+        the address the dispatched run claims at.
+
+        This node puts it, and not ``SubagentDispatchNode``, because this node isn't run again when the turn resumes
+        and the dispatch node is: a message put on every dispatch would reach a run that already rendered its task.
+
+        Nothing about it is stored. A run that stops before the subagent renders it loses it, and the subagent's agent
+        then reads its task from the goal the dispatch carries.
+        """
+        if not uses_inbox(runtime):
+            return
+        if not self._delivers_as_message(dispatch.subagent_name):
+            return
+
+        runtime.context.put(
+            Message(
+                id=dispatch.call_id,
+                content=(TextPart(type="text", text=dispatch.prompt),),
+                sender=Component(name=self._supervisor_name),
+                recipient=str(
+                    Address.of(self._supervisor_name).child(
+                        dispatch.subagent_name, dispatch.call_id
+                    )
+                ),
+            )
+        )
 
     def _log_prepared(
         self,
