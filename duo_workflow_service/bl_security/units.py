@@ -411,9 +411,9 @@ def context_unit_floor(max_units: int) -> int:
 # context_merge_weight is how many prefix slots per pass the context tier wins.
 # A weight without pool depth has nothing to promote, so they are paired per tier.
 SCAN_EFFORT_TIERS: dict[str, tuple[int, int, int, int]] = {
-    "low": (8, 62, 4, 4),
-    "standard": (8, 150, 2, 1),
-    "high": (8, 400, 4, 1),
+    "low": (8, 24, 1, 1),
+    "standard": (8, 62, 4, 4),
+    "high": (8, 150, 2, 1),
 }
 
 

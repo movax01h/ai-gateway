@@ -441,7 +441,7 @@ def test_the_tuner_answer_is_logged_once_per_list(monkeypatch, answer):
     assert sorted(echoed) == ["anchor_patterns", "globs"]
 
 
-@pytest.mark.parametrize("scan_effort", ["high", None, "ludicrous"])
+@pytest.mark.parametrize("scan_effort", ["low", "standard", "high", None, "ludicrous"])
 def test_execute_hands_select_units_the_tier_or_the_configured_knobs(
     monkeypatch, scan_effort
 ):
