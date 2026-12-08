@@ -28,6 +28,7 @@ from duo_workflow_service.tools.work_item import CreateWorkItemNote
 from duo_workflow_service.tools.work_items.base_tool import (
     LINKED_ITEMS_MAX_IDS,
     WorkItemBaseTool,
+    WorkItemValidationError,
 )
 from duo_workflow_service.tools.work_items.queries.graphql_queries import (
     GET_WORKPLAN_TRACKS_LINKS_QUERY,
@@ -413,12 +414,33 @@ def _skip_reason(url: Optional[str], tracks: List[WorkplanTrack]) -> Optional[st
     return None
 
 
+def _past_page(children: List[Dict[str, Any]], total: int) -> Optional[tuple[int, int]]:
+    """The count of all children and of the children on the page, when the page does not hold all of them.
+
+    The parent query reads one page of children. ``_plan`` refuses a run when the page does not hold all of them, so
+    every check of the page uses this function.
+    """
+    return (total, len(children)) if total > len(children) else None
+
+
+def _past_page_text(total: int, read: int) -> str:
+    """Why Generate Workplan cannot see every child item."""
+    return (
+        f"The work item has {total} child items, and Generate Workplan reads "
+        f"only the first {read}."
+    )
+
+
 def _status(entries: List[Dict[str, Any]], links_read: bool) -> str:
     """One word for the outcome.
 
     The order is from the worst outcome to the best.
     """
-    if any(entry["result"] not in ("created", "exists") for entry in entries):
+    done = [entry for entry in entries if entry["result"] in ("created", "exists")]
+    # A child that can exist makes `failed` an unsafe statement.
+    if not done and not any(entry.get("may_exist") for entry in entries):
+        return "failed"
+    if len(done) < len(entries):
         return "partial"
     if not links_read:
         return "unverified"
@@ -429,10 +451,19 @@ def _status(entries: List[Dict[str, Any]], links_read: bool) -> str:
 
 def _outcome_note(result: Dict[str, Any]) -> str:
     """The note that tells the author the outcome of the split."""
-    if result["status"] in ("skipped", "refused"):
-        # Neither result creates a child item in this run.
+    if result["status"] in ("skipped", "refused", "failed"):
+        # None of these results creates a child item in this run.
         lines = [
             "Generate Workplan did not split the plan into child work items. "
+            f"The result is `{result['status']}`."
+        ]
+    elif not any(
+        entry["result"] in ("created", "exists") for entry in result.get("tracks", [])
+    ):
+        # A child that can exist gives this result.
+        lines = [
+            "Check the child work items of this plan. Generate Workplan could not "
+            "check if it created a child work item. "
             f"The result is `{result['status']}`."
         ]
     else:
@@ -451,7 +482,13 @@ def _outcome_note(result: Dict[str, Any]) -> str:
         name = _track_name(entry["key"], entry.get("iid"))
         if entry["result"] in ("failed", "not_attempted"):
             error = _short(entry["error"]) if entry.get("error") else ""
-            details.append(f"- {name}: not created. {error}".rstrip())
+            outcome = (
+                "the request failed. Generate Workplan could not check if GitLab "
+                "created this child item."
+                if entry.get("may_exist")
+                else "not created."
+            )
+            details.append(f"- {name}: {outcome} {error}".rstrip())
         if entry.get("links_missing"):
             details.append(
                 f"- {name}: GitLab has no BLOCKED_BY link to "
@@ -463,12 +500,26 @@ def _outcome_note(result: Dict[str, Any]) -> str:
         lines.append("")
         lines.extend(details)
 
-    if result["status"] == "partial":
+    if result["status"] in ("partial", "failed"):
         lines.append("")
-        lines.append(
-            "Run Generate Workplan again to create the missing child work items. "
-            "A second run does not create a child item twice."
-        )
+        if result.get("children_total"):
+            lines.append(
+                f"{_past_page_text(result['children_total'], result['children_read'])} "
+                "So a second run creates nothing. Create the missing child work "
+                "items and their BLOCKED_BY links by hand."
+            )
+        elif any(entry.get("validation_error") for entry in result.get("tracks", [])):
+            lines.append(
+                "GitLab refused the input of a child work item. Fix the cause of the "
+                "error before you run Generate Workplan again. Otherwise, a second "
+                "run can fail in the same way. A second run does not create a child "
+                "item twice."
+            )
+        else:
+            lines.append(
+                "Run Generate Workplan again to create the missing child work items. "
+                "A second run does not create a child item twice."
+            )
     return "\n".join(lines)
 
 
@@ -624,6 +675,11 @@ class WorkplanPublishTracks(WorkItemBaseTool):
             "status": _status(entries, links_read),
             "tracks": entries,
         }
+        if result["status"] in ("partial", "failed"):
+            # The note must not advise a second run that `_plan` refuses.
+            past_page = await self._children_past_page(resolved)
+            if past_page:
+                result["children_total"], result["children_read"] = past_page
         if warnings:
             result["warnings"] = warnings
         return await self._finish(parent_url, result)
@@ -658,11 +714,11 @@ class WorkplanPublishTracks(WorkItemBaseTool):
             )
         # The guard below needs every child: a marked child on a later page
         # would get a second copy.
-        if total > len(children):
+        past_page = _past_page(children, total)
+        if past_page:
             problems.append(
-                f"The work item has {total} child items, and the tool reads only the "
-                f"first {len(children)}. So it cannot check all the tracks of an "
-                "earlier plan."
+                f"{_past_page_text(*past_page)} So it cannot check all the tracks "
+                "of an earlier plan."
             )
         # A run after a failed create has the same keys, and it creates the
         # missing tracks. An open child of a track that is not in this plan
@@ -765,11 +821,28 @@ class WorkplanPublishTracks(WorkItemBaseTool):
             )
         except Exception as e:
             log.warning("workplan track create failed", track=key, error=str(e))
+            entry: Dict[str, Any] = {"key": key, "result": "failed", "error": str(e)}
             # GitLab writes the links after it commits the item, so a link
             # error comes back as a failure for an item that exists.
-            saved = await self._saved_child(resolved, key, warnings)
+            try:
+                saved = await self._saved_child(resolved, key)
+            except Exception as read_error:
+                # A failed read is a warning. The tool stops, as for any failed
+                # create.
+                warnings.append(
+                    f"{key}: could not read the child items again after the "
+                    f"failure: {_short(read_error)}"
+                )
+                # GitLab can have saved the child, so the error is not a known
+                # refusal of the input.
+                entry["may_exist"] = True
+                return entry, str(e)
             if saved is None:
-                return {"key": key, "result": "failed", "error": str(e)}, str(e)
+                if isinstance(e, WorkItemValidationError):
+                    # GitLab returned errors for the input. Most of these errors
+                    # repeat on a second run.
+                    entry["validation_error"] = True
+                return entry, str(e)
             warnings.append(
                 f"{key}: GitLab saved the child but reported an error: {_short(e)}"
             )
@@ -793,26 +866,18 @@ class WorkplanPublishTracks(WorkItemBaseTool):
         }
         return entry, None
 
-    async def _saved_child(
-        self, resolved: Any, key: str, warnings: List[str]
-    ) -> Optional[Dict[str, Any]]:
+    async def _saved_child(self, resolved: Any, key: str) -> Optional[Dict[str, Any]]:
         """The child of ``key`` when GitLab saved it, read by its marker.
 
-        This read only improves the report, so a failure of the read is a warning.
+        Raises:
+            Exception: The read failed, or it did not return all the children. Then the tool cannot see if the child
+                exists.
         """
-        try:
-            parent = await self._fetch_parent(
-                resolved.parent.full_path, resolved.work_item_iid
-            )
-        except Exception as e:
-            warnings.append(
-                f"{key}: could not read the child items again after the failure: "
-                f"{_short(e)}"
-            )
-            return None
-
-        children, _ = self._children(parent)
-        return next(
+        parent = await self._fetch_parent(
+            resolved.parent.full_path, resolved.work_item_iid
+        )
+        children, total = self._children(parent)
+        saved = next(
             (
                 child
                 for child in children
@@ -820,6 +885,28 @@ class WorkplanPublishTracks(WorkItemBaseTool):
             ),
             None,
         )
+        # The children that this run creates can push the count past one page.
+        past_page = _past_page(children, total)
+        if saved is None and past_page:
+            raise ToolException(_past_page_text(*past_page))
+        return saved
+
+    async def _children_past_page(self, resolved: Any) -> Optional[tuple[int, int]]:
+        """The count of all children and of the children on the page, when the page does not hold all of them.
+
+        Then ``_plan`` refuses a second run. This read gives the count after the last create. It also works when the read
+        after a failed create failed, and it sees the children that someone adds during the run. A failed read gives
+        ``None``, so the note keeps its default advice.
+        """
+        try:
+            parent = await self._fetch_parent(
+                resolved.parent.full_path, resolved.work_item_iid
+            )
+        except Exception as e:
+            log.warning("workplan children count read failed", error=str(e))
+            return None
+        children, total = self._children(parent)
+        return _past_page(children, total)
 
     async def _check_links(
         self,
@@ -890,8 +977,8 @@ class WorkplanPublishTracks(WorkItemBaseTool):
     async def _finish(self, parent_url: str, result: Dict[str, Any]) -> str:
         """Tell the author when the outcome needs a human to check it.
 
-        The planner announces the plan before this step runs, so a skip for the type, a refusal, a partial run or a
-        missing link would otherwise show only in the session log.
+        The planner announces the plan before this step runs, so a skip for the type, a refusal, a failed or partial run
+        or a missing link would otherwise show only in the session log.
 
         The note goes through ``create_work_item_note`` with the options the flow pins for every note it posts: not
         internal, and as a discussion a human can resolve. That tool also raises when GitLab rejects the note.
