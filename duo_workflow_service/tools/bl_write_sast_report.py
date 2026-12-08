@@ -811,6 +811,13 @@ def _coverage_record(raw: Any) -> Optional[dict]:
     return raw if isinstance(raw, dict) else None
 
 
+def _stage_name(label: Optional[str], *, capitalize: bool = False) -> str:
+    """How a coverage sentence refers to the stage: its label when set, else "this stage"."""
+    if label:
+        return f"The {label}" if capitalize else f"the {label}"
+    return "This stage" if capitalize else "this stage"
+
+
 #: The two passes that fan out over discovered file groups. They cap the same units, so a bound cap
 #: on either is one scan-limit fact.
 _FILE_GROUP_NOUN = "file groups"
@@ -870,23 +877,32 @@ def _coverage_sentences(
     completed: int,
     errored: int,
     unread: int = 0,
+    stage_label: Optional[str] = None,
     scan_effort: Optional[str] = None,
 ) -> dict:
     """Human-readable coverage sentences for the stage: `summary`, and `truncation`/`loss` when they apply.
 
-    `truncation` fires only when the pre-cap `emitted` exceeded what was
-    dispatched -- a cap that BOUND is a choice worth disclosing. `loss` fires
-    when units were discarded unread, which is a defect, and is kept separate
-    so the two never read alike.
+    `truncation` fires when fewer units were dispatched than the pre-cap
+    `emitted`. A cap that BOUND is a choice worth disclosing. A cap of 0
+    (`dispatched == 0`) is a tier turning the stage off, and gets its own
+    sentence. `loss` fires when units were discarded unread, which is a defect,
+    and is kept separate so the two never read alike. A `stage_label` names the stage in the `summary` and
+    stage-off sentences; without one they say "this stage".
     """
     out: dict = {
         "summary": (
             f"Reviewed {completed - unread} of {dispatched} {noun}."
             if dispatched
-            else f"No {noun} were dispatched for this stage."
+            else f"No {noun} were dispatched for {_stage_name(stage_label)}."
         )
     }
-    if emitted is not None and emitted > dispatched:
+    if emitted and dispatched == 0:
+        # A cap of 0 is how a tier turns a stage off, not a budget that bound.
+        out["truncation"] = (
+            f"{_stage_name(stage_label, capitalize=True)} does not run at this scan "
+            f"effort level: none of the {emitted} {noun} were sent for review."
+        )
+    elif emitted is not None and emitted > dispatched:
         out["truncation"] = _truncation_sentence(noun, emitted, dispatched, scan_effort)
     lost = errored + unread
     if lost:
@@ -908,11 +924,11 @@ def _coverage_messages(
     """``scan.messages`` entries disclosing what each stage actually covered.
 
     One ``info`` entry per stage saying how much of what it was given it
-    reviewed, a ``warn`` entry when that stage's cap actually bound, and a
-    ``warn`` entry whenever that stage's results are missing units whose
-    findings it could not read. A scan-limit sentence identical to one already
-    written is dropped: the two file-group passes cap the same units, and that
-    is one fact.
+    reviewed, a ``warn`` entry whenever that stage's cap bound or turned the
+    stage off, and a ``warn`` entry whenever that stage's results are missing
+    units whose findings it could not read. A scan-limit sentence identical to one
+    already written is dropped: the two file-group passes cap the same units, and
+    that is one fact.
     """
     messages: List[dict] = []
     seen_warnings: set[str] = set()
@@ -935,6 +951,7 @@ def _coverage_messages(
             completed=record.get("completed") or 0,
             errored=record.get("errored") or 0,
             unread=record.get("unread") or 0,
+            stage_label=record.get("stage_label") or None,
             scan_effort=scan_effort,
         )
         messages.append({"level": "info", "value": sentences["summary"]})

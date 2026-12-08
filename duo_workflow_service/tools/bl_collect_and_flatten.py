@@ -5,7 +5,7 @@ Publishes two keys:
 - `final_answer`: the list of the finding dicts of every readable unit
     answer, flattened in unit order.
 - `coverage`: the per-stage counts (emitted/dispatched/completed/errored/unread)
-    and the stage's `unit_noun`. `bl_write_sast_report` turns them into the
+    and the stage's `unit_noun` and `stage_label`. `bl_write_sast_report` turns them into the
     report's coverage sentences.
 """
 
@@ -131,6 +131,11 @@ class BlCollectAndFlattenInput(BaseModel):
         description="What this stage's units are (e.g. 'findings' for a stage "
         "that fans out over findings), for the report's coverage sentences.",
     )
+    stage_label: Optional[str] = Field(
+        default=None,
+        description="What this stage is called (e.g. 'sibling comparison pass'), "
+        "for the report's coverage sentences. Omitted: they say 'this stage'.",
+    )
 
 
 class BlCollectAndFlatten(DuoBaseTool):
@@ -167,6 +172,7 @@ class BlCollectAndFlatten(DuoBaseTool):
         failed: int,
         emitted_count: Optional[int] = None,
         unit_noun: Optional[str] = None,
+        stage_label: Optional[str] = None,
         verdict_items: Optional[List[Any]] = None,
     ) -> dict:
         # A failed unit's entry is only its `for_each_error` record, so it has no
@@ -206,6 +212,7 @@ class BlCollectAndFlatten(DuoBaseTool):
                 "errored": failed,
                 "unread": succeeded - (len(read) - len(garbled)),
                 "unit_noun": unit_noun,
+                "stage_label": stage_label,
                 # Result positions that were read, so a consumer can tell which
                 # units actually got reviewed.
                 "reviewed_indexes": [i for i, found in read if found is not None],

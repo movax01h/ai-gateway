@@ -260,13 +260,39 @@ class TestFanOutCaps:
             assert dial.get("optional") is True, stage
             assert set(_stage_tiers(stage)) == set(bl.SCAN_EFFORT_TIERS), stage
 
-    def test_both_scan_stages_share_one_tier_table(self):
-        assert _stage_tiers("map_reviews") == _stage_tiers("sibling_scan")
+    def test_both_scan_stages_share_one_tier_table_except_low_sibling(self):
+        # At low the sibling scan is switched off (cap 0); every other tier matches the map stage.
+        map_tiers = _stage_tiers("map_reviews")
+        sibling_tiers = _stage_tiers("sibling_scan")
+        assert sibling_tiers["low"] == 0
+        assert {k: v for k, v in sibling_tiers.items() if k != "low"} == {
+            k: v for k, v in map_tiers.items() if k != "low"
+        }
 
-    def test_standard_is_the_default_cap_and_tiers_are_monotone(self):
+    @pytest.mark.parametrize(
+        ("stage", "expected"),
+        [
+            ("map_reviews", {"low": 24, "standard": 62, "high": 150}),
+            ("sibling_scan", {"low": 0, "standard": 62, "high": 150}),
+            ("triage", {"low": 80, "standard": 200, "high": 400}),
+        ],
+    )
+    def test_each_stage_ships_its_tier_table(self, stage, expected):
+        assert _stage_tiers(stage) == expected
+
+    def test_high_is_the_default_cap_and_tiers_are_monotone(self):
         tiers = _stage_tiers("map_reviews")
-        assert tiers["standard"] == DEFAULT_FAN_OUT_CAP
+        assert tiers["high"] == DEFAULT_FAN_OUT_CAP
         assert tiers["low"] < tiers["standard"] < tiers["high"]
+
+    @pytest.mark.parametrize("effort", ["low", "LOW", " Low "])
+    def test_low_gives_the_sibling_scan_an_empty_unit_list(self, effort):
+        cap = resolve_effective_max_units(
+            max_units=_stage_cap("sibling_scan"),
+            max_units_tiers=_stage_tiers("sibling_scan"),
+            scan_effort=effort,
+        )
+        assert cap == 0
 
     @pytest.mark.parametrize("stage", FAN_OUT_STAGES)
     @pytest.mark.parametrize("scan_effort", [None, "unrecognized"])
@@ -292,14 +318,14 @@ class TestFanOutCaps:
         for tier, scan_cap in _stage_tiers("map_reviews").items():
             assert triage[tier] >= scan_cap, tier
 
-    def test_standard_discovery_pool_equals_the_no_scan_effort_pool(self):
+    def test_high_discovery_pool_equals_the_no_scan_effort_pool(self):
         literals = {
             name: int(value)
             for name, value in _literals("discover_units").items()
             if name in ("files_per_unit", "max_units")
         }
         assert (
-            bl.resolve_scan_effort("standard", **literals)[:2]
+            bl.resolve_scan_effort("high", **literals)[:2]
             == bl.resolve_scan_effort(None, **literals)[:2]
         )
 
@@ -391,9 +417,9 @@ class TestDiscoveryDials:
     @pytest.mark.parametrize(
         ("scan_effort", "pair"),
         [
-            ("low", (4, 4)),
-            ("standard", (2, 1)),
-            ("high", (4, 1)),
+            ("low", (1, 1)),
+            ("standard", (4, 4)),
+            ("high", (2, 1)),
             (None, (1, 1)),
             ("unrecognized", (1, 1)),
         ],
@@ -674,6 +700,18 @@ class TestResponseSchemas:
             assert inputs["failed"] == f"context:{stage}.failed"
             assert not declared["succeeded"].get("optional")
             assert not declared["failed"].get("optional")
+
+    def test_every_collect_step_names_its_stage_for_the_coverage_sentences(self):
+        labels = {
+            stage: _literals(f"{stage}_collect")["stage_label"]
+            for stage in FAN_OUT_STAGES
+        }
+
+        assert labels == {
+            "map_reviews": "main scan",
+            "sibling_scan": "sibling comparison pass",
+            "triage": "per-finding check",
+        }
 
     def test_the_file_group_collect_steps_say_the_noun_the_warning_checks_for(self):
         # The scan-limit warning fires only for this noun, so renaming either

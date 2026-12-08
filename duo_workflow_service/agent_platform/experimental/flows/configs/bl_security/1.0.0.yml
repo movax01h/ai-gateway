@@ -127,7 +127,7 @@ components:
         as: "max_units"
         literal: true
       - from: >-
-          {"low": 62, "standard": 150, "high": 400}
+          {"low": 24, "standard": 62, "high": 150}
         as: "max_units_tiers"
         literal: true
       - from: "context:inputs.agent_platform_bl_security_context.scan_effort"
@@ -186,12 +186,16 @@ components:
       - from: "file groups"
         as: "unit_noun"
         literal: true
+      - from: "main scan"
+        as: "stage_label"
+        literal: true
     ui_log_events:
       - "on_tool_execution_success"
       - "on_tool_execution_failed"
 
   # Second scan pass over the same units, comparing each handler's guard with
   # its siblings'. Its findings are merged with map_reviews' in adjudicate.
+  # At scan_effort low the cap is 0, so this pass emits no units.
   - name: "sibling_scan_prep"
     type: DeterministicStepComponent
     tool_name: "bl_prioritize_and_cap"
@@ -202,7 +206,7 @@ components:
         as: "max_units"
         literal: true
       - from: >-
-          {"low": 62, "standard": 150, "high": 400}
+          {"low": 0, "standard": 62, "high": 150}
         as: "max_units_tiers"
         literal: true
       - from: "context:inputs.agent_platform_bl_security_context.scan_effort"
@@ -261,6 +265,9 @@ components:
       - from: "file groups"
         as: "unit_noun"
         literal: true
+      - from: "sibling comparison pass"
+        as: "stage_label"
+        literal: true
     ui_log_events:
       - "on_tool_execution_success"
       - "on_tool_execution_failed"
@@ -293,7 +300,7 @@ components:
         as: "max_units"
         literal: true
       - from: >-
-          {"low": 200, "standard": 400, "high": 550}
+          {"low": 80, "standard": 200, "high": 400}
         as: "max_units_tiers"
         literal: true
       - from: "context:inputs.agent_platform_bl_security_context.scan_effort"
@@ -347,6 +354,9 @@ components:
         optional: true
       - from: "findings"
         as: "unit_noun"
+        literal: true
+      - from: "per-finding check"
+        as: "stage_label"
         literal: true
     ui_log_events:
       - "on_tool_execution_success"
@@ -498,10 +508,10 @@ flow:
         scan_effort:
           type: string
           description: >-
-            Scan effort tier - low|standard|high. Selects the fan-out cap (the
-            coverage knob) and the discovery unit pool. Omitted or unrecognized
-            keeps the fan-out cap at 150, as standard does, but uses a 1x
-            context pool where standard uses 2x.
+            Scan effort tier - low|standard|high. Selects the fan-out caps (the
+            coverage knob) and the discovery unit pool. low skips the sibling scan
+            pass (cap 0); standard has the deepest context pool (4x). Omitted or
+            unrecognized uses a cap of 150 for every stage and a 1x context pool.
           optional: true
         target_files:
           type: string
