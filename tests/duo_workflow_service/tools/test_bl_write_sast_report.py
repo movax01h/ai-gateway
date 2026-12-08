@@ -258,6 +258,31 @@ class TestModelDetail:
         assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
 
     @pytest.mark.asyncio
+    async def test_the_model_message_keeps_the_level_when_a_findings_cap_binds(
+        self, bl_writer
+    ):
+        # A findings cap is not a file-group step and its warning names no level, so the
+        # model line keeps it.
+        self._set_model()
+        report = json.loads(
+            await self._written_report(
+                bl_writer,
+                scan_effort="low",
+                triage_coverage={
+                    "emitted": 432,
+                    "dispatched": 150,
+                    "completed": 150,
+                    "errored": 0,
+                    "unread": 0,
+                    "unit_noun": "findings",
+                },
+            )
+        )
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
+
+    @pytest.mark.asyncio
     async def test_the_model_message_leaves_the_level_to_a_bound_cap_warning(
         self, bl_writer
     ):
@@ -414,8 +439,9 @@ class TestBuildReport:
         assert "reviewed_files" not in scan
 
     def test_the_model_row_names_the_model_and_effort(self, bl_writer):
+        # `model` is the bare name; the row adds the effort from `scan_effort`.
         report = bl_writer._build_report(
-            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low scan effort)"
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5", scan_effort="low"
         )
 
         assert report["vulnerabilities"][0]["details"] == {
