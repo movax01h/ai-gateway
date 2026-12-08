@@ -7860,7 +7860,7 @@ async def test_execute_workflow_denies_replayed_restricted_model_header(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("flow_enabled")
+@pytest.mark.usefixtures("flow_enabled", "cloud_gateway")
 @patch("duo_workflow_service.server.AbstractWorkflow")
 @patch("duo_workflow_service.server.resolve_flow")
 async def test_execute_workflow_logs_the_client_feature_of_the_flow(
@@ -7901,6 +7901,7 @@ async def test_execute_workflow_logs_the_client_feature_of_the_flow(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("cloud_gateway")
 @patch("duo_workflow_service.server.AbstractWorkflow")
 @patch("duo_workflow_service.server.resolve_flow")
 async def test_execute_workflow_logs_an_inline_flow_as_a_client_flow(
