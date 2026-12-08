@@ -79,6 +79,8 @@ FAN_OUT_TYPE = "AgentComponent"
 SHIPPED_MAX_CONCURRENCY = {"map_reviews": 32, "sibling_scan": 32, "triage": 40}
 
 DETECT_PROMPT_ID = "security_scan_detect"
+SIBLING_PROMPT_ID = "security_scan_sibling"
+TRIAGE_PROMPT_ID = "finding_adjudicator"
 
 SCOPE_TAG = re.compile(r"<scope>(.*?)</scope>", re.DOTALL)
 # The answer tool each findings prompt ends on, by prompt id.
@@ -671,6 +673,45 @@ class TestEveryPromptTreatsRepositoryContentAsData:
             if (match := CONTENT_HANDLING_TAG.search(_prompt_system(p.prompt_id)))
         }
         assert len(set(blocks.values())) == 1, blocks
+
+
+@pytest.mark.parametrize("prompt_id", [DETECT_PROMPT_ID, SIBLING_PROMPT_ID])
+def test_the_scan_prompts_report_flaws_that_look_deliberate(prompt_id):
+    """Training and demo apps document their flaws; the reviewers must not drop them for it."""
+    system = " ".join(_prompt_system(prompt_id).split())
+    assert (
+        "Report every in-scope vulnerability that meets the gates, including ones that look"
+        " intentional, documented, or part of a training or demo level." in system
+    )
+    assert "Whether a flaw looks deliberate is not a reason to drop it." in system
+
+
+INTENTIONAL_FLAWS_TAG = re.compile(
+    r"<intentional_flaws>(.*?)</intentional_flaws>", re.DOTALL
+)
+
+
+def test_the_scan_prompts_carry_the_same_deliberate_flaws_block():
+    """Detect and sibling share the rule, so an edit to one must reach the other."""
+    blocks = [
+        INTENTIONAL_FLAWS_TAG.search(_prompt_system(prompt_id))
+        for prompt_id in (DETECT_PROMPT_ID, SIBLING_PROMPT_ID)
+    ]
+    assert all(blocks), blocks
+    assert len({" ".join(block.group(1).split()) for block in blocks}) == 1
+
+
+def test_triage_does_not_drop_flaws_for_looking_deliberate():
+    """Triage read "deliberately public endpoint" in DROP-5 as covering planted training flaws."""
+    system = " ".join(_prompt_system(TRIAGE_PROMPT_ID).split())
+    assert (
+        "Whether a flaw looks deliberate is not by itself a reason to DROP it" in system
+    )
+    assert "the DROP classes still apply to what the code does" in system
+    assert (
+        'the "deliberately public endpoint" in DROP-5 means an endpoint built to serve'
+        " every caller, not a flaw that looks planted." in system
+    )
 
 
 class TestResponseSchemas:
