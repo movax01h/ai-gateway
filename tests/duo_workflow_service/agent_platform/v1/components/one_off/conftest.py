@@ -204,7 +204,5 @@ def mock_ai_message_with_tool_calls_fixture(mock_tool_call):
 
 @pytest.fixture(name="mock_ai_message_no_tool_calls")
 def mock_ai_message_no_tool_calls_fixture():
-    """Fixture for mock AI message without tool calls."""
-    mock_message = Mock(spec=AIMessage)
-    mock_message.tool_calls = []
-    return mock_message
+    """Fixture for an AI message without tool calls."""
+    return AIMessage(content="", tool_calls=[])

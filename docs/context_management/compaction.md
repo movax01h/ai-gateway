@@ -261,6 +261,8 @@ disabled it is the sole optimizer; when compaction is enabled it follows
 `NativeWebHistoryOptimizer` always runs as the first stage. It converts provider-run
 web results in any message that wasn't stored through `native_web_history.to_history`
 into the same provider-neutral form, so compaction and trimming only see that form.
+Manual `/compact` runs outside the pipeline, so it applies the same conversion
+(`drop_unsecured_native_blocks`) to the history before summarizing it.
 
 This terminal trim stage catches two failure modes that compaction alone cannot
 handle:

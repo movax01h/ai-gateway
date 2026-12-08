@@ -29,6 +29,7 @@ from duo_workflow_service.entities.server_tool_blocks import (
     _is_anthropic_server_tool_use_block,
     source_links,
 )
+from duo_workflow_service.security.prompt_security import PromptSecurity
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.security.secret_redaction import redact_secrets
 from duo_workflow_service.security.tool_output_security import (
@@ -252,7 +253,7 @@ def _collect(block: Any, pending: list[_Pending]) -> None:
 
 
 def _secure(content: list) -> None:
-    """Scan and sanitize every readable string in *content*, one call per native tool kind present.
+    """Sanitize every readable string in *content* and scan them, one scan per native tool kind present.
 
     Mutates the already-copied blocks in place, writing back only keys that existed.
     """
@@ -267,11 +268,18 @@ def _secure(content: list) -> None:
         by_tool.setdefault(item.tool_name, []).append(item)
 
     for tool_name, group in by_tool.items():
-        values = [item.value for item in group]
-        sanitized = apply_security_scanning(
-            response=redact_secrets(response=values, tool_name=tool_name),
+        values = redact_secrets(
+            response=[item.value for item in group], tool_name=tool_name
+        )
+        # Scanned as one joined string: in LOG_ONLY a list gets one background scan per string, so a single search
+        # would cost dozens of scanner calls. Only the per-string sanitization below is written back.
+        apply_security_scanning(
+            response="\n".join(values),
             tool_name=tool_name,
             trust_level=ToolTrustLevel.UNTRUSTED_EXTERNAL,
+        )
+        sanitized = PromptSecurity.apply_security_to_tool_response(
+            response=values, tool_name=tool_name
         )
         for item, value in zip(group, sanitized):
             item.write(value)

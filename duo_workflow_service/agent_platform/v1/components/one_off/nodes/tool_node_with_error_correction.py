@@ -23,6 +23,7 @@ from duo_workflow_service.agent_platform.v1.state import (
     merge_nested_dict,
 )
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
+from duo_workflow_service.entities.native_web_history import answer_text
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.security.prompt_security import SecurityException
@@ -133,7 +134,8 @@ class ToolNodeWithErrorCorrection:  # pylint: disable=too-many-instance-attribut
         """
         last_message = conversation_history[-1] if conversation_history else None
         if last_message:
-            reasoning_content = last_message.text
+            # The stored completion carries `to_history` notes, which aren't the model's reasoning.
+            reasoning_content = answer_text(last_message)
             if reasoning_content:
                 self._ui_history.log.warning(
                     message=reasoning_content,

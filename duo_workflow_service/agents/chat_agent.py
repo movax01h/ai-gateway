@@ -35,7 +35,10 @@ from duo_workflow_service.conversation.history_optimizer.optimizers.compaction i
 from duo_workflow_service.conversation.history_optimizer.pipeline import (
     HistoryOptimizerPipeline,
 )
-from duo_workflow_service.entities.native_web_history import to_history
+from duo_workflow_service.entities.native_web_history import (
+    drop_unsecured_native_blocks,
+    to_history,
+)
 from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolResults,
@@ -735,7 +738,10 @@ class ChatAgent:
                 ],
             }
 
-        history = state["conversation_history"].get(self.name, [])
+        # `/compact` returns before the optimizer pipeline, so it needs the pipeline's native web backstop itself.
+        history = drop_unsecured_native_blocks(
+            state["conversation_history"].get(self.name, [])
+        )
         history_to_compact = history[:-1]
 
         if not history_to_compact:

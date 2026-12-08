@@ -240,7 +240,11 @@ class TestScanCoverage:
             )
             secured = to_history(message)
 
-        mock_scan.assert_called()
+        # One background scan for the whole fetch result, not one per string.
+        mock_scan.assert_called_once()
+        [scanned] = mock_scan.call_args.args
+        assert isinstance(scanned, str)
+        assert "Page." in scanned
         document = secured.content[1]["content"]["content"]
         assert TAGGED_TEXT not in document["source"]["data"]
 
@@ -279,11 +283,12 @@ def _no_checks():
 
 @contextmanager
 def _scan_calls():
-    """Record the strings each ``apply_security_scanning`` call from ``to_history`` gets, one entry per call."""
+    """Record the text each ``apply_security_scanning`` call from ``to_history`` gets, one entry per call."""
     calls: list[str] = []
 
     def record(*, response, tool_name, trust_level):
-        calls.append(" ".join(response))
+        assert isinstance(response, str), "each tool kind is scanned as one string"
+        calls.append(response)
         return apply_security_scanning(
             response=response, tool_name=tool_name, trust_level=trust_level
         )
