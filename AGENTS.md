@@ -611,20 +611,13 @@ feedback):
 
 ### MR Template
 
-The default template (`.gitlab/merge_request_templates/Default.md`) includes:
+Base every MR description on a template in `.gitlab/merge_request_templates/`, using `Default.md`
+unless a more specific template fits. Fill in every section unless its HTML comment marks it
+optional, and follow the instructions in those comments, including writing each section for humans
+first. Some tools don't apply the template when you give them a description, so read the template
+file yourself.
 
-**Required sections**:
-
-- What does this MR do and why?
-- How to set up and validate locally (numbered steps strongly suggested)
-
-**Checklist**:
-
-- Tests added for new functionality
-- Documentation added/updated
-- Executor implementation verified (if applicable)
-
-**Labels**: The template applies none (its only quick action is `/assign me`). Add `/label` quick
+**Labels**: `Default.md` applies none (its only quick action is `/assign me`). Add `/label` quick
 actions yourself: the owning group's `group::` label (for example `~"group::ai core infra"`) and
 exactly one type label: `~"type::bug"`, `~"type::feature"`, or `~"type::maintenance"`.
 
