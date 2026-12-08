@@ -5,7 +5,7 @@ import json
 import os
 import signal
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterable, List, Optional, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
@@ -122,6 +122,8 @@ from duo_workflow_service.server import (
     FETCHED_FLOW_BINDING_DETAILS,
     WORKFLOW_TASK_NAME_PREFIX,
     DuoWorkflowService,
+    _cancel_as_infra_stop,
+    _configured_stream_limit_s,
     _extract_error_message,
     _flow_config_digest,
     _is_gitlab_com_instance_token,
@@ -129,6 +131,7 @@ from duo_workflow_service.server import (
     _restricted_access_flow_from_proof,
     _restricted_flow_instance_uids,
     _restricted_flow_proof_verifier,
+    _stream_limit_seconds_for,
     _workflow_binding_matches,
     clean_start_request,
     drain_workflow_tasks,
@@ -158,6 +161,7 @@ from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     DWS_SERVER_SHUTDOWN_STOP_REASON,
+    DWS_STREAM_LIMIT_STOP_REASON,
     OUTGOING_MESSAGE_TOO_LARGE,
     AdditionalContext,
 )
@@ -1484,6 +1488,13 @@ def _cyclic_error() -> BaseException:
             AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
             False,
             DWS_SERVER_SHUTDOWN_STOP_REASON,
+            grpc.StatusCode.UNAVAILABLE,
+            "workflow execution interrupted:",
+        ),
+        (
+            AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+            False,
+            DWS_STREAM_LIMIT_STOP_REASON,
             grpc.StatusCode.UNAVAILABLE,
             "workflow execution interrupted:",
         ),
@@ -3529,6 +3540,394 @@ async def test_drain_workflow_tasks_logs_tasks_still_running_after_timeout():
 
     release.set()
     await task
+
+
+@pytest.fixture(name="stream_limit_env")
+def stream_limit_env_fixture():
+    with ExitStack() as stack:
+
+        def set_stream_limit(value: str) -> None:
+            stack.enter_context(
+                patch.dict(os.environ, {"DUO_WORKFLOW_STREAM_LIMIT_S": value})
+            )
+            _configured_stream_limit_s.cache_clear()
+
+        yield set_stream_limit
+    _configured_stream_limit_s.cache_clear()
+
+
+_BL_SECURITY_REGISTRY_REQUEST = RegistryFlowRequest(
+    config_id="bl_security", schema_version="experimental", version="1.0.0"
+)
+
+
+@pytest.mark.parametrize(
+    ("flow_request", "expected"),
+    [
+        (_BL_SECURITY_REGISTRY_REQUEST, 3420.0),
+        (
+            RegistryFlowRequest(
+                config_id="developer", schema_version="v1", version="1.0.0"
+            ),
+            0.0,
+        ),
+        (
+            InlineFlowRequest(
+                config_struct=struct_pb2.Struct(),
+                schema_version="v1",
+                workflow_definition="bl_security",
+            ),
+            0.0,
+        ),
+        (FetchedFlowRequest(workflow_definition="bl_security"), 0.0),
+        (LegacyWorkflowRequest(workflow_definition="software_development"), 0.0),
+    ],
+    ids=["registry_bl_security", "registry_other", "inline", "catalog", "legacy"],
+)
+def test_stream_limit_seconds_for_applies_only_to_resumable_registry_flows(
+    stream_limit_env, flow_request, expected
+):
+    stream_limit_env("3420")
+
+    assert _stream_limit_seconds_for(flow_request) == expected
+
+
+@pytest.mark.parametrize("stream_limit", ["", "0"])
+def test_stream_limit_seconds_for_is_off_when_unset(stream_limit_env, stream_limit):
+    stream_limit_env(stream_limit)
+
+    with patch("duo_workflow_service.server.log") as mock_log:
+        assert _stream_limit_seconds_for(_BL_SECURITY_REGISTRY_REQUEST) == 0.0
+
+    mock_log.warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "stream_limit", ["59.9", "3600", "-5", "nan", "inf", "not-a-number"]
+)
+def test_stream_limit_seconds_for_rejects_values_out_of_range(
+    stream_limit_env, stream_limit
+):
+    stream_limit_env(stream_limit)
+
+    with patch("duo_workflow_service.server.log") as mock_log:
+        assert _stream_limit_seconds_for(_BL_SECURITY_REGISTRY_REQUEST) == 0.0
+        assert _stream_limit_seconds_for(_BL_SECURITY_REGISTRY_REQUEST) == 0.0
+
+    mock_log.warning.assert_called_once()
+
+
+@pytest.mark.parametrize("stream_limit", ["60", "3599"])
+def test_stream_limit_seconds_for_accepts_range_bounds(stream_limit_env, stream_limit):
+    stream_limit_env(stream_limit)
+
+    assert _stream_limit_seconds_for(_BL_SECURITY_REGISTRY_REQUEST) == float(
+        stream_limit
+    )
+
+
+async def _run_with_stream_limit(
+    mock_abstract_workflow_class,
+    mock_resolve_flow,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+    stream_limit: float,
+    run_forever: bool,
+    later_client_events: Optional[list] = None,
+    keep_client_stream_open: bool = True,
+    outbox_drain_s: float = 0.0,
+    run_s: float = 0.01,
+    teardown_s: float = 0.0,
+) -> MonitoringContext:
+    """Run ExecuteWorkflow with a stream limit and return the call's MonitoringContext.
+
+    A cancelled run takes 0.1s to finish, so a 0.05s timer fires while an earlier stop is still under way.
+    """
+    run_finished = asyncio.Event()
+    mock_workflow = mock_abstract_workflow_class.return_value
+    mock_workflow.last_error = None
+    mock_workflow.last_gitlab_status = "running"
+    mock_workflow.cleanup = AsyncMock()
+    mock_workflow.successful_execution = MagicMock(return_value=not run_forever)
+    # A bare MagicMock attribute is truthy and would silently disable the cut.
+    mock_workflow.graph_ended = False
+
+    async def run(_goal):
+        try:
+            if teardown_s:
+                mock_workflow.graph_ended = True
+                await asyncio.sleep(teardown_s)
+            if run_forever:
+                await asyncio.Event().wait()
+            # A short run gives a wrongly scheduled zero-delay timer the chance to fire.
+            if run_s:
+                await asyncio.sleep(run_s)
+        except asyncio.CancelledError as e:
+            mock_workflow.last_error = e
+            await asyncio.sleep(0.1)
+        finally:
+            run_finished.set()
+
+    async def get_from_outbox():
+        await run_finished.wait()
+        await asyncio.sleep(outbox_drain_s)
+        return OutboxSignal.NO_MORE_OUTBOUND_REQUESTS
+
+    mock_workflow.run = run
+    mock_workflow.get_from_outbox = get_from_outbox
+    mock_resolve_flow.return_value = ResolvedFlow(factory=mock_abstract_workflow_class)
+
+    async def client_stream():
+        yield start_workflow_client_event
+        for event in later_client_events or []:
+            yield event
+        if keep_client_stream_open:
+            await asyncio.Event().wait()
+
+    monitoring_context = MonitoringContext()
+    token = current_monitoring_context.set(monitoring_context)
+    try:
+        with patch(
+            "duo_workflow_service.server._stream_limit_seconds_for",
+            return_value=stream_limit,
+        ):
+            result = servicer.ExecuteWorkflow(
+                client_stream(),
+                mock_context,
+                internal_event_client=create_mock_internal_event_client(),
+            )
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(result), timeout=5)
+    finally:
+        current_monitoring_context.reset(token)
+    return monitoring_context
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_stream_limit_ends_stream_as_resumable(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    monitoring_context = await _run_with_stream_limit(
+        mock_abstract_workflow_class,
+        mock_resolve_flow,
+        start_workflow_client_event,
+        mock_context,
+        servicer,
+        stream_limit=0.05,
+        run_forever=True,
+    )
+
+    last_error = mock_abstract_workflow_class.return_value.last_error
+    assert str(last_error) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
+    assert monitoring_context.workflow_stop_reason == DWS_STREAM_LIMIT_STOP_REASON
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.UNAVAILABLE)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server._cancel_as_infra_stop")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_without_stream_limit_schedules_no_stop(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_cancel_as_infra_stop,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    await _run_with_stream_limit(
+        mock_abstract_workflow_class,
+        mock_resolve_flow,
+        start_workflow_client_event,
+        mock_context,
+        servicer,
+        stream_limit=0.0,
+        run_forever=False,
+    )
+
+    mock_cancel_as_infra_stop.assert_not_called()
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.OK)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server._cancel_as_infra_stop")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_ending_before_stream_limit_cancels_the_timer(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_cancel_as_infra_stop,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    loop = asyncio.get_running_loop()
+    real_call_later = loop.call_later
+    stream_limit_timers = []
+
+    def record_call_later(delay, callback, *args, **kwargs):
+        handle = real_call_later(delay, callback, *args, **kwargs)
+        if getattr(callback, "__name__", "") == "end_stream_at_limit":
+            stream_limit_timers.append(handle)
+        return handle
+
+    # The limit is far beyond the run, so the timer can only stop firing by being cancelled.
+    with patch.object(loop, "call_later", record_call_later):
+        await _run_with_stream_limit(
+            mock_abstract_workflow_class,
+            mock_resolve_flow,
+            start_workflow_client_event,
+            mock_context,
+            servicer,
+            stream_limit=60.0,
+            run_forever=False,
+        )
+
+    assert len(stream_limit_timers) == 1
+    assert stream_limit_timers[0].cancelled()
+    mock_cancel_as_infra_stop.assert_not_called()
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.OK)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server._cancel_as_infra_stop")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_stream_limit_ignores_a_finished_run(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_cancel_as_infra_stop,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    # The run finishes in its first step, before any timer can fire, but the stream stays open
+    # past the limit while the outbox drains.
+    with patch("duo_workflow_service.server.log") as mock_log:
+        await _run_with_stream_limit(
+            mock_abstract_workflow_class,
+            mock_resolve_flow,
+            start_workflow_client_event,
+            mock_context,
+            servicer,
+            stream_limit=0.05,
+            run_forever=False,
+            outbox_drain_s=0.1,
+            run_s=0,
+        )
+
+    mock_cancel_as_infra_stop.assert_not_called()
+    assert (
+        call("Workflow stream reached its time limit", stream_limit_s=0.05)
+        not in mock_log.info.call_args_list
+    )
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.OK)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server._cancel_as_infra_stop")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_stream_limit_ignores_a_run_in_teardown(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_cancel_as_infra_stop,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    # The graph is done but the run task stays alive (final PATCH) past the limit.
+    with patch("duo_workflow_service.server.log") as mock_log:
+        await _run_with_stream_limit(
+            mock_abstract_workflow_class,
+            mock_resolve_flow,
+            start_workflow_client_event,
+            mock_context,
+            servicer,
+            stream_limit=0.05,
+            run_forever=False,
+            run_s=0,
+            teardown_s=0.2,
+        )
+
+    mock_cancel_as_infra_stop.assert_not_called()
+    assert (
+        call("Workflow stream reached its time limit", stream_limit_s=0.05)
+        not in mock_log.info.call_args_list
+    )
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.OK)
+
+
+@pytest.mark.asyncio
+async def test_cancel_as_infra_stop_leaves_a_finished_task_alone():
+    monitoring_context = MonitoringContext(workflow_id="wf-1")
+    token = current_monitoring_context.set(monitoring_context)
+    try:
+        task = asyncio.create_task(asyncio.sleep(0))
+    finally:
+        current_monitoring_context.reset(token)
+    await task
+
+    _cancel_as_infra_stop(task, "DWS_STREAM_LIMIT")
+
+    assert monitoring_context.workflow_stop_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("later_client_events", "keep_client_stream_open", "expected_stop_reason"),
+    [
+        (
+            [
+                contract_pb2.ClientEvent(
+                    stopWorkflow=contract_pb2.StopWorkflowRequest(
+                        reason="stop_button_click"
+                    )
+                )
+            ],
+            True,
+            "stop_button_click",
+        ),
+        # The client closing its stream cancels the run without a stop reason.
+        ([], False, None),
+    ],
+    ids=["user_stop", "client_stream_closed"],
+)
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_stream_limit_keeps_a_stop_already_under_way(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    later_client_events,
+    keep_client_stream_open,
+    expected_stop_reason,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    monitoring_context = await _run_with_stream_limit(
+        mock_abstract_workflow_class,
+        mock_resolve_flow,
+        start_workflow_client_event,
+        mock_context,
+        servicer,
+        stream_limit=0.05,
+        run_forever=True,
+        later_client_events=later_client_events,
+        keep_client_stream_open=keep_client_stream_open,
+    )
+
+    assert monitoring_context.workflow_stop_reason == expected_stop_reason
+    last_error = mock_abstract_workflow_class.return_value.last_error
+    assert str(last_error) != AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
+    assert call(grpc.StatusCode.UNAVAILABLE) not in mock_context.set_code.call_args_list
 
 
 @pytest.mark.asyncio
