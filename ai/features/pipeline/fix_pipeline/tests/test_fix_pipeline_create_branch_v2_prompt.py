@@ -18,10 +18,7 @@ from ai_gateway.prompts.base import jinja_env
 from ai_gateway.prompts.feature_roots import discover_feature_prompts
 from lib.version import resolve_version
 
-_PROMPTS_DEFINITIONS_DIR = (
-    Path(__file__).parent.parent.parent / "ai_gateway" / "prompts" / "definitions"
-)
-_PROMPT_DIR = _PROMPTS_DEFINITIONS_DIR / "fix_pipeline_create_branch"
+_PROMPT_DIR = Path(__file__).resolve().parents[1] / "prompts" / "create_branch"
 _FLOW_CONSTRAINT = "^2.0.0"
 
 # Mirrors the inputs flow 1.0.4 wires into fix_pipeline_create_branch. `agents_dot_md` and
