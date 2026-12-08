@@ -261,8 +261,8 @@ class TestModelDetail:
     async def test_the_model_message_keeps_the_level_when_a_findings_cap_binds(
         self, bl_writer
     ):
-        # A findings cap is not a file-group step and its warning names no level, so the
-        # model line keeps it.
+        # The cap here is a findings cap, and `_file_group_cap_bound` only counts the
+        # file-group noun, so the model line keeps the level.
         self._set_model()
         report = json.loads(
             await self._written_report(
@@ -281,6 +281,22 @@ class TestModelDetail:
         values = [m["value"] for m in report["scan"]["messages"]]
 
         assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
+
+    @pytest.mark.asyncio
+    async def test_the_model_message_keeps_the_level_for_an_undeclared_effort(
+        self, bl_writer
+    ):
+        # An effort the table does not know leaves `_model_detail` bare, so there is no
+        # level to drop and the line still names the model.
+        self._set_model()
+        report = json.loads(
+            await self._written_report(
+                bl_writer, scan_effort="turbo", review_coverage=_FILE_GROUP_CAP
+            )
+        )
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert "Model: Claude Sonnet 5.5" in values
 
     @pytest.mark.asyncio
     async def test_the_model_message_leaves_the_level_to_a_bound_cap_warning(
