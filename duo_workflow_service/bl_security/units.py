@@ -426,7 +426,8 @@ def groups_hash(units: List[dict]) -> str:
 def discovery_fingerprint(
     units: Any, scan_effort: Optional[Any], tuner_answer: Optional[Any]
 ) -> str:
-    """One ``scan.messages`` line: tier, groups discovered (pre-review-cap), accepted tuner additions, hash.
+    """One ``scan.messages`` line: tier, groups discovered (pre-review-cap), accepted tuner additions, hash, and the
+    content filter status when the units carry it.
 
     ``units`` is the discovery output, a list or its JSON string; anything else yields ``""`` (no line).
     """
@@ -442,10 +443,17 @@ def discovery_fingerprint(
     added = len(resolve_extra_globs(tuner_answer, log=False)) + len(
         resolve_extra_anchor_patterns(tuner_answer, log=False)
     )
+    statuses = {s for u in units if isinstance(s := u.get("content_filter"), str)}
+    if "skipped" in statuses:
+        content_filter = ", content filter skipped"
+    elif "ran" in statuses:
+        content_filter = ", content filter ran"
+    else:
+        content_filter = ""
     return (
         f"Discovery: effort {tier if tier in SCAN_EFFORT_TIERS else 'default'}, "
         f"{len(units)} file groups discovered, {added} tuner-accepted globs/anchors, "
-        f"groups hash {groups_hash(units)}"
+        f"groups hash {groups_hash(units)}{content_filter}"
     )
 
 

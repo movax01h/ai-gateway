@@ -40,6 +40,10 @@ def _execute(**kwargs):
     return asyncio.run(_tool()._execute(**kwargs))
 
 
+def _without_filter_status(units):
+    return [{k: v for k, v in u.items() if k != "content_filter"} for u in units]
+
+
 def _glob_match(path, pattern):
     """How ``find_files`` matches, as observed with ``rg --files -g``.
 
@@ -632,8 +636,24 @@ class TestExecuteContentFilter:
     def test_a_missing_search_program_degrades_to_todays_behaviour(self, monkeypatch):
         off = self._run(monkeypatch, matched=None)
         degraded = self._run(monkeypatch, matched=None, content_filter="true")
-        assert degraded == off
+        assert _without_filter_status(degraded) == off
         assert degraded
+
+    @pytest.mark.parametrize(
+        ("matched", "content_filter", "status"),
+        [
+            (None, "true", "skipped"),
+            (set(_big_repo_paths()), "true", "ran"),
+            (set(_big_repo_paths()), None, None),
+        ],
+    )
+    def test_the_filter_status_rides_on_every_unit(
+        self, monkeypatch, matched, content_filter, status
+    ):
+        units = self._run(monkeypatch, matched=matched, content_filter=content_filter)
+
+        assert units
+        assert [u.get("content_filter") for u in units] == [status] * len(units)
 
 
 class TestExtraAnchorsAreAdditiveNotSubstitutive:
@@ -878,7 +898,7 @@ class TestSearchReadsTheNodeExecutorEnvelope:
         _install(monkeypatch, paths, search=search)
         filtered = _execute(files_per_unit=8, max_units=40, content_filter="true")
         unfiltered = _execute(files_per_unit=8, max_units=40)
-        assert filtered == unfiltered
+        assert _without_filter_status(filtered) == unfiltered
 
     def test_a_size_limited_search_is_no_content_signal(self, monkeypatch):
         out = (
