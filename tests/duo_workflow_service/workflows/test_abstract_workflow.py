@@ -1862,6 +1862,8 @@ def test_track_internal_event(workflow, internal_event_client: Mock):
         (WorkflowStatusEventEnum.RESUME, True, False),
     ],
 )
+# None: GitLab older than 19.4 sends no sourceType, so the config's source_type is None.
+@pytest.mark.parametrize("source_type", ["flow_trigger", None])
 @patch("duo_workflow_service.workflows.abstract_workflow.track_routing_decision")
 @patch("duo_workflow_service.workflows.abstract_workflow.route_default_model")
 async def test_route_default_model_only_on_start(
@@ -1872,18 +1874,25 @@ async def test_route_default_model_only_on_start(
     status_event,
     routed,
     tracked,
+    source_type,
 ):
     decision = MagicMock()
     mock_route.return_value = decision if routed else None
     workflow._internal_event_client = internal_event_client
     workflow._project = None
+    workflow._workflow_config.pop("source_type", None)
+    if source_type:
+        workflow._workflow_config["source_type"] = source_type
 
     await workflow._route_default_model("Fix the typo", status_event)
 
     assert mock_route.called == (status_event == WorkflowStatusEventEnum.START)
     if tracked:
         mock_track.assert_called_once_with(
-            decision, "test-workflow-id", internal_event_client
+            decision,
+            "test-workflow-id",
+            internal_event_client,
+            source_type=source_type,
         )
     else:
         mock_track.assert_not_called()
