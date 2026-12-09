@@ -7,7 +7,7 @@ from typing import Any, Literal, Optional, Type
 
 import structlog
 from langchain_core.tools import ToolException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 
@@ -18,6 +18,8 @@ LINE_MATCH_THRESHOLD = 3
 # gitlab-org/gitlab#604316: cap the number of files fetched for inline anchoring
 # (100 covers 99.8% of measured MRs; keeps the page loop bounded on mega-MRs).
 MAX_REVIEW_FILES = 100
+
+_BARE_CWE_REFERENCE = re.compile(r"\[CWE-(\d+)\](?!\()")
 
 
 @dataclass
@@ -271,6 +273,16 @@ class MrReviewComment(BaseModel):
         "Will be formatted as a GitLab suggestion block.",
     )
 
+    _finding_number: Optional[int] = PrivateAttr(default=None)
+
+    @property
+    def finding_number(self) -> Optional[int]:
+        return self._finding_number
+
+    def set_finding_number(self, number: int) -> None:
+        """Set the finding ID, shown as F<number> in the review."""
+        self._finding_number = number
+
 
 class SubmitMrReviewInput(BaseModel):
     """Submit a complete MR review with inline comments, verdict, and optional summary."""
@@ -365,11 +377,13 @@ class SubmitMrReview(DuoBaseTool):
         )
 
         parsed_comments = []
-        for c in comments or []:
+        for number, c in enumerate(comments or [], 1):
             try:
-                parsed_comments.append(
-                    MrReviewComment(**c) if isinstance(c, dict) else c
+                comment = (
+                    MrReviewComment(**c) if isinstance(c, dict) else c.model_copy()
                 )
+                comment.set_finding_number(number)
+                parsed_comments.append(comment)
             except Exception as e:
                 logger.warning(
                     "Failed to parse comment", comment=str(c)[:200], error=str(e)
@@ -527,7 +541,11 @@ class SubmitMrReview(DuoBaseTool):
             line_ref = ""
             if c.new_line:
                 line_ref = f":`{c.new_line}`"
-            findings_section += f"**{i}.** {self._inline_code(c.file)}{line_ref}\n\n{self._fix_newlines(c.body)}\n\n---\n\n"
+            label = self._finding_label(c, i)
+            location = f"{self._inline_code(c.file)}{line_ref}"
+            findings_section += (
+                f"{label} {location}\n\n{self._comment_body(c)}\n\n---\n\n"
+            )
 
         if existing_summary:
             return (
@@ -562,7 +580,9 @@ class SubmitMrReview(DuoBaseTool):
             if c.target_code:
                 fence = "`" * max(3, self._longest_backtick_run(c.target_code) + 1)
                 code = f"\n\n{fence}\n{c.target_code}\n{fence}"
-            section += f"**{i}.** {self._inline_code(location)}{code}\n\n{self._fix_newlines(c.body)}\n\n---\n\n"
+            label = self._finding_label(c, i)
+            heading_line = f"{label} {self._inline_code(location)}{code}"
+            section += f"{heading_line}\n\n{self._comment_body(c)}\n\n---\n\n"
 
         if existing_summary:
             return self._fix_newlines(existing_summary) + "\n\n---\n\n" + section
@@ -635,13 +655,11 @@ class SubmitMrReview(DuoBaseTool):
             resolved_old_line=matched_line.old_line,
         )
 
-        return MrReviewComment(
-            file=comment.file,
-            new_line=matched_line.new_line,
-            old_line=matched_line.old_line,
-            body=comment.body,
-            target_code=comment.target_code,
-            suggestion=comment.suggestion,
+        return comment.model_copy(
+            update={
+                "new_line": matched_line.new_line,
+                "old_line": matched_line.old_line,
+            }
         )
 
     async def _create_draft_note(
@@ -652,7 +670,7 @@ class SubmitMrReview(DuoBaseTool):
         comment: MrReviewComment,
     ) -> int:
         """Create a single draft note for an inline comment and return its ID."""
-        body = self._fix_newlines(comment.body)
+        body = f"{self._finding_label(comment, 1)}\n\n{self._comment_body(comment)}"
         if comment.suggestion:
             body += f"\n\n```suggestion:-0+0\n{comment.suggestion}\n```"
 
@@ -678,6 +696,25 @@ class SubmitMrReview(DuoBaseTool):
         response = await self.gitlab_client.apost(path=path, body=json.dumps(payload))
         draft_note = self._process_http_response("create draft note", response, logger)
         return draft_note["id"]
+
+    @staticmethod
+    def _finding_label(comment: MrReviewComment, fallback_number: int) -> str:
+        """The finding ID the summary table refers to, such as **F1**.
+
+        F-prefixed so GitLab Markdown does not turn it into an issue reference, as with #1.
+        """
+        return f"**F{comment.finding_number or fallback_number}**"
+
+    @classmethod
+    def _comment_body(cls, comment: MrReviewComment) -> str:
+        """The comment body with each bare [CWE-<n>] linked to its cwe.mitre.org page.
+
+        The brackets are escaped inside the link text so the rendered link keeps them.
+        """
+        return _BARE_CWE_REFERENCE.sub(
+            r"[\\[CWE-\1\\]](https://cwe.mitre.org/data/definitions/\1.html)",
+            cls._fix_newlines(comment.body),
+        )
 
     @staticmethod
     def _longest_backtick_run(text: str) -> int:
