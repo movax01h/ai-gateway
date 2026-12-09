@@ -1128,6 +1128,9 @@ async def test_protection_level_defaults_to_log_only_when_ai_settings_missing():
         ("https://example.com/project/-/tree/main", "main"),
         ("https://example.com/project/-/tree/develop", "develop"),
         ("https://example.com/project/-/tree/feature/my-branch", "feature/my-branch"),
+        # No default branch in the path
+        ("https://example.com/project", None),
+        ("https://example.com/project/-/tree/", None),
         # Empty / missing
         ("", None),
         (None, None),
