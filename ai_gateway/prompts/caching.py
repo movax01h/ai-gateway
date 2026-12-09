@@ -80,41 +80,74 @@ def merges_system_messages(
     return not (llm_definition and llm_definition.uses_cache_breakpoints)
 
 
-def default_cache_control_injection_points(system_prefix_index: int = 0) -> list[dict]:
+# Base models whose provider rejects a cache point placed after a tool result: Bedrock fails the request for Amazon Ergo
+# 1.0 once the conversation holds one, and the history breakpoint (index -1) lands there.
+_SYSTEM_PREFIX_ONLY_BASE_MODELS = frozenset({"amazon_ergo_1_0"})
+
+
+def caches_conversation_history(llm_definition: Optional["LLMDefinition"]) -> bool:
+    """Return False when the model must cache only the shared system prefix, not the conversation history."""
+    return not (
+        llm_definition and llm_definition.base_model in _SYSTEM_PREFIX_ONLY_BASE_MODELS
+    )
+
+
+def default_cache_control_injection_points(
+    system_prefix_index: int = 0, cache_history: bool = True
+) -> list[dict]:
     """Generate default cache control injection points.
 
     Matches the production pattern used by chat agent flows:
 
     - The end of the system prefix that every session shares (``system_prefix_index``) is always cached.
-    - The full conversation history (index -1) is additionally cached, gated on
+    - The full conversation history (index -1) is additionally cached when ``cache_history`` is True, gated on
     the ``X-Gitlab-Model-Prompt-Cache-Enabled`` request header.
 
     Note: History is always auto-injected at runtime by
     ``prompt_template_to_messages()`` (even when the ``placeholder`` key is
-    absent from the raw YAML dict), so the history cache breakpoint is added
-    unconditionally rather than gating on the presence of ``placeholder`` in
-    the raw template dict.
+    absent from the raw YAML dict), so the history cache breakpoint does not
+    gate on the presence of ``placeholder`` in the raw template dict.
 
     Args:
         system_prefix_index: Index of the last message that is the same in every session: the static tool output
             policy when it is a separate message, otherwise the first message.
+        cache_history: Whether to add the history breakpoint. See ``caches_conversation_history``.
     """
-    points: list[dict] = [
-        {"location": "message", "index": system_prefix_index},
-        {
-            "location": "message",
-            "index": -1,
-            REQUIRE_PROMPT_CACHING_ENABLED_IN_REQUEST: "true",
-        },
-    ]
+    points: list[dict] = [{"location": "message", "index": system_prefix_index}]
+    if cache_history:
+        points.append(
+            {
+                "location": "message",
+                "index": -1,
+                REQUIRE_PROMPT_CACHING_ENABLED_IN_REQUEST: "true",
+            }
+        )
     return points
 
 
-def filter_cache_control_injection_points(model_kwargs: MutableMapping[str, Any]):
+def filter_cache_control_injection_points(
+    model_kwargs: MutableMapping[str, Any],
+    llm_definition: Optional["LLMDefinition"] = None,
+) -> None:
+    """Filter `cache_control_injection_points` in `model_kwargs` in place.
+
+    Drops points whose prompt-caching requirement does not match the current request, and history (index -1)
+    points for models that cache only the shared system prefix. Strips the requirement key from kept points and
+    removes the key when no points remain.
+
+    Args:
+        model_kwargs: Model keyword arguments that may hold `cache_control_injection_points`.
+        llm_definition: Definition of the model that receives the request, if known.
+    """
     if CACHE_CONTROL_INJECTION_POINTS_KEY not in model_kwargs:
         return
 
-    def _check_valid_point(point: dict):
+    cache_history = caches_conversation_history(llm_definition)
+
+    def _check_valid_point(point: dict) -> bool:
+        if not cache_history and point.get("index") == -1:
+            return False
+
         if REQUIRE_PROMPT_CACHING_ENABLED_IN_REQUEST not in point:
             return True
 
