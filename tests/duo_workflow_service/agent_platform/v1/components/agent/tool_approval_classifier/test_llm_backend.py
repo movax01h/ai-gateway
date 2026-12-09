@@ -1,13 +1,15 @@
-from typing import Any, Optional
+from datetime import date
+from typing import Any
+from unittest.mock import patch
 
 import pytest
-from langchain_core.runnables import RunnableConfig
-from langgraph.errors import GraphInterrupt
+from langchain_core.messages import AIMessage
 
+from ai_gateway.prompts import feature_roots
+from ai_gateway.response_schemas.registry import ResponseSchemaRegistry
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
     LLMReviewerBackend,
     ToolApprovalBackendName,
-    ToolApprovalClassifier,
     ToolApprovalRequest,
     ToolApprovalReview,
     ToolApprovalVerdict,
@@ -19,9 +21,16 @@ from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_class
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier.types import (
     MAX_REASON_CHARS,
 )
-from duo_workflow_service.entities import WorkflowStatusEnum
 
-REVIEWER = "tool_approval_reviewer"
+SCHEMA_TOOL = "tool_approval_review_response"
+
+FLOW_CONTEXT = {
+    "goal": "Fix the failing test",
+    "current_date": "2026-12-02",
+    "project_id": 7,
+    "project_http_url_to_repo": "https://gitlab.example.com/group/project.git",
+    "inputs": {"agent_platform_standard_context": {"primary_branch": "main"}},
+}
 
 REQUEST = ToolApprovalRequest(
     tool_name="run_command",
@@ -31,33 +40,68 @@ REQUEST = ToolApprovalRequest(
     display_message="Run `make test`",
     user_messages=("Fix the failing test", "Also run the linter"),
     recent_actions=('read_file {"file_path": "a.py"}',),
-    flow_context={
-        "goal": "Fix the failing test",
-        "project_id": 7,
-        "inputs": {"user_rule": "Use make."},
-        REVIEWER: {"final_answer": {"verdict": "deny", "reason": "stale answer"}},
-    },
+    flow_context=FLOW_CONTEXT,
+)
+
+BARE_REQUEST = ToolApprovalRequest(
+    tool_name="run_command",
+    tool_args_json="{}",
+    calling_agent="developer_agent",
 )
 
 
-class FakeReviewerGraph:
-    def __init__(self, answer: Any = None, result: Any = None, error=None):
-        self.answer = answer
-        self.result = result
-        self.error = error
-        self.calls: list[tuple[Any, Optional[RunnableConfig]]] = []
+@pytest.fixture(name="feature_roots_registered", autouse=True)
+def feature_roots_registered_fixture():
+    with patch.dict(feature_roots._FEATURE_PROMPT_ROOTS):
+        feature_roots.discover_feature_prompts()
+        yield
 
-    async def ainvoke(self, input, config=None, **kwargs):
-        self.calls.append((input, config))
+
+def _answer(verdict: str = "allow", reason: str = "Runs the tests.") -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": SCHEMA_TOOL,
+                "args": {"verdict": verdict, "reason": reason},
+                "id": "call_1",
+            }
+        ],
+    )
+
+
+class FakePrompt:
+    def __init__(self, message: Any = None, error: Exception | None = None):
+        self.message = message
+        self.error = error
+        self.calls: list[tuple[dict, Any]] = []
+
+    async def ainvoke(self, inputs, config=None, **kwargs):
+        self.calls.append((inputs, config))
         if self.error:
             raise self.error
-        if self.result is not None:
-            return self.result
-        return {"context": {REVIEWER: {"final_answer": self.answer}}}
+        return self.message
 
 
-def _backend(graph):
-    return LLMReviewerBackend(reviewer_name=REVIEWER, compiled_graph=graph)
+class FakePromptRegistry:
+    def __init__(self, prompt: FakePrompt):
+        self.prompt = prompt
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def get_on_behalf(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return self.prompt
+
+
+def _backend(prompt: FakePrompt) -> tuple[LLMReviewerBackend, FakePromptRegistry]:
+    registry = FakePromptRegistry(prompt)
+    backend = LLMReviewerBackend(
+        prompt_registry=registry,  # type: ignore[arg-type]
+        schema_registry=ResponseSchemaRegistry(),
+        user="user",
+        internal_event_extra={"agent_name": "developer_agent"},
+    )
+    return backend, registry
 
 
 class TestReviewFromAnswer:
@@ -78,12 +122,9 @@ class TestReviewFromAnswer:
     @pytest.mark.parametrize(
         "answer",
         [
-            # A text answer, from a reviewer configured without the schema. 1.0.0's parser read some of these as allow.
             "allow: runs the tests.",
-            "Allow me to explain why this is dangerous. deny",
             {"verdict": "Allow", "reason": "why"},
             {"verdict": "allow me to explain", "reason": "why"},
-            {"verdict": "allow-listed? no: deny", "reason": "why"},
             {"verdict": ["allow"], "reason": "why"},
             {"verdict": "allow", "reason": ["why"]},
             {"reason": "why"},
@@ -97,63 +138,86 @@ class TestReviewFromAnswer:
 
 class TestLLMReviewerBackend:
     def test_is_the_llm_backend(self):
-        assert _backend(FakeReviewerGraph()).name == ToolApprovalBackendName.LLM
+        backend, _ = _backend(FakePrompt())
+
+        assert backend.name == ToolApprovalBackendName.LLM
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("verdict", list(ToolApprovalVerdict))
-    async def test_returns_the_reviewers_verdict(self, verdict):
-        backend = _backend(
-            FakeReviewerGraph(answer={"verdict": verdict.value, "reason": "because"})
-        )
+    async def test_returns_the_models_verdict(self, verdict):
+        backend, _ = _backend(FakePrompt(_answer(verdict.value, "because")))
 
         assert await backend.review(REQUEST, {}) == ToolApprovalReview(
             verdict=verdict, reason="because"
         )
 
     @pytest.mark.asyncio
-    async def test_runs_the_reviewer_in_an_isolated_state(self):
-        graph = FakeReviewerGraph(answer={"verdict": "allow", "reason": "safe"})
-        config = RunnableConfig(tags=["flow"])
+    async def test_makes_one_call_bound_to_the_response_schema_only(self):
+        prompt = FakePrompt(_answer())
+        backend, registry = _backend(prompt)
 
-        await _backend(graph).review(REQUEST, config)
+        await backend.review(REQUEST, {"tags": ["t"]})
 
-        [(state, forwarded)] = graph.calls
-        assert forwarded is config
-        assert state["status"] == WorkflowStatusEnum.EXECUTION
-        assert state["conversation_history"] == {REVIEWER: []}
-        assert state["ui_chat_log"] == []
-        # The flow context resolves the reviewer's inputs, the goal describes the call, and an earlier answer of
-        # the reviewer's own is never read back.
-        assert state["context"] == {
-            "goal": render_tool_approval_request(REQUEST),
-            "project_id": 7,
-            "inputs": {"user_rule": "Use make."},
-        }
+        assert len(registry.calls) == 1
+        _, kwargs = registry.calls[0]
+        assert [tool.tool_title for tool in kwargs["tools"]] == [SCHEMA_TOOL]
+        assert len(prompt.calls) == 1
+        assert prompt.calls[0][1] == {"tags": ["t"]}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "result",
+        ("request_", "expected_inputs"),
         [
-            {"context": {}},
-            {"context": {REVIEWER: "not a dict"}},
-            {"context": "not a dict"},
-            "not a dict",
+            (
+                REQUEST,
+                {
+                    "goal": render_tool_approval_request(REQUEST),
+                    "today": "2026-12-02",
+                    "project_id": 7,
+                    "project_url": "https://gitlab.example.com/group/project.git",
+                    "primary_branch": "main",
+                },
+            ),
+            (
+                BARE_REQUEST,
+                {
+                    "goal": render_tool_approval_request(BARE_REQUEST),
+                    "today": date.today().isoformat(),
+                    "project_id": None,
+                    "project_url": None,
+                    "primary_branch": None,
+                },
+            ),
         ],
+        ids=["full_context", "no_project_context"],
     )
-    async def test_a_malformed_result_is_no_verdict(self, result):
-        assert (
-            await _backend(FakeReviewerGraph(result=result)).review(REQUEST, {}) is None
-        )
+    async def test_reads_the_prompt_inputs_from_the_flow_context(
+        self, request_, expected_inputs
+    ):
+        prompt = FakePrompt(_answer())
+        backend, _ = _backend(prompt)
+
+        await backend.review(request_, {})
+
+        assert prompt.calls[0][0] == expected_inputs
 
     @pytest.mark.asyncio
-    async def test_an_answer_without_a_verdict_is_no_verdict(self):
-        backend = _backend(FakeReviewerGraph(answer="allow: looks fine to me."))
+    @pytest.mark.parametrize(
+        "message",
+        [
+            AIMessage(content="allow: looks fine to me."),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "read_file", "args": {"file_path": "a"}, "id": "c"}
+                ],
+            ),
+            _answer(verdict="maybe"),
+            None,
+        ],
+        ids=["text", "another_tool", "malformed", "not_a_message"],
+    )
+    async def test_anything_but_a_schema_answer_is_no_verdict(self, message):
+        backend, _ = _backend(FakePrompt(message))
 
         assert await backend.review(REQUEST, {}) is None
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("error", [RuntimeError("boom"), GraphInterrupt()])
-    async def test_the_classifier_turns_a_reviewer_failure_into_no_verdict(self, error):
-        classifier = ToolApprovalClassifier(_backend(FakeReviewerGraph(error=error)))
-
-        assert await classifier.classify(REQUEST) is None

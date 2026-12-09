@@ -18,7 +18,6 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
     AgentComponentBase,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
-    TOOL_APPROVAL_REVIEWER_NAME,
     ToolApprovalBackendName,
     ToolApprovalClassifier,
 )
@@ -54,7 +53,6 @@ def _validate(
     validate,
     *,
     flags: tuple[FeatureFlag, ...] = (FeatureFlag.DUO_AUTO_MODE_CLASSIFIER,),
-    mcp_tool_names: tuple[str, ...] = (),
 ) -> dict[str, Optional[ToolApprovalClassifier]]:
     """Run ``validate`` with ``flags`` on, and return the classifier each component built, by component name.
 
@@ -74,9 +72,7 @@ def _validate(
             patch.object(
                 AgentComponentBase, "_build_tool_approval_classifier", _record
             ),
-            patch.object(
-                ToolsRegistry, "mcp_tool_names", return_value=list(mcp_tool_names)
-            ),
+            patch.object(ToolsRegistry, "mcp_tool_names", return_value=[]),
         ):
             validate(FlowValidator(prompt_registry=_registry()))
     finally:
@@ -124,20 +120,14 @@ def test_only_2_1_0_interactive_and_4_0_0_are_in_scope():
     } == {REVIEWED_VERSION, DEVELOPER_4_VERSION}
 
 
-@pytest.mark.parametrize("mcp_tool_names", [(), ("create_file_with_contents",)])
-def test_the_developer_and_its_review_subagent_review_with_decisions_then_the_reviewer(
-    mcp_tool_names,
-):
-    """A chat flow adds MCP tools to its components, but never to the read-only reviewer, which still builds."""
-    built = _validate_registry_flow(REVIEWED_VERSION, mcp_tool_names=mcp_tool_names)
+def test_the_developer_and_its_review_subagent_review_with_decisions_then_the_reviewer():
+    built = _validate_registry_flow(REVIEWED_VERSION)
 
     for name in ("developer_agent", "review_agent"):
         classifier = built[name]
         assert classifier is not None, name
         assert classifier.backend_name == ToolApprovalBackendName.OPENAI_DECISIONS
         assert classifier.fallback_name == ToolApprovalBackendName.LLM
-    # The reviewer, compiled inside each review backend, gets none of its own.
-    assert built[TOOL_APPROVAL_REVIEWER_NAME] is None
 
 
 def test_the_flag_off_builds_no_classifier():
@@ -145,7 +135,6 @@ def test_the_flag_off_builds_no_classifier():
 
     assert built
     assert all(classifier is None for classifier in built.values())
-    assert TOOL_APPROVAL_REVIEWER_NAME not in built
 
 
 def test_2_0_0_interactive_builds_no_classifier():
@@ -167,11 +156,10 @@ def test_an_inline_copy_of_2_1_0_interactive_builds_no_classifier():
 
 
 def test_the_flow_config_names_no_classifier_or_reviewer():
-    """Auto mode owns the classifier: the flow config holds none of its settings and no reviewer component."""
+    """Auto mode owns the classifier: the flow config holds none of its settings."""
     yaml_text = (CONFIG_DIR / f"{REVIEWED_VERSION}.yml").read_text()
 
     assert "tool_approval_classifier" not in yaml_text
-    assert TOOL_APPROVAL_REVIEWER_NAME not in yaml_text
 
 
 def test_developer_4_0_0_reviews_with_decisions_then_the_reviewer():
@@ -181,7 +169,6 @@ def test_developer_4_0_0_reviews_with_decisions_then_the_reviewer():
     assert classifier is not None
     assert classifier.backend_name == ToolApprovalBackendName.OPENAI_DECISIONS
     assert classifier.fallback_name == ToolApprovalBackendName.LLM
-    assert built[TOOL_APPROVAL_REVIEWER_NAME] is None
 
 
 @pytest.mark.parametrize("version", [REVIEWED_VERSION, DEVELOPER_4_VERSION])

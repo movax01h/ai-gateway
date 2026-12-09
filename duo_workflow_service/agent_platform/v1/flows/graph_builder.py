@@ -20,9 +20,6 @@ from duo_workflow_service.agent_platform.v1.catalog import (
     CatalogItems,
     bind_catalog_items,
 )
-from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
-    tool_approval_reviewer_config,
-)
 from duo_workflow_service.agent_platform.v1.components.base import (
     AbortComponent,
     BaseComponent,
@@ -185,7 +182,7 @@ class FlowGraphBuilder:
             self._tools_registry,
         )
 
-        reviewer = self._build_tool_approval_reviewer(flow_config)
+        use_classifier = auto_mode_classifier_reviews(flow_config)
 
         # Single-pass construction with deferred queue for components
         # that depend on other components (e.g. supervisors need subagents).
@@ -199,14 +196,14 @@ class FlowGraphBuilder:
                 continue
 
             self._instantiate_component(
-                comp_config, comp_params, components, reviewer=reviewer
+                comp_config, comp_params, components, use_classifier=use_classifier
             )
 
         # Build deferred components — their dependencies are now available
         for comp_config in deferred:
             comp_params = self._prepare_component_params(comp_config, flow_config)
             self._instantiate_component(
-                comp_config, comp_params, components, reviewer=reviewer
+                comp_config, comp_params, components, use_classifier=use_classifier
             )
 
         return components
@@ -274,33 +271,13 @@ class FlowGraphBuilder:
             ) from exc
         return any(name not in components for name in subagent_names)
 
-    def _build_tool_approval_reviewer(self, flow_config: FlowConfig) -> Optional[Any]:
-        """Build the auto mode classifier's reviewer, for a flow in ``AUTO_MODE_CLASSIFIER_FLOWS`` with the flag on.
-
-        The reviewer is part of auto mode, not of the flow: it's built from ``tool_approval_reviewer_config``, is never a
-        step of the flow, and holds only its read-only tools, without the session's MCP tools. ``None`` builds no
-        classifier, so promoted calls go to the approval card while the flag is on.
-        """
-        if not auto_mode_classifier_reviews(flow_config):
-            return None
-
-        comp_config = tool_approval_reviewer_config()
-        comp_params = self._prepare_component_params(comp_config, flow_config)
-        # Replaces the toolset `_prepare_component_params` parsed, which adds MCP tools in a chat flow.
-        comp_params["toolset"] = self._tools_registry.toolset(comp_config["toolset"])
-
-        # `AgentComponent`, which `@inject` wraps, so it isn't an isinstance() target.
-        reviewer: Any = load_component_class(comp_config["type"])(**comp_params)
-        reviewer.check_tool_approval_reviewer()
-        return reviewer
-
     def _instantiate_component(
         self,
         comp_config: dict,
         comp_params: dict,
         components: dict[str, BaseComponent],
         *,
-        reviewer: Optional[Any] = None,
+        use_classifier: bool = False,
     ) -> None:
         """Instantiate a single component and add it to the components dict.
 
@@ -311,8 +288,8 @@ class FlowGraphBuilder:
         and it needs the pool to resolve those references.  A plain
         :class:`AgentComponent` pops and discards the key.
 
-        With ``reviewer`` set, a component that requires tool approval gets its own copy of it, for the auto mode
-        classifier (see ``_build_tool_approval_reviewer``). A subagent gets it here too, before its supervisor is built.
+        With ``use_classifier``, a component that requires tool approval reviews its promoted calls with the auto mode
+        classifier (see ``auto_mode_classifier_reviews``). A subagent gets it here too, before its supervisor is built.
 
         After the component is created, the builder inspects its
         ``subagent_components`` attribute (present on
@@ -338,16 +315,15 @@ class FlowGraphBuilder:
         components[comp_name] = component
 
         # Every agent component class has both; other components have neither.
-        use_tool_approval_reviewer = getattr(
-            component, "use_tool_approval_reviewer", None
+        use_tool_approval_classifier = getattr(
+            component, "use_tool_approval_classifier", None
         )
         if (
-            reviewer is not None
-            and callable(use_tool_approval_reviewer)
+            use_classifier
+            and callable(use_tool_approval_classifier)
             and getattr(component, "require_tool_approval", False)
         ):
-            # A copy, so compiling it as one component's reviewer never touches another's.
-            use_tool_approval_reviewer(reviewer.model_copy())
+            use_tool_approval_classifier()
 
         # If the newly created component consumed subagents (i.e. it is a
         # SupervisorAgentComponent), remove those subagents from the shared dict
