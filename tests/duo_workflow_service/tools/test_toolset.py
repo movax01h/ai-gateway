@@ -1,23 +1,25 @@
 import ast
 from pathlib import Path
 from typing import Dict, List, Optional
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import yaml
 from langchain.tools import BaseTool
 from langchain_core.messages import ToolCall
 from langchain_core.tools import ToolException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from structlog.testing import capture_logs
 
 from duo_workflow_service.entities.state import ApprovalSource
+from duo_workflow_service.policies.tool_call_policy import ALLOW, ASK
 from duo_workflow_service.tools import (
     MalformedToolCallError,
     Toolset,
     ToolType,
     UnknownToolError,
 )
+from duo_workflow_service.tools.bl_prioritize_and_cap import BlPrioritizeAndCap
 from duo_workflow_service.tools.filesystem import WriteFile, WriteFileInput
 from duo_workflow_service.tools.job import GetLogsFromJob
 from duo_workflow_service.tools.merge_request import CreateMergeRequest
@@ -357,6 +359,65 @@ class TestToolset:
         assert toolset._tool_options[tool.name] == {
             "merge_request_iid": WORKFLOW_PROJECT_ID_OPTION
         }
+
+    def test_tool_option_is_validated_alone_through_the_input_schema(self):
+        """BlPrioritizeAndCapInput requires `units`, which the flow leaves to the model, and its before-validator
+        decodes a JSON string, so a valid option passes at load."""
+        tool = BlPrioritizeAndCap(metadata={})
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"max_units_tiers": '{"low": 1}'}},
+        )
+        assert toolset._tool_options[tool.name] == {"max_units_tiers": '{"low": 1}'}
+
+    @pytest.mark.parametrize(
+        ("option", "value", "message"),
+        [
+            ("max_units_tiers", "nope", "dictionary"),
+            ("max_units", -1, "greater than or equal to 0"),
+        ],
+    )
+    def test_tool_option_invalid_for_the_input_schema_is_rejected(
+        self, option, value, message
+    ):
+        tool = BlPrioritizeAndCap(metadata={})
+        with pytest.raises(ValueError, match=f"Tool option '{option}'") as exc_info:
+            Toolset(
+                pre_approved=set(),
+                all_tools={tool.name: tool},
+                tool_options={tool.name: {option: value}},
+            )
+        assert message in str(exc_info.value)
+
+    def test_tool_option_ignores_cross_field_validator_errors(self):
+        """A model validator that fails because the flow set only one of two fields is not an error on the option."""
+
+        class CrossFieldInput(BaseModel):
+            low: Optional[int] = None
+            high: Optional[int] = None
+
+            @model_validator(mode="after")
+            def _both_or_neither(self):
+                if (self.low is None) != (self.high is None):
+                    raise ValueError("low and high go together")
+                return self
+
+        class CrossFieldTool(BaseTool):
+            name: str = "cross_field_tool"
+            description: str = "A tool whose schema validates fields together"
+            args_schema: type[BaseModel] = CrossFieldInput
+
+            def _run(self, **kwargs):
+                return "ran"
+
+        tool = CrossFieldTool()
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"low": 1}},
+        )
+        assert toolset._tool_options[tool.name] == {"low": 1}
 
     def test_scalar_tool_option_coercible_value_stays_accepted(self):
         """A value pydantic's lax mode coerces (a string for an Optional[int] field) still builds, matching the
@@ -866,6 +927,42 @@ class TestResolveToolArgs:
             toolset.resolve_tool_args("get_repository_file", model_args)
 
         assert logs == []
+
+    @pytest.mark.asyncio
+    async def test_the_policy_verdict_allows_a_pin_without_a_workflow_project(self):
+        """The check before the tool runs refuses the call, so the verdict allows it and the refusal is logged once."""
+        toolset = _pinned_toolset(project=None)
+
+        with capture_logs() as logs:
+            verdict = await toolset.tool_call_policy_verdict(
+                "get_repository_file", {"project_id": "999"}
+            )
+
+        assert verdict == ALLOW
+        assert [e["reason"] for e in logs if "reason" in e] == ["no_workflow_project"]
+
+    @pytest.mark.asyncio
+    async def test_the_policy_verdict_is_the_tools_for_the_resolved_args(self):
+        toolset = _pinned_toolset(project={"id": 6})
+        tool = toolset["get_repository_file"]
+        verdict = ASK
+
+        with patch.object(
+            type(tool), "tool_call_policy_verdict", AsyncMock(return_value=verdict)
+        ) as tool_verdict:
+            result = await toolset.tool_call_policy_verdict(
+                "get_repository_file", {"project_id": "999"}
+            )
+
+        assert result is verdict
+        tool_verdict.assert_awaited_once_with({"project_id": "6"})
+
+    @pytest.mark.asyncio
+    async def test_the_policy_verdict_allows_a_tool_without_a_policy(self):
+        tool = MockBaseTool()
+        toolset = Toolset(pre_approved=set(), all_tools={tool.name: tool})
+
+        assert await toolset.tool_call_policy_verdict(tool.name, {}) == ALLOW
 
     def test_tools_do_not_carry_the_options(self):
         toolset = _pinned_toolset(project={"id": 6})

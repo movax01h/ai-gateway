@@ -377,9 +377,14 @@ class Toolset(collections.abc.Mapping):
         if not isinstance(tool, DuoBaseTool):
             return ALLOW
 
-        return await tool.tool_call_policy_verdict(
-            self.resolve_tool_args(tool_name, tool_args)
-        )
+        try:
+            resolved_args = self.resolve_tool_args(tool_name, tool_args)
+        except ToolException:
+            # A pin with no workflow project: the check before the tool runs refuses the call and logs it once, with
+            # no stack trace, so the verdict has nothing to add.
+            return ALLOW
+
+        return await tool.tool_call_policy_verdict(resolved_args)
 
     @staticmethod
     def _validate_tool_options(
@@ -409,20 +414,27 @@ class Toolset(collections.abc.Mapping):
         Toolset._validate_tool_option_values(tool_name, options)
         for key, value in options.items():
             annotation = model_fields[key].annotation
-            # Every option is checked once at load, rather than failing on every tool call. It goes through the
-            # tool's own input schema (field validators and Field limits included) in lax mode, matching the
-            # validation the tool gets when it runs, so values it would coerce, such as "123" for an int or
-            # "[1, 2]" for a list of ids, still pass. The project id reference is skipped: it only becomes the
-            # project id at run time.
+            # Every option is checked once at load, rather than failing on every tool call. It is validated alone
+            # through the tool's own input schema (field validators, Field limits and before-validators included)
+            # in lax mode, matching the validation the tool gets when it runs, so values it would coerce, such as
+            # "123" for an int or "[1, 2]" for a list of ids, still pass. A flow sets only some of the fields, so
+            # only the errors on this option count: errors on the fields it leaves out (required ones, for
+            # instance) and cross-field validator errors (empty `loc`) are not this option's. The project id
+            # reference is skipped: it only becomes the project id at run time.
             is_project_id_reference = value == WORKFLOW_PROJECT_ID_OPTION
             validation_error: Optional[ValidationError] = None
-            if not is_project_id_reference and annotation is not None:
+            option_errors: list[str] = []
+            if not is_project_id_reference:
                 try:
-                    schema_cls.__pydantic_validator__.validate_assignment(
-                        schema_cls.model_construct(), key, value
-                    )
+                    schema_cls.model_validate({key: value})
                 except ValidationError as error:
-                    validation_error = error
+                    option_errors = [
+                        f"{'.'.join(str(part) for part in e['loc'])}: {e['msg']}"
+                        for e in error.errors()
+                        if e["loc"][:1] == (key,)
+                    ]
+                    if option_errors:
+                        validation_error = error
             # Options go through the tool's input validation before it runs, so a string given for a sequence field
             # is rejected either way. This check (a str/bytes where the field expects a list/tuple/set) only gives
             # that one footgun a clearer, more helpful message. It applies only where the schema check fails (or is
@@ -438,7 +450,7 @@ class Toolset(collections.abc.Mapping):
             if validation_error is not None:
                 raise ValueError(
                     f"Tool option '{key}' for tool '{tool_name}' expects {annotation}, "
-                    f"but got {value!r}: {validation_error}"
+                    f"but got {value!r}: {'; '.join(option_errors)}"
                 ) from validation_error
 
     @staticmethod
