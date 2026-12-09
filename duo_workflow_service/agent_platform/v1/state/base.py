@@ -171,6 +171,13 @@ class FlowStateKeys:
     UI_CHAT_LOG: Final[str] = "ui_chat_log"
     CONTEXT: Final[str] = "context"
     AGENT_CONTEXT_LIMITS: Final[str] = "agent_context_limits"
+    AI_CATALOG: Literal["ai_catalog"] = "ai_catalog"
+
+
+class AiCatalogState(TypedDict, total=False):
+    """The AI Catalog items a session keeps, so its later turns bind the same ones."""
+
+    workspace_agents: list[dict[str, Any]]
 
 
 class FlowState(TypedDict):
@@ -181,6 +188,11 @@ class FlowState(TypedDict):
     ui_chat_log: Annotated[list[UiChatLog], _ui_chat_log_reducer]
     context: Annotated[dict[str, Any], merge_nested_dict_reducer]
     agent_context_limits: Annotated[dict[str, int], agent_context_limits_reducer]
+    ai_catalog: NotRequired[AiCatalogState]
+
+
+# Kept by the flow itself: a component cannot read or write these through an IOKey.
+_INTERNAL_STATE_KEYS: Final[frozenset[str]] = frozenset({FlowStateKeys.AI_CATALOG})
 
 
 class BaseIOKey(BaseModel):
@@ -257,7 +269,11 @@ class IOKey(BaseIOKey):
             if not self.alias or self.alias.strip() == "":
                 raise ValueError("Field 'as' is required when using 'literal: true'")
         else:
-            allowed_targets = FlowState.__annotations__.keys()
+            allowed_targets = [
+                key
+                for key in FlowState.__annotations__
+                if key not in _INTERNAL_STATE_KEYS
+            ]
             if self.target not in allowed_targets:
                 raise ValueError(
                     f"Invalid target: {self.target} allowed targets are {allowed_targets}"

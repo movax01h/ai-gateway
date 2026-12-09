@@ -1034,6 +1034,7 @@ async def test_list_capabilities(mock_context, servicer):
         {"name": "flow_semantic_versioning", "metadata": ""},
         {"name": "inline_flow_config_binding", "metadata": ""},
         {"name": "fetch_flow_config", "metadata": ""},
+        {"name": "fetch_ai_catalog_items", "metadata": ""},
     ]
 
 
@@ -2146,6 +2147,7 @@ async def test_generate_token(
             "flow_semantic_versioning",
             "inline_flow_config_binding",
             "fetch_flow_config",
+            "fetch_ai_catalog_items",
         ],
     )
 
@@ -2999,6 +3001,7 @@ async def test_generate_token_with_legacy_duo_workflow_execute_workflow_up(
             "flow_semantic_versioning",
             "inline_flow_config_binding",
             "fetch_flow_config",
+            "fetch_ai_catalog_items",
         ],
     )
 
@@ -3029,6 +3032,7 @@ async def test_generate_token_returns_server_capabilities(
         "flow_semantic_versioning",
         "inline_flow_config_binding",
         "fetch_flow_config",
+        "fetch_ai_catalog_items",
     ]
 
 

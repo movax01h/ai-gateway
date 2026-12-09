@@ -1,16 +1,23 @@
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from contract import contract_pb2
 from duo_workflow_service.agent_platform.v1.catalog.errors import (
     CatalogFlowUnavailableError,
     CatalogItemsError,
     CatalogItemsFetchError,
 )
-from duo_workflow_service.agent_platform.v1.catalog.fetch import (
+from duo_workflow_service.agent_platform.v1.catalog.items import AiCatalogAgent
+from duo_workflow_service.agent_platform.v1.catalog.transport import (
+    FetchedCatalogAgents,
     fetch_catalog_agents,
     fetch_catalog_flow,
+    pull_catalog_agents,
+    pull_workspace_agents,
 )
+from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 
 WORKFLOW_ID = "44"
@@ -436,3 +443,235 @@ async def test_agent_fetch_keeps_404_as_a_fetch_error():
         await fetch_catalog_agents(client, WORKFLOW_ID)
 
     assert not isinstance(exc_info.value, CatalogFlowUnavailableError)
+
+
+# The PullAiCatalogItems action.
+
+_PULLED_FIELDS: dict[str, Any] = {
+    "item_id": "53",
+    "version": "1.0.0",
+    "name": "Code Reviewer",
+    "description": "Reviews code.",
+    "prompt": "You review code.",
+    "toolset": ["read_file"],
+}
+PULLED_AGENT = contract_pb2.AiCatalogAgent(**_PULLED_FIELDS)
+SERVED = FetchedCatalogAgents(agents=[AiCatalogAgent.model_validate(_PULLED_FIELDS)])
+
+WORKSPACE_AGENT: dict[str, Any] = {
+    "name": "e2e-greeter",
+    "description": "Greets the user.",
+    "toolset": ["read_file"],
+    "prompt": "Reply with one sentence.",
+}
+
+# Answers without AI Catalog items: an action error, as for a stopped session, and another answer type.
+_EXECUTOR_ERROR = contract_pb2.ActionResponse(
+    plainTextResponse=contract_pb2.PlainTextResponse(error="The session was stopped")
+)
+_OTHER_ANSWER = contract_pb2.ActionResponse(
+    plainTextResponse=contract_pb2.PlainTextResponse(response="Done")
+)
+
+
+def _outbox(
+    *answers: contract_pb2.AiCatalogItems | contract_pb2.ActionResponse,
+) -> MagicMock:
+    """Return an outbox whose executor answers each pull with the next of these answers.
+
+    AI Catalog items answer the pull. An action response is the executor's whole answer.
+    """
+    outbox = MagicMock()
+    outbox.put_action_and_wait_for_response = AsyncMock(
+        side_effect=[
+            contract_pb2.ClientEvent(
+                actionResponse=(
+                    answer
+                    if isinstance(answer, contract_pb2.ActionResponse)
+                    else contract_pb2.ActionResponse(aiCatalogItems=answer)
+                )
+            )
+            for answer in answers
+        ]
+    )
+    return outbox
+
+
+@pytest.fixture(name="mock_tenacity_sleep")
+def mock_tenacity_sleep_fixture():
+    """Skip the 3s, 9s and 27s waits between retries."""
+    with patch("asyncio.sleep", new=AsyncMock(return_value=None)) as sleep:
+        yield sleep
+
+
+def _pulls(outbox: MagicMock) -> list[contract_pb2.PullAiCatalogItems]:
+    return [
+        call.args[0].pullAiCatalogItems
+        for call in outbox.put_action_and_wait_for_response.call_args_list
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "fetched"),
+    [
+        (
+            contract_pb2.AiCatalogItems(
+                status_code=200, ai_catalog_agents=[PULLED_AGENT]
+            ),
+            SERVED,
+        ),
+        (
+            contract_pb2.AiCatalogItems(
+                status_code=200, skipped_reason="feature_flag_disabled"
+            ),
+            FetchedCatalogAgents(skipped_reason="feature_flag_disabled"),
+        ),
+    ],
+    ids=["served", "skipped"],
+)
+async def test_agent_pull_returns_what_gitlab_served(answer, fetched):
+    outbox = _outbox(answer)
+
+    assert await pull_catalog_agents(outbox, WORKFLOW_ID) == fetched
+    assert _pulls(outbox) == [contract_pb2.PullAiCatalogItems()]
+
+
+@pytest.mark.asyncio
+async def test_a_pulled_refused_agent_fails_with_the_gitlab_message():
+    refused = contract_pb2.AiCatalogAgent(
+        item_id="53",
+        version="1.0.0",
+        name="Code Reviewer",
+        error="Not found or no access",
+    )
+    outbox = _outbox(
+        contract_pb2.AiCatalogItems(status_code=200, ai_catalog_agents=[refused])
+    )
+
+    with pytest.raises(
+        CatalogItemsError,
+        match=r"AI Catalog agent 'Code Reviewer' \(53\) was refused: Not found or no access",
+    ):
+        await pull_catalog_agents(outbox, WORKFLOW_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_tenacity_sleep")
+@pytest.mark.parametrize(
+    ("answers", "status_code", "error"),
+    [
+        (
+            [contract_pb2.AiCatalogItems(status_code=404, error="Not found")],
+            404,
+            "404: Not found",
+        ),
+        (
+            [contract_pb2.AiCatalogItems(status_code=500, error="Not found")] * 4,
+            500,
+            "500: Not found",
+        ),
+        ([contract_pb2.AiCatalogItems(error="Not found")], None, "0: Not found"),
+        (
+            [contract_pb2.AiCatalogItems(status_code=200, error="Not found")],
+            None,
+            "200: Not found",
+        ),
+        ([_EXECUTOR_ERROR], None, "0: Action error: The session was stopped"),
+        (
+            [_OTHER_ANSWER],
+            None,
+            "0: The executor did not answer the pull with AI Catalog items",
+        ),
+    ],
+    ids=[
+        "refused",
+        "server error after the retries",
+        "no usable answer",
+        "failed after a 2xx",
+        "action error",
+        "another answer type",
+    ],
+)
+async def test_a_failed_agent_pull_fails_with_the_status(answers, status_code, error):
+    outbox = _outbox(*answers)
+
+    with pytest.raises(CatalogItemsFetchError) as raised:
+        await pull_catalog_agents(outbox, WORKFLOW_ID)
+
+    assert str(raised.value) == (
+        f"The AI Catalog items pull for workflow {WORKFLOW_ID} failed with status {error}"
+    )
+    assert raised.value.status_code == status_code
+    assert len(_pulls(outbox)) == len(answers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_tenacity_sleep")
+@pytest.mark.parametrize("status_code", [401, 429, 503])
+async def test_a_pull_retries_a_retryable_status(status_code):
+    outbox = _outbox(
+        contract_pb2.AiCatalogItems(status_code=status_code, error="Try again"),
+        contract_pb2.AiCatalogItems(status_code=200, ai_catalog_agents=[PULLED_AGENT]),
+    )
+
+    assert await pull_catalog_agents(outbox, WORKFLOW_ID) == SERVED
+    assert len(_pulls(outbox)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_tenacity_sleep")
+async def test_a_pull_the_executor_never_answers_times_out_on_every_attempt(
+    monkeypatch,
+):
+    monkeypatch.setenv("DUO_WORKFLOW_EXECUTOR_HTTP__REST_TIMEOUT_SECONDS", "0.01")
+    outbox = Outbox()
+
+    with pytest.raises(
+        CatalogItemsFetchError, match="did not answer the pull within 0.01 seconds"
+    ) as raised:
+        await pull_catalog_agents(outbox, WORKFLOW_ID)
+
+    assert raised.value.status_code is None
+    # Each attempt was sent, and none is left waiting for an answer.
+    assert outbox._queue.qsize() == 4
+    assert outbox._action_response == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("served", "agents"),
+    [([contract_pb2.WorkspaceAgent(**WORKSPACE_AGENT)], [WORKSPACE_AGENT]), ([], [])],
+    ids=["agents", "an empty list, which is an answer"],
+)
+async def test_workspace_pull_returns_the_agents_in_the_start_request_shape(
+    served, agents
+):
+    outbox = _outbox(contract_pb2.AiCatalogItems(workspace_agents=served))
+
+    assert await pull_workspace_agents(outbox, WORKFLOW_ID) == agents
+    assert _pulls(outbox) == [contract_pb2.PullAiCatalogItems(workspace_agents=True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_tenacity_sleep")
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [contract_pb2.AiCatalogItems(status_code=500, error="Gitaly unavailable")] * 4,
+        [contract_pb2.AiCatalogItems(error="The client does not serve them")],
+        [_EXECUTOR_ERROR],
+        [_OTHER_ANSWER],
+    ],
+    ids=[
+        "GitLab error after the retries",
+        "client error",
+        "action error",
+        "another answer type",
+    ],
+)
+async def test_workspace_pull_returns_none_without_an_answer(answers):
+    outbox = _outbox(*answers)
+
+    assert await pull_workspace_agents(outbox, WORKFLOW_ID) is None
+    assert len(_pulls(outbox)) == len(answers)

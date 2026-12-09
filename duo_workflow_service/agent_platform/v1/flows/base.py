@@ -36,12 +36,7 @@ from duo_workflow_service.agent_platform.v1.catalog import (
     CatalogItemSource,
     default_prompts,
 )
-from duo_workflow_service.agent_platform.v1.catalog.errors import (
-    CatalogAgentsUnavailableError,
-    CatalogItemsError,
-    CatalogItemsFetchError,
-)
-from duo_workflow_service.agent_platform.v1.catalog.fetch import fetch_catalog_agents
+from duo_workflow_service.agent_platform.v1.catalog.loader import load_catalog_items
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
     FlowGraphBuilder,
@@ -55,7 +50,11 @@ from duo_workflow_service.agent_platform.v1.flows.prompt_format import (
     opts_into_chat_engine,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowState
-from duo_workflow_service.agent_platform.v1.state.base import FlowEvent, FlowEventType
+from duo_workflow_service.agent_platform.v1.state.base import (
+    FlowEvent,
+    FlowEventType,
+    FlowStateKeys,
+)
 from duo_workflow_service.checkpointer.content_retention import ERROR_NOTICE_ID_PREFIX
 from duo_workflow_service.checkpointer.gitlab_workflow import (
     TOP_LEVEL_CHECKPOINT_NS,
@@ -358,7 +357,7 @@ class Flow(AbstractWorkflow):
             ),
         }
 
-        return FlowState(
+        state = FlowState(
             status=WorkflowStatusEnum.NOT_STARTED,
             conversation_history={},
             ui_chat_log=[initial_ui_chat_log],
@@ -383,6 +382,10 @@ class Flow(AbstractWorkflow):
             },
             agent_context_limits={},
         )
+        if (saved := self._catalog_items.saved_state) is not None:
+            state[FlowStateKeys.AI_CATALOG] = saved
+
+        return state
 
     def _delivers_through_inbox(self) -> bool:
         """Whether this flow's runs get a run inbox to take their input from.
@@ -641,7 +644,17 @@ class Flow(AbstractWorkflow):
         context_update = self._resume_context_update(
             discarded_ui_chat_log=discarded_ui_chat_log,
         )
-        return {"context": context_update} if context_update else {}
+        return ({"context": context_update} if context_update else {}) | (
+            self._catalog_items_update()
+        )
+
+    def _catalog_items_update(self) -> dict[str, Any]:
+        """Return the state update that saves the session's catalog items, or an empty one.
+
+        Every entry saves them, so a branch forked from a checkpoint without them keeps them too.
+        """
+        saved = self._catalog_items.saved_state
+        return {} if saved is None else {FlowStateKeys.AI_CATALOG: saved}
 
     def _resume_command(
         self,
@@ -846,24 +859,15 @@ class Flow(AbstractWorkflow):
 
     @override
     async def _prepare_compile(self) -> None:
-        """Fetch the AI Catalog agents the flow references, when it references any.
-
-        The fetch is a RunHTTPRequest action on the run's stream, which Workhorse serves with the run's token. GitLab
-        resolves the agents from the saved flow's dependency rows and checks each one for the current user. A flow
-        without an ``ai-catalog`` entry makes no request.
-
-        Runs on every turn. A pinned version cannot change, but it can be unpublished or become unreadable between
-        turns, and a resume must see that.
-        """
-        if not self._references_ai_catalog():
-            return
-
-        try:
-            fetched = await fetch_catalog_agents(self._http_client, self._workflow_id)
-        except (CatalogItemsFetchError, CatalogItemsError) as exc:
-            raise CatalogAgentsUnavailableError.from_error(exc) from exc
-        self._catalog_items = self._catalog_items.with_ai_catalog_agents(
-            fetched.agents, fetched.skipped_reason
+        """Load the catalog items the flow binds, on every turn, before the graph is built from them."""
+        self._catalog_items = await load_catalog_items(
+            self._catalog_items,
+            outbox=self._outbox,
+            http_client=self._http_client,
+            workflow_id=self._workflow_id,
+            include=self._config.include or [],
+            registry_flow=self._registry_flow_id() is not None,
+            latest_checkpoint=self._workflow_config.get("latest_checkpoint"),
         )
 
     def _references_ai_catalog(self) -> bool:

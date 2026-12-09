@@ -293,6 +293,40 @@ def test_chat_flow_wires_allow_agent_to_request_user_into_the_builder(
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
+@pytest.mark.parametrize(
+    "entry", ["_first_message_state", "_message_input", "_recovery_input"]
+)
+@pytest.mark.parametrize(
+    "bound",
+    [
+        None,
+        {
+            "workspace_agents": [
+                {"name": "tester", "description": "Runs tests.", "prompt": "Run tests."}
+            ]
+        },
+    ],
+    ids=["nothing bound", "bound"],
+)
+def test_every_entry_saves_the_catalog_items_it_bound(user, entry, bound):
+    """A branch forked from a checkpoint without the agents keeps them.
+
+    A failed pull binds nothing, so nothing is saved and the next turn pulls again.
+    """
+    flow = _chat_flow(user)
+    if bound is not None:
+        flow._catalog_items = flow._catalog_items.with_workspace_agents(
+            bound["workspace_agents"]
+        )
+
+    built = getattr(flow, entry)("next")
+    update = built.update if isinstance(built, Command) else built
+
+    assert ("ai_catalog" in update) is (bound is not None)
+    assert update.get("ai_catalog") == bound
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
 class TestEntryClassification:
     """``ChatFlow`` keeps what belongs to the boundary and hands ``Flow`` everything that waits."""
 

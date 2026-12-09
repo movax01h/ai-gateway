@@ -294,6 +294,7 @@ class ChatFlow(Flow):
                     ),
                 },
                 FlowStateKeys.UI_CHAT_LOG: [_user_entry(goal)],
+                **self._catalog_items_update(),
             }
         )
 
@@ -314,6 +315,7 @@ class ChatFlow(Flow):
                 ),
             },
             FlowStateKeys.UI_CHAT_LOG: [_user_entry(goal)],
+            **self._catalog_items_update(),
         }
 
 

@@ -991,6 +991,10 @@ class TestIOKeyModelValidations:
                 assert invalid_target in error_message
                 assert "allowed targets are" in error_message
 
+    def test_iokey_cannot_target_the_saved_catalog_items(self):
+        with pytest.raises(ValidationError, match="Invalid target: ai_catalog"):
+            IOKey(target="ai_catalog")
+
     def test_iokey_valid_targets_with_subkeys(self):
         """Test IOKey creation with valid targets that support subkeys."""
         # Only 'context' and 'conversation_history' should support subkeys based on FlowState

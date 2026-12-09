@@ -38,14 +38,12 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
 )
 from duo_workflow_service.agent_platform.v1.catalog import (
     AiCatalogAgent,
+    CatalogItemRef,
     CatalogItems,
 )
-from duo_workflow_service.agent_platform.v1.catalog.errors import (
-    CatalogAgentsUnavailableError,
-    CatalogItemsError,
-    CatalogItemsFetchError,
+from duo_workflow_service.agent_platform.v1.catalog.transport import (
+    FetchedCatalogAgents,
 )
-from duo_workflow_service.agent_platform.v1.catalog.fetch import FetchedCatalogAgents
 from duo_workflow_service.agent_platform.v1.components.base import (
     BaseComponent,
     EndComponent,
@@ -601,6 +599,19 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         }
         assert state["context"] == {"inputs": {CANCELLED_TURN_CATEGORY: discarded}}
         assert [answer.in_reply_to for answer in state["answered"]] == ["question-1"]
+
+    @pytest.mark.asyncio
+    async def test_a_resume_through_the_inbox_saves_the_bound_catalog_items(
+        self, flow_instance: Flow
+    ):
+        graph = await _paused_at_its_gate()
+        flow_instance._catalog_items = (
+            flow_instance._catalog_items.with_workspace_agents([])
+        )
+
+        invocation = await self._resume(flow_instance, graph, "Use the other file")
+
+        assert invocation.graph_input.update == {"ai_catalog": {"workspace_agents": []}}
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
@@ -3264,6 +3275,11 @@ AI_CATALOG_REF = {
     "version": "1.0.0",
 }
 WORKSPACE_REF = {"source": "workspace", "item_type": "agent_template", "item_id": "*"}
+_WORKSPACE_AGENT = {
+    "name": "tester",
+    "description": "Runs tests.",
+    "prompt": "Run tests.",
+}
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
@@ -3314,7 +3330,7 @@ class TestPrepareCompileFetchesCatalogAgents:
     @pytest.fixture(name="fetch")
     def fetch_fixture(self):
         with patch(
-            "duo_workflow_service.agent_platform.v1.flows.base.fetch_catalog_agents",
+            "duo_workflow_service.agent_platform.v1.catalog.loader.fetch_catalog_agents",
             new=AsyncMock(return_value=FetchedCatalogAgents(agents=[self._agent()])),
         ) as fetch:
             yield fetch
@@ -3382,42 +3398,110 @@ class TestPrepareCompileFetchesCatalogAgents:
             "workspace",
         ]
 
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+class TestCatalogItems:
+    """``Flow`` loads its catalog items before the graph is built, and every entry saves the ones a session keeps."""
+
+    @staticmethod
+    def _flow(user, include=None, catalog_items=None) -> Flow:
+        config = FlowConfig(
+            flow=FlowConfigMetadata(entry_point="agent"),
+            components=[
+                {
+                    "name": "agent",
+                    "type": "AgentComponent",
+                    "inputs": ["context:goal"],
+                    "prompt_id": "test/prompt",
+                    "prompt_version": "v1",
+                    "toolset": [],
+                }
+            ],
+            routers=[{"from": "agent", "to": "end"}],
+            environment="ambient",
+            version="v1",
+            include=include,
+        )
+        flow = Flow(
+            workflow_id="44",
+            workflow_metadata={},
+            workflow_type=GLReportingEventContext.from_workflow_definition("chat"),
+            user=user,
+            config=config,
+            catalog_items=catalog_items,
+        )
+        # Set by fetch_workflow_and_container_data, which these tests do not run.
+        flow._project = None
+        flow._namespace = None
+        return flow
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("error", "ui_message"),
+        ("include", "config_id", "latest_checkpoint"),
         [
-            (
-                CatalogItemsError("AI Catalog agent '53' (53) was refused: not_found"),
-                CatalogAgentsUnavailableError.REFUSED_MESSAGE,
-            ),
-            (
-                CatalogItemsFetchError("HTTP 503: upstream down", status_code=503),
-                CatalogAgentsUnavailableError.FETCH_FAILED_MESSAGE,
-            ),
-            (
-                CatalogItemsFetchError("HTTP 404: not found", status_code=404),
-                CatalogAgentsUnavailableError.REFUSED_MESSAGE,
-            ),
-            (
-                # No status: GitLab answered 2xx with a malformed body. A server fault,
-                # not the catalog's own answer, so the run asks the user to try again.
-                CatalogItemsFetchError("expected object, got list"),
-                CatalogAgentsUnavailableError.FETCH_FAILED_MESSAGE,
-            ),
+            (None, None, None),
+            ([AI_CATALOG_REF, WORKSPACE_REF], "developer", {"checkpoint": "{}"}),
         ],
+        ids=["no include", "a registry flow on a later turn"],
     )
-    async def test_a_failed_fetch_shows_a_static_message_and_logs_the_detail(
-        self, fetch, user, error, ui_message
+    async def test_prepare_compile_loads_the_catalog_items_the_flow_binds(
+        self, user, include, config_id, latest_checkpoint
     ):
-        fetch.side_effect = error
-        flow = self._flow([AI_CATALOG_REF], user)
+        request_items = CatalogItems(workspace_agents=[_WORKSPACE_AGENT])
+        flow = self._flow(user, include, request_items)
+        # Set by the registry loader only; inline and saved catalog flows have none.
+        flow._config._config_id = config_id
+        flow._workflow_config["latest_checkpoint"] = latest_checkpoint
+        loaded = CatalogItems(ai_catalog_skipped_reason="custom_agents_disabled")
 
-        with pytest.raises(CatalogAgentsUnavailableError) as raised:
+        with patch(
+            "duo_workflow_service.agent_platform.v1.flows.base.load_catalog_items",
+            autospec=True,
+            return_value=loaded,
+        ) as load:
             await flow._prepare_compile()
 
-        assert raised.value.ui_message == ui_message
-        assert raised.value.internal_detail == str(error)
-        assert raised.value.__cause__ is error
+        load.assert_awaited_once_with(
+            request_items,
+            outbox=flow._outbox,
+            http_client=flow._http_client,
+            workflow_id="44",
+            include=[CatalogItemRef.model_validate(ref) for ref in include or []],
+            registry_flow=config_id is not None,
+            latest_checkpoint=latest_checkpoint,
+        )
+        assert flow._catalog_items is loaded
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_event", [WorkflowStatusEventEnum.START, WorkflowStatusEventEnum.RESUME]
+    )
+    @pytest.mark.parametrize(
+        "bound",
+        [None, {"workspace_agents": [_WORKSPACE_AGENT]}],
+        ids=["nothing bound", "bound"],
+    )
+    async def test_every_entry_saves_the_catalog_items_it_bound(
+        self, user, status_event, bound
+    ):
+        """A branch forked from a checkpoint without the agents keeps them.
+
+        A failed pull binds nothing, so nothing is saved and the next turn pulls again.
+        """
+        items = CatalogItems()
+        if bound is not None:
+            items = items.with_workspace_agents(bound["workspace_agents"])
+        flow = self._flow(user, catalog_items=items)
+
+        graph_input = await flow.get_graph_input("goal", status_event, None)
+        update = (
+            graph_input.update or {}
+            if isinstance(graph_input, Command)
+            else graph_input
+        )
+
+        assert ("ai_catalog" in update) is (bound is not None)
+        assert update.get("ai_catalog") == bound
 
 
 def _prompt_config(**declared: Any) -> InMemoryPromptConfig:
