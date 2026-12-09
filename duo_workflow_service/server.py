@@ -154,6 +154,7 @@ from duo_workflow_service.tracking.sentry_error_tracking import (
     setup_async_error_tracking,
     setup_error_tracking,
 )
+from duo_workflow_service.tracking.source_type import trackable_source_type
 from duo_workflow_service.workflows.abstract_workflow import AbstractWorkflow
 from duo_workflow_service.workflows.registry import ResolvedFlow, resolve_flow
 from duo_workflow_service.workflows.type_definitions import (
@@ -283,9 +284,6 @@ def _propagated_extra_claims(claims: Any) -> dict[str, Any]:
 MAX_METADATA_SIZE = 24 * 1024
 
 WORKFLOW_TASK_NAME_PREFIX = "workflow:"
-# Self-hosted billing events carry a source set by customer-run components, so only
-# values shaped like Rails source_type enum names are kept.
-SELF_HOSTED_SOURCE_TYPE_PATTERN = re.compile(r"[a-z0-9_]{1,64}")
 DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_S = 3.0
 # Cloud Run sends SIGKILL 10s after SIGTERM; drain plus the gRPC grace period must finish before that.
 DEFAULT_SHUTDOWN_KILL_DEADLINE_S = 10.0
@@ -1932,11 +1930,7 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         billed_once_features: set[str] = set()
 
         async for client_event in request_iterator:
-            source = (
-                client_event.sourceType
-                if SELF_HOSTED_SOURCE_TYPE_PATTERN.fullmatch(client_event.sourceType)
-                else None
-            )
+            source = trackable_source_type(client_event.sourceType)
 
             log.info(
                 "Received self-hosted client event",

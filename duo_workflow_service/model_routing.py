@@ -23,6 +23,7 @@ from ai_gateway.prompts.base import BasePromptRegistry
 from ai_gateway.structured_logging import can_log_request_data
 from duo_workflow_service.gitlab.gitlab_api import Project, extract_id_from_global_id
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient
+from duo_workflow_service.tracking.source_type import trackable_source_type
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
 from lib.context import extract_finish_reason
 from lib.context.model import (
@@ -111,6 +112,8 @@ class RoutingDecision(BaseModel):
             back.
         classifier_identifier: The model that classified the task and picked `tag` (the `classifier` tag's model, or
             the `small` tag's when there is none).
+        trigger_event: The event that started a flow-triggered session, such as `mention` or `assign`. None when no
+            event started it.
     """
 
     feature_setting: str
@@ -119,6 +122,7 @@ class RoutingDecision(BaseModel):
     outcome: RoutingOutcome
     gitlab_identifier: str
     classifier_identifier: str
+    trigger_event: Optional[str] = None
 
 
 class TriggerContext(BaseModel):
@@ -149,11 +153,16 @@ async def route_default_model(
         return None
     try:
         resource = await resource_task_text(http_client, project, additional_context)
-        trigger = mention_trigger(additional_context)
-        if trigger is None:
+        trigger = trigger_context(additional_context)
+        # Rails sends the event name, so the same check as source_type keeps free text out of telemetry.
+        trigger_event = trackable_source_type(trigger.event_type if trigger else None)
+        if trigger is None or trigger.event_type != "mention":
             # Capped like a mention, so the keyword hint reads what the classifier reads.
             return await route_default_model_by_classifier(
-                (resource or goal)[:CLASSIFIER_MAX_CHARS], user, prompt_registry
+                (resource or goal)[:CLASSIFIER_MAX_CHARS],
+                user,
+                prompt_registry,
+                trigger_event=trigger_event,
             )
 
         conversation = trigger.triggering_conversation or goal
@@ -162,6 +171,7 @@ async def route_default_model(
             user,
             prompt_registry,
             context=resource,
+            trigger_event=trigger_event,
         )
     except Exception as e:
         log.warning("Model routing failed; keeping the default", error=str(e))
@@ -178,13 +188,13 @@ def envelope_fields(
     return json.loads(envelope.content) if envelope and envelope.content else {}
 
 
-def mention_trigger(
+def trigger_context(
     additional_context: Optional[list[AdditionalContext]],
 ) -> Optional[TriggerContext]:
-    """Parsed trigger context when a mention started the session, otherwise None.
+    """Parsed trigger context when an event started the session, otherwise None.
 
-    Only the mention path reads the trigger context, so another trigger, or content that doesn't parse, routes by the
-    issue or merge request instead of skipping routing.
+    Only a mention changes what is classified, so another trigger, or content that doesn't parse, routes by the issue or
+    merge request instead of skipping routing.
     """
     envelope = next(
         (
@@ -203,7 +213,7 @@ def mention_trigger(
         # the content can hold user text.
         log.debug("Ignoring malformed trigger context", error_type=type(e).__name__)
         return None
-    return trigger if trigger.event_type == "mention" else None
+    return trigger
 
 
 async def resource_task_text(
@@ -246,6 +256,7 @@ async def route_default_model_by_classifier(
     user: CloudConnectorUser,
     prompt_registry: BasePromptRegistry,
     context: str = "",
+    trigger_event: Optional[str] = None,
 ) -> Optional[RoutingDecision]:
     """Ask the classifier (or small) tag's model for a tag.
 
@@ -343,6 +354,7 @@ async def route_default_model_by_classifier(
         outcome=outcome,
         gitlab_identifier=served.llm_definition.gitlab_identifier,
         classifier_identifier=classifier_model.llm_definition.gitlab_identifier,
+        trigger_event=trigger_event,
     )
 
 
@@ -350,14 +362,20 @@ def track_routing_decision(
     decision: RoutingDecision,
     workflow_id: str,
     internal_event_client: InternalEventsClient,
+    *,
+    source_type: Optional[str],
 ) -> None:
     """Emit one log line and one internal event for a routing decision.
 
     `workflow_id` goes in the AI context and is the join key to the billing
     event, which records the model that actually served the workflow under `metadata.workflow_id`.
+    `source_type` is the workflow's `source_type` in GitLab, such as `flow_trigger` or `duo_cli_run`: where the
+    session was started. It is None when GitLab sent none or a value that is not an enum name.
     """
     try:
-        _track_routing_decision(decision, workflow_id, internal_event_client)
+        _track_routing_decision(
+            decision, workflow_id, internal_event_client, source_type=source_type
+        )
     except Exception:
         # Telemetry is best-effort; a failure must not block the workflow from starting.
         log.warning("Model routing telemetry failed", exc_info=True)
@@ -367,8 +385,11 @@ def _track_routing_decision(
     decision: RoutingDecision,
     workflow_id: str,
     internal_event_client: InternalEventsClient,
+    *,
+    source_type: Optional[str],
 ) -> None:
-    fields = decision.model_dump(mode="json")
+    source_type = trackable_source_type(source_type)
+    fields = {**decision.model_dump(mode="json"), "source": source_type}
 
     if decision.outcome == RoutingOutcome.FALLBACK_DEFAULT:
         log.warning(
@@ -385,6 +406,7 @@ def _track_routing_decision(
             label=decision.tag,
             property=decision.outcome.value,
             value=extract_id_from_global_id(workflow_id),
+            source=source_type,
             **decision.model_dump(mode="json", exclude={"tag", "outcome"}),
         ),
         category=__name__,
