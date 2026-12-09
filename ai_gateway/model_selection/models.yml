@@ -892,54 +892,6 @@ models:
       max_retries: 1
 
   - name: "Claude Sonnet 4.5"
-    provider: "Anthropic"
-    gitlab_identifier: "claude_sonnet_4_5_20250929"
-    base_model: "claude_sonnet_4_5"
-    requires_paid_credits: false
-    max_context_tokens: 200000  # https://docs.claude.com/en/docs/about-claude/models/overview#latest-models-comparison
-    proxy_provider: anthropic
-    model_class_provider: anthropic
-    uses_cache_breakpoints: true
-    supports_assistant_prefill: true
-    family:
-      - claude
-    description: "Anthropic's flagship model for real-world coding, reasoning, and agentic workflows."
-    cost_indicator: "$$$"
-    params:
-      model: "claude-sonnet-4-5-20250929"
-      temperature: 0.0
-      max_tokens: 64_000
-    deprecation:
-      deprecation_date: "2026-09-30"
-      removal_version: "19.6"
-
-  - name: "Claude Sonnet 4.5"
-    provider: "Gemini Enterprise Agent Platform"
-    gitlab_identifier: "claude_sonnet_4_5_20250929_vertex"
-    base_model: "claude_sonnet_4_5"
-    requires_paid_credits: false
-    description: "Anthropic's flagship model for real-world coding, reasoning, and agentic workflows."
-    cost_indicator: "$$$"
-    max_context_tokens: 200000  # https://console.cloud.google.com/vertex-ai/publishers/anthropic/model-garden/claude-sonnet-4-5
-    family:
-      - claude
-    proxy_provider: vertex-ai
-    model_class_provider: litellm
-    uses_cache_breakpoints: true
-    supports_assistant_prefill: true
-    params:
-      model: "claude-sonnet-4-5@20250929"
-      custom_llm_provider: "vertex_ai"
-      temperature: 0.0
-      max_tokens: 64_000
-      max_retries: 1
-    prompt_params:
-      vertex_location: global
-    deprecation:
-      deprecation_date: "2026-09-30"
-      removal_version: "19.6"
-
-  - name: "Claude Sonnet 4.5"
     provider: "Bedrock"
     gitlab_identifier: "claude_sonnet_4_5_20250929_bedrock"
     base_model: "claude_sonnet_4_5"
