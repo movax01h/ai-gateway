@@ -291,6 +291,24 @@ class TestDefaultCacheControlAppliedToPrompts:
             {"location": "message", "index": 0},
         ]
 
+    @pytest.mark.parametrize(
+        "provider", [ModelClassProvider.LITE_LLM, ModelClassProvider.ANTHROPIC]
+    )
+    @pytest.mark.parametrize("prompt_cache_enabled", ["true", "false"])
+    def test_explicit_empty_yaml_config_turns_caching_off(
+        self, provider, prompt_cache_enabled
+    ):
+        set_prompt_caching_enabled_to_current_request(prompt_cache_enabled)
+
+        model_kwargs = Prompt._build_model_kwargs(
+            params=PromptParams(cache_control_injection_points=[]),
+            model_metadata=None,
+            has_prompt=True,
+            model_class_provider=provider,
+        )
+
+        assert CACHE_CONTROL_INJECTION_POINTS_KEY not in model_kwargs
+
     def test_gemini_on_litellm_vertex_does_not_get_default_cache_control(self):
         """Gemini on Vertex via LiteLLM must NOT receive default cache_control injection points, because LiteLLM would
         translate them into Vertex's cachedContent, which is mutually exclusive with tools/system_instruction."""
