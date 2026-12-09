@@ -99,6 +99,7 @@ from duo_workflow_service.flow_request import (
     RegistryFlowRequest,
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
+from duo_workflow_service.gitlab.mailbox import MailboxListError
 from duo_workflow_service.interceptors.authentication_interceptor import (
     current_user,
 )
@@ -1716,6 +1717,14 @@ def _cyclic_error() -> BaseException:
             None,
             grpc.StatusCode.INTERNAL,
             CATALOG_FETCH_FAILED_DETAILS,
+        ),
+        (
+            # GitLab could not list the session's mailbox messages: a fault on its side, not bad input.
+            MailboxListError(),
+            False,
+            None,
+            grpc.StatusCode.INTERNAL,
+            "The session's messages could not be read from GitLab. Try again.",
         ),
     ],
 )
