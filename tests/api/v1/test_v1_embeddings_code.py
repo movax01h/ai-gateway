@@ -8,6 +8,7 @@ import pytest
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
 from gitlab_cloud_connector import GitLabUnitPrimitive
+from langchain_core.messages import AIMessage
 
 from ai_gateway.api.v1 import api_router
 from ai_gateway.config import get_config
@@ -77,7 +78,7 @@ class BaseTestCodeEmbeddings:
             ],
         }
 
-        if dimensions:
+        if dimensions is not None:
             params["dimensions"] = dimensions
 
         return params
@@ -165,6 +166,7 @@ class BaseTestCodeEmbeddings:
 
         assert call_kwargs["input"] == params["contents"]
         assert "dimensions" not in call_kwargs
+        assert "drop_params" not in call_kwargs
 
         assert call_kwargs["model"] == expected_llm_model
         assert call_kwargs["custom_llm_provider"] == expected_custom_llm_provider
@@ -258,6 +260,7 @@ class BaseTestCodeEmbeddings:
 
         assert call_kwargs["input"] == params["contents"]
         assert "dimensions" not in call_kwargs
+        assert "drop_params" not in call_kwargs
 
         assert call_kwargs["custom_llm_provider"] == expected_custom_llm_provider
         assert call_kwargs["model"] == expected_llm_model
@@ -455,25 +458,111 @@ class BaseTestCodeEmbeddings:
         response_json = response.json()
         assert response_json["predictions"] == mock_litellm_aembedding_response.data
 
+    @pytest.mark.parametrize("drop_params", [True, False])
     def test_successful_response_with_drop_params(
-        self, mock_client, mock_litellm_aembedding, mock_litellm_aembedding_response
+        self,
+        drop_params,
+        mock_client,
+        mock_litellm_aembedding,
+        mock_litellm_aembedding_response,
     ):
         params = self._build_params(
             model_provider="gitlab",
             model_identifier="text_embedding_005_vertex",
             dimensions=1024,
         )
-        params["litellm_drop_params"] = True
+        params["litellm_drop_params"] = drop_params
         response = self._post_request(mock_client=mock_client, params=params)
+
+        assert response.status_code == 200
 
         mock_litellm_aembedding.assert_called_once()
         call_kwargs = mock_litellm_aembedding.call_args[1]
         assert call_kwargs["input"] == params["contents"]
         assert call_kwargs["dimensions"] == 1024
-        assert call_kwargs["drop_params"] is True
+        assert call_kwargs["drop_params"] is drop_params
 
         response_json = response.json()
         assert response_json["predictions"] == mock_litellm_aembedding_response.data
+
+    @pytest.mark.parametrize("dimensions", [0, -1])
+    def test_invalid_dimensions(
+        self,
+        dimensions: int,
+        mock_client: TestClient,
+    ):
+        params = self._build_params(
+            model_provider="gitlab",
+            model_identifier="text_embedding_005_vertex",
+            dimensions=dimensions,
+        )
+        response = self._post_request(mock_client=mock_client, params=params)
+
+        assert response.status_code == 422
+        error_detail = response.json()["detail"][0]
+        assert error_detail["loc"] == ["body", "dimensions"]
+
+    @pytest.mark.usefixtures("mock_litellm_aembedding")
+    def test_debug_log_omits_sensitive_fields(
+        self,
+        mock_client: TestClient,
+    ):
+        params = self._build_params(
+            model_provider="litellm",
+            model_name="embedding",
+            model_identifier="openai/test-embedding-002",
+            endpoint="http://test",
+            api_key="super-secret-api-key",
+            dimensions=512,
+        )
+
+        with patch(
+            "ai_gateway.api.v1.embeddings.code_embeddings.request_log"
+        ) as mock_request_log:
+            response = self._post_request(mock_client=mock_client, params=params)
+
+        assert response.status_code == 200
+        mock_request_log.debug.assert_called_once_with(
+            "embeddings input:",
+            provider="litellm",
+            identifier="openai/test-embedding-002",
+            dimensions=512,
+            contents_count=2,
+            embeddings_operation=self._expected_embeddings_operation(),
+        )
+
+    @pytest.mark.parametrize(
+        "invalid_content",
+        [
+            "unexpected string response",
+            [{"embedding": "not-a-list", "index": "not-an-int"}],
+        ],
+    )
+    def test_invalid_predictions_response_returns_502(
+        self,
+        invalid_content: Any,
+        mock_client: TestClient,
+    ):
+        params = self._build_params(
+            model_provider="gitlab",
+            model_identifier="text_embedding_005_vertex",
+        )
+
+        with (
+            patch.object(
+                Prompt,
+                "ainvoke",
+                new=AsyncMock(return_value=AIMessage(content=invalid_content)),
+            ),
+            patch("ai_gateway.api.v1.embeddings.code_embeddings.log") as mock_log,
+        ):
+            response = self._post_request(mock_client=mock_client, params=params)
+
+        assert response.status_code == 502
+        assert response.json() == {
+            "detail": "Invalid response format from embedding model"
+        }
+        mock_log.warning.assert_called_once()
 
     @pytest.mark.parametrize(
         ("config_values", "expected_location"),
