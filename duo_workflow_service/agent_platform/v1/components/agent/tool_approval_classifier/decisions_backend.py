@@ -70,8 +70,7 @@ _VERDICT_CHOICE = Choice(
 class OpenAIDecisionsBackend:
     """Reviews a pending call with one decision model call, without tools.
 
-    Faster and cheaper than the ``llm`` backend, but it only sees the request: it can't inspect the workspace, and it
-    gives no reason.
+    Faster and cheaper than the ``llm`` backend. Like it, it sees only the request, but it gives no reason.
 
     Args:
         prompt_registry: Builds the ``operation_type: decision`` prompt.

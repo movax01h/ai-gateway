@@ -22,10 +22,6 @@ from duo_workflow_service.agent_platform.constants import (
 )
 from duo_workflow_service.agent_platform.core.inbox import RunInbox
 from duo_workflow_service.agent_platform.v1.catalog import CatalogItems
-from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
-    READ_ONLY_REVIEWER_TOOLS,
-    TOOL_APPROVAL_REVIEWER_NAME,
-)
 from duo_workflow_service.agent_platform.v1.components.base import (
     BaseComponent,
     RouterProtocol,
@@ -1144,27 +1140,20 @@ class TestFlowGraphBuilder:
 
 
 class _AgentStub:
-    """An agent component as the builder sees it while handing out the auto mode classifier's reviewer."""
+    """An agent component as the builder sees it while turning on the auto mode classifier."""
 
     def __init__(self, **params: Any):
         self.params = params
         self.name = params["name"]
         self.require_tool_approval = params.get("require_tool_approval", False)
-        self.reviewer: Optional["_AgentStub"] = None
-        self.checked = False
+        self.uses_classifier = False
 
-    def use_tool_approval_reviewer(self, reviewer: "_AgentStub") -> None:
-        self.reviewer = reviewer
-
-    def check_tool_approval_reviewer(self) -> None:
-        self.checked = True
-
-    def model_copy(self) -> "_AgentStub":
-        return _AgentStub(**self.params)
+    def use_tool_approval_classifier(self) -> None:
+        self.uses_classifier = True
 
 
-class TestToolApprovalReviewer:
-    """For a flow in ``AUTO_MODE_CLASSIFIER_FLOWS``, the builder gives each tool-approval component a reviewer."""
+class TestToolApprovalClassifier:
+    """In a flow in ``AUTO_MODE_CLASSIFIER_FLOWS``, each tool-approval component uses the classifier."""
 
     _COMPONENTS = [
         {"name": "developer", "type": "AgentComponent", "require_tool_approval": True},
@@ -1214,7 +1203,7 @@ class TestToolApprovalReviewer:
 
         config = _config(
             flow={"entry_point": "developer"},
-            components=TestToolApprovalReviewer._COMPONENTS,
+            components=TestToolApprovalClassifier._COMPONENTS,
             routers=[{"from": "developer", "to": "end"}],
             environment="chat",
         )
@@ -1230,37 +1219,13 @@ class TestToolApprovalReviewer:
         ):
             return builder._build_components(config, Mock()), built
 
-    def test_each_tool_approval_component_gets_its_own_copy_of_one_reviewer(
-        self, builder
-    ):
+    def test_each_tool_approval_component_uses_the_classifier(self, builder):
         components, built = self._build(builder)
 
-        reviewer = built[0]
-        assert reviewer.name == TOOL_APPROVAL_REVIEWER_NAME
-        assert reviewer.params["prompt_id"] == "tool_approval_review"
-        assert reviewer.checked
-        assert [stub.name for stub in built].count(TOOL_APPROVAL_REVIEWER_NAME) == 1
-        assert TOOL_APPROVAL_REVIEWER_NAME not in components
-
-        developer, review = (
-            components["developer"].reviewer,
-            components["review"].reviewer,
-        )
-        assert developer is not None and review is not None
-        assert developer is not review and reviewer not in (developer, review)
-        assert developer.name == review.name == TOOL_APPROVAL_REVIEWER_NAME
-        assert components["planner"].reviewer is None
-
-    def test_the_reviewer_holds_only_its_read_only_tools_in_a_chat_flow(
-        self, builder, mock_tools_registry
-    ):
-        """The session's MCP tools would break the reviewer's read-only toolset."""
-        _, built = self._build(builder)
-
-        assert built[0].params["toolset"] == sorted(READ_ONLY_REVIEWER_TOOLS)
-        assert call(sorted(READ_ONLY_REVIEWER_TOOLS)) in (
-            mock_tools_registry.toolset.call_args_list
-        )
+        assert [stub.name for stub in built] == ["developer", "review", "planner"]
+        assert components["developer"].uses_classifier
+        assert components["review"].uses_classifier
+        assert not components["planner"].uses_classifier
 
     @pytest.mark.parametrize(
         "identity",
@@ -1271,15 +1236,13 @@ class TestToolApprovalReviewer:
         ],
         ids=["inline_flow", "other_version", "other_flow"],
     )
-    def test_a_flow_out_of_scope_gets_no_reviewer(self, builder, identity):
+    def test_a_flow_out_of_scope_doesnt_use_it(self, builder, identity):
         components, built = self._build(builder, identity)
 
-        assert TOOL_APPROVAL_REVIEWER_NAME not in [stub.name for stub in built]
-        assert all(component.reviewer is None for component in built)
+        assert not any(component.uses_classifier for component in built)
         assert "developer" in components
 
-    def test_the_flag_off_builds_no_reviewer(self, builder):
+    def test_the_flag_off_doesnt_use_it(self, builder):
         _, built = self._build(builder, flag_on=False)
 
-        assert TOOL_APPROVAL_REVIEWER_NAME not in [stub.name for stub in built]
-        assert all(component.reviewer is None for component in built)
+        assert not any(component.uses_classifier for component in built)
