@@ -1,6 +1,6 @@
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -14,6 +14,7 @@ from contract import contract_pb2
 from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
     InternalDirective,
+    Question,
     TaskId,
 )
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
@@ -30,7 +31,7 @@ from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     FlowConfig,
     PartialFlowConfig,
 )
-from duo_workflow_service.agent_platform.v1.state import FlowEventType, FlowStateKeys
+from duo_workflow_service.agent_platform.v1.state import FlowStateKeys
 from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     WorkflowStatusEventEnum,
 )
@@ -127,11 +128,28 @@ def _stand_in_graph(
     channels: Optional[dict[str, Any]] = None,
     source: Optional[str] = None,
     has_checkpoint: bool = True,
+    waiting: Sequence[Question] = (),
 ) -> Mock:
-    """A compiled graph whose tip reads as given, for the classification wiring alone."""
+    """A compiled graph whose tip reads as given, for the classification wiring alone.
+
+    `waiting` are the questions its paused gates ask, one gate each.
+    """
     graph = Mock()
     graph.aget_state = AsyncMock(
-        return_value=SimpleNamespace(next=next_nodes, values=values or {})
+        return_value=SimpleNamespace(
+            next=next_nodes,
+            values=values or {},
+            config={},
+            tasks=tuple(
+                SimpleNamespace(
+                    result=None,
+                    interrupts=(
+                        SimpleNamespace(value=question.model_dump(mode="json")),
+                    ),
+                )
+                for question in waiting
+            ),
+        )
     )
     graph.checkpointer.aget_tuple = AsyncMock(
         return_value=(
@@ -162,6 +180,8 @@ def enter_fixture(mock_checkpointer, mock_state_graph):
     hands the graph nothing: ``run`` records why in ``last_error`` and returns.
     """
     component = MagicMock(spec=BaseComponent)
+    component.name = "chat_agent"
+    component.inputs = []  # A real router revalidates the components it joins.
     component.__entry_hook__.return_value = "chat_agent#agent"
     component.max_iterations.return_value = 1
     component.graph_steps.side_effect = lambda added_nodes: added_nodes
@@ -193,7 +213,6 @@ def enter_fixture(mock_checkpointer, mock_state_graph):
             "duo_workflow_service.agent_platform.v1.flows.graph_builder.load_component_class",
             return_value=MagicMock(return_value=component),
         ),
-        patch("duo_workflow_service.agent_platform.v1.flows.graph_builder.Router"),
         patch(
             "duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure",
             AsyncMock(return_value=tools_registry),
@@ -271,6 +290,40 @@ def test_chat_flow_wires_allow_agent_to_request_user_into_the_builder(
     assert (
         mock_builder_class.call_args.kwargs["allow_agent_to_request_user"] is expected
     )
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+@pytest.mark.parametrize(
+    "entry", ["_first_message_state", "_message_input", "_recovery_input"]
+)
+@pytest.mark.parametrize(
+    "bound",
+    [
+        None,
+        {
+            "workspace_agents": [
+                {"name": "tester", "description": "Runs tests.", "prompt": "Run tests."}
+            ]
+        },
+    ],
+    ids=["nothing bound", "bound"],
+)
+def test_every_entry_saves_the_catalog_items_it_bound(user, entry, bound):
+    """A branch forked from a checkpoint without the agents keeps them.
+
+    A failed pull binds nothing, so nothing is saved and the next turn pulls again.
+    """
+    flow = _chat_flow(user)
+    if bound is not None:
+        flow._catalog_items = flow._catalog_items.with_workspace_agents(
+            bound["workspace_agents"]
+        )
+
+    built = getattr(flow, entry)("next")
+    update = built.update if isinstance(built, Command) else built
+
+    assert ("ai_catalog" in update) is (bound is not None)
+    assert update.get("ai_catalog") == bound
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
@@ -374,18 +427,19 @@ class TestEntryClassification:
     @pytest.mark.parametrize(
         "goal,approval,expected",
         [
-            ("", _APPROVED, FlowEventType.APPROVE),
-            ("use a branch", None, FlowEventType.RESPONSE),
+            ("", _APPROVED, ("approve", "")),
+            ("use a branch", None, (None, "use a branch")),
         ],
         ids=[
-            "a_decision_goes_to_whatever_waits",
-            "a_message_goes_to_whatever_waits",
+            "a_decision_answers_what_waits",
+            "a_message_answers_what_waits",
         ],
     )
     async def test_flow_resumes_what_waits_inside_a_turn(
         self, user, enter, goal, approval, expected
     ):
-        graph = _stand_in_graph("chat_agent#tool_approval_fetch")
+        question = Question(in_reply_to="question-1", asker="chat_agent")
+        graph = _stand_in_graph("chat_agent#tool_approval_fetch", waiting=[question])
 
         invocation = await enter(
             _chat_flow(user, approval=approval),
@@ -394,9 +448,16 @@ class TestEntryClassification:
             goal=goal,
         )
 
-        assert isinstance(invocation.graph_input, Command)
-        assert invocation.graph_input.resume["event_type"] == expected
-        # What answers a wait is the resume value, so nothing waits in the inbox for another task.
+        # A resume only wakes the gate. Its answer waits in the inbox, under the ID of the question it answers.
+        assert invocation.graph_input is None
+        (answer,) = invocation.context.claim(
+            TaskId("the-gate"), Claimant(in_reply_to="question-1")
+        )
+        assert (
+            answer.decision.choice if answer.decision else None,
+            answer.text,
+        ) == expected
+        # Nothing waits in the inbox for another task.
         assert _delivered(invocation) == []
 
     @pytest.mark.asyncio

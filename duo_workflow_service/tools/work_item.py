@@ -801,7 +801,6 @@ CREATE_DISCUSSION_MUTATION_KEY = "createDiscussion"
 class CreateWorkItemNoteInput(WorkItemResourceInput):
     body: str = Field(
         description=f"The content of the note. Limited to {DESCRIPTION_CHARACTER_LIMIT} characters.",
-        max_length=1_048_576,
     )
     internal: Optional[bool] = Field(
         default=None, description="Internal flag for a note. Default is false."

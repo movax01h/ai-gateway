@@ -9,7 +9,6 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic._base_client import _DefaultAsyncHttpxClient
 from anthropic.lib.credentials import AccessTokenProvider
-from google.cloud.aiplatform.gapic import PredictionServiceAsyncClient
 from pydantic import BaseModel
 
 from ai_gateway.config import Config, ConfigBedrockGuardrail
@@ -33,7 +32,6 @@ __all__ = [
     "ModelBase",
     "ModelMetadata",
     "TokensConsumptionMetadata",
-    "grpc_connect_vertex",
     "init_anthropic_client",
     "init_google_gen_vertex_ai_http_client",
     "validate_custom_endpoint",
@@ -211,14 +209,6 @@ class ModelBase(ABC):
         )
 
         return params
-
-
-def grpc_connect_vertex(client_options: dict) -> PredictionServiceAsyncClient:
-    log.info("Initializing Vertex AI client", **client_options)
-
-    # Ignore the typecheck for this line until the type is changed to Union upstream:
-    # https://github.com/googleapis/python-aiplatform/pull/5272
-    return PredictionServiceAsyncClient(client_options=client_options)  # type: ignore
 
 
 def _request_timeout_extension(request: httpx.Request) -> dict | float | None:

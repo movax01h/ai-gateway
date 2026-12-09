@@ -20,8 +20,8 @@ from duo_workflow_service.gitlab.executor_http_client import (
     ExecutorGitLabHttpClient,
     ExecutorRequestTimeoutError,
     GitLabGraphQLError,
+    RetryableStatusError,
     _is_retryable_error,
-    _RetryableStatusError,
     _RetryAfter,
     _WaitRetryAfter,
 )
@@ -851,8 +851,8 @@ def test_rest_timeout_is_configurable(monkeypatch, env: dict, expected: float):
     "exc, expected",
     [
         (asyncio.TimeoutError(), True),
-        (_RetryableStatusError(500, "Internal Server Error", {}), True),
-        (_RetryableStatusError(503, "Service Unavailable", {}), True),
+        (RetryableStatusError(500, "Internal Server Error", {}), True),
+        (RetryableStatusError(503, "Service Unavailable", {}), True),
         (Exception("HTTP action error: request timed out"), True),
         (Exception("GraphQL request timed out after 10.0 seconds"), True),
         (ExecutorRequestTimeoutError("GET", "/api/v4/test", 60.0), True),

@@ -8,7 +8,7 @@ from duo_workflow_service.agent_platform.v1.catalog.errors import (
     CatalogItemsError,
     CatalogItemsFetchError,
 )
-from duo_workflow_service.agent_platform.v1.catalog.fetch import fetch_catalog_flow
+from duo_workflow_service.agent_platform.v1.catalog.transport import fetch_catalog_flow
 from duo_workflow_service.agent_platform.v1.flows.base import Flow
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.errors.typing import (

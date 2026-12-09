@@ -17,6 +17,7 @@ from .model_selection_config import (
     UnitPrimitiveConfig,
     ensure_paid_credits_model_access,
     ensure_restricted_model_access,
+    load_model_catalog,
     paid_credit_models_gate_mode,
     validate_model_selection_config,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "UnitPrimitiveConfig",
     "ensure_paid_credits_model_access",
     "ensure_restricted_model_access",
+    "load_model_catalog",
     "paid_credit_models_gate_mode",
     "validate_model_selection_config",
 ]

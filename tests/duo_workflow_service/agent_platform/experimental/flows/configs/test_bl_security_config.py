@@ -26,6 +26,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 import duo_workflow_service.tools.bl_discovery as bl
 import duo_workflow_service.tools.bl_report as report
+import duo_workflow_service.tools.bl_write_sast_report as bl_writer
 from ai_gateway.prompts import InMemoryPromptRegistry
 from ai_gateway.prompts.registry import LocalPromptRegistry
 from ai_gateway.response_schemas import InlineResponseSchemaRegistry
@@ -47,6 +48,7 @@ from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     FlowConfig,
 )
 from duo_workflow_service.agent_platform.experimental.state import IOKey, IOKeyTemplate
+from duo_workflow_service.bl_security.findings import FLOW_MAX_STEPS
 from duo_workflow_service.components.tools_registry import (
     _AGENT_PRIVILEGES,
     ToolsRegistry,
@@ -81,6 +83,8 @@ FAN_OUT_TYPE = "AgentComponent"
 SHIPPED_MAX_CONCURRENCY = {"map_reviews": 32, "sibling_scan": 32, "triage": 40}
 
 DETECT_PROMPT_ID = "security_scan_detect"
+SIBLING_PROMPT_ID = "security_scan_sibling"
+TRIAGE_PROMPT_ID = "finding_adjudicator"
 
 SCOPE_TAG = re.compile(r"<scope>(.*?)</scope>", re.DOTALL)
 # The answer tool each findings prompt ends on, by prompt id.
@@ -262,13 +266,39 @@ class TestFanOutCaps:
             assert dial.get("optional") is True, stage
             assert set(_stage_tiers(stage)) == set(bl.SCAN_EFFORT_TIERS), stage
 
-    def test_both_scan_stages_share_one_tier_table(self):
-        assert _stage_tiers("map_reviews") == _stage_tiers("sibling_scan")
+    def test_both_scan_stages_share_one_tier_table_except_low_sibling(self):
+        # At low the sibling scan is switched off (cap 0); every other tier matches the map stage.
+        map_tiers = _stage_tiers("map_reviews")
+        sibling_tiers = _stage_tiers("sibling_scan")
+        assert sibling_tiers["low"] == 0
+        assert {k: v for k, v in sibling_tiers.items() if k != "low"} == {
+            k: v for k, v in map_tiers.items() if k != "low"
+        }
 
-    def test_standard_is_the_default_cap_and_tiers_are_monotone(self):
+    @pytest.mark.parametrize(
+        ("stage", "expected"),
+        [
+            ("map_reviews", {"low": 24, "standard": 62, "high": 150}),
+            ("sibling_scan", {"low": 0, "standard": 62, "high": 150}),
+            ("triage", {"low": 80, "standard": 200, "high": 400}),
+        ],
+    )
+    def test_each_stage_ships_its_tier_table(self, stage, expected):
+        assert _stage_tiers(stage) == expected
+
+    def test_high_is_the_default_cap_and_tiers_are_monotone(self):
         tiers = _stage_tiers("map_reviews")
-        assert tiers["standard"] == DEFAULT_FAN_OUT_CAP
+        assert tiers["high"] == DEFAULT_FAN_OUT_CAP
         assert tiers["low"] < tiers["standard"] < tiers["high"]
+
+    @pytest.mark.parametrize("effort", ["low", "LOW", " Low "])
+    def test_low_gives_the_sibling_scan_an_empty_unit_list(self, effort):
+        cap = resolve_effective_max_units(
+            max_units=_stage_cap("sibling_scan"),
+            max_units_tiers=_stage_tiers("sibling_scan"),
+            scan_effort=effort,
+        )
+        assert cap == 0
 
     @pytest.mark.parametrize("stage", FAN_OUT_STAGES)
     @pytest.mark.parametrize("scan_effort", [None, "unrecognized"])
@@ -294,14 +324,14 @@ class TestFanOutCaps:
         for tier, scan_cap in _stage_tiers("map_reviews").items():
             assert triage[tier] >= scan_cap, tier
 
-    def test_standard_discovery_pool_equals_the_no_scan_effort_pool(self):
+    def test_high_discovery_pool_equals_the_no_scan_effort_pool(self):
         literals = {
             name: int(value)
             for name, value in _literals("discover_units").items()
             if name in ("files_per_unit", "max_units")
         }
         assert (
-            bl.resolve_scan_effort("standard", **literals)[:2]
+            bl.resolve_scan_effort("high", **literals)[:2]
             == bl.resolve_scan_effort(None, **literals)[:2]
         )
 
@@ -350,6 +380,30 @@ class TestCoverageIsReported:
         assert all(i.get("optional") is True for i in wired.values())
 
 
+class TestDiscoveryFingerprintWiring:
+    _SOURCES = {
+        "discovery_units": "context:discover_units.tool_responses",
+        "scan_effort": "context:inputs.agent_platform_bl_security_context.scan_effort",
+        "tuner_answer": "context:tuner.final_answer",
+    }
+
+    def test_the_report_reads_the_three_discovery_inputs(self):
+        wired = {i["as"]: i["from"] for i in _component("write_report")["inputs"]}
+
+        assert {k: wired.get(k) for k in self._SOURCES} == self._SOURCES
+
+    def test_each_is_optional_and_a_report_argument(self):
+        fields = (
+            _registered_tools()["bl_write_sast_report"]
+            .model_fields["args_schema"]
+            .default.model_fields
+        )
+
+        for name in self._SOURCES:
+            assert name in fields
+            assert _input("write_report", name).get("optional") is True
+
+
 class TestDiscoveryDials:
     """The discovery literals, resolved through the tool's own resolvers."""
 
@@ -369,9 +423,9 @@ class TestDiscoveryDials:
     @pytest.mark.parametrize(
         ("scan_effort", "pair"),
         [
-            ("low", (4, 4)),
-            ("standard", (2, 1)),
-            ("high", (4, 1)),
+            ("low", (1, 1)),
+            ("standard", (4, 4)),
+            ("high", (2, 1)),
             (None, (1, 1)),
             ("unrecognized", (1, 1)),
         ],
@@ -795,6 +849,45 @@ class TestEveryPromptTreatsRepositoryContentAsData:
         assert len(set(blocks.values())) == 1, blocks
 
 
+@pytest.mark.parametrize("prompt_id", [DETECT_PROMPT_ID, SIBLING_PROMPT_ID])
+def test_the_scan_prompts_report_flaws_that_look_deliberate(prompt_id):
+    """Training and demo apps document their flaws; the reviewers must not drop them for it."""
+    system = " ".join(_prompt_system(prompt_id).split())
+    assert (
+        "Report every in-scope vulnerability that meets the gates, including ones that look"
+        " intentional, documented, or part of a training or demo level." in system
+    )
+    assert "Whether a flaw looks deliberate is not a reason to drop it." in system
+
+
+INTENTIONAL_FLAWS_TAG = re.compile(
+    r"<intentional_flaws>(.*?)</intentional_flaws>", re.DOTALL
+)
+
+
+def test_the_scan_prompts_carry_the_same_deliberate_flaws_block():
+    """Detect and sibling share the rule, so an edit to one must reach the other."""
+    blocks = [
+        INTENTIONAL_FLAWS_TAG.search(_prompt_system(prompt_id))
+        for prompt_id in (DETECT_PROMPT_ID, SIBLING_PROMPT_ID)
+    ]
+    assert all(blocks), blocks
+    assert len({" ".join(block.group(1).split()) for block in blocks}) == 1
+
+
+def test_triage_does_not_drop_flaws_for_looking_deliberate():
+    """Triage read "deliberately public endpoint" in DROP-5 as covering planted training flaws."""
+    system = " ".join(_prompt_system(TRIAGE_PROMPT_ID).split())
+    assert (
+        "Whether a flaw looks deliberate is not by itself a reason to DROP it" in system
+    )
+    assert "the DROP classes still apply to what the code does" in system
+    assert (
+        'the "deliberately public endpoint" in DROP-5 means an endpoint built to serve'
+        " every caller, not a flaw that looks planted." in system
+    )
+
+
 class TestResponseSchemas:
     """The answer tools the fan-out stages end on, and the fields the pipeline reads from them."""
 
@@ -822,6 +915,28 @@ class TestResponseSchemas:
             assert inputs["failed"] == f"context:{stage}.failed"
             assert not declared["succeeded"].get("optional")
             assert not declared["failed"].get("optional")
+
+    def test_every_collect_step_names_its_stage_for_the_coverage_sentences(self):
+        labels = {
+            stage: _literals(f"{stage}_collect")["stage_label"]
+            for stage in FAN_OUT_STAGES
+        }
+
+        assert labels == {
+            "map_reviews": "main scan",
+            "sibling_scan": "sibling comparison pass",
+            "triage": "per-finding check",
+        }
+
+    def test_the_file_group_collect_steps_say_the_noun_the_warning_checks_for(self):
+        # The scan-limit warning fires only for this noun, so renaming either
+        # literal here would quietly leave a capped scan with the plain sentence.
+        for stage in SCAN_STAGES:
+            assert (
+                _literals(f"{stage}_collect")["unit_noun"] == bl_writer._FILE_GROUP_NOUN
+            )
+        # Triage caps findings, so it must not look like a file-group pass to the writer.
+        assert _literals("triage_collect")["unit_noun"] != bl_writer._FILE_GROUP_NOUN
 
     def test_only_triage_collect_merges_verdicts_onto_the_items_triage_judged(self):
         def verdict_items(name):
@@ -867,10 +982,27 @@ class TestResponseSchemas:
             "title",
             "impact",
             "emission_record",
+            "flow",
         )
         assert set(item["required"]) == set(FINDING_KEYS)
+        flow = item["properties"]["flow"]
+        assert flow["maxItems"] == FLOW_MAX_STEPS
+        assert set(flow["items"]["required"]) == {"file", "line", "code_excerpt"}
         assert item["properties"]["new_line"]["type"] == "integer"
         assert item["properties"]["tier"]["type"] == "integer"
+
+    @pytest.mark.parametrize(
+        "prompt_id", ["security_scan_detect", "security_scan_sibling"]
+    )
+    def test_each_finding_prompt_asks_for_a_flow_ending_at_the_sink(self, prompt_id):
+        prompt = next(p for p in _config().prompts or [] if p.prompt_id == prompt_id)
+        text = " ".join(str(prompt.legacy_prompt_template).split())
+        assert "Set `flow` on every access-check or untrusted-input finding" in text
+        assert f"at most {FLOW_MAX_STEPS} steps" in text
+        assert "The LAST step is the sink" in text
+        assert "a read permission guarding a write" in text
+        assert "Omit `flow` only for a bug with no request path" in text
+        assert "When in doubt, include the flow." in text
 
     def test_a_triage_verdict_carries_the_audit_keys_the_report_reads(self):
         schema = _schema(TRIAGE_SCHEMA_ID)
@@ -1035,6 +1167,7 @@ class TestResponseSchemas:
             "new_line": 3,
             "tier": 1,
             "emission_record": dict.fromkeys(record, "x"),
+            "flow": [{"file": "a.rb", "line": 3, "code_excerpt": "x"}],
         }
         answer = model(
             summary="One handler, one finding.", findings=[finding]

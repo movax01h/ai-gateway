@@ -18,7 +18,15 @@ from ai_gateway.prompts import BasePromptRegistry, InMemoryPromptRegistry
 from ai_gateway.response_schemas import InlineResponseSchemaRegistry
 from ai_gateway.response_schemas.base import BaseResponseSchemaRegistry
 from contract import contract_pb2
-from duo_workflow_service.agent_platform.core.inbox import RunInbox
+from duo_workflow_service.agent_platform.core.inbox import (
+    Answer,
+    InvalidInput,
+    Reply,
+    RunInbox,
+    answers_to,
+    has_steps_left,
+    waiting_questions,
+)
 from duo_workflow_service.agent_platform.core.inbox.message import InboxItem
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
@@ -28,12 +36,7 @@ from duo_workflow_service.agent_platform.v1.catalog import (
     CatalogItemSource,
     default_prompts,
 )
-from duo_workflow_service.agent_platform.v1.catalog.errors import (
-    CatalogAgentsUnavailableError,
-    CatalogItemsError,
-    CatalogItemsFetchError,
-)
-from duo_workflow_service.agent_platform.v1.catalog.fetch import fetch_catalog_agents
+from duo_workflow_service.agent_platform.v1.catalog.loader import load_catalog_items
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
     FlowGraphBuilder,
@@ -47,7 +50,11 @@ from duo_workflow_service.agent_platform.v1.flows.prompt_format import (
     opts_into_chat_engine,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowState
-from duo_workflow_service.agent_platform.v1.state.base import FlowEvent, FlowEventType
+from duo_workflow_service.agent_platform.v1.state.base import (
+    FlowEvent,
+    FlowEventType,
+    FlowStateKeys,
+)
 from duo_workflow_service.checkpointer.content_retention import ERROR_NOTICE_ID_PREFIX
 from duo_workflow_service.checkpointer.gitlab_workflow import (
     TOP_LEVEL_CHECKPOINT_NS,
@@ -70,6 +77,7 @@ from duo_workflow_service.errors.typing import (
     GENERIC_WORKFLOW_ERROR_MESSAGE,
     CheckpointFetchError,
     EnvelopeVersionMismatchException,
+    InvalidRequestException,
 )
 from duo_workflow_service.gitlab.gitlab_service_context import GitLabServiceContext
 from duo_workflow_service.interceptors.route import support_self_hosted_billing
@@ -182,6 +190,12 @@ async def persist_error_to_ui_chat_log(
             workflow_id=workflow_id,
             exc_info=exc,
         )
+
+
+_QUESTION_NOT_RECORDED = (
+    "The session hasn't recorded the question this answers yet. Nothing was changed."
+    " Retry the session, then send the answer again."
+)
 
 
 @support_self_hosted_billing(class_schema="flow/v1")
@@ -343,7 +357,7 @@ class Flow(AbstractWorkflow):
             ),
         }
 
-        return FlowState(
+        state = FlowState(
             status=WorkflowStatusEnum.NOT_STARTED,
             conversation_history={},
             ui_chat_log=[initial_ui_chat_log],
@@ -368,6 +382,10 @@ class Flow(AbstractWorkflow):
             },
             agent_context_limits={},
         )
+        if (saved := self._catalog_items.saved_state) is not None:
+            state[FlowStateKeys.AI_CATALOG] = saved
+
+        return state
 
     def _delivers_through_inbox(self) -> bool:
         """Whether this flow's runs get a run inbox to take their input from.
@@ -387,18 +405,41 @@ class Flow(AbstractWorkflow):
         status_event: str,
         checkpoint_tuple: Any,
     ) -> GraphInvocation:
-        """Hand a run that delivers through an inbox its inbox, which starts empty.
+        """Hand a run that delivers through an inbox its inbox, holding what the run is entered with.
 
-        Any other run gets no inbox and takes its input as it did before.
+        On a resume the client's reply is resolved to the questions it answers, and the answers go into the inbox. The
+        graph gets no resume value: the resume only wakes the paused gates, which claim their answers. Any other run
+        gets no inbox and takes its input as it did before.
+
+        A reply can arrive for a run that stopped before its gates paused, so no question is recorded yet. That reply
+        is refused, and a reconnect, which carries no reply, retries the run to its pauses. The reply is answered when
+        it's sent again.
+
+        Raises:
+            InvalidRequestException: If the reply answers no waiting question. The run stays paused.
         """
-        invocation = await super()._resolve_graph_invocation(
-            compiled_graph=compiled_graph,
-            graph_config=graph_config,
-            goal=goal,
-            status_event=status_event,
-            checkpoint_tuple=checkpoint_tuple,
+        if (
+            not self._delivers_through_inbox()
+            or status_event != WorkflowStatusEventEnum.RESUME
+        ):
+            invocation = await super()._resolve_graph_invocation(
+                compiled_graph=compiled_graph,
+                graph_config=graph_config,
+                goal=goal,
+                status_event=status_event,
+                checkpoint_tuple=checkpoint_tuple,
+            )
+            return self._with_inbox(invocation)
+
+        answers = await self._answers_to_the_reply(compiled_graph, graph_config, goal)
+        discarded = getattr(self, "_discarded_ui_chat_log", None) or []
+        state_update = self._resume_state_update(discarded)
+        return self._with_inbox(
+            GraphInvocation(
+                Command(update=state_update) if state_update else None, graph_config
+            ),
+            answers,
         )
-        return self._with_inbox(invocation)
 
     def _with_inbox(
         self, invocation: GraphInvocation, messages: Sequence[InboxItem] = ()
@@ -427,6 +468,30 @@ class Flow(AbstractWorkflow):
             inbox.put(message)
 
         return replace(invocation, context=inbox)
+
+    async def _answers_to_the_reply(
+        self, compiled_graph: Any, graph_config: RunnableConfig, goal: str
+    ) -> list[Answer]:
+        """Resolve what the client sent to a paused run to the questions it answers.
+
+        Raises:
+            InvalidRequestException: If the reply answers no waiting question, or the run hasn't recorded its
+                questions yet and the client sent a reply.
+        """
+        reply = self._reply(goal)
+        waiting = await waiting_questions(compiled_graph, graph_config)
+        if not waiting and await has_steps_left(compiled_graph, graph_config):
+            # The run stopped short of its gates, so no question is recorded for a reply to answer. A reconnect, which
+            # carries no reply, retries the run to its pauses. A reply is refused until then.
+            if not reply.says_nothing:
+                raise InvalidRequestException(_QUESTION_NOT_RECORDED)
+            return []
+
+        answers = answers_to(reply, waiting)
+        if isinstance(answers, InvalidInput):
+            raise InvalidRequestException(answers.reason)
+
+        return list(answers)
 
     @override
     def _support_namespace_level_workflow(self) -> bool:
@@ -573,17 +638,30 @@ class Flow(AbstractWorkflow):
             return {"inputs": refreshed_inputs}
         return None
 
+    def _resume_state_update(
+        self, discarded_ui_chat_log: Optional[list[UiChatLog]] = None
+    ) -> dict[str, Any]:
+        context_update = self._resume_context_update(
+            discarded_ui_chat_log=discarded_ui_chat_log,
+        )
+        return ({"context": context_update} if context_update else {}) | (
+            self._catalog_items_update()
+        )
+
+    def _catalog_items_update(self) -> dict[str, Any]:
+        """Return the state update that saves the session's catalog items, or an empty one.
+
+        Every entry saves them, so a branch forked from a checkpoint without them keeps them too.
+        """
+        saved = self._catalog_items.saved_state
+        return {} if saved is None else {FlowStateKeys.AI_CATALOG: saved}
+
     def _resume_command(
         self,
         goal: str,
         discarded_ui_chat_log: Optional[list[UiChatLog]] = None,
     ) -> Command:
-        state_update: dict[str, Any] = {}
-        context_update = self._resume_context_update(
-            discarded_ui_chat_log=discarded_ui_chat_log,
-        )
-        if context_update:
-            state_update["context"] = context_update
+        state_update = self._resume_state_update(discarded_ui_chat_log)
 
         event = FlowEvent(event_type=FlowEventType.RESPONSE, message=goal)
         if not self._approval or self._approval.WhichOneof("user_decision") is None:
@@ -743,6 +821,23 @@ class Flow(AbstractWorkflow):
 
         return boundary, resolved_event
 
+    def _reply(self, goal: str) -> Reply:
+        """What the client sent to a paused run, from the request's goal and approval."""
+        match self._approval.WhichOneof("user_decision") if self._approval else None:
+            case UserDecision.APPROVE:
+                approved = self._approval.approval  # type: ignore[union-attr]
+                source, policy_ref = resolve_approval_attribution(approved)
+                return Reply(
+                    choice="approve",
+                    approval_source=source,
+                    policy_ref=policy_ref,
+                )
+            case UserDecision.REJECT:
+                message = self._approval.rejection.message  # type: ignore[union-attr]
+                return Reply(choice="reject", text=message or None)
+            case _:
+                return Reply(text=goal or None)
+
     @override
     async def get_graph_input(
         self, goal: str, status_event: str, checkpoint_tuple: Any
@@ -764,24 +859,15 @@ class Flow(AbstractWorkflow):
 
     @override
     async def _prepare_compile(self) -> None:
-        """Fetch the AI Catalog agents the flow references, when it references any.
-
-        The fetch is a RunHTTPRequest action on the run's stream, which Workhorse serves with the run's token. GitLab
-        resolves the agents from the saved flow's dependency rows and checks each one for the current user. A flow
-        without an ``ai-catalog`` entry makes no request.
-
-        Runs on every turn. A pinned version cannot change, but it can be unpublished or become unreadable between
-        turns, and a resume must see that.
-        """
-        if not self._references_ai_catalog():
-            return
-
-        try:
-            fetched = await fetch_catalog_agents(self._http_client, self._workflow_id)
-        except (CatalogItemsFetchError, CatalogItemsError) as exc:
-            raise CatalogAgentsUnavailableError.from_error(exc) from exc
-        self._catalog_items = self._catalog_items.with_ai_catalog_agents(
-            fetched.agents, fetched.skipped_reason
+        """Load the catalog items the flow binds, on every turn, before the graph is built from them."""
+        self._catalog_items = await load_catalog_items(
+            self._catalog_items,
+            outbox=self._outbox,
+            http_client=self._http_client,
+            workflow_id=self._workflow_id,
+            include=self._config.include or [],
+            registry_flow=self._registry_flow_id() is not None,
+            latest_checkpoint=self._workflow_config.get("latest_checkpoint"),
         )
 
     def _references_ai_catalog(self) -> bool:

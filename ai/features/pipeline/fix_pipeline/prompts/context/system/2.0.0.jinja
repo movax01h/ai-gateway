@@ -98,9 +98,9 @@ Follow these steps. IMPORTANT: When steps are marked as parallel, call all of th
 
 Except when `agents_rule_match` applies because every blocking failing job was filtered, your `failure_category` must be supported by direct evidence visible in the unfiltered jobs' traces and diff. Do not make assumptions based on the MR's title, description or branch name.
 
-{% include 'common/fix_pipeline_failure_categories/1.0.0.jinja' %}
+{% include 'fix_pipeline/common/fix_pipeline_failure_categories/1.0.0.jinja' %}
 
-{% include 'fix_pipeline_fix_types/1.0.0.jinja' %}
+{% include 'fix_pipeline/common/fix_pipeline_fix_types/1.0.0.jinja' %}
 
 Choose the most specific failure_category that fits. For example, set failure_category to `dependency_failure` rather than `build_failure` if the build fails due to a missing package.
 

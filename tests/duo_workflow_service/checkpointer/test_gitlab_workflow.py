@@ -6,7 +6,16 @@ import operator
 import zlib
 from asyncio import CancelledError
 from copy import deepcopy
-from typing import Annotated, Any, Literal, Optional, Sequence, TypedDict
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Literal,
+    Optional,
+    Sequence,
+    TypedDict,
+    cast,
+)
 from unittest.mock import ANY, AsyncMock, Mock, call, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -15,6 +24,7 @@ from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import ToolException
 from langgraph.checkpoint.base import (
+    BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
     CheckpointMetadata,
@@ -30,8 +40,11 @@ from structlog.testing import capture_logs
 
 from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
+    Question,
     RunInbox,
+    answer_or_pause,
     current_task_id,
+    waiting_questions,
 )
 from duo_workflow_service.agent_platform.core.inbox.message import (
     InternalDirective,
@@ -62,6 +75,7 @@ from duo_workflow_service.entities.state import WorkflowStatusEnum
 from duo_workflow_service.errors.typing import (
     CheckpointAccessDeniedError,
     CheckpointFetchError,
+    CheckpointRefusedError,
     CheckpointSaveError,
     InvalidRequestException,
     UnrecoverableWorkflowException,
@@ -79,6 +93,7 @@ from duo_workflow_service.interceptors.authentication_interceptor import current
 from duo_workflow_service.json_encoder.encoder import CustomEncoder
 from duo_workflow_service.status_projection import IDLE_STATUS_EVENT_CAPABILITY
 from duo_workflow_service.status_updater.gitlab_status_updater import (
+    SessionAlreadyStopped,
     UnsupportedStatusEvent,
 )
 from duo_workflow_service.tracking.monitoring_context import (
@@ -1287,29 +1302,262 @@ async def test_user_stop_still_persists_stopped_status(
     )
 
 
+def _cancelled_while_langgraph_unwinds(message: str) -> asyncio.CancelledError:
+    """The cancellation as it arrives when LangGraph's loop was unwinding: the loop's exit task is appended."""
+    return asyncio.CancelledError(message, Mock(spec=asyncio.Task))
+
+
+def _a_workflow_for_a_stop(
+    http_client, workflow_id, workflow_type, internal_event_client
+):
+    workflow_config = {
+        "first_checkpoint": {"checkpoint": "{}"},
+        "workflow_status": "running",
+        "agent_privileges_names": [],
+        "pre_approved_agent_privileges_names": [],
+        "mcp_enabled": False,
+        "allow_agent_to_request_user": False,
+        "archived": False,
+        "stalled": False,
+    }
+    gitlab_workflow = GitLabWorkflow(
+        http_client,
+        workflow_id,
+        workflow_type,
+        workflow_config,
+    )
+    gitlab_workflow._internal_event_client = internal_event_client
+    gitlab_workflow._status_handler = AsyncMock()
+    return gitlab_workflow
+
+
+async def _status_events_and_logged_cancels(gitlab_workflow, raised):
+    with (
+        patch(
+            "duo_workflow_service.checkpointer.gitlab_workflow.log_exception"
+        ) as logged,
+        pytest.raises(type(raised)),
+    ):
+        async with gitlab_workflow:
+            raise raised
+    calls = gitlab_workflow._status_handler.update_workflow_status.call_args_list
+    return [c.args[1] for c in calls], [
+        c.args[0] for c in logged.call_args_list if isinstance(c.args[0], type(raised))
+    ]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "cancel_message,expected_audit_status",
-    [
-        (AIO_CANCEL_STOP_WORKFLOW_REQUEST, "stopped"),
-        (AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST, "stopped"),
-        ("Client-side streaming has been closed.", "aborted"),
-    ],
-    ids=["user_stop", "infra_stop", "other_cancellation"],
-)
-async def test_session_ended_audit_status_is_unchanged_for_infra_stops(
+async def test_a_user_stop_cancelled_while_langgraph_unwinds_is_still_a_stop(
+    http_client, workflow_id, workflow_type, internal_event_client: Mock
+):
+    """A stop that LangGraph appended its exit task to is still a stop, not a failure that drops the session."""
+    gitlab_workflow = _a_workflow_for_a_stop(
+        http_client, workflow_id, workflow_type, internal_event_client
+    )
+
+    statuses, logged = await _status_events_and_logged_cancels(
+        gitlab_workflow,
+        _cancelled_while_langgraph_unwinds(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
+    )
+
+    assert WorkflowStatusEventEnum.STOP in statuses
+    assert WorkflowStatusEventEnum.DROP not in statuses
+    assert logged == []
+
+
+@pytest.mark.asyncio
+async def test_an_infra_stop_cancelled_while_langgraph_unwinds_leaves_the_status(
+    http_client, workflow_id, workflow_type, internal_event_client: Mock
+):
+    """An infrastructure stop that LangGraph appended its exit task to keeps the session running for a reconnect."""
+    gitlab_workflow = _a_workflow_for_a_stop(
+        http_client, workflow_id, workflow_type, internal_event_client
+    )
+
+    statuses, logged = await _status_events_and_logged_cancels(
+        gitlab_workflow,
+        _cancelled_while_langgraph_unwinds(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST),
+    )
+
+    assert WorkflowStatusEventEnum.STOP not in statuses
+    assert WorkflowStatusEventEnum.DROP not in statuses
+    assert logged == []
+
+
+def _a_refusal(gitlab_workflow, checkpoint_id="checkpoint-1"):
+    return gitlab_workflow._refuse_save(
+        checkpoint_id,
+        ["00000000-0000-4000-8000-000000000001"],
+        GitLabHttpResponse(status_code=409, body={"message": "handed back"}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_that_reaches_a_sync_run_audits_and_logs_it_as_stopped(
+    http_client, workflow_id, workflow_type, internal_event_client: Mock
+):
+    """The audit status and the session-ending telemetry agree with the `stop` sent to GitLab."""
+    gitlab_workflow = _a_workflow_for_a_stop(
+        http_client, workflow_id, workflow_type, internal_event_client
+    )
+    refusal = _a_refusal(gitlab_workflow)
+    collector = Mock()
+
+    with patch(
+        "duo_workflow_service.checkpointer.gitlab_workflow.get_audit_collector",
+        return_value=collector,
+    ):
+        gitlab_workflow._capture_audit_session_ended(type(refusal), refusal)
+
+    (ended,) = [
+        c.args[0]
+        for c in collector.capture.call_args_list
+        if isinstance(c.args[0], SessionEndedEvent)
+    ]
+    assert ended.status == "stopped"
+    assert gitlab_workflow._session_ending(type(refusal), refusal) == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_with_no_stop_recorded_is_still_a_failure(
+    http_client, workflow_id, workflow_type, internal_event_client: Mock
+):
+    gitlab_workflow = _a_workflow_for_a_stop(
+        http_client, workflow_id, workflow_type, internal_event_client
+    )
+    refusal = CheckpointRefusedError("Checkpoint refused")
+
+    assert gitlab_workflow._session_ending(type(refusal), refusal) == "failure"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_save_is_not_one_gitlab_may_hold(
+    http_client, workflow_id, workflow_type, internal_event_client: Mock
+):
+    """A 409 means GitLab stored nothing, so the tip lookup must not ask for that save."""
+    gitlab_workflow = _a_workflow_for_a_stop(
+        http_client, workflow_id, workflow_type, internal_event_client
+    )
+    gitlab_workflow._unconfirmed_carrying_saves = ["checkpoint-0", "checkpoint-1"]
+
+    _a_refusal(gitlab_workflow, "checkpoint-1")
+
+    assert gitlab_workflow._unconfirmed_carrying_saves == ["checkpoint-0"]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_that_reaches_a_sync_run_still_persists_stopped(
+    http_client, workflow_id, workflow_type, internal_event_client: Mock
+):
+    """Under sync durability the run gets the refusal itself, not the cancel, and GitLab has stopped the session."""
+    gitlab_workflow = _a_workflow_for_a_stop(
+        http_client, workflow_id, workflow_type, internal_event_client
+    )
+    refusal = _a_refusal(gitlab_workflow)
+
+    statuses, _ = await _status_events_and_logged_cancels(gitlab_workflow, refusal)
+
+    assert WorkflowStatusEventEnum.STOP in statuses
+    assert WorkflowStatusEventEnum.DROP not in statuses
+
+
+@pytest.mark.asyncio
+async def test_an_infrastructure_stop_after_gitlab_refused_a_save_still_persists_stopped(
     http_client,
     workflow_id,
     workflow_type,
     internal_event_client: Mock,
-    cancel_message,
+):
+    """GitLab stopped the session (it refused a save), so a later infrastructure stop doesn't leave it running."""
+    gitlab_workflow = _a_workflow_for_a_stop(
+        http_client, workflow_id, workflow_type, internal_event_client
+    )
+    status_handler_mock = gitlab_workflow._status_handler
+
+    with pytest.raises(asyncio.CancelledError):
+        async with gitlab_workflow:
+            _a_refusal(gitlab_workflow)
+            raise _cancelled_while_langgraph_unwinds(
+                AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
+            )
+
+    status_calls = [
+        c.args[1] for c in status_handler_mock.update_workflow_status.call_args_list
+    ]
+    assert WorkflowStatusEventEnum.STOP in status_calls
+    assert WorkflowStatusEventEnum.DROP not in status_calls
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_after_the_answer_was_due_ends_as_a_stop_not_a_finish(
+    http_client, workflow_id, workflow_type, internal_event_client: Mock
+):
+    """The answer's save was refused, so nothing finished: no FINISH, no `success` audit."""
+    gitlab_workflow = _a_workflow_for_a_stop(
+        http_client, workflow_id, workflow_type, internal_event_client
+    )
+    collector = Mock()
+
+    with (
+        patch(
+            "duo_workflow_service.checkpointer.gitlab_workflow.get_audit_collector",
+            return_value=collector,
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        async with gitlab_workflow:
+            gitlab_workflow._deferred_statuses = {
+                WorkflowStatusEventEnum.FINISH: _DEFERRED_FINISH
+            }
+            _a_refusal(gitlab_workflow)
+            raise asyncio.CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST)
+
+    statuses = [
+        c.args[1]
+        for c in gitlab_workflow._status_handler.update_workflow_status.call_args_list
+    ]
+    (ended,) = [
+        c.args[0]
+        for c in collector.capture.call_args_list
+        if isinstance(c.args[0], SessionEndedEvent)
+    ]
+    assert WorkflowStatusEventEnum.FINISH not in statuses
+    assert WorkflowStatusEventEnum.STOP in statuses
+    assert ended.status == "stopped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cancel,expected_audit_status",
+    [
+        (asyncio.CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST), "stopped"),
+        (asyncio.CancelledError(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST), "stopped"),
+        (asyncio.CancelledError("Client-side streaming has been closed."), "aborted"),
+        (
+            _cancelled_while_langgraph_unwinds(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
+            "stopped",
+        ),
+    ],
+    ids=[
+        "user_stop",
+        "infra_stop",
+        "other_cancellation",
+        "user_stop_while_langgraph_unwinds",
+    ],
+)
+async def test_session_ended_audit_status_of_each_kind_of_stop(
+    http_client,
+    workflow_id,
+    workflow_type,
+    internal_event_client: Mock,
+    cancel,
     expected_audit_status,
 ):
-    """An infra stop must audit as `stopped`, exactly as it did before it got its own cancellation constant.
+    """Both stop kinds audit as `stopped`, also when the stop arrives while LangGraph unwinds.
 
-    `ai_agent_session_ended.details.status` is a documented compliance field that customers can stream externally, so
-    splitting the cancellation constants must not change it. Guards against the infra constant silently falling into the
-    `aborted` bucket, which is reserved for every other kind of cancellation.
+    `ai_agent_session_ended.details.status` is a documented compliance field that customers can stream externally. An
+    infra stop audits as it did before it got its own cancellation constant, and `aborted` is kept for every other kind
+    of cancellation. A stop that LangGraph wrapped audited as `aborted` before `cancel_message`.
     """
     workflow_config = {
         "first_checkpoint": {"checkpoint": "{}"},
@@ -1338,7 +1586,7 @@ async def test_session_ended_audit_status_is_unchanged_for_infra_stops(
     ):
         with pytest.raises(asyncio.CancelledError):
             async with gitlab_workflow:
-                raise asyncio.CancelledError(cancel_message)
+                raise cancel
 
     session_ended_events = [
         c.args[0]
@@ -1347,6 +1595,28 @@ async def test_session_ended_audit_status_is_unchanged_for_infra_stops(
     ]
     assert len(session_ended_events) == 1
     assert session_ended_events[0].status == expected_audit_status
+
+
+@pytest.mark.parametrize(
+    "exc_value,expected_audit_status",
+    [
+        (SessionAlreadyStopped(WorkflowStatusEventEnum.REQUIRE_INPUT, {}), "stopped"),
+        (RuntimeError("boom"), "failure"),
+    ],
+    ids=["stopped_in_gitlab", "other_error"],
+)
+def test_session_ended_audit_status_for_a_session_stopped_in_gitlab(
+    gitlab_workflow, exc_value, expected_audit_status
+):
+    """A session Rails stopped during the run audits as `stopped`, like a user stop, not as a failure."""
+    collector = Mock()
+    with patch(
+        "duo_workflow_service.checkpointer.gitlab_workflow.get_audit_collector",
+        return_value=collector,
+    ):
+        gitlab_workflow._capture_audit_session_ended(type(exc_value), exc_value)
+
+    assert collector.capture.call_args.args[0].status == expected_audit_status
 
 
 @pytest.mark.asyncio
@@ -5005,6 +5275,13 @@ async def test_track_workflow_completion_fires_summaries_when_exception_ended_se
             "aborted",
             id="task-abort",
         ),
+        pytest.param(
+            SessionAlreadyStopped,
+            SessionAlreadyStopped(WorkflowStatusEventEnum.REQUIRE_INPUT, {}),
+            "stopped",
+            "stopped",
+            id="stopped-in-gitlab",
+        ),
     ],
 )
 async def test_aexit_fires_tool_loop_summary_once_on_terminal_failures(
@@ -7760,6 +8037,107 @@ async def test_workflow_context_manager_already_finished(
 
 
 @pytest.mark.asyncio
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.log_exception")
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_workflow_context_manager_already_stopped(
+    mock_duo_workflow_metrics,
+    mock_log_exception,
+    http_client,
+    workflow_id,
+    workflow_type,
+    internal_event_client: Mock,
+):
+    """A stopped session whose `retry` Rails rejects ends the run: no `drop`, no rejection tracked, nothing logged as an
+    error."""
+    workflow_config: dict[str, Any] = {
+        "first_checkpoint": None,
+        "latest_checkpoint": None,
+        "workflow_status": WorkflowStatusEnum.STOPPED,
+        "agent_privileges_names": [],
+        "pre_approved_agent_privileges_names": [],
+        "mcp_enabled": False,
+        "allow_agent_to_request_user": True,
+        "archived": False,
+        "stalled": False,
+    }
+    http_client.apatch.return_value = GitLabHttpResponse(
+        status_code=400,
+        body={"message": "Can not retry workflow that has status stopped"},
+    )
+    http_client.aget.return_value = GitLabHttpResponse(
+        status_code=200, body={"id": workflow_id, "status": "stopped"}
+    )
+    gitlab_workflow = GitLabWorkflow(
+        http_client,
+        workflow_id,
+        workflow_type,
+        workflow_config,  # type: ignore[arg-type]
+    )
+    gitlab_workflow._internal_event_client = internal_event_client
+
+    with pytest.raises(SessionAlreadyStopped):
+        async with gitlab_workflow:
+            pytest.fail("Context manager body should not execute")
+
+    http_client.apatch.assert_called_once()
+    assert json.loads(http_client.apatch.call_args.kwargs["body"]) == {
+        "status_event": WorkflowStatusEventEnum.RETRY.value
+    }
+    internal_event_client.track_event.assert_not_called()
+    mock_duo_workflow_metrics.count_agent_platform_session_reject.assert_not_called()
+    mock_log_exception.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deferred_statuses",
+    [{}, {WorkflowStatusEventEnum.FINISH: _DEFERRED_FINISH}],
+)
+async def test_aexit_session_stopped_mid_run_ends_as_stopped(
+    gitlab_workflow, deferred_statuses
+):
+    """A status event Rails rejects mid-run because it stopped the session ends the session as stopped, not dropped, and
+    the exception propagates so the server can end the RPC."""
+    gitlab_workflow._deferred_statuses = dict(deferred_statuses)
+    error = SessionAlreadyStopped(WorkflowStatusEventEnum.REQUIRE_INPUT, {})
+
+    with (
+        patch.object(gitlab_workflow, "_handle_workflow_exception") as mock_exception,
+        patch.object(gitlab_workflow, "_handle_completion") as mock_handle_completion,
+    ):
+        suppressed = await gitlab_workflow.__aexit__(type(error), error, None)
+
+    assert not suppressed
+    mock_exception.assert_not_called()
+    mock_handle_completion.assert_awaited_once_with(
+        type(error),
+        error,
+        reraise_errors=False,
+        exit_status_event=WorkflowStatusEventEnum.STOP,
+    )
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.log_exception")
+async def test_update_workflow_status_safely_skips_a_stopped_session(
+    mock_log_exception, gitlab_workflow
+):
+    status_handler = AsyncMock()
+    status_handler.update_workflow_status.side_effect = SessionAlreadyStopped(
+        WorkflowStatusEventEnum.DROP, {}
+    )
+    gitlab_workflow._status_handler = status_handler
+
+    assert (
+        await gitlab_workflow._update_workflow_status_safely(
+            WorkflowStatusEventEnum.DROP
+        )
+        is False
+    )
+    mock_log_exception.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_aget_tuple_returns_none_for_an_absent_pin(
     gitlab_workflow, http_client, paginated_checkpoint_pages
 ):
@@ -9182,10 +9560,15 @@ class _RequestsWithAMailbox:
         self.saver: Any = None
         self.compiled: Any = None
 
-    def prepare(self, *, report_rows: bool = True) -> RunInbox:
+    def prepare(
+        self,
+        *,
+        report_rows: bool = True,
+        on_session_stopped: Optional[Callable[[], None]] = None,
+    ) -> RunInbox:
         """Make the saver and the inbox of the next request, and tell the saver which rows each task claimed."""
         self.rails.begin_request()
-        self.saver = gitlab_savers(self.rails)()
+        self.saver = gitlab_savers(self.rails, on_session_stopped)()
         self.compiled = self._graph.compile(checkpointer=self.saver)
         inbox = RunInbox()
         for row in self.rails.queued():
@@ -9277,7 +9660,13 @@ class TestASaveNamesTheMailboxMessagesItsCheckpointHolds:
         message = mailbox_rails.queue(_MESSAGE)
         flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
 
-        await flow.request({"notes": []}, inbox=flow.prepare(report_rows=False))
+        on_session_stopped = Mock()
+        await flow.request(
+            {"notes": []},
+            inbox=flow.prepare(
+                report_rows=False, on_session_stopped=on_session_stopped
+            ),
+        )
 
         save_bodies = [
             body
@@ -9287,6 +9676,7 @@ class TestASaveNamesTheMailboxMessagesItsCheckpointHolds:
         assert len(save_bodies) == 5
         assert not any("consumed_message_ids" in body for body in save_bodies)
         assert mailbox_rails.status_of(message) == "queued"
+        on_session_stopped.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_message_stays_due_until_gitlab_stores_a_save_that_names_it(
@@ -9351,7 +9741,8 @@ class TestASaveNamesTheMailboxMessagesItsCheckpointHolds:
     ):
         message = mailbox_rails.queue(_MESSAGE)
         flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
-        inbox = flow.prepare()
+        on_session_stopped = Mock()
+        inbox = flow.prepare(on_session_stopped=on_session_stopped)
         post = mailbox_rails.apost
         calls = 0
 
@@ -9369,6 +9760,7 @@ class TestASaveNamesTheMailboxMessagesItsCheckpointHolds:
 
         assert mailbox_rails.consumed_message_ids_sent() == [(200, (message,))]
         assert mailbox_rails.status_of(message) == "consumed"
+        on_session_stopped.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_status_update_that_fails_after_the_save_does_not_name_the_message_again(
@@ -9611,6 +10003,101 @@ class TestAStateUpdateNamesNoMailboxMessage:
         assert mailbox_rails.lost_messages() == [_MESSAGE]
 
 
+class TestASaveThatGitLabRefuses:
+    """GitLab answers 409 to a save that names a message it handed back, which it does when the session is stopped."""
+
+    async def _a_run_whose_message_was_handed_back(
+        self, rails: MailboxRails
+    ) -> tuple[str, _RequestsWithAMailbox, list[str]]:
+        """Run a request whose message GitLab handed back, stopped the way `server.py` stops a run."""
+        message = rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), rails)
+        stops: list[str] = []
+        run: Optional[asyncio.Future] = None
+
+        def on_session_stopped() -> None:
+            stops.append("stop")
+            assert run is not None
+            run.cancel(AIO_CANCEL_STOP_WORKFLOW_REQUEST)
+
+        inbox = flow.prepare(on_session_stopped=on_session_stopped)
+        # The stop comes after the run listed the message and before the save that names it.
+        rails.hand_back(message)
+        run = asyncio.ensure_future(flow.request({"notes": []}, inbox=inbox))
+        with pytest.raises(CancelledError) as stopped:
+            await run
+        assert str(stopped.value) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+        return message, flow, stops
+
+    @pytest.mark.asyncio
+    async def test_the_refusal_stops_the_run_once_and_nothing_more_of_it_is_stored(
+        self, mailbox_rails: MailboxRails
+    ):
+        message, _, stops = await self._a_run_whose_message_was_handed_back(
+            mailbox_rails
+        )
+
+        assert stops == ["stop"]
+        assert 409 in [save.status_code for save in mailbox_rails.saves]
+        assert [stored["metadata"]["step"] for stored in mailbox_rails.stored()] == [
+            -1,
+            0,
+        ]
+        assert mailbox_rails.renders(_MESSAGE) == 0
+        assert mailbox_rails.status_of(message) == "returned"
+
+    @pytest.mark.asyncio
+    async def test_the_refusal_is_logged_as_a_warning(
+        self, mailbox_rails: MailboxRails
+    ):
+        with capture_logs() as cap_logs:
+            message, _, _ = await self._a_run_whose_message_was_handed_back(
+                mailbox_rails
+            )
+
+        [refusal] = [
+            log
+            for log in cap_logs
+            if log["event"].startswith("Checkpoint save refused")
+        ]
+        assert refusal["log_level"] == "warning"
+        assert refusal["consumed_message_ids"] == [message]
+        assert refusal["status_code"] == 409
+        assert refusal["reason"] == "mailbox_message_handed_back"
+        assert not any(log["event"] == "Failed to save checkpoint" for log in cap_logs)
+
+    @pytest.mark.asyncio
+    async def test_a_409_to_a_save_that_names_no_message_is_a_failed_save(
+        self, mailbox_rails: MailboxRails, monkeypatch: pytest.MonkeyPatch
+    ):
+        on_session_stopped = Mock()
+        saver = cast(GitLabWorkflow, gitlab_savers(mailbox_rails, on_session_stopped)())
+        monkeypatch.setattr(
+            mailbox_rails,
+            "apost",
+            AsyncMock(return_value=GitLabHttpResponse(status_code=409, body={})),
+        )
+
+        with pytest.raises(CheckpointSaveError) as raised:
+            await saver.aput(*TestTheLatestCheckpointOfARunThatSaved._save())
+
+        assert not isinstance(raised.value, CheckpointRefusedError)
+        on_session_stopped.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_with_nothing_to_stop_a_refusal_fails_the_save(
+        self, mailbox_rails: MailboxRails
+    ):
+        message = mailbox_rails.queue(_MESSAGE)
+        flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
+        inbox = flow.prepare()
+        mailbox_rails.hand_back(message)
+
+        with pytest.raises(CheckpointRefusedError):
+            await flow.request({"notes": []}, inbox=inbox)
+        assert mailbox_rails.renders(_MESSAGE) == 0
+
+
 class TestWhatTheTipOfAStoppedTurnHolds:
     """What ``GitLabWorkflow`` keeps of a run that stopped, which the chat engine reads back as the tip.
 
@@ -9683,3 +10170,231 @@ class TestWhatTheTipOfAStoppedTurnHolds:
         assert not tip.pending_writes
         assert tip.checkpoint["channel_values"]["status"] == "execution"
         assert rails.stored()[-1]["writes"] == []
+
+
+class _SubagentWaitsState(TypedDict, total=False):
+    status: str
+
+
+_APPROVAL = Question(in_reply_to="ai-1", asker="supervisor/developer#call-1")
+
+
+def _a_flow_whose_subagent_waits(saver: BaseCheckpointSaver) -> Any:
+    """A flow that says it is executing while a nested run of it waits at a gate, which asks through the inbox."""
+
+    async def start(_state: _SubagentWaitsState) -> _SubagentWaitsState:
+        return {"status": WorkflowStatusEnum.EXECUTION}
+
+    async def gate(
+        _state: _SubagentWaitsState, runtime: Runtime[RunInbox]
+    ) -> _SubagentWaitsState:
+        answer_or_pause(runtime, _APPROVAL)
+        return {}
+
+    subagent: Any = StateGraph(_SubagentWaitsState, context_schema=RunInbox)
+    subagent.add_node("gate", gate)
+    subagent.add_edge(START, "gate")
+    subagent.add_edge("gate", END)
+
+    flow: Any = StateGraph(_SubagentWaitsState, context_schema=RunInbox)
+    flow.add_node("start", start)
+    flow.add_node("subagent", subagent.compile())
+    flow.add_edge(START, "start")
+    flow.add_edge("start", "subagent")
+    flow.add_edge("subagent", END)
+    return flow.compile(checkpointer=saver)
+
+
+class TestRestoreTheStatusAResumeFound:
+    """A resume that leaves a task paused, with no status of its own, leaves the session waiting as it found it."""
+
+    @staticmethod
+    async def _found(
+        gitlab_workflow: GitLabWorkflow,
+        status: str,
+        *,
+        sent: Sequence[WorkflowStatusEventEnum] = (WorkflowStatusEventEnum.RESUME,),
+        paused: bool = True,
+    ) -> AsyncMock:
+        """A request that found the session in `status`, sent these status events, and has a task paused or not."""
+        gitlab_workflow._workflow_config["workflow_status"] = status
+        gitlab_workflow._status_handler = AsyncMock()
+        for event in sent:
+            await gitlab_workflow._update_workflow_status(event)
+        gitlab_workflow._paused_tasks["checkpoint-1"].update(
+            {"task-1"} if paused else set()
+        )
+        return gitlab_workflow._status_handler.update_workflow_status
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("found_status", "restored"),
+        [
+            (
+                WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED,
+                WorkflowStatusEventEnum.REQUIRE_TOOL_CALL_APPROVAL,
+            ),
+            (
+                WorkflowStatusEnum.INPUT_REQUIRED,
+                WorkflowStatusEventEnum.REQUIRE_INPUT,
+            ),
+            (
+                WorkflowStatusEnum.PLAN_APPROVAL_REQUIRED,
+                WorkflowStatusEventEnum.REQUIRE_PLAN_APPROVAL,
+            ),
+        ],
+    )
+    async def test_it_restores_the_waiting_status_the_request_found(
+        self, gitlab_workflow, found_status, restored
+    ):
+        update_status = await self._found(gitlab_workflow, found_status)
+
+        assert await gitlab_workflow._restore_the_status_a_resume_found() is True
+
+        assert [call.args[1] for call in update_status.call_args_list] == [
+            WorkflowStatusEventEnum.RESUME,
+            restored,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("found_status", "sent", "paused"),
+        [
+            (
+                WorkflowStatusEnum.INPUT_REQUIRED,
+                [
+                    WorkflowStatusEventEnum.RESUME,
+                    WorkflowStatusEventEnum.REQUIRE_TOOL_CALL_APPROVAL,
+                ],
+                True,
+            ),
+            (WorkflowStatusEnum.INPUT_REQUIRED, [WorkflowStatusEventEnum.RETRY], True),
+            (
+                WorkflowStatusEnum.INPUT_REQUIRED,
+                [WorkflowStatusEventEnum.RESUME],
+                False,
+            ),
+            (WorkflowStatusEnum.CREATED, [WorkflowStatusEventEnum.RESUME], True),
+            ("running", [WorkflowStatusEventEnum.RESUME], True),
+            ("stopped", [WorkflowStatusEventEnum.RESUME], True),
+            ("finished", [WorkflowStatusEventEnum.RESUME], True),
+            ("failed", [WorkflowStatusEventEnum.RESUME], True),
+            ("paused", [WorkflowStatusEventEnum.RESUME], True),
+            ("idle", [WorkflowStatusEventEnum.RESUME], True),
+        ],
+        ids=[
+            "the request sent a status of its own after the resume",
+            "the request was not a resume",
+            "nothing is paused",
+            "the session was found created",
+            "the session was found running",
+            "the session was found stopped",
+            "the session was found finished",
+            "the session was found failed",
+            "the session was found paused",
+            "the session was found idle",
+        ],
+    )
+    async def test_it_sends_nothing_otherwise(
+        self, gitlab_workflow, found_status, sent, paused
+    ):
+        update_status = await self._found(
+            gitlab_workflow, found_status, sent=sent, paused=paused
+        )
+
+        assert await gitlab_workflow._restore_the_status_a_resume_found() is False
+
+        assert [call.args[1] for call in update_status.call_args_list] == sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("paused_again", [True, False])
+    async def test_a_clean_exit_restores_it_only_if_a_step_paused_again_in_the_request(
+        self, gitlab_workflow, internal_event_client, paused_again: bool
+    ):
+        gitlab_workflow._internal_event_client = internal_event_client
+        update_status = await self._found(
+            gitlab_workflow, WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED
+        )
+        if paused_again:
+            gitlab_workflow._steps_with_a_pause.add("checkpoint-1")
+
+        await gitlab_workflow.__aexit__(None, None, None)
+
+        restored = WorkflowStatusEventEnum.REQUIRE_TOOL_CALL_APPROVAL in [
+            call.args[1] for call in update_status.call_args_list
+        ]
+        assert restored == paused_again
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("paused", "status_events"),
+        [
+            (
+                True,
+                [WorkflowStatusEventEnum.RESUME, WorkflowStatusEventEnum.REQUIRE_INPUT],
+            ),
+            (False, [WorkflowStatusEventEnum.RESUME]),
+        ],
+        ids=["a task is paused", "nothing is paused"],
+    )
+    async def test_a_refused_request_restores_it_when_the_checkpoint_status_is_running(
+        self,
+        http_client,
+        workflow_id,
+        workflow_type,
+        internal_event_client: Mock,
+        paused: bool,
+        status_events,
+    ):
+        gitlab_workflow, status_handler = _make_workflow_for_reconciliation(
+            http_client,
+            workflow_id,
+            workflow_type,
+            checkpoint_status=WorkflowStatusEnum.EXECUTION,
+        )
+        gitlab_workflow._internal_event_client = internal_event_client
+        if paused:
+            gitlab_workflow._paused_tasks["checkpoint-1"].add("task-1")
+
+        with pytest.raises(InvalidRequestException):
+            async with gitlab_workflow:
+                raise InvalidRequestException("The reply answers nothing.")
+
+        assert [
+            call.args[1]
+            for call in status_handler.update_workflow_status.call_args_list
+        ] == status_events
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rails_class", [InMemoryRails, GraphQLTipRails], ids=["REST", "GraphQL"]
+    )
+    async def test_a_reply_refused_once_the_waiting_questions_are_read_restores_it(
+        self, rails_class: type[InMemoryRails]
+    ):
+        """The request learns that a task waits from what GitLab stored, as the entry of a flow with an inbox does.
+
+        GraphQL hands the request the tip without its writes, so only reading the questions shows the paused task.
+        """
+        config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+        rails = rails_class()
+        savers = gitlab_savers(rails)
+        await _a_flow_whose_subagent_waits(savers()).ainvoke(
+            {}, config, context=RunInbox()
+        )
+        sent_before = len(rails.status_events)
+
+        later_request = cast(GitLabWorkflow, savers())
+        later_request._workflow_config["workflow_status"] = (
+            "tool_call_approval_required"
+        )
+        flow = _a_flow_whose_subagent_waits(later_request)
+        with pytest.raises(InvalidRequestException):
+            async with later_request:
+                assert await waiting_questions(flow, config) == (_APPROVAL,)
+                raise InvalidRequestException("The reply answers no waiting question.")
+
+        assert rails.status_events[sent_before:] == [
+            "resume",
+            "require_tool_call_approval",
+        ]

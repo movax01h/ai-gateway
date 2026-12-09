@@ -152,7 +152,7 @@ def get_agent(
         )
         authorized_unit_primitive = GitLabUnitPrimitive.DUO_CHAT
 
-    if not internal_event_client.routes_to_proxy(
+    if internal_event_client.enabled and not internal_event_client.routes_to_proxy(
         f"request_{authorized_unit_primitive}"
     ):
         unified_event_service.track(

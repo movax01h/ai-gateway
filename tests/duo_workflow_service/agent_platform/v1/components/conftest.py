@@ -4,8 +4,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langchain_core.tools import BaseTool
+from langgraph.runtime import ExecutionInfo, Runtime
 
 from ai_gateway.prompts.registry import LocalPromptRegistry
+from duo_workflow_service.agent_platform.core.inbox import RunInbox
 from duo_workflow_service.tools.toolset import Toolset
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventsClient
@@ -21,6 +23,27 @@ def flow_id_fixture():
 def flow_type_fixture() -> GLReportingEventContext:
     """Fixture for flow type."""
     return GLReportingEventContext.from_workflow_definition("software_development")
+
+
+@pytest.fixture(name="runtime_with_inbox")
+def runtime_with_inbox_fixture():
+    """Build the runtime of one task in a run with an inbox that holds the given messages.
+
+    A test calls it, since an inbox belongs to the event loop it's made on.
+    """
+
+    def _runtime(*messages):
+        inbox = RunInbox()
+        for message in messages:
+            inbox.put(message)
+        return Runtime(
+            context=inbox,
+            execution_info=ExecutionInfo(
+                checkpoint_id="checkpoint-1", checkpoint_ns="", task_id="task-1"
+            ),
+        )
+
+    return _runtime
 
 
 @pytest.fixture(name="mock_internal_event_client")

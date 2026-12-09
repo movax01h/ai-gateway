@@ -5,17 +5,20 @@ Publishes two keys:
 - `final_answer`: the list of the finding dicts of every readable unit
     answer, flattened in unit order.
 - `coverage`: the per-stage counts (emitted/dispatched/completed/errored/unread)
-    and the stage's `unit_noun`. `bl_write_sast_report` turns them into the
+    and the stage's `unit_noun` and `stage_label`. `bl_write_sast_report` turns them into the
     report's coverage sentences.
 """
 
 import json
+import re
+from collections import Counter
 from typing import Any, ClassVar, List, Optional, Type
 
 import structlog
 from packaging.version import Version
 from pydantic import BaseModel, Field
 
+from duo_workflow_service.bl_security.findings import audit_clause_of, verdict_of
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.tool_output_manager import TruncationConfig
@@ -85,6 +88,23 @@ def _merge_verdict(answer: Any, item: Any) -> Any:
     }
 
 
+def _drop_sentence(findings: List[Any]) -> str:
+    """``Triage dropped 8 of 11 judged findings (DROP-2: 5, DROP-5: 3)``: clause-code counts only."""
+    judged = [f for f in findings if isinstance(f, dict) and verdict_of(f)]
+    if not judged:
+        return ""
+    clauses = Counter(
+        (c if re.fullmatch(r"DROP-\d{1,2}", c := audit_clause_of(f)) else "UNSPECIFIED")
+        for f in judged
+        if verdict_of(f) == "DROP"
+    )
+    by_clause = ", ".join(f"{c}: {n}" for c, n in sorted(clauses.items()))
+    return (
+        f"Triage dropped {sum(clauses.values())} of {len(judged)} judged findings"
+        + (f" ({by_clause})" if by_clause else "")
+    )
+
+
 class BlCollectAndFlattenInput(BaseModel):
     results: List[Any] = Field(
         description="`for_each`'s ordered per-unit result entries. A unit that "
@@ -110,6 +130,11 @@ class BlCollectAndFlattenInput(BaseModel):
         default=None,
         description="What this stage's units are (e.g. 'findings' for a stage "
         "that fans out over findings), for the report's coverage sentences.",
+    )
+    stage_label: Optional[str] = Field(
+        default=None,
+        description="What this stage is called (e.g. 'sibling comparison pass'), "
+        "for the report's coverage sentences. Omitted: they say 'this stage'.",
     )
 
 
@@ -147,6 +172,7 @@ class BlCollectAndFlatten(DuoBaseTool):
         failed: int,
         emitted_count: Optional[int] = None,
         unit_noun: Optional[str] = None,
+        stage_label: Optional[str] = None,
         verdict_items: Optional[List[Any]] = None,
     ) -> dict:
         # A failed unit's entry is only its `for_each_error` record, so it has no
@@ -175,8 +201,10 @@ class BlCollectAndFlatten(DuoBaseTool):
                 "bl_collect_and_flatten read unit answers that hold no readable findings",
                 unit_indexes=garbled,
             )
+        flat = [f for _, found in read for f in found or []]
+        drops = _drop_sentence(flat) if verdict_items is not None else ""
         return {
-            "final_answer": [f for _, found in read for f in found or []],
+            "final_answer": flat,
             "coverage": {
                 "emitted": emitted_count,
                 "dispatched": len(results),
@@ -184,8 +212,10 @@ class BlCollectAndFlatten(DuoBaseTool):
                 "errored": failed,
                 "unread": succeeded - (len(read) - len(garbled)),
                 "unit_noun": unit_noun,
+                "stage_label": stage_label,
                 # Result positions that were read, so a consumer can tell which
                 # units actually got reviewed.
                 "reviewed_indexes": [i for i, found in read if found is not None],
+                **({"detail": drops} if drops else {}),
             },
         }

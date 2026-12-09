@@ -164,7 +164,6 @@ class TestTrackToolApprovalClassification:
         "outcome": "deny",
         "latency_ms": 420,
         "fallback": False,
-        "truncated": True,
     }
 
     def test_emits_the_event_without_arguments_or_reasons(self, internal_event_client):
@@ -183,7 +182,6 @@ class TestTrackToolApprovalClassification:
             "model": "gpt_6_luna",
             "latency_ms": 420,
             "fallback": False,
-            "truncated": True,
         }
 
     def test_observes_the_duration_by_backend_and_outcome(self, internal_event_client):

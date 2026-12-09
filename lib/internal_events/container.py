@@ -13,10 +13,13 @@ class ContainerInternalEvent(containers.DeclarativeContainer):
     config = providers.Configuration(strict=True)
     environment = providers.Dependency(instance_of=str, default="")
 
+    proxy_routed_events = providers.Callable(proxy_routed_events_for, environment)
+
     unified_event_service = providers.Singleton(
         UnifiedEventService,
         sidecar_url=config.sidecar_url,
         enabled=config.sidecar_enabled,
+        event_names=proxy_routed_events,
     )
 
     client = providers.Singleton(
@@ -29,5 +32,5 @@ class ContainerInternalEvent(containers.DeclarativeContainer):
         namespace=config.namespace,
         api_key=config.api_key,
         unified_event_service=unified_event_service,
-        proxy_routed_events=providers.Callable(proxy_routed_events_for, environment),
+        proxy_routed_events=proxy_routed_events,
     )

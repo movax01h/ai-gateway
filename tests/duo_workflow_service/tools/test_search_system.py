@@ -1,5 +1,7 @@
 import json
-from unittest.mock import AsyncMock, MagicMock
+import logging
+import uuid
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain_core.tools import ToolException
@@ -13,7 +15,7 @@ from duo_workflow_service.tools.search_system import (
     GrepLiteral,
     GrepLiteralInput,
 )
-from lib.context import language_server_version
+from lib.context import gitlab_user_id, language_server_version
 from lib.language_server import LanguageServerVersion
 from tests.duo_workflow_service.tools.conftest import (
     create_mock_client_event_with_response,
@@ -559,6 +561,222 @@ class TestGrep:
 
         with pytest.raises(ToolException, match="Duo Context Exclusion"):
             await grep_tool._arun(keywords="token", search_directory=".ssh")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rules,output,directory,reason,hidden,event_type",
+        [
+            pytest.param(
+                ["secrets/"],
+                "unused",
+                "secrets",
+                "excluded_directory",
+                0,
+                "security.policy_violation.search_excluded_path",
+                id="excluded_dir",
+            ),
+            pytest.param(
+                None,
+                "unused",
+                ".ssh",
+                "denylisted_directory",
+                0,
+                "security.policy_violation.search_excluded_path",
+                id="denylisted_dir",
+            ),
+            pytest.param(
+                None,
+                "unused",
+                "/etc",
+                "denylisted_directory",
+                0,
+                "security.policy_violation.search_excluded_path",
+                id="absolute_dir",
+            ),
+            pytest.param(
+                ["*.secret"],
+                "src/a.py:token",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.control.search_unfilterable_output",
+                id="unfilterable_root",
+            ),
+            pytest.param(
+                ["*.secret"],
+                "src/a.py:token",
+                "src",
+                "unfilterable_output",
+                0,
+                "security.control.search_unfilterable_output",
+                id="unfilterable_dir",
+            ),
+            pytest.param(
+                None,
+                "src/a.py:token\n.env:TOKEN=abc\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.policy_violation.search_excluded_path",
+                id="unfilterable_denylisted_file_no_rules",
+            ),
+            pytest.param(
+                None,
+                "src/a.py:token\n./.env:TOKEN=abc\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.policy_violation.search_excluded_path",
+                id="unfilterable_denylisted_file_dot_slash_no_rules",
+            ),
+            pytest.param(
+                None,
+                "src/a.py:token\n.ENV:TOKEN=abc\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.policy_violation.search_excluded_path",
+                id="unfilterable_denylisted_file_uppercase_no_rules",
+            ),
+            pytest.param(
+                None,
+                "src/a.py:1_000\n.env:TOKEN=abc\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.policy_violation.search_excluded_path",
+                id="unfilterable_denylisted_file_after_header_like_row_no_rules",
+            ),
+            pytest.param(
+                ["*.secret"],
+                "src/a.py:token\n.env:TOKEN=abc\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.control.search_unfilterable_output",
+                id="unfilterable_denylisted_file_with_rules",
+            ),
+            pytest.param(
+                None,
+                "Snippet: .gitignore?start_line=3&end_line=3\n.env\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.control.search_unfilterable_output",
+                id="unfilterable_snippet_content_line_no_rules",
+            ),
+            pytest.param(
+                None,
+                "Found 1 match across 1 file\n.gitignore:3_3\n.env\nstray\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.control.search_unfilterable_output",
+                id="unfilterable_snippet_header_content_line_no_rules",
+            ),
+            pytest.param(
+                None,
+                "src/a.js:1\nimport x from '../lib';\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.control.search_unfilterable_output",
+                id="unfilterable_traversal_in_content_no_rules",
+            ),
+            pytest.param(
+                None,
+                "src/a.js:1\n/usr/bin/env node\n",
+                ".",
+                "unfilterable_output",
+                0,
+                "security.control.search_unfilterable_output",
+                id="unfilterable_absolute_path_in_content_no_rules",
+            ),
+            pytest.param(
+                ["secrets/", "docs/internal/"],
+                snippet_output,
+                ".",
+                "excluded_matches_hidden",
+                2,
+                "security.policy_violation.search_excluded_path",
+                id="hidden_root",
+            ),
+            pytest.param(
+                ["secrets/", "docs/internal/"],
+                snippet_output,
+                "src",
+                "excluded_matches_hidden",
+                2,
+                "security.policy_violation.search_excluded_path",
+                id="hidden_dir",
+            ),
+        ],
+    )
+    async def test_grep_logs_each_refusal_as_a_security_event(
+        self, rules, output, directory, reason, hidden, event_type
+    ):
+        grep_tool = self._setup_grep_tool_with_project(output, rules)
+
+        user_token = gitlab_user_id.set("42")
+        try:
+            with patch(
+                "duo_workflow_service.tools.search_system._security_log"
+            ) as security_log:
+                try:
+                    await grep_tool._arun(keywords="token", search_directory=directory)
+                except ToolException:
+                    pass
+        finally:
+            gitlab_user_id.reset(user_token)
+
+        security_log.info.assert_called_once()
+        _, fields = security_log.info.call_args
+        assert fields["author_id"] == 42
+        assert fields["event_type"] == event_type
+        assert uuid.UUID(fields["id"])
+        assert fields["entity_type"] == "Project"
+        assert fields["entity_id"] == 1
+        assert fields["entity_path"] == "repo"
+        assert fields["target_type"] == "directory"
+        assert fields["target_details"] == (None if directory == "." else directory)
+        assert fields["gitlab"] == {
+            "control_name": "duo_context_exclusions",
+            "control_type": "policy",
+        }
+        assert fields["details"] == {
+            "outcome": "failure",
+            "provider": "duo_workflow_service",
+            "reason": reason,
+            "hidden_matches": hidden,
+        }
+        # Metadata only: no matched paths or file contents.
+        leaks = ("key.pem", "notes", "abc", "src/app.py", "lib/util.py", "token")
+        # Skip the random uuid `id`: its hex digits can contain "abc" by chance.
+        fields_text = str({k: v for k, v in fields.items() if k != "id"})
+        assert not any(text in fields_text for text in leaks)
+        reserved = set(logging.LogRecord("n", 20, "p", 1, "m", None, None).__dict__)
+        reserved |= {"message", "asctime"}
+        assert not set(fields) & reserved
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "output",
+        [
+            pytest.param(
+                "Found 1 match across 1 file\nsrc/app.py:3_3\ntoken\n", id="parsed"
+            ),
+            pytest.param("No matches found.\n", id="unparsed_allowed"),
+        ],
+    )
+    async def test_grep_logs_nothing_for_an_unfiltered_search(self, output):
+        grep_tool = self._setup_grep_tool_with_project(output, ["secrets/"])
+
+        with patch(
+            "duo_workflow_service.tools.search_system._security_log"
+        ) as security_log:
+            await grep_tool._arun(keywords="token", search_directory="src")
+
+        security_log.info.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_grep_security_check(self):

@@ -211,6 +211,11 @@ class BillingEventsClient:
         if self.enabled:
             self._metrics.count_dropped(reason, event.value)
 
+    def record_partial_billing_subject(self, event: BillingEvent) -> None:
+        """Count a billing event that received only one billing subject ID, while billing events are enabled."""
+        if self.enabled:
+            self._metrics.count_partial_billing_subject(event.value)
+
     def track_billing_event(
         self,
         user: CloudConnectorUser,
@@ -258,7 +263,7 @@ class BillingEventsClient:
             category: The location where the billing event occurred, ideally the class name which invoked the event.
             unit_of_measure: The base unit used for measurement and billing (e.g., 'bytes', 'seconds', 'tokens',
                 'request'). Defaults to 'tokens'.
-            quantity: Quantity of usage for this record. Must be greater than 0. Defaults to 1.0.
+            quantity: Quantity of usage for this record. Must be non-negative (>= 0). Defaults to 1.0.
             metadata: Optional dictionary containing additional key-value pairs for the billing event context.
 
         Returns:
@@ -272,12 +277,38 @@ class BillingEventsClient:
 
         self._logger.info("Tracking billing event", event_type=event.value)
 
-        if quantity <= 0:
+        if quantity < 0:
             self._logger.warning("Invalid quantity", quantity=quantity)
             self.record_dropped(BillingEventDropReason.MISSING_FIELD, event)
             return False
 
         internal_context: EventContext = current_event_context.get()
+
+        billing_id = internal_context.billing_subject_id
+        billing_global_id = internal_context.billing_subject_global_user_id
+        subject: str | None
+        global_user_id: str | None
+        if billing_id and billing_global_id:
+            subject, global_user_id = billing_id, billing_global_id
+            if (
+                internal_context.user_type in (None, "", "human")
+                and billing_id != internal_context.user_id
+            ):
+                self._logger.warning(
+                    "Human billing subject is not the token user",
+                    event_type=event.value,
+                    correlation_id=internal_context.correlation_id,
+                )
+        else:
+            subject = internal_context.user_id
+            global_user_id = internal_context.global_user_id
+            if billing_id or billing_global_id:
+                self._logger.error(
+                    "Partial billing subject, billing the user",
+                    event_type=event.value,
+                    correlation_id=internal_context.correlation_id,
+                )
+                self.record_partial_billing_subject(event)
 
         # Unique id that will help us to map analytics events with billing events
         # This event_id will also act as an idempotent key to filter out duplicates
@@ -306,8 +337,8 @@ class BillingEventsClient:
                 unit_of_measure=unit_of_measure,
                 quantity=quantity,
                 metadata=metadata,
-                subject=internal_context.user_id,
-                global_user_id=internal_context.global_user_id,
+                subject=subject,
+                global_user_id=global_user_id,
                 realm=mapped_realm,
                 timestamp=datetime.now().isoformat(),
                 instance_id=internal_context.instance_id,

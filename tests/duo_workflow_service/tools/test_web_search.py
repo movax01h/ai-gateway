@@ -6,6 +6,7 @@ import pytest
 from langchain_core.tools import ToolException
 
 from ai_gateway.model_selection.models import ModelClassProvider
+from ai_gateway.models.v2.web_search_support import blocked_sites_note
 from duo_workflow_service.audit_events.collector import AuditEventCollector
 from duo_workflow_service.audit_events.context import audit_collector_context
 from duo_workflow_service.audit_events.event_types import AuditEventType
@@ -21,7 +22,6 @@ from duo_workflow_service.tools.web_search import (
     web_search_boto_session,
 )
 from lib.context import current_model_metadata_context
-from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from lib.internal_events import InternalEventsClient
 from lib.internal_events.event_enum import EventEnum
 
@@ -245,6 +245,31 @@ class TestExecute:
         assert "filters" not in body["params"]["arguments"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("blocked_domains", "expected_note"),
+        [
+            pytest.param(
+                ["python.org", "evil.example"],
+                blocked_sites_note(["python.org", "evil.example"]),
+                id="denylist",
+            ),
+            pytest.param([], None, id="no_denylist"),
+        ],
+    )
+    async def test_tells_the_model_which_sites_are_blocked(
+        self, tool, mock_post, blocked_domains, expected_note
+    ):
+        tool.metadata["web_search_blocked_domains"] = blocked_domains
+        patcher, _ = mock_post(_tool_result([{"text": "hit", "url": "https://a.com"}]))
+
+        with patcher:
+            result = json.loads(await tool._execute(query="python 3.13 what's new"))
+
+        assert result["results"] == [{"text": "hit", "url": "https://a.com"}]
+        assert result.get("note") == expected_note
+        assert next(iter(result)) == ("note" if expected_note else "results")
+
+    @pytest.mark.asyncio
     async def test_forwards_max_results(self, tool, mock_post):
         patcher, client = mock_post(_tool_result([]))
         with patcher:
@@ -385,15 +410,6 @@ def resolved_model_fixture(request):
     current_model_metadata_context.reset(token)
 
 
-@pytest.fixture(name="web_search_flag")
-def web_search_flag_fixture(request):
-    enabled = getattr(request, "param", True)
-    flags = {FeatureFlag.DAP_WEB_SEARCH.value} if enabled else set()
-    token = current_feature_flag_context.set(flags)
-    yield enabled
-    current_feature_flag_context.reset(token)
-
-
 class TestProtocolVersionNegotiation:
     @staticmethod
     def _response(payload):
@@ -499,28 +515,23 @@ _OPTED_IN = {"web_search_enabled": True, "web_search_allowed_for_group": True}
 
 class TestIsAvailable:
     @pytest.mark.parametrize(
-        ("web_search_flag", "capable", "config", "expected"),
+        ("capable", "config", "expected"),
         [
-            (True, True, _OPTED_IN, True),
-            (True, True, {**_OPTED_IN, "web_search_enabled": False}, False),
-            (True, True, {**_OPTED_IN, "web_search_allowed_for_group": False}, False),
-            (True, False, _OPTED_IN, False),
-            (False, True, _OPTED_IN, False),
-            (True, True, {}, False),
+            (True, _OPTED_IN, True),
+            (True, {**_OPTED_IN, "web_search_enabled": False}, False),
+            (True, {**_OPTED_IN, "web_search_allowed_for_group": False}, False),
+            (False, _OPTED_IN, False),
+            (True, {}, False),
         ],
         ids=[
             "opted_in",
             "user_off",
             "group_off",
             "client_incapable",
-            "flag_off",
             "unset",
         ],
-        indirect=["web_search_flag"],
     )
-    def test_offered_only_when_the_session_may_search(
-        self, web_search_flag, capable, config, expected
-    ):
+    def test_offered_only_when_the_session_may_search(self, capable, config, expected):
         """Independent of the model and the gateway: the binding picks native or this tool."""
         with patch(
             "duo_workflow_service.tools.web_search.is_client_capable",

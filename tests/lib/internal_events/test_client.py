@@ -1,11 +1,18 @@
 """Tests for InternalEventsClient AIContext extraction."""
 
+import threading
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
+from prometheus_client import REGISTRY
 from pydantic import SecretStr
 
-from lib.internal_events.ai_context import AIContext
+from lib.internal_events.ai_context import (
+    AI_CONTEXT_SCHEMA,
+    MAX_VALUE_LENGTH,
+    AIContext,
+)
 from lib.internal_events.client import InternalEventsClient
 from lib.internal_events.context import (
     EventContext,
@@ -29,7 +36,7 @@ def _find_ai_context(structured_event):
         The ai_context data dict, or None if not found.
     """
     for ctx in structured_event.context:
-        if ctx.schema == InternalEventsClient.AI_CONTEXT_SCHEMA:
+        if ctx.schema == AI_CONTEXT_SCHEMA:
             return ctx.data
     return None
 
@@ -136,13 +143,22 @@ class TestInternalEventsClientAIContext:
         assert ai_context_json["ephemeral_5m_input_tokens"] == 5
         assert ai_context_json["ephemeral_1h_input_tokens"] == 15
 
-    def test_track_event_standard_context_field_routing(self, client, mock_tracker):
+    @pytest.mark.parametrize("billing_id", [None, "billing-user-87"])
+    def test_track_event_standard_context_field_routing(
+        self, client, mock_tracker, billing_id
+    ):
         """The gitlab_standard payload defines `user_type` but not `subject_type`.
 
         `user_type` must be present (sourced from EventContext); `subject_type`
         must be absent (it is billing-only and lives on a dedicated ContextVar).
         """
-        current_event_context.set(EventContext(user_type="service_account"))
+        current_event_context.set(
+            EventContext(
+                user_type="service_account",
+                billing_subject_id=billing_id,
+                billing_subject_global_user_id=billing_id,
+            )
+        )
 
         client.track_event("some_event")
 
@@ -156,6 +172,7 @@ class TestInternalEventsClientAIContext:
         )
         assert standard_context.data["user_type"] == "service_account"
         assert "subject_type" not in standard_context.data
+        assert not any(k.startswith("billing_subject") for k in standard_context.data)
 
     def test_track_event_forwards_context_extra_into_emitted_payload(
         self, client, mock_tracker
@@ -219,9 +236,7 @@ class TestInternalEventsClientAIContext:
         mock_tracker.track.assert_called_once()
         structured_event = mock_tracker.track.call_args[0][0]
         ai_context_ctx = next(
-            ctx
-            for ctx in structured_event.context
-            if ctx.schema == InternalEventsClient.AI_CONTEXT_SCHEMA
+            ctx for ctx in structured_event.context if ctx.schema == AI_CONTEXT_SCHEMA
         )
         assert ai_context_ctx.schema == "iglu:com.gitlab/ai_context/jsonschema/1-0-2"
         assert ai_context_ctx.data["item_version"] == "2.0.0-interactive"
@@ -251,9 +266,7 @@ class TestInternalEventsClientAIContext:
         mock_tracker.track.assert_called_once()
         structured_event = mock_tracker.track.call_args[0][0]
         ai_context_ctx = next(
-            ctx
-            for ctx in structured_event.context
-            if ctx.schema == InternalEventsClient.AI_CONTEXT_SCHEMA
+            ctx for ctx in structured_event.context if ctx.schema == AI_CONTEXT_SCHEMA
         )
         assert ai_context_ctx.data["item_schema_version"] is None
         assert len(ai_context_ctx.data["item_version"]) == 32
@@ -395,8 +408,8 @@ class TestTruncateString:
             pytest.param("", "", id="empty_string_returns_empty"),
             pytest.param("short value", "short value", id="short_string_unchanged"),
             pytest.param(
-                "a" * InternalEventsClient.MAX_VALUE_LENGTH,
-                "a" * InternalEventsClient.MAX_VALUE_LENGTH,
+                "a" * MAX_VALUE_LENGTH,
+                "a" * MAX_VALUE_LENGTH,
                 id="exactly_max_length_unchanged",
             ),
         ],
@@ -405,25 +418,25 @@ class TestTruncateString:
         assert client.truncate_string(value) == expected
 
     def test_truncate_string_truncates_when_over_max(self, client):
-        value = "a" * (InternalEventsClient.MAX_VALUE_LENGTH + 50)
+        value = "a" * (MAX_VALUE_LENGTH + 50)
 
         result = client.truncate_string(value)
 
         assert result is not None
-        assert len(result) == InternalEventsClient.MAX_VALUE_LENGTH
+        assert len(result) == MAX_VALUE_LENGTH
         assert result.endswith("...")
-        assert result == "a" * (InternalEventsClient.MAX_VALUE_LENGTH - 3) + "..."
+        assert result == "a" * (MAX_VALUE_LENGTH - 3) + "..."
 
     def test_truncate_string_preserves_prefix_content(self, client):
         prefix = "important-prefix:"
-        value = prefix + "x" * InternalEventsClient.MAX_VALUE_LENGTH
+        value = prefix + "x" * MAX_VALUE_LENGTH
 
         result = client.truncate_string(value)
 
         assert result is not None
         assert result.startswith(prefix)
         assert result.endswith("...")
-        assert len(result) == InternalEventsClient.MAX_VALUE_LENGTH
+        assert len(result) == MAX_VALUE_LENGTH
 
 
 class TestInternalEventsClientExplicitAIContext:
@@ -453,7 +466,7 @@ class TestInternalEventsClientExplicitAIContext:
 
     def _find_ai_context(self, structured_event):
         for ctx in structured_event.context:
-            if ctx.schema == InternalEventsClient.AI_CONTEXT_SCHEMA:
+            if ctx.schema == AI_CONTEXT_SCHEMA:
                 return ctx.data
         return None
 
@@ -696,6 +709,41 @@ class TestInternalEventsClientSession:
         assert client._session.headers.get("Authorization") == expected_header
 
 
+class InlineExecutorStub:
+    def submit(self, fn, *args, **kwargs):
+        fn(*args, **kwargs)
+
+
+def _count(event_name, outcome, reason="none"):
+    return (
+        REGISTRY.get_sample_value(
+            "unified_events_total",
+            {"event_name": event_name, "outcome": outcome, "reason": reason},
+        )
+        or 0
+    )
+
+
+def _real_service(executor):
+    service = UnifiedEventService(enabled=True)
+    service._session = Mock()
+    service._executor = executor
+    return service
+
+
+def _fail_validation(service):
+    service._build_event_construct = Mock(return_value=None)
+
+
+def _fill_queue(service):
+    service._pending = threading.BoundedSemaphore(1)
+    service._pending.acquire()
+
+
+def _make_track_raise(service):
+    service._track = Mock(side_effect=RuntimeError("boom"))
+
+
 class TestInternalEventsClientProxyRouting:
     ROUTED = "request_duo_classic_chat"
 
@@ -708,6 +756,15 @@ class TestInternalEventsClientProxyRouting:
         token = tracked_internal_events.set(set())
         yield tracked_internal_events.get()
         tracked_internal_events.reset(token)
+
+    @pytest.fixture(name="proxy_context")
+    def proxy_context_fixture(self):
+        """A request context with every field the events proxy requires."""
+        token = current_event_context.set(
+            EventContext(realm="saas", deployment_type=".com", instance_id="iid-1")
+        )
+        yield
+        current_event_context.reset(token)
 
     @pytest.fixture(name="service")
     def service_fixture(self):
@@ -748,8 +805,9 @@ class TestInternalEventsClientProxyRouting:
         client.track_event(self.ROUTED, props, category="cat", workflow_id="w")
 
         service.track.assert_called_once_with(
-            self.ROUTED, props, "cat", routed=True, workflow_id="w"
+            self.ROUTED, props, "cat", workflow_id="w"
         )
+        service.record_fallback.assert_not_called()
         tracker.track.assert_not_called()
 
     def test_routed_event_with_sidecar_disabled_goes_to_the_sdk(
@@ -799,20 +857,23 @@ class TestInternalEventsClientProxyRouting:
         assert not client.routes_to_proxy(self.ROUTED)
 
     def test_routed_event_with_the_sdk_disabled_is_sent_nowhere(
-        self, make_client, service, tracker, tracked
+        self, make_client, tracker, tracked
     ):
+        service = _real_service(Mock())
         client = make_client(
             enabled=False,
             unified_event_service=service,
             proxy_routed_events=["disabled_event"],
         )
+        before = _count("disabled_event", "fallback", "not_queued")
 
         assert client.routes_to_proxy("disabled_event") is False
 
         client.track_event("disabled_event")
 
-        service.track.assert_not_called()
+        service._executor.submit.assert_not_called()
         tracker.track.assert_not_called()
+        assert _count("disabled_event", "fallback", "not_queued") == before
         assert "disabled_event" not in tracked
 
     def test_explicit_ai_context_is_sent_through_the_sdk(
@@ -825,7 +886,53 @@ class TestInternalEventsClientProxyRouting:
         client.track_event(self.ROUTED, ai_context=AIContext(workflow_id="wf"))
 
         service.track.assert_not_called()
+        service.record_fallback.assert_called_once_with(
+            self.ROUTED, ProxyRoutedFallbackReason.AI_CONTEXT
+        )
         tracker.track.assert_called_once()
+
+    def test_explicit_ai_context_counts_a_fallback_with_its_reason(
+        self, make_client, tracker, tracked
+    ):
+        client = make_client(
+            unified_event_service=_real_service(Mock()),
+            proxy_routed_events=["ctx_event"],
+        )
+        before = _count("ctx_event", "fallback", "ai_context")
+
+        client.track_event("ctx_event", ai_context=AIContext(workflow_id="wf"))
+
+        assert _count("ctx_event", "fallback", "ai_context") == before + 1
+        tracker.track.assert_called_once()
+
+    def test_explicit_ai_context_on_a_non_routed_event_is_not_counted(
+        self, make_client, service, tracker, tracked
+    ):
+        client = make_client(
+            unified_event_service=service, proxy_routed_events=[self.ROUTED]
+        )
+
+        client.track_event("other_event", ai_context=AIContext(workflow_id="wf"))
+
+        service.record_fallback.assert_not_called()
+        tracker.track.assert_called_once()
+
+    def test_real_service_success_sends_only_to_the_proxy(
+        self, make_client, tracker, tracked, proxy_context
+    ):
+        service = _real_service(InlineExecutorStub())
+        service._session.post.return_value = Mock(status_code=202, text="")
+        client = make_client(
+            unified_event_service=service, proxy_routed_events=["proxy_ok_event"]
+        )
+        before = _count("proxy_ok_event", "accepted")
+
+        client.track_event("proxy_ok_event")
+
+        service._session.post.assert_called_once()
+        tracker.track.assert_not_called()
+        assert tracked == {"proxy_ok_event"}
+        assert _count("proxy_ok_event", "accepted") == before + 1
 
     @pytest.mark.parametrize(
         ("service_enabled", "client_enabled", "expected_text"),
@@ -879,5 +986,70 @@ class TestInternalEventsClientProxyRouting:
         client.track_event(self.ROUTED)
 
         service.track.assert_called_once()
+        service.record_fallback.assert_called_once_with(
+            self.ROUTED, ProxyRoutedFallbackReason.QUEUE_FULL
+        )
         tracker.track.assert_called_once()
         assert self.ROUTED in tracked
+
+    @pytest.mark.parametrize(
+        ("name", "break_service", "reason"),
+        [
+            ("fallback_validation", _fail_validation, "invalid"),
+            ("fallback_full_queue", _fill_queue, "queue_full"),
+            ("fallback_track_raises", _make_track_raise, "not_queued"),
+        ],
+    )
+    def test_real_service_failure_falls_back_and_counts_the_reason(
+        self, make_client, tracker, tracked, proxy_context, name, break_service, reason
+    ):
+        service = _real_service(Mock())
+        break_service(service)
+        client = make_client(unified_event_service=service, proxy_routed_events=[name])
+        before = _count(name, "fallback", reason)
+
+        client.track_event(name)
+
+        assert _count(name, "fallback", reason) == before + 1
+        service._executor.submit.assert_not_called()
+        tracker.track.assert_called_once()
+        assert tracked == {name}
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            requests.ReadTimeout("slow"),
+            requests.ConnectionError("refused or reset"),
+        ],
+        ids=["read_timeout", "connection_error"],
+    )
+    def test_failed_send_is_dropped_and_not_resent(
+        self, make_client, tracker, tracked, proxy_context, error
+    ):
+        service = _real_service(InlineExecutorStub())
+        service._session.post.side_effect = error
+        name = f"dropped_{type(error).__name__}"
+        client = make_client(unified_event_service=service, proxy_routed_events=[name])
+        before = _count(name, "dropped")
+
+        client.track_event(name)
+
+        service._session.post.assert_called_once()
+        tracker.track.assert_not_called()
+        assert _count(name, "dropped") == before + 1
+
+    def test_status_500_is_not_resent(
+        self, make_client, tracker, tracked, proxy_context
+    ):
+        service = _real_service(InlineExecutorStub())
+        service._session.post.return_value = Mock(status_code=500, text="")
+        client = make_client(
+            unified_event_service=service, proxy_routed_events=["status_500"]
+        )
+        before = _count("status_500", "rejected")
+
+        client.track_event("status_500")
+
+        service._session.post.assert_called_once()
+        tracker.track.assert_not_called()
+        assert _count("status_500", "rejected") == before + 1

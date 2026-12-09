@@ -6,7 +6,11 @@ import structlog
 from pydantic import SecretStr
 from snowplow_tracker import SelfDescribingJson, StructuredEvent, Tracker
 
-from lib.internal_events.ai_context import AIContext
+from lib.internal_events.ai_context import (
+    AI_CONTEXT_SCHEMA,
+    MAX_VALUE_LENGTH,
+    AIContext,
+)
 from lib.internal_events.context import (
     EventContext,
     InternalEventAdditionalProperties,
@@ -16,6 +20,7 @@ from lib.internal_events.context import (
     tracked_internal_events,
 )
 from lib.snowplow import LoggingAsyncEmitter, set_bearer_token
+from lib.unified_events.metrics import ProxyRoutedFallbackReason
 
 if TYPE_CHECKING:
     from lib.unified_events.service import UnifiedEventService
@@ -27,9 +32,7 @@ class InternalEventsClient:
     """Client to handle internal events using SnowplowClient."""
 
     STANDARD_CONTEXT_SCHEMA = "iglu:com.gitlab/gitlab_standard/jsonschema/1-1-8"
-    AI_CONTEXT_SCHEMA = "iglu:com.gitlab/ai_context/jsonschema/1-0-2"
     REQUEST_TIMEOUT = (5.0, 10.0)
-    MAX_VALUE_LENGTH = 1000
     # iglu ai_context 1-0-2 constraints on the flow-registry identity fields.
     ITEM_VERSION_MAX_LENGTH = 32
     FLOW_NAME_MAX_LENGTH = 64
@@ -189,7 +192,8 @@ class InternalEventsClient:
         proxy is enabled). If the proxy does not queue it (validation fails,
         too many sends are pending) or an
         explicit ``ai_context`` is given, it goes through the Snowplow path
-        instead. Once queued it is never resent, to avoid duplicates.
+        instead. Once queued it is never resent: a failed send is counted, not
+        retried, to avoid duplicates.
 
         Args:
             event_name: The name of the event. It should follow
@@ -206,7 +210,7 @@ class InternalEventsClient:
                 new callers; the implicit extraction from ``extra``/``kwargs`` is retained for
                 backwards compatibility. It is not forwarded to the events proxy,
                 so a routed event with an explicit ``ai_context`` is sent through
-                Snowplow instead.
+                Snowplow instead (counted as ``fallback``).
         """
         if not self.enabled:
             self._logger.debug("Internal events disabled")
@@ -215,14 +219,16 @@ class InternalEventsClient:
         if self.routes_to_proxy(event_name):
             service = self._unified_event_service
             assert service is not None
-            if (
-                ai_context is None
-                and service.track(
-                    event_name, additional_properties, category, routed=True, **kwargs
+            reason: Optional[ProxyRoutedFallbackReason]
+            if ai_context is not None:
+                reason = ProxyRoutedFallbackReason.AI_CONTEXT
+            else:
+                reason = service.track(
+                    event_name, additional_properties, category, **kwargs
                 )
-                is None
-            ):
-                return
+                if reason is None:
+                    return
+            service.record_fallback(event_name, reason)
 
         self._track_via_sdk(
             event_name, additional_properties, category, ai_context, **kwargs
@@ -242,7 +248,13 @@ class InternalEventsClient:
         context: EventContext = current_event_context.get()
         self._logger.info("Tracking internal event", event_name=event_name)
         new_context = {
-            **context.model_dump(exclude={"user_id"}),
+            **context.model_dump(
+                exclude={
+                    "user_id",
+                    "billing_subject_id",
+                    "billing_subject_global_user_id",
+                }
+            ),
             **kwargs,
         }
         # Merge the request-scoped context extra (e.g. the client-supplied
@@ -329,7 +341,7 @@ class InternalEventsClient:
         structured_event = StructuredEvent(
             context=[
                 SelfDescribingJson(self.STANDARD_CONTEXT_SCHEMA, new_context),
-                SelfDescribingJson(self.AI_CONTEXT_SCHEMA, asdict(resolved_ai_context)),
+                SelfDescribingJson(AI_CONTEXT_SCHEMA, asdict(resolved_ai_context)),
             ],
             category=category,  # type: ignore[arg-type]
             action=event_name,

@@ -11,6 +11,7 @@ from duo_workflow_service.policies.target_tool_governance import (
     governs,
 )
 from duo_workflow_service.tools import (
+    AttachSecurityScanProfile,
     CreateMergeRequestNote,
     CreateWorkItem,
     CreateWorkItemNote,
@@ -281,6 +282,67 @@ async def test_a_write_that_names_no_target_is_not_checked(
 )
 def test_the_slack_assistant_write_tools_are_governed(tool_class):
     assert governs(tool_class(metadata={}))
+
+
+def test_a_write_tool_with_target_lists_is_governed():
+    assert governs(AttachSecurityScanProfile(metadata={}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target_args",
+    [
+        {"project_ids": ["1", "gid://gitlab/Project/2"], "group_ids": ["42"]},
+        {"project_ids": ["1"], "group_ids": []},
+    ],
+    ids=["projects_and_groups", "projects_only"],
+)
+async def test_listed_targets_are_checked_in_one_call(
+    flag_pushed, gitlab_client, metadata, target_args
+):
+    gitlab_client.graphql.return_value = verdict("ALLOW")
+
+    result, execute = await run(
+        AttachSecurityScanProfile,
+        metadata,
+        security_scan_profile_ids=["sast"],
+        mode="SET",
+        **target_args,
+    )
+
+    assert result == "ran"
+    execute.assert_called_once()
+    gitlab_client.graphql.assert_called_once()
+    _query, variables = gitlab_client.graphql.call_args.args
+    assert json.loads(variables["toolCallArgs"]) == {
+        name: ids for name, ids in target_args.items() if ids
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_denied_listed_target_refuses_the_whole_call(
+    flag_pushed, gitlab_client, metadata
+):
+    gitlab_client.graphql.return_value = verdict(
+        "DENY",
+        "attach_security_scan_profile is denied by the AI tool rules of group-b.",
+    )
+
+    result, execute = await run(
+        AttachSecurityScanProfile,
+        metadata,
+        security_scan_profile_ids=["sast"],
+        mode="SET",
+        project_ids=["1"],
+        group_ids=["42", "43"],
+    )
+
+    assert isinstance(result, ToolCallDeniedByTargetRules)
+    assert str(result) == (
+        "attach_security_scan_profile is denied by the AI tool rules of group-b."
+    )
+    execute.assert_not_called()
+    gitlab_client.graphql.assert_called_once()
 
 
 @pytest.mark.asyncio

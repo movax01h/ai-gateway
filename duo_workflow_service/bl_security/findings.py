@@ -58,6 +58,40 @@ def _audit_clause_of(finding: FindingDict) -> str:
     return str(finding.get("clause") or "").strip()
 
 
+#: The most steps one finding's ``flow`` keeps; the schema asks the model for at most this many.
+FLOW_MAX_STEPS = 6
+
+
+@dataclass(frozen=True)
+class FlowStep:
+    """One step of a finding's code flow, as the model wrote it: a quote it claims sits at ``file:line``."""
+
+    file: str
+    line: int
+    excerpt: str
+
+
+def parse_flow(raw: Any) -> tuple[FlowStep, ...]:
+    """The finding's ``flow``, entry first and sink last; ``()`` when it is absent or any step is malformed.
+
+    A flow is all or nothing: with one step dropped, the last remaining step could pass for the sink. Over
+    :data:`FLOW_MAX_STEPS` steps, the middle is cut and the sink kept.
+    """
+    if not isinstance(raw, list) or not raw:
+        return ()
+    steps = []
+    for step in raw:
+        if not isinstance(step, dict):
+            return ()
+        file, excerpt = step.get("file"), _excerpt_of(step)
+        if not isinstance(file, str) or not file.strip() or not excerpt.strip():
+            return ()
+        steps.append(FlowStep(file=file.strip(), line=_line_of(step), excerpt=excerpt))
+    if len(steps) > FLOW_MAX_STEPS:
+        steps = steps[: FLOW_MAX_STEPS - 1] + steps[-1:]
+    return tuple(steps)
+
+
 @dataclass(frozen=True)
 class Finding:
     """One model-written finding, parsed once.
@@ -167,6 +201,19 @@ class Finding:
         silently merged.
         """
         return (self.cwe, self.file, self.line // 4, self.norm_excerpt)
+
+
+def verdict_of(finding: FindingDict) -> str:
+    """The adjudicator's verdict, normalized.
+
+    ``""`` when the finding carries none.
+    """
+    return _verdict_of(finding)
+
+
+def audit_clause_of(finding: FindingDict) -> str:
+    """The criterion the adjudicator says it applied (a ``DROP-N`` or ``KEEP-*`` arm)."""
+    return _audit_clause_of(finding)
 
 
 def json_or_none(text: str) -> Any:

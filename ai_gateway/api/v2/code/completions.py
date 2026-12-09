@@ -38,7 +38,6 @@ from ai_gateway.async_dependency_resolver import (
     get_code_suggestions_generations_agent_factory_provider,
     get_code_suggestions_generations_anthropic_chat_factory_provider,
     get_code_suggestions_generations_litellm_factory_provider,
-    get_code_suggestions_generations_vertex_provider,
     get_config,
     get_container_application,
     get_internal_event_client,
@@ -239,10 +238,6 @@ async def generations(
     current_user: Annotated[StarletteUser, Depends(get_current_user)],
     prompt_registry: Annotated[BasePromptRegistry, Depends(get_prompt_registry)],
     config: Annotated[Configuration, Depends(get_config)],
-    generations_vertex_factory: Annotated[
-        Factory[CodeGenerations],
-        Depends(get_code_suggestions_generations_vertex_provider),
-    ],
     generations_anthropic_chat_factory: Annotated[
         Factory[CodeGenerations],
         Depends(get_code_suggestions_generations_anthropic_chat_factory_provider),
@@ -303,7 +298,6 @@ async def generations(
         payload,
         current_user,
         prompt_registry,
-        generations_vertex_factory,
         generations_anthropic_chat_factory,
         generations_litellm_factory,
         generations_agent_factory,
@@ -408,7 +402,6 @@ def _build_code_generations(
     payload: GenerationsRequestWithVersion,
     current_user: StarletteUser,
     prompt_registry: BasePromptRegistry,
-    generations_vertex_factory: Factory[CodeGenerations],
     generations_anthropic_chat_factory: Factory[CodeGenerations],
     generations_litellm_factory: Factory[CodeGenerations],
     generations_agent_factory: Factory[CodeGenerations],
@@ -445,8 +438,11 @@ def _build_code_generations(
             model__api_key=payload.model_api_key,
         )
 
-    check_model(None, payload.model_name, uncatalogued=True)
-    return generations_vertex_factory()
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail="Unsupported model provider for code generations; provide a prompt_id, "
+        "or use model_provider anthropic or litellm",
+    )
 
 
 def _resolve_agent_code_completions(

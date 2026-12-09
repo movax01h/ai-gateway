@@ -64,7 +64,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery imp
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
     MAX_TOOL_APPROVAL_REVIEWER_CYCLES,
     READ_ONLY_REVIEWER_TOOLS,
+    TOOL_APPROVAL_REVIEW_MODEL_TAGS,
     TOOL_APPROVAL_REVIEW_SCHEMA_ID,
+    TOOL_APPROVAL_REVIEWER_AGENT_NAME,
     LLMReviewerBackend,
     OpenAIDecisionsBackend,
     ToolApprovalAttempt,
@@ -333,9 +335,9 @@ class AgentComponentBase(PromptReference, BaseComponent):
     # Set when compiled as the auto mode classifier's reviewer (see `compile_as_tool_approval_reviewer`), which runs
     # inside another agent's turn.
     _reviews_tool_approvals: bool = PrivateAttr(default=False)
-    # The reviewer the auto mode classifier's `llm` backend runs, set only by `FlowGraphBuilder` (see
-    # `use_tool_approval_reviewer`). Private, so no flow config can set it.
-    _tool_approval_reviewer: Optional[Any] = PrivateAttr(default=None)
+    # Whether the auto mode classifier reviews this component's promoted calls, set only by `FlowGraphBuilder` (see
+    # `use_tool_approval_classifier`). Private, so no flow config can set it.
+    _uses_tool_approval_classifier: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def initialize_tool_approval_decision_key(self) -> Self:
@@ -903,6 +905,7 @@ class AgentComponentBase(PromptReference, BaseComponent):
             approval_skip_sources_key=approval_skip_sources_key,
             toolset=self.toolset,
             pre_approved_tools=self.pre_approved_tools,
+            address=self._inbox_address,
         )
 
         graph.add_node(node_tool_approval_request.name, node_tool_approval_request.run)
@@ -933,15 +936,12 @@ class AgentComponentBase(PromptReference, BaseComponent):
         """
         return self._max_cycles_threshold
 
-    def use_tool_approval_reviewer(self, reviewer: Any) -> None:
+    def use_tool_approval_classifier(self) -> None:
         """Review this component's promoted tool calls with the auto mode classifier.
 
         ``FlowGraphBuilder`` calls this for every component with ``require_tool_approval`` in the flows in
         ``AUTO_MODE_CLASSIFIER_FLOWS``, while ``duo_auto_mode_classifier`` is on. The classifier asks the
-        ``openai_decisions`` backend first, then ``reviewer``, through the ``llm`` backend, when that reaches no verdict.
-
-        Args:
-            reviewer: This component's own copy of the reviewer, built from ``tool_approval_reviewer_config``.
+        ``openai_decisions`` backend first, then the ``llm`` backend when that reaches no verdict.
 
         Raises:
             ValueError: If this component doesn't require tool approval, since the classifier runs inside its tool
@@ -951,31 +951,35 @@ class AgentComponentBase(PromptReference, BaseComponent):
             raise ValueError(
                 f"Component '{self.name}' doesn't require tool approval, so it has no promoted calls to review."
             )
-        self._tool_approval_reviewer = reviewer
+        self._uses_tool_approval_classifier = True
 
     def _build_tool_approval_classifier(self) -> Optional[ToolApprovalClassifier]:
-        """Build the auto mode classifier, when ``FlowGraphBuilder`` gave this component a reviewer.
+        """Build the auto mode classifier, when ``FlowGraphBuilder`` turned it on for this component.
 
-        The reviewer itself never gets one: its own promoted reads run unreviewed. The backends use their module
-        defaults: auto mode owns those settings, not the flow config.
+        The backends use their module defaults: auto mode owns those settings, not the flow config.
         """
-        reviewer = self._tool_approval_reviewer
-        if reviewer is None or self._reviews_tool_approvals:
+        if not self._uses_tool_approval_classifier:
             return None
 
+        internal_event_extra = {
+            "agent_name": self.name,
+            "workflow_id": self.flow_id,
+            "workflow_type": self.flow_type.value,
+        }
         decisions = OpenAIDecisionsBackend(
             prompt_registry=self.prompt_registry,
             user=self.user,
-            internal_event_extra={
-                "agent_name": self.name,
-                "workflow_id": self.flow_id,
-                "workflow_type": self.flow_type.value,
-            },
+            internal_event_extra=internal_event_extra,
         )
         llm = LLMReviewerBackend(
-            reviewer_name=reviewer.name,
-            compiled_graph=reviewer.compile_as_tool_approval_reviewer(),
-            model=_model_identifier(reviewer.model_tags),
+            prompt_registry=self.prompt_registry,
+            schema_registry=self.schema_registry,
+            user=self.user,
+            internal_event_extra={
+                **internal_event_extra,
+                "agent_name": TOOL_APPROVAL_REVIEWER_AGENT_NAME,
+            },
+            model=_model_identifier(TOOL_APPROVAL_REVIEW_MODEL_TAGS),
         )
         return ToolApprovalClassifier(
             decisions, fallback=llm, recorder=self._track_tool_approval_attempt
@@ -992,7 +996,6 @@ class AgentComponentBase(PromptReference, BaseComponent):
             outcome=attempt.outcome.value,
             latency_ms=attempt.latency_ms,
             fallback=attempt.fallback,
-            truncated=attempt.truncated,
         )
 
     def _goal_input_key(self) -> BaseIOKey:

@@ -76,6 +76,7 @@ class ToolMetadata(TypedDict):
     # tools without a registry.
     granted_privileges: NotRequired[frozenset[str]]
     web_search_blocked_domains: NotRequired[list[str]]
+    can_ask_user: NotRequired[bool]
 
 
 # This tools agent uses to interact with its internal state, they are required for
@@ -255,6 +256,7 @@ _AGENT_PRIVILEGES: dict[str, list[Type[BaseTool]]] = {
         tools.CreateCommit,
         tools.CreateBranch,
         tools.DismissVulnerability,
+        tools.AttachSecurityScanProfile,
         tools.ConfirmVulnerability,
         tools.CreateWorkItem,
         tools.CreateWorkItemNote,
@@ -265,6 +267,7 @@ _AGENT_PRIVILEGES: dict[str, list[Type[BaseTool]]] = {
         tools.LinkVulnerabilityToMergeRequest,
         tools.UpdateWorkItem,
         tools.WorkplanPublishTracks,
+        tools.WorkplanReadinessVerdict,
         tools.RevertToDetectedVulnerability,
         tools.CreateVulnerabilityIssue,
         SubmitMrReview,
@@ -691,6 +694,7 @@ class ToolsRegistry:
         preapproved_tools = workflow_config.get(
             "pre_approved_agent_privileges_names", []
         )
+        can_ask_user = workflow_config.get("allow_agent_to_request_user", False)
         tool_metadata = ToolMetadata(
             workflow_id=workflow_config.get("workflow_id", ""),
             outbox=outbox,
@@ -705,6 +709,7 @@ class ToolsRegistry:
             web_search_blocked_domains=workflow_config.get(
                 "web_search_denied_domains", []
             ),
+            can_ask_user=can_ask_user,
         )
 
         return cls(
@@ -720,7 +725,7 @@ class ToolsRegistry:
             admin_allowed_preapprovals=admin_allowed_preapprovals,
             first_party_tools=first_party_tools or {},
             promotion=Promotion(promoted_tools or [], promotable_tools or []),
-            can_ask_user=workflow_config.get("allow_agent_to_request_user", False),
+            can_ask_user=can_ask_user,
             gl_http_client=gl_http_client,
             workflow_id=workflow_id,
             registry_flow_id=registry_flow_id,

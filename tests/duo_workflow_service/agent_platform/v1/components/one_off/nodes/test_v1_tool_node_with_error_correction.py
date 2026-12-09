@@ -32,6 +32,7 @@ from duo_workflow_service.agent_platform.v1.state import FlowStateKeys, IOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
+from lib.context import current_tool_call_id, current_tool_call_name
 from lib.internal_events.event_enum import EventEnum
 
 V1_MODULE = (
@@ -272,6 +273,28 @@ class TestToolNodeWithErrorCorrectionRun:
             ui_history_one_off.log.success.call_args.kwargs["message_id"]
             == mock_tool_call["id"]
         )
+
+    @pytest.mark.asyncio
+    async def test_run_runs_the_tool_as_the_current_tool_call(
+        self,
+        tool_node_with_error_correction,
+        flow_state_with_tool_calls_one_off,
+        mock_tool,
+        mock_tool_call,
+    ):
+        current_calls = []
+
+        async def record_current_call(_tool_call):
+            current_calls.append(
+                (current_tool_call_id.get(), current_tool_call_name.get())
+            )
+            return "Tool execution result"
+
+        mock_tool.ainvoke = AsyncMock(side_effect=record_current_call)
+
+        await tool_node_with_error_correction.run(flow_state_with_tool_calls_one_off)
+
+        assert current_calls == [(mock_tool_call["id"], mock_tool.name)]
 
     @pytest.mark.asyncio
     async def test_run_unwraps_tool_message_result(

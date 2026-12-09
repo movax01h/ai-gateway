@@ -2,6 +2,7 @@ import json
 from abc import abstractmethod
 from typing import (
     Any,
+    Callable,
     ClassVar,
     List,
     NamedTuple,
@@ -43,7 +44,12 @@ from duo_workflow_service.tools.tool_output_manager import (
     truncate_redacted_window,
     truncate_tool_response,
 )
-from lib.context import current_tool_call_id, get_approval_source
+from lib.context import (
+    current_tool_call_id,
+    current_tool_call_name,
+    get_approval_source,
+    running_tool_call,
+)
 from lib.feature_flags import FeatureFlag, is_feature_enabled
 
 log = structlog.stdlib.get_logger("workflow")
@@ -163,6 +169,10 @@ class DuoBaseTool(BaseTool):
         return (self.metadata and self.metadata.get("workflow_id")) or ""
 
     @property
+    def can_ask_user(self) -> bool:
+        return bool(self.metadata and self.metadata.get("can_ask_user"))
+
+    @property
     def project(self) -> Project:
         return self.metadata and self.metadata.get("project")  # type: ignore
 
@@ -237,15 +247,18 @@ class DuoBaseTool(BaseTool):
     def _tool_call_descriptions(self, _kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         return []
 
-    async def tool_call_policy_verdict(self, kwargs: dict[str, Any]) -> ToolCallVerdict:
-        return await self._tool_call_policy_check().strictest_verdict(
-            lambda: self._tool_calls_to_check(self._run_kwargs(kwargs))
-        )
+    async def tool_call_policy_verdict(
+        self, kwargs: dict[str, Any], tool_call_id: str | None = None
+    ) -> ToolCallVerdict:
+        with running_tool_call(tool_call_id, self.name):
+            return await self._tool_call_policy_check().strictest_verdict(
+                lambda: self._tool_calls_to_check(self._run_kwargs(kwargs))
+            )
 
     async def _enforce_tool_call_policies(self, kwargs: dict[str, Any]) -> None:
-        await self._tool_call_policy_check().enforce_before_run(
-            self.name, lambda: self._tool_calls_to_check(kwargs)
-        )
+        await self._tool_call_policy_check(
+            user_approved=self._user_approved_this_call()
+        ).enforce_before_run(self.name, lambda: self._tool_calls_to_check(kwargs))
 
     def _run_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         return dict(cast(dict[str, Any], self._parse_input(kwargs, None)))
@@ -253,7 +266,9 @@ class DuoBaseTool(BaseTool):
     def _tool_calls_to_check(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         return self._tool_call_descriptions(kwargs) or [other_tool_call(self.name)]
 
-    def _tool_call_policy_check(self) -> ToolCallPolicyCheck | NoToolCallPolicyCheck:
+    def _tool_call_policy_check(
+        self, user_approved: bool = False
+    ) -> ToolCallPolicyCheck | NoToolCallPolicyCheck:
         if not is_feature_enabled(FeatureFlag.AI_AGENT_TOOL_CALL_POLICIES):
             return NoToolCallPolicyCheck()
 
@@ -264,7 +279,17 @@ class DuoBaseTool(BaseTool):
             gitlab_client=self.gitlab_client,
             project_id=self.project["id"],
             session_id=self.workflow_id,
+            can_ask_user=self.can_ask_user,
+            tool_call_id=current_tool_call_id.get(),
+            user_approved=user_approved,
             accepted_decisions=self._accepted_policy_decisions(),
+        )
+
+    def _user_approved_this_call(self) -> bool:
+        return (
+            current_tool_call_name.get() == self.name
+            and get_approval_source(current_tool_call_id.get())
+            == ApprovalSource.USER_EXPLICIT
         )
 
     def _accepted_policy_decisions(self) -> tuple[str, ...]:
@@ -518,22 +543,27 @@ class DuoBaseTool(BaseTool):
         per_page: int = 100,
         max_pages: int = 100,
         extra_params: Optional[dict[str, Any]] = None,
+        stop_when: Optional[Callable[[list[Any]], bool]] = None,
     ) -> list[Any]:
-        """Fetch all pages from a paginated GitLab REST endpoint.
+        """Fetch pages from a paginated GitLab REST endpoint, optionally stopping early.
 
         Iterates through pages using the `X-Next-Page` response header until
-        no further pages are available or `max_pages` is reached.  The safety
-        cap on `max_pages` guards against infinite loops caused by a
-        misbehaving server that keeps returning a next-page header.
+        no further pages are available, `max_pages` is reached, or `stop_when`
+        returns True for a page.  The safety cap on `max_pages` guards against
+        infinite loops caused by a misbehaving server that keeps returning a
+        next-page header.  Without `stop_when`, every page is read.
 
         Args:
             endpoint: The API path to GET (e.g. `/api/v4/projects/1/issues/2/notes`).
             per_page: Number of items to request per page (default 100, GitLab max).
             max_pages: Maximum number of pages to fetch before stopping (default 100).
             extra_params: Additional query parameters merged into every request.
+            stop_when: Optional predicate called once with each page's items after they are collected,
+                one call per request. When it returns True, pagination stops and the items read so far
+                are returned. Defaults to None (read every page).
 
         Returns:
-            A flat list of all items collected across all pages.
+            A flat list of all items collected across the pages read.
 
         Raises:
             ToolException: If any page request returns a non-success HTTP status,
@@ -597,6 +627,9 @@ class DuoBaseTool(BaseTool):
                 )
             items.extend(page_items)
 
+            if stop_when is not None and stop_when(page_items):
+                return items
+
             next_page = response.headers.get("X-Next-Page", "")
 
         return items
@@ -626,12 +659,43 @@ class DuoBaseTool(BaseTool):
             f"/api/v4/projects/{project_id}/{resource_type}/{resource_iid}/discussions"
         )
         try:
-            discussions = await self._paginate_get(endpoint)
+            early_stop = is_feature_enabled(
+                FeatureFlag.DAP_DISCUSSION_LOOKUP_EARLY_STOP
+            )
+            pages_read = 0
 
+            def stop_when(page: list[Any]) -> bool:
+                # Called once per request, so it also counts the pages read.
+                nonlocal pages_read
+                pages_read += 1
+                return early_stop and any(
+                    note.get("id") == note_id
+                    for discussion in page
+                    for note in discussion.get("notes", [])
+                )
+
+            discussions = await self._paginate_get(endpoint, stop_when=stop_when)
+
+            discussion_id = None
             for discussion in discussions:
                 for note in discussion.get("notes", []):
                     if note.get("id") == note_id:
-                        return {"discussionId": discussion["id"]}
+                        discussion_id = discussion["id"]
+                        break
+                if discussion_id is not None:
+                    break
+
+            log.info(
+                "Discussion lookup by note_id",
+                pages_read=pages_read,
+                found=discussion_id is not None,
+                early_stop=early_stop,
+                resource_type=resource_type,
+                note_id=note_id,
+            )
+
+            if discussion_id is not None:
+                return {"discussionId": discussion_id}
 
             resource_name = (
                 "merge request" if resource_type == "merge_requests" else "issue"

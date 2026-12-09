@@ -72,6 +72,14 @@ LABEL_ARGS = {
 }
 
 
+class WorkItemValidationError(ToolException):
+    """``workItemCreate`` returned errors.
+
+    Most are validation or permission errors that repeat on the same input. The list can also hold a spam-check
+    throttle, or an error from a callback after GitLab saved the item.
+    """
+
+
 class ResolvedParent(NamedTuple):
     type: Literal["group", "project"]
     full_path: str
@@ -852,11 +860,13 @@ class WorkItemBaseTool(DuoBaseTool):
         if "errors" in response:
             raise ToolException(f"GraphQL errors: {json.dumps(response['errors'])}")
 
-        created = response.get("workItemCreate", {}).get("workItem", {})
+        # GitLab can send "workItem": null.
+        created = response.get("workItemCreate", {}).get("workItem") or {}
         errors = response.get("workItemCreate", {}).get("errors", [])
 
         if errors or not created.get("id"):
-            raise ToolException(
+            error_class = WorkItemValidationError if errors else ToolException
+            raise error_class(
                 f"Failed to create work item. GraphQL errors: {response.get('errors')}, "
                 f"Work item errors: {errors}"
             )

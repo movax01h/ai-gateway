@@ -15,6 +15,7 @@
     - ai/features/code/local_code_review/**/*
     - ai/features/code/tool_approval_decision/**/*
     - ai/features/code/tool_approval_review/**/*
+    - ai/features/pipeline/fix_pipeline/**/*
     - ai_gateway/*.py
     - ai_gateway/config.py
     - ai_gateway/container.py
@@ -24,6 +25,7 @@
     - ai_gateway/model_selection/models.py
     - ai_gateway/models/v2/_model_compat.py
     - ai_gateway/models/v2/openai_decisions.py
+    - ai_gateway/models/v2/web_search_support.py
     - ai_gateway/prompts/*.py
     - ai_gateway/prompts/base.py
     - ai_gateway/prompts/config/base.py

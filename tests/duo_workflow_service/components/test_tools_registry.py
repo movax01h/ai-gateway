@@ -94,7 +94,6 @@ from duo_workflow_service.tools.vulnerabilities.get_vulnerability_details import
     ResolveVulnerabilityTargetBranch,
 )
 from duo_workflow_service.tools.wiki import GetWikiPage
-from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from lib.feature_roots import default_features_dir
 from lib.language_server import LanguageServerVersion
 
@@ -300,6 +299,7 @@ _outbox = MagicMock(spec=Outbox)
                 "list_project_audit_events",
                 "create_commit",
                 "dismiss_vulnerability",
+                "attach_security_scan_profile",
                 "confirm_vulnerability",
                 "get_current_user",
                 "ascp_create_scan",
@@ -316,6 +316,7 @@ _outbox = MagicMock(spec=Outbox)
                 "resolve_vulnerability_target_branch",
                 "update_work_item",
                 "workplan_publish_tracks",
+                "workplan_readiness_verdict",
                 "revert_to_detected_vulnerability",
                 "create_vulnerability_issue",
                 "get_work_item",
@@ -651,6 +652,9 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "get_commit_comments": tools.GetCommitComments(metadata=expected_metadata),
         "create_commit": tools.CreateCommit(metadata=expected_metadata),
         "dismiss_vulnerability": tools.DismissVulnerability(metadata=expected_metadata),
+        "attach_security_scan_profile": tools.AttachSecurityScanProfile(
+            metadata=expected_metadata
+        ),
         "confirm_vulnerability": tools.ConfirmVulnerability(metadata=expected_metadata),
         "list_instance_audit_events": tools.ListInstanceAuditEvents(
             metadata=expected_metadata
@@ -681,6 +685,9 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         ),
         "update_work_item": tools.UpdateWorkItem(metadata=expected_metadata),
         "workplan_publish_tracks": tools.WorkplanPublishTracks(
+            metadata=expected_metadata
+        ),
+        "workplan_readiness_verdict": tools.WorkplanReadinessVerdict(
             metadata=expected_metadata
         ),
         "revert_to_detected_vulnerability": tools.RevertToDetectedVulnerability(
@@ -1181,6 +1188,7 @@ def test_approval_required_returns_true_for_enabled_but_not_preapproved_tool(
     # read_write_gitlab tools should not be preapproved
     assert not registry.is_preapproved("create_issue")
     assert not registry.is_preapproved("create_merge_request")
+    assert not registry.is_preapproved("attach_security_scan_profile")
 
 
 @pytest.mark.asyncio
@@ -2512,9 +2520,7 @@ class TestWebSearchRegistration:
                 return_value=True,
             ),
         ):
-            token = current_feature_flag_context.set({FeatureFlag.DAP_WEB_SEARCH.value})
             yield
-            current_feature_flag_context.reset(token)
 
     def test_offered_pre_approved_when_the_session_opted_in(self, tool_metadata):
         registry = ToolsRegistry(
@@ -3662,6 +3668,7 @@ class TestNotifyMeWhenPreapproval:
 @pytest.mark.parametrize(
     ("tool_name", "expected"),
     [
+        ("attach_security_scan_profile", ["read_write_gitlab"]),
         ("run_command", ["run_commands"]),
         ("read_file", ["read_only_files", "read_write_files"]),
         ("get_security_scan_coverage", ["read_write_gitlab", "read_only_gitlab"]),
@@ -4749,3 +4756,32 @@ async def test_configure_passes_web_search_denylist_to_tool_metadata(
 
     metadata = registry._enabled_tools["run_git_command"].metadata
     assert metadata["web_search_blocked_domains"] == ["evil.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_config", "can_ask_user"),
+    [
+        ({"allow_agent_to_request_user": True}, True),
+        ({"allow_agent_to_request_user": False}, False),
+        ({}, False),
+    ],
+    ids=["session_can_ask", "session_cannot_ask", "not_set"],
+)
+async def test_configure_tells_tools_whether_the_session_can_ask_the_user(
+    gl_http_client, project_mock, workflow_config, can_ask_user
+):
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["use_git"],
+            "gitlab_host": "gitlab.example.com",
+            **workflow_config,
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+    )
+
+    metadata = registry._enabled_tools["run_git_command"].metadata
+    assert metadata["can_ask_user"] is can_ask_user

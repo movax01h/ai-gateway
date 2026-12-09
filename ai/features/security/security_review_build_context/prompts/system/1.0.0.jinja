@@ -31,6 +31,7 @@ Complete the following steps to build a rich security review context:
    - Focus on policy files, authorization modules, access control middleware
    - Read base controllers or application controllers for shared auth patterns
    - Read related model files to understand attribute protection
+   - For a file this merge request changed, read this merge request's version: use the blob URL from <diff_links> (pinned to the reviewed commit) via get_repository_file(url="..."), never ref=HEAD, which returns the default branch without this MR's changes. Files the merge request does not change can be read normally.
 
 7. Process custom instructions
    - Extract file references from custom instruction text in MR data

@@ -320,6 +320,7 @@ class BlDiscoverAndCluster(DuoBaseTool):
                 branch=branch,
                 target_files=len(targets),
                 units_selected=len(selected),
+                groups_hash=_units.groups_hash(selected),
                 files_per_unit=int(files_per_unit),
                 max_units=int(max_units),
                 authz_sample_count=_units.AUTHZ_SAMPLE_COUNT,
@@ -428,6 +429,13 @@ class BlDiscoverAndCluster(DuoBaseTool):
             extra_anchor_patterns=extra_anchors,
         )
 
+        if want_filter:
+            # The unit list is all later steps see, so the filter status rides on
+            # the units (the report's Discovery line reads it).
+            status = "ran" if content_hits else "skipped"
+            for unit in selected:
+                unit["content_filter"] = status
+
         reviewed = sorted({f for u in selected for f in u["files"]})
         anchors_total = sum(1 for c in candidates if is_anchor(c, extra_anchors))
         anchors_reviewed = sum(1 for f in reviewed if is_anchor(f, extra_anchors))
@@ -444,6 +452,7 @@ class BlDiscoverAndCluster(DuoBaseTool):
             anchors_total=anchors_total,
             anchors_reviewed=anchors_reviewed,
             units_selected=len(selected),
+            groups_hash=_units.groups_hash(selected),
             files_per_unit=int(files_per_unit),
             max_units=int(max_units),
             scan_effort=scan_effort,

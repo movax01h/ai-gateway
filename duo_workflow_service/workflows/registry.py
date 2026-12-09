@@ -44,9 +44,6 @@ from duo_workflow_service.agent_platform.experimental.flows import (
 from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     list_configs as experimental_list_configs,
 )
-from duo_workflow_service.agent_platform.experimental.flows.tools_config import (
-    parse_component_tools,
-)
 from duo_workflow_service.agent_platform.v1 import list_configs as v1_list_configs
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
 from duo_workflow_service.agent_platform.v1.components.prompt_reference import (
@@ -67,6 +64,9 @@ from duo_workflow_service.agent_platform.v1.flows import (
 )
 from duo_workflow_service.agent_platform.v1.flows.prompt_format import (
     opts_into_chat_engine,
+)
+from duo_workflow_service.agent_platform.v1.flows.tools_config import (
+    parse_component_tools,
 )
 from duo_workflow_service.flow_request import (
     FetchedFlowRequest,

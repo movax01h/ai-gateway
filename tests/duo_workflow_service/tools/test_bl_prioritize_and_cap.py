@@ -24,7 +24,7 @@ class TestResolveEffectiveMaxUnits:
     def test_no_scan_effort_returns_default(self):
         assert (
             resolve_effective_max_units(
-                max_units=150, max_units_tiers={"high": 400}, scan_effort=None
+                max_units=150, max_units_tiers={"standard": 62}, scan_effort=None
             )
             == 150
         )
@@ -32,7 +32,7 @@ class TestResolveEffectiveMaxUnits:
     def test_unrecognized_tier_falls_back_to_default(self):
         assert (
             resolve_effective_max_units(
-                max_units=150, max_units_tiers={"high": 400}, scan_effort="bogus"
+                max_units=150, max_units_tiers={"standard": 62}, scan_effort="bogus"
             )
             == 150
         )
@@ -41,10 +41,10 @@ class TestResolveEffectiveMaxUnits:
         assert (
             resolve_effective_max_units(
                 max_units=150,
-                max_units_tiers={"low": 62, "standard": 150, "high": 400},
-                scan_effort="HIGH",
+                max_units_tiers={"low": 24, "standard": 62, "high": 150},
+                scan_effort="STANDARD",
             )
-            == 400
+            == 62
         )
 
 
@@ -108,6 +108,20 @@ class TestBlPrioritizeAndCap:
         assert result["effective_max_units"] == 2
 
     @pytest.mark.asyncio
+    async def test_a_tier_cap_of_zero_yields_zero_units(self):
+        # The sibling scan ships {"low": 0, ...}: no units at low, not "no cap".
+        tool = BlPrioritizeAndCap(metadata={})
+        result = await tool._execute(
+            units=[{"id": i} for i in range(5)],
+            max_units=150,
+            max_units_tiers={"low": 0, "standard": 62, "high": 150},
+            scan_effort="low",
+        )
+        assert result["units"] == []
+        assert result["dispatched_count"] == 0
+        assert result["effective_max_units"] == 0
+
+    @pytest.mark.asyncio
     async def test_no_cap_when_max_units_none(self):
         tool = BlPrioritizeAndCap(metadata={})
         units = [{"id": i} for i in range(10)]
@@ -125,9 +139,9 @@ class TestBlPrioritizeAndCapInputJsonStringCoercion:
     def test_max_units_tiers_json_string_is_parsed(self):
         parsed = BlPrioritizeAndCapInput(
             units=[{"id": 1}],
-            max_units_tiers='{"low": 62, "standard": 150, "high": 400}',
+            max_units_tiers='{"low": 24, "standard": 62, "high": 150}',
         )
-        assert parsed.max_units_tiers == {"low": 62, "standard": 150, "high": 400}
+        assert parsed.max_units_tiers == {"low": 24, "standard": 62, "high": 150}
 
     def test_units_json_string_is_parsed(self):
         parsed = BlPrioritizeAndCapInput(units='[{"id": 1}, {"id": 2}]')

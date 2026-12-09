@@ -377,7 +377,7 @@ class ToolNode(BaseAgentComponentNode):
                 duo_workflow_metrics.time_tool_call(
                     tool_name=tool.name, flow_type=self._tracker.flow_type.value
                 ),
-                running_tool_call(tool_call_id),
+                running_tool_call(tool_call_id, tool.name),
             ):
                 # A bare args dict silently yields tool_call_id=None in on_tool_start,
                 # breaking approval_source lookup in the audit callback handler; wrap as a

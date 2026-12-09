@@ -701,6 +701,8 @@ models:
     max_context_tokens: 1_000_000  # https://console.aws.amazon.com/bedrock/home#/model-catalog/serverless/anthropic.claude-opus-4-6-v1
     model_class_provider: litellm
     uses_cache_breakpoints: true
+    family:
+      - claude
     effort_levels: *claude_4_6_effort
     params:
       model: bedrock/global.anthropic.claude-opus-4-6-v1
@@ -1090,7 +1092,7 @@ models:
     max_context_tokens: 1_000_000
     model_class_provider: google_genai
     family:
-      - google_genai
+      - gemini
     effort_levels: &gemini_3_effort [low, medium, high]
     params:
       model: "gemini-3.1-pro-preview"
@@ -1612,6 +1614,26 @@ models:
     params:
       model: bedrock_mantle/openai.gpt-6-luna
       custom_llm_provider: bedrock_mantle
+      max_tokens: 128_000
+
+  - name: "Amazon Ergo 1.0"
+    provider: "Bedrock"
+    gitlab_identifier: "amazon_ergo_1_0_bedrock"
+    base_model: "amazon_ergo_1_0"
+    requires_paid_credits: false
+    description: "Amazon's open-weight model for software engineering and agentic workflows."
+    cost_indicator: "$"
+    max_context_tokens: 1_000_000  # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
+    supports_vision: false  # 2026-12-04 - text-only input per the Bedrock model card
+    model_class_provider: litellm
+    prompt_params:
+      # Bedrock rejects a cache point after a tool result for this model, so only the system prompt is cached.
+      cache_control_injection_points:
+        - location: message
+          index: 0
+    params:
+      model: bedrock/global.amazon.ergo-1.0
+      custom_llm_provider: bedrock
       max_tokens: 128_000
 
   - name: "GPT-5.5"

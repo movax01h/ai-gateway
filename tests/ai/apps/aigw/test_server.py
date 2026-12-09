@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import os
 import socket
+from contextlib import contextmanager
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -900,6 +901,49 @@ async def test_lifespan_wires_and_validates():
     mock_wire.assert_called_once_with(
         mock_container.return_value, modules=server.CONTAINER_APPLICATION_MODULES
     )
+
+
+@contextmanager
+def _lifespan_dependencies(load_model_catalog_side_effect=None):
+    with (
+        patch("ai.apps.aigw.server.ContainerApplication") as mock_container,
+        patch("ai.apps.aigw.server.wire_and_validate"),
+        patch("ai.apps.aigw.server.discover_feature_prompts"),
+        patch("ai.apps.aigw.server.setup_litellm"),
+        patch(
+            "ai.apps.aigw.server.load_model_catalog",
+            side_effect=load_model_catalog_side_effect,
+        ) as load_model_catalog,
+    ):
+        mock_container.return_value.usage_quota.service.return_value.aclose = (
+            AsyncMock()
+        )
+        yield load_model_catalog
+
+
+def _lifespan_app() -> MagicMock:
+    app = MagicMock()
+    app.state.config.instrumentator.thread_monitoring_enabled = False
+    return app
+
+
+@pytest.mark.asyncio
+async def test_lifespan_loads_the_model_catalog_before_serving():
+    with _lifespan_dependencies() as load_model_catalog:
+        async with server.lifespan(_lifespan_app()):
+            load_model_catalog.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_does_not_serve_with_an_invalid_model_catalog():
+    served = False
+
+    with _lifespan_dependencies(ValueError("invalid catalog")):
+        with pytest.raises(ValueError, match="invalid catalog"):
+            async with server.lifespan(_lifespan_app()):
+                served = True
+
+    assert not served
 
 
 @pytest.mark.asyncio

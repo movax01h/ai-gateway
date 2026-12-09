@@ -53,7 +53,7 @@ The `track_billing_event` method accepts the following parameters:
 - **`event`** (required): BillingEvent enum value representing the type of billable event
 - **`category`** (required): The location/class where the billing event occurred (e.g., `__name__`)
 - **`unit_of_measure`** (optional, default: "tokens"): The unit used for measurement ("tokens", "request", "bytes", "seconds"). Used for accurate unit conversion and billing calculations.
-- **`quantity`** (optional, default: 1.0): The quantity of usage for this billing record. Must be greater than 0.
+- **`quantity`** (optional, default: 1.0): The quantity of usage for this billing record. Must be non-negative (>= 0).
 - **`metadata`** (optional): Dictionary containing additional billing-related data
 
 ## Billing Event Context
@@ -132,6 +132,6 @@ Otherwise, no events are visible in the UI until the batch size has been reached
 1. **Use the correct BillingEvent enum**: Select the appropriate `BillingEvent` enum value that matches your feature (e.g., `BillingEvent.CODE_SUGGESTIONS_CODE_COMPLETIONS` for code completions)
 1. **Include relevant metadata**: Add context that helps with billing analysis (model, feature, language, etc.)
 1. **Track accurately**: Ensure quantity reflects actual usage (tokens consumed, requests made, etc.)
-1. **Validate inputs**: The client automatically rejects negative or zero quantities and handles missing metadata
+1. **Validate inputs**: The client automatically rejects negative quantities and handles missing metadata
 1. **Use appropriate categories**: Pass the class name (e.g., `__name__`) where the event is triggered for better debugging
 1. **Choose the right unit of measure**: Match the unit to what you're tracking ("tokens" for LLM usage, "request" for API calls, etc.)

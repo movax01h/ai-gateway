@@ -32,9 +32,13 @@ from lib.jwt.root_namespace import (
 )
 from lib.jwt.signing_key import load_signing_key
 from lib.jwt.user_identity import (
+    GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM,
+    GITLAB_BILLING_SUBJECT_ID_CLAIM,
     GITLAB_GLOBAL_USER_ID_CLAIM,
     GITLAB_SUBJECT_TYPE_CLAIM,
     GITLAB_USER_ID_CLAIM,
+    billing_subject_global_user_id_from_claims_extra,
+    billing_subject_id_from_claims_extra,
     global_user_id_from_claims_extra,
     global_user_id_from_header,
     parse_opaque_str,
@@ -47,6 +51,8 @@ from lib.jwt.user_identity import (
 
 __all__ = [
     "FEATURE_ENABLEMENT_TYPE_CLAIM",
+    "GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM",
+    "GITLAB_BILLING_SUBJECT_ID_CLAIM",
     "GITLAB_GLOBAL_USER_ID_CLAIM",
     "GITLAB_ROOT_NAMESPACE_ID_CLAIM",
     "GITLAB_SUBJECT_TYPE_CLAIM",
@@ -56,6 +62,8 @@ __all__ = [
     "MODEL_BOUNDARY_CLAIM",
     "MODEL_BOUNDARY_HEADER",
     "PAID_CREDIT_MODELS_ALLOWED_CLAIM",
+    "billing_subject_global_user_id_from_claims_extra",
+    "billing_subject_id_from_claims_extra",
     "boundary_in_header",
     "global_user_id_from_claims_extra",
     "global_user_id_from_header",

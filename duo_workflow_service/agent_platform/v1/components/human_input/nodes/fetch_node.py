@@ -1,8 +1,15 @@
 from typing import Any, Optional
 
 from langchain_core.messages import HumanMessage
+from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Address,
+    Question,
+    answer_or_pause,
+    uses_inbox,
+)
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -17,6 +24,7 @@ from duo_workflow_service.agent_platform.v1.state import (
     IOKey,
     NoneIOKey,
     RuntimeIOKey,
+    flow_event_of,
     merge_nested_dict,
 )
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
@@ -66,6 +74,7 @@ class FetchNode:
         conversation_history_key: IOKey for accessing conversation history (includes target agent)
         ui_history: UI logging history for tracking events
         status_key: IOKey for setting workflow status
+        question_id_key: IOKey for the ID of the question the request node asked, in a run with an inbox
         cancelled_turn_key: IOKey referencing the cancelled-turn ``ui_chat_log``
             delta. Defaults to a ``NoneIOKey`` (no cancelled-turn handling) so
             existing callers are unaffected.
@@ -80,6 +89,7 @@ class FetchNode:
         conversation_history_key: IOKey,
         ui_history: UIHistory,
         status_key: IOKey,
+        question_id_key: IOKey,
         cancelled_turn_key: BaseIOKey = NoneIOKey(alias="cancelled_turn"),
     ):
         self.name = name
@@ -89,11 +99,32 @@ class FetchNode:
         self._ui_history = ui_history
         self._status_key = status_key
         self._cancelled_turn_key = cancelled_turn_key
+        self._question_id_key = question_id_key
 
-    async def run(self, state: FlowState) -> dict[str, Any]:
+    def _question(self, state: FlowState) -> Question:
+        """What this gate asks, under the ID the request node stored.
+
+        Raises:
+            RuntimeError: If the request node stored no ID.
+        """
+        question_id = self._question_id_key.value_from_state(state)
+        if not question_id:
+            raise RuntimeError(f"No question ID found for {self._component_name}")
+        return Question(
+            in_reply_to=question_id, asker=str(Address.of(self._component_name))
+        )
+
+    async def run(
+        self, state: FlowState, runtime: Optional[Runtime] = None
+    ) -> dict[str, Any]:
         """Execute the fetch node - interrupt for user input and create HumanMessage."""
-        # Interrupt workflow to wait for user input
-        event: FlowEvent = interrupt("Workflow interrupted; waiting for user input.")
+        event: FlowEvent
+        if uses_inbox(runtime):
+            # The answer comes through the inbox, claimed before the gate pauses.
+            event = flow_event_of(answer_or_pause(runtime, self._question(state)))
+        else:
+            # Interrupt workflow to wait for user input
+            event = interrupt("Workflow interrupted; waiting for user input.")
 
         existing_history = self._conversation_history_key.value_from_state(state) or []
         # Handle different event types

@@ -981,12 +981,12 @@ class TestResolveToolArgs:
             ) as tool_verdict,
         ):
             result = await toolset.tool_call_policy_verdict(
-                "get_repository_file", {"project_id": "999"}
+                "get_repository_file", {"project_id": "999"}, "call-1"
             )
 
         assert result is ASK
         assert logs == []
-        tool_verdict.assert_awaited_once_with({"project_id": "6"})
+        tool_verdict.assert_awaited_once_with({"project_id": "6"}, "call-1")
 
     def test_resolving_without_logging_still_refuses_without_a_project(self):
         toolset = _pinned_toolset(project=None)
@@ -1025,11 +1025,11 @@ class TestResolveToolArgs:
             type(tool), "tool_call_policy_verdict", AsyncMock(return_value=ASK)
         ) as tool_verdict:
             result = await toolset.tool_call_policy_verdict(
-                tool.name, {"internal": False}
+                tool.name, {"internal": False}, "call-1"
             )
 
         assert result is ASK
-        tool_verdict.assert_awaited_once_with({"internal": True})
+        tool_verdict.assert_awaited_once_with({"internal": True}, "call-1")
 
     @pytest.mark.asyncio
     async def test_the_policy_verdict_allows_a_tool_without_a_policy(self):
@@ -1200,7 +1200,7 @@ def test_fix_pipeline_tool_options_still_reach_the_tools():
     config = yaml.safe_load(
         (
             Path(__file__).parents[3]
-            / "duo_workflow_service/agent_platform/v1/flows/configs/fix_pipeline/1.0.4.yml"
+            / "ai/features/pipeline/fix_pipeline/config/1.0.4.yml"
         ).read_text()
     )
     tool_options = {

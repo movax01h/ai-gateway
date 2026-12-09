@@ -63,7 +63,11 @@ from duo_workflow_service.tools.start_flow import (
     StartFlowError,
 )
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, ToolType
-from lib.context import client_capabilities, current_tool_call_id
+from lib.context import (
+    client_capabilities,
+    current_tool_call_id,
+    current_tool_call_name,
+)
 from lib.context.tool_executions import init_tool_executions, tool_executions
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventAdditionalProperties
@@ -2885,7 +2889,7 @@ async def test_run_runs_each_tool_as_the_current_tool_call(
     current_calls = []
 
     async def record_current_call(tool_call):
-        current_calls.append(current_tool_call_id.get())
+        current_calls.append((current_tool_call_id.get(), current_tool_call_name.get()))
         return ToolMessage(
             content="done", name="test_tool", tool_call_id=tool_call["id"]
         )
@@ -2913,8 +2917,9 @@ async def test_run_runs_each_tool_as_the_current_tool_call(
 
     await tools_executor.run(workflow_state)
 
-    assert current_calls == ["call-1", "call-2"]
+    assert current_calls == [("call-1", "test_tool"), ("call-2", "test_tool")]
     assert current_tool_call_id.get() is None
+    assert current_tool_call_name.get() is None
 
 
 class _ProjectEchoTool(BaseTool):

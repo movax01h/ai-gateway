@@ -938,6 +938,37 @@ class TestSaasUserIdentityClaims:
                 # minted token.
                 assert decoded_token.get(claim_name) is None
 
+    @pytest.mark.parametrize(
+        "auth_user",
+        [
+            {
+                "gitlab_billing_subject_id": 88,
+                "gitlab_billing_subject_global_user_id": "global-88",
+            }
+        ],
+        indirect=True,
+    )
+    @pytest.mark.usefixtures("mock_track_internal_event")
+    def test_user_access_token_carries_billing_subject_claims(
+        self, mock_client: TestClient
+    ):
+        headers = {
+            "X-Gitlab-Global-User-Id": GLOBAL_USER_ID,
+            "Authorization": "Bearer 12345",
+            "X-Gitlab-Authentication-Type": "oidc",
+            "X-Gitlab-Instance-Id": "1234",
+            "X-Gitlab-Realm": "saas",
+            "x-gitlab-billing-subject-id": "99",
+            "x-gitlab-billing-subject-global-user-id": "global-99",
+        }
+
+        response = mock_client.post("/code/user_access_token", headers=headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        decoded_token = _decode_token(response)
+        assert decoded_token["gitlab_billing_subject_id"] == 88
+        assert decoded_token["gitlab_billing_subject_global_user_id"] == "global-88"
+
 
 class TestSelfManagedUserIdentityClaims:
     @pytest.fixture(name="auth_user")

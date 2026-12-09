@@ -710,3 +710,10 @@ def test_create_work_item_note_format_display_message(input_data, expected_messa
     tool = CreateWorkItemNote(description="create work item note")
     message = tool.format_display_message(input_data)
     assert message == expected_message
+
+
+def test_create_work_item_note_body_schema_has_no_max_length():
+    # Bedrock rejects a tool whose string parameter declares a maxLength above 1,000,000.
+    body_schema = CreateWorkItemNoteInput.model_json_schema()["properties"]["body"]
+
+    assert "maxLength" not in body_schema

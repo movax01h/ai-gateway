@@ -17,6 +17,8 @@ This repository contains two main services:
 
 **Dependency Injection**: Uses [Dependency Injector](https://python-dependency-injector.ets-labs.org/) framework extensively. Container definitions are in `**/container.py` files. `ai/platform/container.py` holds the providers that both apps use, and `ai/apps/{aigw,dws}/container.py` add the providers of one app. `ai_gateway/container.py` is the union of both app containers, and the entrypoints still use it.
 
+**Module boundaries**: `lib/` is the lowest layer, so new code in it must not import from `ai/`, `ai_gateway/` or `duo_workflow_service/` (see [`docs/module_boundaries.md`](docs/module_boundaries.md)). Such an import can work in an isolated `python -c "import ..."` and still fail CI with a circular import; the container wiring tests (`tests/lib/test_container_wiring.py`, `tests/ai/**/test_container.py`) catch it.
+
 **LangGraph Abstraction Layers** (Duo Workflow Service):
 
 - **LangGraph APIs Layer**: Low-level LangGraph package interactions
@@ -99,6 +101,11 @@ gcloud auth application-default login
   process substitution (`<(...)`) and other bashisms fail with
   `Syntax error: "(" unexpected`. Write to temp files and `diff`/`comm` them
   instead.
+  `${PIPESTATUS[0]}` also fails (`Bad substitution`) and `${PIPESTATUS}` expands
+  empty. Not every `/bin/sh` supports `set -o pipefail` (older dash rejects it), so don't
+  rely on it. To keep a command's exit status past a pipe (`tail`, `grep`, `head`), redirect
+  its output to a file, save `$?` before reading the file, and report the saved value, for
+  example `make test > /tmp/out.log 2>&1; status=$?; tail -n 50 /tmp/out.log; echo "exit=$status"`.
 
 ### Running Services
 
@@ -133,6 +140,12 @@ make test-integration
 # Watch mode (auto-rerun on changes)
 make test-watch
 ```
+
+`make test` and `pytest tests` skip `integration_tests/` (outside pytest's `testpaths`), and CI's
+`tests:integration` job runs it. `make test` also skips `agent_tests/` and `litellm_param_tests/`. When you
+remove or rename code, run `git grep <symbol>` over the whole repo. To run the in-process Duo Workflow tests,
+use `poetry run pytest integration_tests/duo_workflow_service/`. The rest of `integration_tests/` needs a
+running AI Gateway (see `docs/tests.md`), so `make test-integration` fails without one.
 
 On merge requests, `tests:unit` also checks that every changed line has test
 coverage (`diff-cover --fail-under=100`), so 100% of the lines you add or change
@@ -199,8 +212,9 @@ though `make markdownlint` works. Exception: `make test` always runs the full
 suite and takes no path argument, so to run specific tests use
 `poetry run pytest <path>`. When piping output from any command whose exit
 status matters through tools such as `tail` or `grep`, enable `set -o pipefail`
-(or otherwise preserve the producer's exit status) so a failing command cannot
-appear successful because the final pipeline command succeeded. `make test`,
+in bash, or otherwise preserve the producer's exit status (under `/bin/sh`, see the
+dash note in Development Setup) so a failing command cannot appear successful
+because the final pipeline command succeeded. `make test`,
 `check-mypy`, `check-ruff`, and `check-pylint` install required dependencies
 first via `install-test-deps`/`install-lint-deps`, and `check-mypy` also passes an
 `--exclude` flag for `scripts/vendor/*` that a bare `mypy` invocation would
@@ -426,7 +440,10 @@ from contract.contract_pb2 import Action
 
 ### Testing Conventions
 
-- Test files mirror source structure: `tests/path/to/test_module.py` for `path/to/module.py`
+- Test files mirror source structure: `tests/path/to/test_module.py` for `path/to/module.py`.
+  `check-pylint` (W5003, `file-naming-for-tests`) fails a test file with no matching source module. For a
+  cross-cutting test, add `# pylint: disable=file-naming-for-tests` on the first line, as
+  `tests/prompts/test_shipped_model_families.py` does.
 - Prefer `@pytest.mark.parametrize` over multiple near-identical test functions that only vary
   in input/expected values. This convention is used extensively already, but it requires actively
   noticing and restructuring duplicated tests — no linter flags the alternative, so don't default
@@ -543,6 +560,9 @@ Lefthook automatically runs on commit (skipped on `main`), scoped to staged file
    `check-duo-workflow-flow-schema` when flow config or schema sources change, and
    `check-dws-dependencies` when Duo Workflow Service or `ai_gateway` files change. If
    `check-dws-dependencies` fails, stage `.gitlab/ci/dws-dependencies.yml` and commit again.
+   `check-dws-dependencies` is a lefthook hook only, with no `make` target of the same name.
+   To regenerate `.gitlab/ci/dws-dependencies.yml` before committing, run
+   `make duo-workflow-service-dependencies`.
 1. **Pre-push**: `lint-commit` validates commit messages with `commitlint` against `main`
 
 `lint-commit` checks every commit since the merge base, not only the ones you
@@ -591,20 +611,13 @@ feedback):
 
 ### MR Template
 
-The default template (`.gitlab/merge_request_templates/Default.md`) includes:
+Base every MR description on a template in `.gitlab/merge_request_templates/`, using `Default.md`
+unless a more specific template fits. Fill in every section unless its HTML comment marks it
+optional, and follow the instructions in those comments, including writing each section for humans
+first. Some tools don't apply the template when you give them a description, so read the template
+file yourself.
 
-**Required sections**:
-
-- What does this MR do and why?
-- How to set up and validate locally (numbered steps strongly suggested)
-
-**Checklist**:
-
-- Tests added for new functionality
-- Documentation added/updated
-- Executor implementation verified (if applicable)
-
-**Labels**: The template applies none (its only quick action is `/assign me`). Add `/label` quick
+**Labels**: `Default.md` applies none (its only quick action is `/assign me`). Add `/label` quick
 actions yourself: the owning group's `group::` label (for example `~"group::ai core infra"`) and
 exactly one type label: `~"type::bug"`, `~"type::feature"`, or `~"type::maintenance"`.
 
@@ -640,6 +653,10 @@ Pipelines defined in `.gitlab-ci.yml` and `.gitlab/ci/*.gitlab-ci.yml`:
 Merge requests that change only files under `docs/` and `.gitlab/duo/` run a short pipeline without the image builds,
 the code tests and the scans. The exception is a doc that a test reads, such as `docs/flow_registry/experimental.md`,
 which keeps the full pipeline. See `workflow:rules` in `.gitlab-ci.yml` for the exact paths.
+
+`danger-review` fails merge requests of 1000 or more changed lines unless they carry the
+`pipeline::skip-large-diff` label (`danger/large_diff/Dangerfile`). If a change is large but can't be
+split (for example deleting a feature and its tests), add the label when you create the MR.
 
 Waiting for a pipeline: `glab ci get` is a point-in-time read — prefer
 `glab ci status --wait --branch <branch>` (or poll the API with backoff) over

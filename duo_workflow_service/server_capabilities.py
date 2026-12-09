@@ -23,6 +23,9 @@ _DWS_CAPABILITIES: list[CapabilityInfo] = [
     CapabilityInfo(name="flow_semantic_versioning", metadata=""),
     CapabilityInfo(name="inline_flow_config_binding", metadata=""),
     CapabilityInfo(name="fetch_flow_config", metadata=""),
+    # Fetches a session's AI Catalog items with the PullAiCatalogItems action, so a client that answers may leave them
+    # out of its start request.
+    CapabilityInfo(name="fetch_ai_catalog_items", metadata=""),
 ]
 
 

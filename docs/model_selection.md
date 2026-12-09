@@ -415,13 +415,23 @@ memory as one snapshot. `AIGW_MODEL_SELECTION__CATALOG__STORAGE` selects the pro
   their selectable model list from their GitLab instance, but still resolve the self-hosted model families (for
   example `Self-Hosted Claude`) from the shipped `models.yml`, so they keep using `file`. This option is not meant to
   stay: once those families live in code, it goes away.
-- `repo`: one `catalog.yml` read from a GitLab repository through the GitLab API. For GitLab.com only. The
-  latest release of the repository is the active catalog: the provider looks up the tag of the latest release
-  (by `released_at`), reads `catalog.yml` at that tag, and reports the tag as the catalog version. To read a
-  fixed tag, branch or commit instead, set `AIGW_MODEL_SELECTION__CATALOG__REPO_REF`.
+- `env`: one single-file catalog in `AIGW_MODEL_SELECTION__CATALOG__CONTENT`, set at deploy time. For GitLab.com,
+  where the catalog repository's activation job writes it to Vault and a deployment picks it up. See
+  [Catalog from an environment variable](#catalog-from-an-environment-variable).
 
-A `catalog.yml` holds the top-level keys of the three files in one document: `models`,
-`configurable_unit_primitives`, `flows` and `restricted_models`.
+A single-file catalog (`catalog.yml`) holds the top-level keys of the three files in one document: `models`,
+`configurable_unit_primitives`, `flows` and `restricted_models`, each with the schema it has in its file. An
+optional `version` key names the catalog version; the activation job sets it to the release tag, so it is not
+edited by hand. `python -m ai_gateway.catalog combine` prints the shipped files as one such catalog, comments
+and YAML anchors included, and checks that it parses to the same data as the separate files.
+
+With storage `env`, AI Gateway and the Duo Workflow Service load the catalog at startup and run
+`ModelSelectionConfig.validate()` on it, with the environment overrides applied, before they take traffic. If the
+catalog cannot be read or is invalid, the process does not start: the deployment stops and the previous revision
+keeps serving. With storage `file`, the catalog still loads on first use, and this repository's CI checks it.
+
+The metric `model_catalog_version_info{storage, version}` is `1` for the catalog version in use. With storage
+`env`, the version is the release tag, so a dashboard shows which release each service runs.
 
 `ModelSelectionConfig.refresh()` loads the catalog again and swaps the new snapshot in as one step. If the load
 fails, the current snapshot stays in use. Each public method reads one snapshot from start to end, so a swap never
@@ -433,12 +443,58 @@ gives a caller, for example, the feature lists of one version and the model defi
 # The catalog files shipped in this checkout or image
 poetry run python -m ai_gateway.catalog validate
 
-# A single-file catalog, for example in the catalog repository's CI
+# A single-file catalog, for example in the catalog repository's CI. The file can also hold an encoded value.
 poetry run python -m ai_gateway.catalog validate path/to/catalog.yml
 ```
 
 The command runs the same checks as `ModelSelectionConfig.validate()`. It exits with `0` when the catalog is valid
 and `1` when it is not. Environment overrides such as `AIGW_MODEL_SELECTION__DEFAULT_MODELS` are not applied.
+
+### Catalog from an environment variable
+
+With `AIGW_MODEL_SELECTION__CATALOG__STORAGE=env`, the catalog is the value of
+`AIGW_MODEL_SELECTION__CATALOG__CONTENT`. The value cannot change while a process runs, so a new catalog takes a new
+deployment, and starting an instance needs no network access. When the deployment pins the secret values it read,
+every instance of a revision serves the same catalog, and rolling back a revision also rolls back its catalog.
+
+The value is the catalog as compact JSON, compressed with `gzip` and encoded as base64. Encoding keeps it small: the
+shipped catalog is about 70 KB as JSON and about 8 KB encoded, which keeps it well below the size limits for
+environment variables and secrets on Cloud Run and in Secret Manager. AI Gateway also accepts the
+catalog as plain JSON or YAML, which is easier to read in tests and local development.
+
+```shell
+# Validate a catalog file and print the value. It prints nothing when the catalog is invalid.
+poetry run python -m ai_gateway.catalog encode catalog.yml --version v12 > value.txt
+
+# Show the catalog in a value, for example the one in Vault
+poetry run python -m ai_gateway.catalog decode < value.txt
+
+# Run AI Gateway with it
+export AIGW_MODEL_SELECTION__CATALOG__STORAGE=env
+export AIGW_MODEL_SELECTION__CATALOG__CONTENT="$(cat value.txt)"
+```
+
+On GitLab.com, the catalog repository is the source of truth. A change to its `catalog.yml` goes through a merge
+request, CI runs `validate` with the AI Gateway image, and CODEOWNERS approve it. The manual activation job then
+runs `encode` with the next release tag, writes the value to the Vault secrets of `ai-gateway` and
+`duo-workflow-svc`, and creates the release. A person then deploys both services. The value is never edited by
+hand or assembled from CI inputs: a regenerated value always matches the reviewed file, including entries that were
+removed from it.
+
+#### Feature flag rollout
+
+With `AIGW_MODEL_SELECTION__CATALOG__FEATURE_FLAG_ROLLOUT=true`, the catalog from storage is served only to requests
+with the `ai_model_catalog` feature flag. Every other request, and every use outside a request (for example code
+that runs at startup), gets the files shipped in the image. Both catalogs are loaded at startup, and the metric
+reports both: the shipped files as storage `file`. Once the flag is enabled for everyone, the setting is removed,
+and so are the shipped files.
+
+During the rollout, both catalogs have to describe the same models, or flagged and unflagged users see different
+lists. `python -m ai_gateway.catalog combine` gives the catalog repository the shipped files as one `catalog.yml`.
+
+The flag comes from a request header, so it doesn't decide the checks that deny access. Model restrictions and
+`requires_paid_credits` are checked against both catalogs, and the stricter result applies: a model that either
+catalog restricts or marks as paid is restricted or paid for every request.
 
 ## Configuring model selection
 
@@ -590,10 +646,10 @@ A session started by a mention is read differently, because the comment is the t
 - The task is the discussion that ends with the mention (`triggering_conversation` in the `agent_platform_trigger_context` additional context).
 - The issue or merge request is added after it as context.
 
-The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, `large`, or `unsure` under a five-second timeout.
+The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, or `large` under an eight-second timeout. When the classifier is torn between two tiers, or the request does not state exactly what the task is, it picks `medium`. When it was torn, its one-sentence reason on the second line names both tiers. A timed-out call is canceled in the background, so a slow cancel doesn't delay the session.
 An answer that names a tag in `models_for_tags` makes that tag's model the request's `default`.
 A `small` answer is raised to `medium` when a `large` keyword matched, because the task may be harder than it reads. HTML comments, such as the guidance in issue and merge request templates, are removed from the issue or merge request text before routing, so they cannot match a keyword. This needs a `medium` tag in `models_for_tags`. The log line keeps the classifier's answer as `raw_answer`.
-`unsure`, a timeout, or an error keeps the configured `default_models`, and requests that name an explicit model `identifier` are never routed.
+A timeout, an error, or an answer that isn't a tag keeps the configured `default_models`, and requests that name an explicit model `identifier` are never routed.
 
 Before the classifier runs, the task is scored against each tag's `keywords` with BM25, and the first matching tag (in the order tags are declared in `models_for_tags`) is passed to the classifier as a hint.
 A keyword matches when the task scores at least 75% of what the keyword scores against itself: a one-word keyword matches wherever it appears, but half of a phrase, such as `race` for `race condition`, does not.
@@ -627,7 +683,9 @@ With the flag on, every workflow start where the classifier answers with a tag e
 | `gitlab_identifier`     | `extra.gitlab_identifier`                      | The model the request is served by.                                                                                                                                                      |
 | `classifier_identifier` | `extra.classifier_identifier`                  | The classifier model that picked the tag: the `classifier` tag's model, or the `small` tag's when there is none.                                                                         |
 
-Nothing is emitted on the bypass paths (flag off, explicit `identifier`, an `unsure` answer, a timeout, or an error), because nothing was routed.
+No routing log line or event is emitted on the bypass paths (flag off, explicit `identifier`, an answer that isn't a tag, a timeout, or an error), because nothing was routed.
+
+Separately, the `Classified goal tier` log line is written for every classifier call that answers or times out, so it also covers an answer that isn't a tag and a timeout. It carries the model's `stop_reason` and, only where request data may be logged (the `expanded_ai_logging` feature flag, request logging with `AIGW_LOGGING__ENABLE_REQUEST_LOGGING`, or verbose AI logs on custom models), its `reasoning`: the text after the tier. Use them to investigate why the classifier picked a tier.
 
 `tag` and `matched_keywords` never contain text from the task. `matched_keywords` is copied from the `keywords` lists in `unit_primitives.yml`, and a classifier answer that isn't a tag declared in `models_for_tags` produces no event.
 

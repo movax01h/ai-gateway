@@ -155,13 +155,12 @@ def test_proxy_models_exclude_restricted_models_with_multiple_protocols(
 def test_vertex_proxy_hard_coded_models_exclude_restricted_models(
     fake_restricted_model,
 ):
-    fake_restricted_model.params.model = "code-bison"
+    fake_restricted_model.params.model = "codestral-2501"
 
     allowed = _load_allowed_upstream_models()
 
-    assert "code-bison" not in allowed
-    assert "code-bison@002" not in allowed
-    assert "text-bison" in allowed
+    assert "codestral-2501" not in allowed
+    assert "text-embedding-005" in allowed
 
 
 def test_ensure_restricted_model_access_denies_without_authorization():

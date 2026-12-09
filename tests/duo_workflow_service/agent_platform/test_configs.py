@@ -5,14 +5,13 @@ import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast, get_args
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
 from ai_gateway.prompts.registry import LocalPromptRegistry
-from duo_workflow_service.agent_platform.constants import CHAT_PARTIAL_ENVIRONMENT
 from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     FlowConfig as ExperimentalFlowConfig,
 )
@@ -32,10 +31,6 @@ from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     FlowConfigMetadata,
     config_from_data,
 )
-from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
-    _edges,
-    declared_edges,
-)
 from duo_workflow_service.agent_platform.v1.flows.validation import (
     DryRunFlowValidator,
     _make_validation_tools_registry,
@@ -47,7 +42,6 @@ from lib.internal_events.client import InternalEventsClient
 
 # Legacy root plus moved features' config/ dirs, so a moved flow keeps validation.
 # Reuse the loader's own root derivation so this sweep cannot silently diverge.
-_GRAPH_BUILDER = "duo_workflow_service.agent_platform.v1.flows.graph_builder"
 _FEATURES_DIR = default_features_dir()
 V1_CONFIGS = sorted(FlowConfig.DIRECTORY_PATH.glob("**/*.yml")) + sorted(
     _FEATURES_DIR.glob("*/*/config/*.yml")
@@ -69,15 +63,6 @@ V1_CATALOG_ITEM_CONFIGS = [
     path
     for path in V1_CONFIGS
     if (yaml.safe_load(path.read_text()) or {}).get("include")
-]
-
-# Configs that the flow builder builds. A chat-partial flow is built by the chat engine at run time, and a dry run of
-# the flow builder can't build the ones that use `template`.
-V1_FLOW_BUILDER_CONFIGS = [
-    path
-    for path in V1_CONFIGS
-    if (yaml.safe_load(path.read_text()) or {}).get("environment")
-    != CHAT_PARTIAL_ENVIRONMENT
 ]
 
 TOOL_NAME_PATTERN = re.compile(r"[a-z0-9_]+")
@@ -504,31 +489,6 @@ class TestValidateFlowConfigs:
             internal_event_client=Mock(spec=InternalEventsClient),
             catalog_items=items,
         ).validate()
-
-    @pytest.mark.parametrize(
-        "config_path",
-        V1_FLOW_BUILDER_CONFIGS,
-        ids=_config_id,
-    )
-    def test_v1_config_edges_from_the_built_routers_match_the_config(
-        self, config_path: Path
-    ):
-        """The loop check reads the built routers, so they must declare the edges the config wrote.
-
-        ``declared_edges`` reads the raw router entries. If the two disagree for a shipped flow, the
-        ``RECURSION_LIMIT`` floor could drop without an error.
-        """
-        config = _load_flow_config(config_path)
-
-        with patch(f"{_GRAPH_BUILDER}._edges", wraps=_edges) as spy:
-            DryRunFlowValidator(
-                config=config,
-                prompt_registry=_make_local_prompt_registry(),
-                internal_event_client=Mock(spec=InternalEventsClient),
-            ).validate()
-
-        (built_routers,) = spy.call_args.args
-        assert _edges(built_routers) == declared_edges(config.routers)
 
     @pytest.mark.parametrize(
         "config_path",
@@ -1000,97 +960,6 @@ class TestGitSetupAgainstRunnerConfig:
         assert OAUTH_TOKEN not in (repo / ".git" / "config").read_text()
 
 
-def _component(config: FlowConfig, name: str) -> dict:
-    return next(
-        component for component in config.components if component["name"] == name
-    )
-
-
-class TestFixPipelineConfigVersions:
-    @pytest.mark.parametrize("version", ["1.0.0", "1.0.1", "1.0.2"])
-    def test_existing_versions_keep_original_bootstrap(self, version: str):
-        config = FlowConfig.from_yaml_config("fix_pipeline", version)
-        context_component = _component(config, "fix_pipeline_context")
-
-        assert config.flow.entry_point == "fetch_failing_bridge_jobs"
-        assert all(
-            component["name"] != "fetch_failing_jobs" for component in config.components
-        )
-        assert context_component["prompt_version"] == "^1.0.0"
-        assert all(
-            input_["as"] != "failing_jobs" for input_ in context_component["inputs"]
-        )
-
-    @pytest.mark.parametrize("version", ["1.0.3", "1.0.4"])
-    def test_patch_version_uses_deterministic_failing_jobs_bootstrap(
-        self, version: str
-    ):
-        config = FlowConfig.from_yaml_config("fix_pipeline", version)
-        context_component = _component(config, "fix_pipeline_context")
-
-        assert config.flow.entry_point == "fetch_failing_jobs"
-        assert _component(config, "fetch_failing_jobs")["tool_name"] == (
-            "get_pipeline_failing_jobs"
-        )
-        assert {
-            "from": "context:fetch_failing_jobs.tool_responses",
-            "as": "failing_jobs",
-        } in context_component["inputs"]
-        assert {
-            "from": "fetch_failing_jobs",
-            "to": "fetch_failing_bridge_jobs",
-        } in config.routers
-
-    @pytest.mark.parametrize(
-        ("version", "expected_prompt_version"),
-        [("1.0.3", "2.0.0"), ("1.0.4", "2.0.1")],
-    )
-    def test_flow_versions_pin_context_prompt_exactly(
-        self, version: str, expected_prompt_version: str
-    ):
-        """Each flow version must resolve to one prompt version.
-
-        A caret range would let a newer prompt leak into an older flow, so per-version LLM call counts could no longer
-        be attributed to the flow version that produced them.
-        """
-        context_component = _component(
-            FlowConfig.from_yaml_config("fix_pipeline", version),
-            "fix_pipeline_context",
-        )
-
-        assert context_component["prompt_version"] == expected_prompt_version
-
-    @pytest.mark.parametrize(
-        ("prompt", "expected_categories_version"),
-        [
-            ("fix_pipeline_context/system/2.0.1.jinja", "1.0.1"),
-            ("fix_pipeline_context/system/2.0.0.jinja", "1.0.0"),
-            ("fix_pipeline_context/system/1.0.0.jinja", "1.0.0"),
-            ("fix_pipeline_experiment/system/1.0.0.jinja", "1.0.1"),
-        ],
-    )
-    def test_failure_categories_partial_is_versioned_per_prompt(
-        self, prompt: str, expected_categories_version: str
-    ):
-        """The partial is shared, so a new revision must be cut rather than edited in place."""
-        include = f"fix_pipeline_failure_categories/{expected_categories_version}.jinja"
-
-        assert include in (Path("ai_gateway/prompts/definitions") / prompt).read_text()
-
-    @pytest.mark.parametrize(
-        ("prompt_version", "has_failing_jobs"),
-        [("^1.0.0", False), ("2.0.0", True), ("2.0.1", True)],
-    )
-    def test_prompt_versions_have_expected_contract(
-        self, prompt_version: str, has_failing_jobs: bool
-    ):
-        variables = _make_local_prompt_registry().get_required_variables(
-            "fix_pipeline_context", prompt_version=prompt_version
-        )
-
-        assert ("failing_jobs" in variables) is has_failing_jobs
-
-
 class TestDeclaredToolNames:
     """Direct coverage for ``_declared_tool_names``.
 
@@ -1211,67 +1080,3 @@ class TestDeclaredToolNames:
 
         assert names == ["read_file"]
         assert all(TOOL_NAME_PATTERN.fullmatch(name) for name in names)
-
-
-class TestFixPipelineConfig:
-    @staticmethod
-    def _config() -> FlowConfig:
-        return FlowConfig.from_yaml_config("fix_pipeline", "1.0.2")
-
-    def test_merge_request_author_id_is_optional(self):
-        config = self._config()
-        schema = config.input_json_schemas_by_category()["merge_request"]
-
-        assert schema["properties"]["author_id"] == {
-            "type": "string",
-            "description": "ID of the Merge Request author",
-        }
-        assert "author_id" not in schema["required"]
-
-    def test_create_new_mr_receives_merge_request_author_id(self):
-        config = self._config()
-        component = next(
-            component
-            for component in config.components
-            if component["name"] == "fix_pipeline_create_new_mr"
-        )
-
-        assert {
-            "from": "context:inputs.merge_request.author_id",
-            "as": "merge_request_author_id",
-            "optional": True,
-        } in component["inputs"]
-
-    def test_changed_prompts_use_exact_versions(self):
-        config = self._config()
-        components = {component["name"]: component for component in config.components}
-
-        assert components["fix_pipeline_create_new_mr"]["prompt_version"] == "1.0.2"
-        assert components["fix_pipeline_new_mr_comment"]["prompt_version"] == "1.0.2"
-
-    def test_new_mr_comment_reuses_existing_context_without_user_lookup(self):
-        config = self._config()
-        component = next(
-            component
-            for component in config.components
-            if component["name"] == "fix_pipeline_new_mr_comment"
-        )
-
-        assert component["toolset"] == ["create_merge_request_note"]
-        assert {
-            "from": "context:inputs.merge_request.url",
-            "as": "merge_request_url",
-            "optional": True,
-        } in component["inputs"]
-        assert not any(
-            component_input["as"] == "session_owner_id"
-            for component_input in component["inputs"]
-        )
-
-    @pytest.mark.parametrize("version", ["1.0.0", "1.0.1"])
-    def test_historical_flows_pin_changed_prompts(self, version: str):
-        config = FlowConfig.from_yaml_config("fix_pipeline", version)
-        components = {component["name"]: component for component in config.components}
-
-        assert components["fix_pipeline_create_new_mr"]["prompt_version"] == "1.0.0"
-        assert components["fix_pipeline_new_mr_comment"]["prompt_version"] == "1.0.0"

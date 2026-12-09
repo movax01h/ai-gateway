@@ -11,7 +11,9 @@ from ai_gateway.response_schemas.registry import ResponseSchemaRegistry
 
 PROMPT_ID = "tool_approval_review"
 SCHEMA_ID = "tool_approval_review"
-LATEST = "1.1.0"
+LATEST = "1.2.0"
+# Prompt 1.2.0 includes the 1.1.0 user template.
+LATEST_USER = "1.1.0"
 
 
 @pytest.fixture(name="registry")
@@ -30,13 +32,13 @@ def _render_system(version: str = LATEST, **variables) -> str:
     )
 
 
-@pytest.mark.parametrize("version", ["^1.0.0", "1.0.0"])
+@pytest.mark.parametrize("version", ["^1.0.0", "1.0.0", "1.1.0", "1.2.0"])
 def test_the_registry_loads_the_prompt(registry, version):
     assert registry.get_required_variables(PROMPT_ID, version) >= {"goal", "today"}
 
 
 def test_the_user_message_introduces_the_synthesized_goal():
-    rendered = jinja_env.get_template(f"{PROMPT_ID}/user/{LATEST}.jinja").render(
+    rendered = jinja_env.get_template(f"{PROMPT_ID}/user/{LATEST_USER}.jinja").render(
         goal="Pending call: run_command"
     )
 
@@ -57,10 +59,12 @@ def test_the_reviewer_answers_with_the_response_schema():
     assert "Lead with" not in rendered
 
 
-def test_the_reviewer_is_told_most_calls_need_no_reads():
-    assert "Most calls can be judged from the call and the session alone" in (
-        _render_system()
-    )
+def test_the_prompt_offers_no_read_tools():
+    """The reviewer holds no tools, so a prompt that offers reads would send it after tools it doesn't have."""
+    rendered = _render_system()
+
+    for tool in ("read_file", "read_files", "grep", "find_files", "list_dir"):
+        assert f"`{tool}`" not in rendered
 
 
 @pytest.mark.parametrize("verdict", ["allow", "ask", "deny"])

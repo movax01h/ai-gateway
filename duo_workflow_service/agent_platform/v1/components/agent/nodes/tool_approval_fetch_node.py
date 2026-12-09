@@ -1,13 +1,23 @@
 __all__ = ["ToolApprovalFetchNode"]
 
-from typing import Any
+from typing import Any, Callable, Optional
 
 import structlog.stdlib
 from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
+from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Address,
+    RunInbox,
+    answer_or_pause,
+    uses_inbox,
+)
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._approval_question import (
+    approval_question,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import (
     BaseAgentComponentNode,
@@ -23,6 +33,7 @@ from duo_workflow_service.agent_platform.v1.state import (
     FlowEventType,
     FlowState,
     RuntimeIOKey,
+    flow_event_of,
 )
 from duo_workflow_service.agent_platform.v1.state.base import BaseIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import (
@@ -73,6 +84,8 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
             ToolApprovalRequestNode; reads the source of each call that skipped approval.
         toolset: The request node's toolset, to confirm a replayed source.
         pre_approved_tools: The request node's component-level pre-approved tools.
+        address: Resolves the address of the agent this gate asks for, which a
+            run with an inbox reports with its question.
     """
 
     def __init__(
@@ -89,6 +102,7 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
         approval_skip_sources_key: RuntimeIOKey | None = None,
         toolset: Toolset | None = None,
         pre_approved_tools: list[str] | None = None,
+        address: Callable[[FlowState], Address] | None = None,
     ):
         super().__init__(
             name=name,
@@ -103,6 +117,7 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
         self._approval_skip_sources_key = approval_skip_sources_key
         self._toolset = toolset
         self._pre_approved_tools = pre_approved_tools or []
+        self._address = address
 
     def _record_skipped_tool_sources(
         self, state: FlowState, existing_history: list, decided_ids: list[str]
@@ -257,15 +272,25 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
             FlowEventType.REJECT
         )
 
-    async def _run(self, state: FlowState, runtime: Any = None) -> dict[str, Any]:
+    async def _run(
+        self, state: FlowState, runtime: Optional[Runtime[Optional[RunInbox]]] = None
+    ) -> dict[str, Any]:
         """Wait for approval decision and process response."""
-
-        # Interrupt workflow to wait for user input
-        event: FlowEvent = interrupt("Workflow interrupted; waiting for tool approval.")
 
         # Get conversation history
         history_iokey = self._history_iokey(state)
         existing_history = history_iokey.value_from_state(state) or []
+
+        event: FlowEvent
+        if uses_inbox(runtime):
+            # The answer comes through the inbox, claimed before the gate pauses.
+            question = approval_question(
+                existing_history, self._address(state) if self._address else None
+            )
+            event = flow_event_of(answer_or_pause(runtime, question))
+        else:
+            # Interrupt workflow to wait for user input
+            event = interrupt("Workflow interrupted; waiting for tool approval.")
 
         approval_decision_iokey = self._approval_decision_key.to_iokey(state)
 

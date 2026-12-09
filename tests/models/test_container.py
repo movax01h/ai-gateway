@@ -4,55 +4,12 @@ from unittest.mock import patch
 import pytest
 from dependency_injector import containers, providers
 
-from ai_gateway.models.container import _init_vertex_grpc_client
 from ai_gateway.models.litellm import LiteLlmTextGenModel
 from ai_gateway.proxy.clients import (
     AnthropicProxyModelFactory,
     OpenAIProxyModelFactory,
     VertexAIProxyModelFactory,
 )
-
-
-@pytest.mark.parametrize(
-    ("args", "expected_init"),
-    [
-        (
-            {
-                "endpoint": "test",
-                "mock_model_responses": False,
-                "custom_models_enabled": False,
-            },
-            True,
-        ),
-        (
-            {
-                "endpoint": "test",
-                "mock_model_responses": False,
-                "custom_models_enabled": True,
-            },
-            False,
-        ),
-        (
-            {
-                "endpoint": "test",
-                "mock_model_responses": True,
-                "custom_models_enabled": False,
-            },
-            False,
-        ),
-    ],
-)
-def test_init_vertex_grpc_client(args, expected_init):
-    with patch(
-        # "google.cloud.aiplatform.gapic.PredictionServiceAsyncClient"
-        "ai_gateway.models.container.grpc_connect_vertex"
-    ) as mock_grpc_client:
-        _init_vertex_grpc_client(**args)
-
-        if expected_init:
-            mock_grpc_client.assert_called_once_with({"api_endpoint": args["endpoint"]})
-        else:
-            mock_grpc_client.assert_not_called()
 
 
 @pytest.mark.parametrize(

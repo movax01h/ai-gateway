@@ -23,6 +23,17 @@ to find other available reviewers.
 
 MARKDOWN
 
+TRAINTAINER_MESSAGE = <<MARKDOWN
+### Trainee maintainer suggestions
+
+The roulette can suggest a trainee maintainer for the maintainer review. This gives trainee maintainers more review practice.
+A trainee maintainer cannot approve as a maintainer.
+
+If you are the trainee maintainer, review the MR first. Then assign a maintainer of the same category to approve and merge it.
+Use the [GitLab Review Workload Dashboard](https://gitlab-org.gitlab.io/gitlab-roulette/) to find an available maintainer.
+
+MARKDOWN
+
 WARNING_MESSAGE = <<MARKDOWN
 
 ⚠ Failed to retrieve team member data, so the suggestions below may be incomplete:
@@ -134,11 +145,19 @@ def note_for_spin_role(spin, role, category)
   note || (template % { role: role })
 end
 
-# Categories with an optional maintainer, such as analytics instrumentation, need a reviewer instead.
-def markdown_row_for_spin(category, spin)
-  role = spin.optional_role == :maintainer ? :reviewer : :maintainer
+def traintainer_maintainer?(spin)
+  return false if spin.optional_role == :maintainer
 
-  "| #{CATEGORY_LABELS[category]} | #{note_for_spin_role(spin, role, category)} |"
+  spin.maintainer&.traintainer?(PROJECT_NAME, spin.category, helper.mr_labels)
+end
+
+# Categories with an optional maintainer, such as analytics instrumentation, need a reviewer instead.
+def markdown_row_for_spin(category, spin, traintainer:)
+  role = spin.optional_role == :maintainer ? :reviewer : :maintainer
+  note = note_for_spin_role(spin, role, category)
+  note += ' (trainee maintainer)' if traintainer
+
+  "| #{CATEGORY_LABELS[category]} | #{note} |"
 end
 
 # A stale prefix does not empty a row, it quietly narrows it to the untagged
@@ -174,8 +193,9 @@ if changes.any?
 
   # Trainee maintainers review first and then assign a maintainer to merge.
   random_roulette_spins = roulette.spin(nil, categories, maintainer_pool: :maintainers_and_traintainers)
+  traintainer_spins = random_roulette_spins.select { |spin| traintainer_maintainer?(spin) }
   rows = random_roulette_spins.map do |spin|
-    markdown_row_for_spin(spin.category, spin)
+    markdown_row_for_spin(spin.category, spin, traintainer: traintainer_spins.include?(spin))
   end
 
   markdown(MESSAGE)
@@ -188,6 +208,7 @@ if changes.any?
     markdown(NO_SUGGESTIONS)
   else
     markdown(CATEGORY_TABLE + rows.join("\n"))
+    markdown(TRAINTAINER_MESSAGE) if traintainer_spins.any?
     markdown(DWS_CODE_REVIEW_GUIDELINES_MESSAGE) if categories.include?(:duo_workflow_service)
     markdown(POST_TABLE_MESSAGE)
   end

@@ -25,11 +25,22 @@ __all__ = [
     "NATIVE_WEB_SEARCH_PROVIDERS",
     "WEB_SEARCH_TOOL_NAME",
     "bind_web_search",
+    "blocked_sites_note",
     "supports_native_web_search",
 ]
 
 WEB_SEARCH_TOOL_NAME = "web_search"
 """The tool a caller lists to offer web search, whichever route the model then takes."""
+
+
+def blocked_sites_note(blocked_domains: Sequence[str]) -> str:
+    """Tell the model which sites the denylist blocks, since search leaves them out silently."""
+    return (
+        "Search as usual. The organization's settings block these websites and their subdomains "
+        f"for web search: {', '.join(blocked_domains)}. If a page the user asked about is on one "
+        "of them and search can't find or open it, tell the user their organization's settings "
+        "block that website. If you answer from another source, say which one."
+    )
 
 
 NATIVE_WEB_SEARCH_PROVIDERS = frozenset(

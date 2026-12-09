@@ -46,8 +46,8 @@ class BlPrioritizeAndCapInput(BaseModel):
     )
     max_units_tiers: Optional[dict[str, NonNegativeInt]] = Field(
         default=None,
-        description='Effort-tier cap table, e.g. {"low": 62, "standard": 150, '
-        '"high": 400}. Consulted only when `scan_effort` names a declared tier.',
+        description='Effort-tier cap table, e.g. {"low": 24, "standard": 62, '
+        '"high": 150}. Consulted only when `scan_effort` names a declared tier.',
     )
     scan_effort: Optional[str] = Field(
         default=None,

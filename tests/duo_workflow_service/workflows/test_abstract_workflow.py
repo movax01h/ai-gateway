@@ -51,6 +51,7 @@ from duo_workflow_service.entities.state import (
     WorkflowStatusEnum,
 )
 from duo_workflow_service.errors.typing import (
+    CheckpointRefusedError,
     InvalidRequestException,
     NotifiableException,
     WorkflowAlreadyFinishedException,
@@ -62,6 +63,9 @@ from duo_workflow_service.gitlab.help_links import (
     gitlab_web_url,
 )
 from duo_workflow_service.gitlab.url_parser import SESSION_URL_PATH
+from duo_workflow_service.status_updater.gitlab_status_updater import (
+    SessionAlreadyStopped,
+)
 from duo_workflow_service.tools import UNTRUSTED_MCP_WARNING
 from duo_workflow_service.tracking import (
     MonitoringContext,
@@ -669,6 +673,7 @@ async def test_compile_and_run_graph(
 
     # Assertions
     assert workflow.is_done
+    assert workflow.graph_ended
     assert (
         workflow._session_url
         == "https://gitlab.com/test/repo/-/automate/agent-sessions/id"
@@ -732,6 +737,103 @@ async def test_compile_and_run_graph_merges_jwt_pre_approved_tools(
 
     assert "read_file" in workflow._preapproved_tools
     assert "create_issue" in workflow._preapproved_tools
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_session_cancels_its_run_as_a_stop_request_does(workflow):
+    async def run() -> None:
+        workflow._cancel_as_a_stop_request(asyncio.current_task())()
+        await asyncio.sleep(1)
+
+    with pytest.raises(asyncio.CancelledError) as stopped:
+        await asyncio.ensure_future(run())
+
+    assert str(stopped.value) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+    assert workflow._stopped_by_gitlab
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
+async def test_a_refusal_that_reaches_a_sync_run_ends_it_as_stopped(
+    mock_user_interface,
+    mock_fetch_workflow_and_container_data,
+    workflow,
+):
+    """Under sync durability the run gets the refusal itself, not the cancel, and still ends as stopped."""
+    workflow._cancel_as_a_stop_request(None)()
+    mock_fetch_workflow_and_container_data.side_effect = CheckpointRefusedError(
+        "Checkpoint refused: a mailbox message it names was handed back."
+    )
+    mock_notifier = AsyncMock()
+    mock_user_interface.return_value = mock_notifier
+
+    with (
+        patch.object(
+            workflow, "_handle_workflow_failure", new_callable=AsyncMock
+        ) as mock_handle_failure,
+        pytest.raises(TraceableException),
+    ):
+        await workflow._compile_and_run_graph("Test goal")
+
+    mock_handle_failure.assert_not_called()
+    assert str(workflow.last_error) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+    mock_notifier.send_event.assert_called_once_with(
+        type="values",
+        state={"status": WorkflowStatusEnum.CANCELLED, "ui_chat_log": []},
+        stream=workflow._stream,
+    )
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
+async def test_an_infrastructure_stop_after_gitlab_stopped_the_session_still_ends_it_as_stopped(
+    mock_user_interface,
+    mock_fetch_workflow_and_container_data,
+    workflow,
+):
+    """A later cancel replaces the message of the stop, but the session is stopped in GitLab already."""
+    workflow._cancel_as_a_stop_request(None)()
+    mock_fetch_workflow_and_container_data.side_effect = asyncio.CancelledError(
+        AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST, Mock(spec=asyncio.Task)
+    )
+    mock_notifier = AsyncMock()
+    mock_user_interface.return_value = mock_notifier
+
+    with pytest.raises(TraceableException):
+        await workflow._compile_and_run_graph("Test goal")
+
+    assert str(workflow.last_error) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+    mock_notifier.send_event.assert_called_once_with(
+        type="values",
+        state={"status": WorkflowStatusEnum.CANCELLED, "ui_chat_log": []},
+        stream=workflow._stream,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@patch("duo_workflow_service.workflows.abstract_workflow.convert_mcp_tools_to_configs")
+@patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+@patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+async def test_compile_and_run_graph_tells_the_saver_what_to_do_when_the_session_stopped(
+    mock_tools_registry,
+    mock_gitlab_workflow,
+    _mock_convert_mcp_tools,
+):
+    mock_tools_registry.return_value = MagicMock()
+    mock_checkpointer = AsyncMock()
+    mock_checkpointer.initial_status_event = "START"
+    mock_gitlab_workflow.return_value.__aenter__.return_value = mock_checkpointer
+    workflow = MockWorkflow(
+        "id",
+        {},
+        GLReportingEventContext.from_workflow_definition("software_development"),
+        CloudConnectorUser(authenticated=True, claims=UserClaims(gitlab_realm="saas")),
+    )
+
+    await workflow._compile_and_run_graph("Test goal")
+
+    assert callable(mock_gitlab_workflow.call_args.kwargs["on_session_stopped"])
 
 
 @pytest.mark.asyncio
@@ -1860,10 +1962,17 @@ async def test_compile_and_run_graph_flushes_notifier(
     [
         InvalidRequestException("bad input"),
         WorkflowAlreadyFinishedException("already finished"),
-        Exception(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST),
+        SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
+        asyncio.CancelledError(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST),
         Exception("boom"),
     ],
-    ids=["invalid_request", "already_finished", "infra_cancel", "other_error"],
+    ids=[
+        "invalid_request",
+        "already_finished",
+        "already_stopped",
+        "infra_cancel",
+        "other_error",
+    ],
 )
 async def test_handle_compile_and_run_exception_flushes_notifier(workflow, error):
     """Two of these paths return before sending any event, so the flush has to come first."""
@@ -1916,25 +2025,32 @@ async def test_handle_compile_and_run_exception_run_text_is_not_marked_as_notice
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        WorkflowAlreadyFinishedException("already finished"),
+        SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
+    ],
+    ids=["already_finished", "already_stopped"],
+)
 @patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
 @patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
 @patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
-async def test_compile_and_run_graph_with_already_finished_session(
+async def test_compile_and_run_graph_with_already_ended_session(
     mock_tools_registry,
     mock_gitlab_workflow,
     mock_user_interface,
     mock_fetch_workflow_and_container_data,
     workflow,
+    error,
 ):
-    """A session Rails already reports as `finished` ends the run with no side-effects.
+    """A session Rails already reports as `finished` or `stopped` ends the run with no side-effects.
 
-    There is nothing to execute, so the Rails state must stay `finished` (no failure handling, which would drive a
-    `drop`) and the ui_chat_log of a completed session must not gain a spurious error entry.
+    There is nothing to execute, so the Rails state must stay as it is (no failure handling, which would drive a
+    `drop`) and the ui_chat_log of the session must not gain a spurious error entry.
     """
     mock_tools_registry.return_value = MagicMock()
-    mock_gitlab_workflow.return_value.__aenter__.side_effect = (
-        WorkflowAlreadyFinishedException("already finished")
-    )
+    mock_gitlab_workflow.return_value.__aenter__.side_effect = error
     mock_notifier = AsyncMock()
     mock_user_interface.return_value = mock_notifier
 
@@ -1946,13 +2062,11 @@ async def test_compile_and_run_graph_with_already_finished_session(
     ):
         await workflow._compile_and_run_graph("Test goal")
 
-    assert isinstance(
-        exc_info.value.original_exception, WorkflowAlreadyFinishedException
-    )
+    assert exc_info.value.original_exception is error
     mock_handle_failure.assert_not_called()
     mock_notifier.send_event.assert_not_called()
     # The server layer maps last_error to an OK gRPC status.
-    assert isinstance(workflow.last_error, WorkflowAlreadyFinishedException)
+    assert workflow.last_error is error
     assert workflow.is_done
 
 
@@ -2178,6 +2292,40 @@ async def test_compile_and_run_graph_with_exception(
     assert str(exc_info.value.original_exception) == "Test exception"
 
 
+class RaisingMockGraph:
+    async def astream(  # pylint: disable=unused-argument  # astream() signature
+        self, input, config, stream_mode, durability=None
+    ):
+        yield "updates", {"step1": {"key": "value"}}
+        raise RuntimeError("astream failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+@patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+async def test_compile_and_run_graph_sets_graph_ended_when_astream_raises(
+    mock_tools_registry,
+    mock_gitlab_workflow,
+    workflow,
+):
+    mock_tools_registry.return_value = MagicMock()
+    mock_checkpointer = AsyncMock()
+    mock_checkpointer.aget_tuple = AsyncMock(return_value=None)
+    mock_checkpointer.initial_status_event = "START"
+    mock_gitlab_workflow.return_value.__aenter__.return_value = mock_checkpointer
+    assert not workflow.graph_ended
+
+    with (
+        patch.object(workflow, "_compile", return_value=RaisingMockGraph()),
+        pytest.raises(TraceableException),
+    ):
+        await workflow._compile_and_run_graph("Test goal")
+
+    assert workflow.graph_ended
+    assert workflow.is_done
+
+
 @pytest.mark.asyncio
 @patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
 @patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
@@ -2206,6 +2354,36 @@ async def test_compile_and_run_graph_recursion_limit_handling(
         mock_handle.assert_called_once_with(error)
     else:
         mock_handle.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
+async def test_a_stop_cancelled_while_langgraph_unwinds_notifies_cancelled(
+    mock_user_interface,
+    mock_fetch_workflow_and_container_data,
+    workflow,
+):
+    """LangGraph appends its exit task to a cancellation that arrives while its loop unwinds; it is still a stop."""
+    mock_fetch_workflow_and_container_data.side_effect = asyncio.CancelledError(
+        AIO_CANCEL_STOP_WORKFLOW_REQUEST, Mock(spec=asyncio.Task)
+    )
+    mock_notifier = AsyncMock()
+    mock_user_interface.return_value = mock_notifier
+
+    with (
+        patch.object(
+            workflow, "_handle_workflow_failure", new_callable=AsyncMock
+        ) as mock_handle_failure,
+        pytest.raises(TraceableException),
+    ):
+        await workflow._compile_and_run_graph("Test goal")
+
+    mock_handle_failure.assert_not_called()
+    mock_notifier.send_event.assert_called_once_with(
+        type="values",
+        state={"status": WorkflowStatusEnum.CANCELLED, "ui_chat_log": []},
+        stream=workflow._stream,
+    )
 
 
 @pytest.mark.asyncio

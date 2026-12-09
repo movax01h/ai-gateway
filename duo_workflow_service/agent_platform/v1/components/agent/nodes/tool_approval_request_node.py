@@ -10,7 +10,9 @@ from typing import Any, Optional
 import structlog.stdlib
 from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
 from langchain_core.runnables import RunnableConfig, ensure_config
+from langgraph.runtime import Runtime
 
+from duo_workflow_service.agent_platform.core.inbox import RunInbox, uses_inbox
 from duo_workflow_service.agent_platform.utils.exceptions import (
     TOOL_BLOCKED_BY_ADMINISTRATOR_RESULT,
     ToolApprovalUnavailableError,
@@ -18,6 +20,9 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
 )
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._approval_question import (
+    approval_question,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import (
     BaseAgentComponentNode,
@@ -225,7 +230,9 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         log.info("Not requesting tool approval: the turn is being recovered")
         return {}
 
-    async def _run(self, state: FlowState, runtime: Any = None) -> dict[str, Any]:
+    async def _run(
+        self, state: FlowState, runtime: Optional[Runtime[Optional[RunInbox]]] = None
+    ) -> dict[str, Any]:
         """Validate tool calls and request approval.
 
         The classifier gets the config LangGraph runs this node with, so its review nests under this node's trace.
@@ -333,8 +340,18 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
                 [call["name"] for call in needs_approval]
             )
 
+        # The ID an answer names, which a client copies from the card. A message with no ID
+        # can't be answered, so the run stops here, before a card is shown.
+        question_id = (
+            approval_question(history).in_reply_to if uses_inbox(runtime) else None
+        )
+
         self._emit_approval_requests(
-            needs_approval, self._session_id(state), reviews, policy_messages
+            needs_approval,
+            self._session_id(state),
+            reviews,
+            policy_messages,
+            question_id=question_id,
         )
 
         result = self._status_key.to_nested_dict(
@@ -654,7 +671,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
     async def _tool_call_policy_verdict(self, tool_call: dict) -> ToolCallVerdict:
         try:
             verdict = await self._toolset.tool_call_policy_verdict(
-                tool_call["name"], tool_call.get("args") or {}
+                tool_call["name"], tool_call.get("args") or {}, tool_call.get("id")
             )
         except ToolCallPolicyUnavailable:
             return ALLOW
@@ -666,10 +683,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
             )
             return ALLOW
 
-        if verdict.decision == "ask" and self._halt_on_unanswerable_approval:
-            log_applied_verdict(tool_call["name"], tool_call.get("id"), "ask", "deny")
-            verdict = ToolCallVerdict("deny", verdict.message)
-        elif verdict.decision != "allow":
+        if verdict.decision != "allow":
             log_applied_verdict(
                 tool_call["name"],
                 tool_call.get("id"),
@@ -687,6 +701,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         session_id: Optional[str],
         reviews: Optional[dict[str, ToolApprovalReview]] = None,
         policy_messages: Optional[dict[str, str]] = None,
+        question_id: Optional[str] = None,
     ) -> None:
         """Write one approval-request entry per renderable tool call.
 
@@ -718,6 +733,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
                 msg,
                 event=UILogEventsAgent.ON_TOOL_APPROVAL_REQUEST,
                 message_id=call["id"],
+                correlation_id=question_id,
                 tool_info=tool_info,
                 additional_context=None,
                 subsession_id=session_id,

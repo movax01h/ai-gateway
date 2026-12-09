@@ -10,6 +10,8 @@ output: the ordering choices below exist to make any prefix representative, and 
 relevant file from that prefix.
 """
 
+import hashlib
+import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -409,10 +411,50 @@ def context_unit_floor(max_units: int) -> int:
 # context_merge_weight is how many prefix slots per pass the context tier wins.
 # A weight without pool depth has nothing to promote, so they are paired per tier.
 SCAN_EFFORT_TIERS: dict[str, tuple[int, int, int, int]] = {
-    "low": (8, 62, 4, 4),
-    "standard": (8, 150, 2, 1),
-    "high": (8, 400, 4, 1),
+    "low": (8, 24, 1, 1),
+    "standard": (8, 62, 4, 4),
+    "high": (8, 150, 2, 1),
 }
+
+
+def groups_hash(units: List[dict]) -> str:
+    """First 12 hex of the sha256 of the sorted group keys; a group's key is its sorted file list."""
+    keys = sorted(",".join(sorted(map(str, u.get("files") or []))) for u in units)
+    return hashlib.sha256("\n".join(keys).encode()).hexdigest()[:12]
+
+
+def discovery_fingerprint(
+    units: Any, scan_effort: Optional[Any], tuner_answer: Optional[Any]
+) -> str:
+    """One ``scan.messages`` line: tier, groups discovered (pre-review-cap), accepted tuner additions, hash, and the
+    content filter status when the units carry it.
+
+    ``units`` is the discovery output, a list or its JSON string; anything else yields ``""`` (no line).
+    """
+    if isinstance(units, str):
+        try:
+            units = json.loads(units)
+        except ValueError:
+            return ""
+    if not isinstance(units, list):
+        return ""
+    units = [u for u in units if isinstance(u, dict)]
+    tier = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
+    added = len(resolve_extra_globs(tuner_answer, log=False)) + len(
+        resolve_extra_anchor_patterns(tuner_answer, log=False)
+    )
+    statuses = {s for u in units if isinstance(s := u.get("content_filter"), str)}
+    if "skipped" in statuses:
+        content_filter = ", content filter skipped"
+    elif "ran" in statuses:
+        content_filter = ", content filter ran"
+    else:
+        content_filter = ""
+    return (
+        f"Discovery: effort {tier if tier in SCAN_EFFORT_TIERS else 'default'}, "
+        f"{len(units)} file groups discovered, {added} tuner-accepted globs/anchors, "
+        f"groups hash {groups_hash(units)}{content_filter}"
+    )
 
 
 def resolve_scan_effort(
@@ -636,9 +678,13 @@ _LOG_ITEM_LIMIT = 20
 _LOG_ITEM_CHARS = 200
 
 
-def _log_dropped(kind: str, item: Any, reason: str) -> None:
+# Takes the place of ``_log`` when a caller re-resolves an answer discovery already logged.
+_SILENT = structlog.ReturnLogger()
+
+
+def _log_dropped(kind: str, item: Any, reason: str, logger: Any = _log) -> None:
     """Log one tuner item that validation discarded, with the list it came from."""
-    _log.info(
+    logger.info(
         "bl_discover extra pattern dropped",
         list=kind,
         reason=reason,
@@ -646,7 +692,7 @@ def _log_dropped(kind: str, item: Any, reason: str) -> None:
     )
 
 
-def _extra_items(value: Optional[Any], json_key: str) -> List[str]:
+def _extra_items(value: Optional[Any], json_key: str, logger: Any = _log) -> List[str]:
     """Normalise a caller-supplied value to a list of non-empty strings.
 
     Accepts a list of strings, or an object whose ``json_key`` holds one (so one structured answer can feed both
@@ -655,14 +701,14 @@ def _extra_items(value: Optional[Any], json_key: str) -> List[str]:
     if isinstance(value, dict):
         value = value.get(json_key)
     if not isinstance(value, (list, tuple)):
-        _log.info(
+        logger.info(
             "bl_discover tuner answer not a list",
             list=json_key,
             answer_type="missing" if value is None else type(value).__name__,
         )
         return []
     # The raw answer, before any validation, so an empty or dropped result explains itself.
-    _log.info(
+    logger.info(
         "bl_discover tuner answer",
         list=json_key,
         count=len(value),
@@ -672,7 +718,7 @@ def _extra_items(value: Optional[Any], json_key: str) -> List[str]:
     for item in value:
         if not isinstance(item, str):
             # A non-string entry means this is not a pattern list at all.
-            _log_dropped(json_key, item, "not_a_string")
+            _log_dropped(json_key, item, "not_a_string", logger)
             return []
         item = item.strip()
         if item:
@@ -695,21 +741,23 @@ def _glob_is_too_broad(pattern: str) -> bool:
     return all(seg in ("*", "**", "") for seg in pattern.split("/"))
 
 
-def resolve_extra_globs(value: Optional[Any]) -> List[str]:
+def resolve_extra_globs(value: Optional[Any], *, log: bool = True) -> List[str]:
     """The additional path globs, normalised; anything unrecognized means no additions.
 
     Args:
         value: A list of globs, or an object whose ``globs`` key holds one.
+        log: ``False`` to resolve without emitting the ``bl_discover`` log events.
 
     Returns:
         The accepted globs for the caller to union onto ``AUTHZ_GLOBS`` (duplicates of a built-in are dropped), or
         ``[]`` when the input is unrecognized or over ``MAX_EXTRA_GLOBS``.
     """
-    items = _extra_items(value, "globs")
+    logger = _log if log else _SILENT
+    items = _extra_items(value, "globs", logger)
     if not items:
         return []
     if len(items) > MAX_EXTRA_GLOBS:
-        _log.info(
+        logger.info(
             "bl_discover extra_globs over the cap -- no additions",
             list="globs",
             reason="list_over_limit",
@@ -721,31 +769,34 @@ def resolve_extra_globs(value: Optional[Any]) -> List[str]:
     out: List[str] = []
     for pattern in items:
         if len(pattern) > MAX_EXTRA_PATTERN_CHARS:
-            _log_dropped("globs", pattern, "too_long")
+            _log_dropped("globs", pattern, "too_long", logger)
             continue
         if any(c in pattern for c in _UNSAFE_GLOB_CHARS):
-            _log_dropped("globs", pattern, "bad_syntax")
+            _log_dropped("globs", pattern, "bad_syntax", logger)
             continue
         pattern = _normalize_glob(pattern)
         if pattern in seen:
             continue
         if _glob_is_not_a_glob(pattern):
-            _log_dropped("globs", pattern, "bare_word")
+            _log_dropped("globs", pattern, "bare_word", logger)
             continue
         if _glob_is_too_broad(pattern):
-            _log_dropped("globs", pattern, "all_wildcard")
+            _log_dropped("globs", pattern, "all_wildcard", logger)
             continue
         seen.add(pattern)
         out.append(pattern)
     return out
 
 
-def resolve_extra_anchor_patterns(value: Optional[Any]) -> List[Any]:
+def resolve_extra_anchor_patterns(
+    value: Optional[Any], *, log: bool = True
+) -> List[Any]:
     """The additional entry-point path patterns, compiled; unioned onto ``ANCHOR_RES`` by the caller.
 
     Args:
         value: A list of regex strings, an object whose ``anchor_patterns`` key holds one, or already-compiled
             patterns (returned as-is, so the call is idempotent).
+        log: ``False`` to resolve without emitting the ``bl_discover`` log events.
 
     Returns:
         The compiled patterns; one that does not compile is dropped on its own. ``[]`` when the input is unrecognized
@@ -759,11 +810,12 @@ def resolve_extra_anchor_patterns(value: Optional[Any]) -> List[Any]:
         and all(isinstance(v, _RE_TYPE) for v in value)
     ):
         return list(value)
-    items = _extra_items(value, "anchor_patterns")
+    logger = _log if log else _SILENT
+    items = _extra_items(value, "anchor_patterns", logger)
     if not items:
         return []
     if len(items) > MAX_EXTRA_ANCHOR_PATTERNS:
-        _log.info(
+        logger.info(
             "bl_discover extra_anchor_patterns over the cap -- no additions",
             list="anchor_patterns",
             reason="list_over_limit",
@@ -778,16 +830,16 @@ def resolve_extra_anchor_patterns(value: Optional[Any]) -> List[Any]:
             continue
         seen.add(pattern)
         if len(pattern) > MAX_EXTRA_PATTERN_CHARS:
-            _log_dropped("anchor_patterns", pattern, "too_long")
+            _log_dropped("anchor_patterns", pattern, "too_long", logger)
             continue
         if not _ANCHOR_RE_LITERAL.search(pattern):
             # Only wildcards/anchors/separators: matches every path.
-            _log_dropped("anchor_patterns", pattern, "all_wildcard")
+            _log_dropped("anchor_patterns", pattern, "all_wildcard", logger)
             continue
         try:
             out.append(re.compile(pattern))
         except re.error as e:
-            _log.info(
+            logger.info(
                 "bl_discover extra anchor pattern does not compile -- dropped",
                 list="anchor_patterns",
                 reason="regex_compile_error",

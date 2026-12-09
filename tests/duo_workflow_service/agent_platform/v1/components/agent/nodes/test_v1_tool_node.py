@@ -40,7 +40,7 @@ from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
-from lib.context import current_tool_call_id
+from lib.context import current_tool_call_id, current_tool_call_name
 from lib.context.orbit import orbit_tool_call_count, total_tool_call_count
 from lib.context.tool_loop import init_tool_loop_counters, tool_loop_stats
 from lib.internal_events import InternalEventAdditionalProperties
@@ -2620,14 +2620,16 @@ class TestToolNodeCurrentToolCall:
         current_calls = []
 
         async def record_current_call(_tool_call):
-            current_calls.append(current_tool_call_id.get())
+            current_calls.append(
+                (current_tool_call_id.get(), current_tool_call_name.get())
+            )
             return "Tool execution result"
 
         mock_tool.ainvoke.side_effect = record_current_call
 
         await tool_node.run(flow_state_with_tool_calls)
 
-        assert current_calls == [mock_tool_call["id"]]
+        assert current_calls == [(mock_tool_call["id"], mock_tool.name)]
 
     @pytest.mark.asyncio
     async def test_run_runs_each_call_of_a_batch_as_its_own_tool_call(

@@ -91,16 +91,22 @@ def uncompress_checkpoint(
     return json.loads(uncompressed.decode("utf-8"), object_hook=object_hook)
 
 
-def decode_gitlab_checkpoint_payload(checkpoint: Mapping[str, Any]) -> dict:
+def decode_gitlab_checkpoint_payload(
+    checkpoint: Mapping[str, Any],
+    object_hook: Optional[Callable[[dict], Any]] = checkpoint_decoder,
+) -> dict:
     """Decode a GraphQL-shaped GitLab checkpoint into its inner checkpoint dict.
 
     The ``latest_checkpoint`` / ``first_checkpoint`` entries cached in ``WorkflowConfig``
     are stored verbatim from the GraphQL response and still encoded: newer instances
     (19.0+) send ``compressedCheckpoint``, older ones send ``checkpoint`` as a JSON string.
+    ``object_hook`` works as in :func:`uncompress_checkpoint`.
     """
     if "compressedCheckpoint" in checkpoint:
-        return uncompress_checkpoint(checkpoint["compressedCheckpoint"])
-    return json.loads(checkpoint["checkpoint"], object_hook=checkpoint_decoder)
+        return uncompress_checkpoint(
+            checkpoint["compressedCheckpoint"], object_hook=object_hook
+        )
+    return json.loads(checkpoint["checkpoint"], object_hook=object_hook)
 
 
 # Statuses that are shown as RUNNING and never sent to Rails as a status event. RECOVERY is the engine's own marker that a

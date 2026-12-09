@@ -5,7 +5,7 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Literal, NoReturn, Optional, get_args
+from typing import Any, Callable, Dict, Literal, NoReturn, Optional, get_args
 from uuid import uuid4
 
 import structlog
@@ -87,6 +87,7 @@ from duo_workflow_service.entities.state import (
 )
 from duo_workflow_service.errors.typing import (
     GENERIC_WORKFLOW_ERROR_MESSAGE,
+    CheckpointRefusedError,
     InvalidRequestException,
     NamespaceLevelWorkflowNotSupportedException,
     NotifiableException,
@@ -120,6 +121,7 @@ from duo_workflow_service.model_routing import (
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.status_updater.gitlab_status_updater import (
     GitLabStatusUpdater,
+    SessionAlreadyStopped,
 )
 from duo_workflow_service.tools.mcp_tools import (
     FirstPartyVerdict,
@@ -140,6 +142,7 @@ from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     AdditionalContext,
+    cancel_message,
 )
 from lib.context import agent_mode, client_type
 from lib.context.model import current_model_metadata_context
@@ -382,7 +385,11 @@ class AbstractWorkflow(ABC):
     _http_client: GitlabHttpClient
     _workflow_metadata: dict[str, Any]
     is_done: bool = False
+    # True once the graph stream has ended, however it ended; only teardown remains.
+    graph_ended: bool = False
     last_error: BaseException | None = None
+    # GitLab stopped the session while the run was going: a save that names a handed-back message was refused.
+    _stopped_by_gitlab: bool = False
     # Set by the server when the token does not authorize this workflow; the run
     # then fails loudly instead of the stream aborting before Rails hears of it.
     token_rejection: WorkflowTokenRejectedError | None = None
@@ -1197,6 +1204,9 @@ class AbstractWorkflow(ABC):
                 self._workflow_type,
                 self._workflow_config,
                 gitlab_status_update_callback=on_gitlab_status_update,
+                on_session_stopped=self._cancel_as_a_stop_request(
+                    asyncio.current_task()
+                ),
             ) as checkpointer:
                 status_event = getattr(checkpointer, "initial_status_event", None)
                 checkpoint_tuple = (
@@ -1288,25 +1298,9 @@ class AbstractWorkflow(ABC):
                 # The failure handlers write through the config the graph ran with.
                 graph_config = invocation.graph_config
 
-                async for type, state in compiled_graph.astream(
-                    input=invocation.graph_input,
-                    config=graph_config,
-                    stream_mode=["values", "messages", "updates"],
-                    durability=self._checkpoint_durability(),
-                    **invocation.context_kwargs,
-                ):
-                    if type == "values":
-                        self._record_first_response_metric()
-                        last_state = state
-                        assert self.checkpoint_notifier is not None
-                        await self.checkpoint_notifier.send_event(
-                            type=type,
-                            state=state,
-                            stream=self._stream,
-                            allow_defer=True,
-                        )
-                    else:
-                        await self._handle_non_values_stream_event(type, state)
+                last_state = await self._stream_graph(
+                    compiled_graph, invocation, graph_config
+                )
 
                 # No further graph event can supersede a deferred checkpoint.
                 await self.checkpoint_notifier.flush_deferred_checkpoint()
@@ -1329,6 +1323,41 @@ class AbstractWorkflow(ABC):
             if audit_collector:
                 await audit_collector.close()
 
+    async def _stream_graph(
+        self,
+        compiled_graph: Any,
+        invocation: GraphInvocation,
+        graph_config: RunnableConfig,
+    ) -> Any:
+        """Stream the compiled graph to the client and return its last `values` state.
+
+        `graph_ended` is set however the stream ends, so only teardown remains afterwards.
+        """
+        last_state = None
+        try:
+            async for type, state in compiled_graph.astream(
+                input=invocation.graph_input,
+                config=graph_config,
+                stream_mode=["values", "messages", "updates"],
+                durability=self._checkpoint_durability(),
+                **invocation.context_kwargs,
+            ):
+                if type == "values":
+                    self._record_first_response_metric()
+                    last_state = state
+                    assert self.checkpoint_notifier is not None
+                    await self.checkpoint_notifier.send_event(
+                        type=type,
+                        state=state,
+                        stream=self._stream,
+                        allow_defer=True,
+                    )
+                else:
+                    await self._handle_non_values_stream_event(type, state)
+        finally:
+            self.graph_ended = True
+        return last_state
+
     async def _handle_graph_recursion_limit(self, e: GraphRecursionError) -> None:
         """Log and tag the hard recursion limit being hit."""
         self.log.error(
@@ -1336,6 +1365,22 @@ class AbstractWorkflow(ABC):
             recursion_limit=self._recursion_limit(),
         )
         await self._tag_langsmith_hard_limit()
+
+    def _cancel_as_a_stop_request(
+        self, cancellable: Optional[asyncio.Task[Any]]
+    ) -> Callable[[], None]:
+        """What the run does when the saver reports that the session was stopped: it ends as a stop request ends it.
+
+        ``cancellable`` is the task running this coroutine, not the ``workflow_task`` ``server.py`` cancels:
+        ``@traceable`` runs the body in a LangSmith child task. Cancelling it raises into this run either way.
+        """
+
+        def on_session_stopped() -> None:
+            self._stopped_by_gitlab = True
+            if cancellable is not None:
+                cancellable.cancel(AIO_CANCEL_STOP_WORKFLOW_REQUEST)
+
+        return on_session_stopped
 
     async def _handle_compile_and_run_exception(
         self,
@@ -1345,12 +1390,26 @@ class AbstractWorkflow(ABC):
     ) -> NoReturn:
         is_notifiable = isinstance(e, NotifiableException)
         is_notifiable_agent = isinstance(e, NotifiableAgentException)
-        is_cancel = str(e) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
-        is_infra_cancel = str(e) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
+        # GitLab stopped the session, so a cancel that came after it doesn't change how the run ends. Under "sync"
+        # durability the run gets the refusal itself instead of the cancel.
+        stopped_by_gitlab = self._stopped_by_gitlab and isinstance(
+            e, (asyncio.CancelledError, CheckpointRefusedError)
+        )
+        is_cancel = (
+            stopped_by_gitlab or cancel_message(e) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+        )
+        is_infra_cancel = (
+            not stopped_by_gitlab
+            and cancel_message(e) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
+        )
         is_invalid_request = isinstance(e, InvalidRequestException)
         is_already_finished = isinstance(e, WorkflowAlreadyFinishedException)
+        is_already_stopped = isinstance(e, SessionAlreadyStopped)
 
         self.last_error = e.__cause__ if (is_notifiable or is_notifiable_agent) else e
+        if stopped_by_gitlab:
+            # The server answers from this, so a later infrastructure stop must not make it a resumable end.
+            self.last_error = asyncio.CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST)
 
         # The run is ending, so any deferred checkpoint must be sent now.
         if self.checkpoint_notifier:
@@ -1374,6 +1433,17 @@ class AbstractWorkflow(ABC):
         if is_already_finished:
             self.log.info(
                 "Session already finished; nothing to execute",
+                workflow_id=self._workflow_id,
+            )
+            raise TraceableException(e)
+
+        # Rails stopped the session, e.g. a newer session superseded it, and rejected
+        # this run's status event. Same reasoning as above: the session ended the way
+        # Rails wants, so leave it `stopped` and write no error entry into the
+        # ui_chat_log. The server layer maps this to an OK gRPC status.
+        if is_already_stopped:
+            self.log.info(
+                "Session already stopped; ending the run",
                 workflow_id=self._workflow_id,
             )
             raise TraceableException(e)

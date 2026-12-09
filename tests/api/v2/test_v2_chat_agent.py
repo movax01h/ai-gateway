@@ -106,6 +106,19 @@ def mock_model_fixture(model: Model):
         yield mock
 
 
+@pytest.fixture(name="internal_events_enabled")
+def internal_events_enabled_fixture():
+    """Make InternalEventsClient.enabled true; the test config leaves internal events off."""
+    with patch.object(
+        InternalEventsClient,
+        "enabled",
+        new_callable=PropertyMock,
+        return_value=True,
+        create=True,
+    ):
+        yield
+
+
 @pytest.fixture(name="mocked_tools")
 def mocked_tools_fixture():
     with patch(
@@ -1011,7 +1024,9 @@ class TestReActAgentStream:
             ),
         ],
     )
-    @pytest.mark.usefixtures("auth_user", "mock_model", "config_values")
+    @pytest.mark.usefixtures(
+        "auth_user", "mock_model", "config_values", "internal_events_enabled"
+    )
     async def test_authorization_with_duo_core_cutoff(
         self,
         agent_request: AgentRequest,
@@ -1112,7 +1127,7 @@ class TestChatAgent:
             ),
         ],
     )
-    @pytest.mark.usefixtures("mock_model", "mocked_tools")
+    @pytest.mark.usefixtures("mock_model", "mocked_tools", "internal_events_enabled")
     async def test_request(
         self,
         mock_client: TestClient,
@@ -1176,7 +1191,7 @@ _CLASSIC_CHAT_REQUEST = {
 }
 
 
-@pytest.mark.usefixtures("mock_model", "mocked_tools")
+@pytest.mark.usefixtures("mock_model", "mocked_tools", "internal_events_enabled")
 class TestChatAgentProxyRoutedShadow:
     @pytest.mark.parametrize("routed_events", [[], ["request_some_other_event"]])
     def test_shadow_event_sent_when_request_event_is_not_routed(
@@ -1218,12 +1233,28 @@ class TestChatAgentProxyRoutedShadow:
         mock_track_unified_event.assert_not_called()
 
 
+@pytest.mark.usefixtures("mock_model", "mocked_tools")
+class TestChatAgentShadowWithInternalEventsDisabled:
+    def test_shadow_event_skipped_when_internal_events_are_disabled(
+        self,
+        mock_client: TestClient,
+        mock_track_internal_event,
+        mock_track_unified_event,
+    ):
+        response = _post_with_routed_events(mock_client, [], _CLASSIC_CHAT_REQUEST)
+
+        assert response.status_code == 200
+        mock_track_unified_event.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "auth_user",
     [CloudConnectorUser(authenticated=True, claims=UserClaims(scopes=["duo_chat"]))],
 )
 @pytest.mark.parametrize("config_values", [{"custom_models": {"enabled": True}}])
-@pytest.mark.usefixtures("auth_user", "mock_model", "config_values")
+@pytest.mark.usefixtures(
+    "auth_user", "mock_model", "config_values", "internal_events_enabled"
+)
 class TestChatAgentProxyRoutedShadowDuoChat:
     @staticmethod
     def _request():

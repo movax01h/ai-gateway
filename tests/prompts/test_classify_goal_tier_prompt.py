@@ -1,6 +1,7 @@
 # pylint: disable=file-naming-for-tests
 """Tests for the user template of the newest classify_goal_tier version, the model routing classifier."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -45,7 +46,7 @@ def test_renders_the_goal_without_a_hint(template):
 
     assert "<request>\nAdd pagination\n</request>" in rendered
     assert "Hint:" not in rendered
-    assert rendered.endswith("small, medium, large, or unsure.")
+    assert "one word: small, medium, or large." in rendered
 
 
 def test_renders_the_keyword_hint(template):
@@ -54,3 +55,39 @@ def test_renders_the_keyword_hint(template):
     )
 
     assert 'the request mentions "typo", which usually means small.' in rendered
+
+
+@pytest.fixture(name="rendered", scope="module")
+def rendered_fixture(template) -> str:
+    # Collapse the hard-wrapped lines so the assertions don't depend on where they wrap.
+    return " ".join(
+        jinja2_formatter(
+            template, goal="Add pagination", hint_tag=None, hint_keyword=None
+        ).split()
+    )
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        "If you are torn between two tiers, or the request does not state exactly what the task is, pick medium.",
+        "If you were torn between two tiers, name both; otherwise give only the reason.",
+        "Answer on the first line with one word: small, medium, or large. "
+        "On the second line, say in one short sentence",
+    ],
+)
+def test_picks_medium_when_torn(rendered, expected):
+    assert expected in rendered
+
+
+def test_offers_only_the_three_tiers(template):
+    # Tier definitions are the "name: description" lines above the request block.
+    definitions = template.split("<request>")[0]
+    tiers = re.findall(r"^(\w+): ", definitions, flags=re.MULTILINE)
+
+    assert tiers == ["small", "medium", "large"]
+
+
+@pytest.mark.parametrize("removed", ["not sure", "pick small.", "smaller"])
+def test_does_not_send_uncertain_cases_to_a_smaller_tier(rendered, removed):
+    assert removed not in rendered

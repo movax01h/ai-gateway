@@ -1993,7 +1993,7 @@ class TestToolApprovalRequestNodeToolCallPolicy:
         }
         assert_client_valid_tool_info(request["tool_info"])
         mock_toolset.tool_call_policy_verdict.assert_awaited_once_with(
-            "run_command", {"command": "npm publish"}
+            "run_command", {"command": "npm publish"}, "call_publish"
         )
 
     @pytest.mark.asyncio
@@ -2039,23 +2039,6 @@ class TestToolApprovalRequestNodeToolCallPolicy:
         assert result == {"status": WorkflowStatusEnum.EXECUTION.value}
 
     @pytest.mark.asyncio
-    async def test_policy_ask_is_a_deny_in_a_session_that_cannot_prompt(
-        self, make_node, state_with, mock_toolset, publish_message, log_verdict
-    ):
-        mock_toolset.tool_call_policy_verdict.return_value = ToolCallVerdict(
-            "ask", "Publishing needs a yes"
-        )
-
-        result = await make_node(halt_on_unanswerable_approval=True).run(
-            state_with([publish_message])
-        )
-
-        log_verdict.assert_called_once_with(
-            "run_command", "call_publish", "ask", "deny"
-        )
-        assert result == {"status": WorkflowStatusEnum.EXECUTION.value}
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "error",
         [
@@ -2078,21 +2061,9 @@ class TestToolApprovalRequestNodeToolCallPolicy:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("halt_on_unanswerable_approval", "policy_verdict", "recorded"),
-        [
-            (False, ALLOW, ALLOW),
-            (
-                False,
-                ToolCallVerdict("deny", "Publishing is blocked"),
-                ToolCallVerdict("deny", "Publishing is blocked"),
-            ),
-            (
-                True,
-                ToolCallVerdict("ask", "Publishing needs a yes"),
-                ToolCallVerdict("deny", "Publishing needs a yes"),
-            ),
-        ],
-        ids=["allow", "deny", "ask_in_a_session_that_cannot_prompt"],
+        "policy_verdict",
+        [ALLOW, ToolCallVerdict("deny", "Publishing is blocked")],
+        ids=["allow", "deny"],
     )
     async def test_policy_verdict_is_recorded_for_the_check_before_the_tool_runs(
         self,
@@ -2100,15 +2071,10 @@ class TestToolApprovalRequestNodeToolCallPolicy:
         state_with,
         mock_toolset,
         publish_message,
-        halt_on_unanswerable_approval,
         policy_verdict,
-        recorded,
     ):
         mock_toolset.tool_call_policy_verdict.return_value = policy_verdict
-        node = make_node(
-            pre_approved_tools=["run_command"],
-            halt_on_unanswerable_approval=halt_on_unanswerable_approval,
-        )
+        node = make_node(pre_approved_tools=["run_command"])
 
         with patch(
             "duo_workflow_service.agent_platform.v1.components."
@@ -2116,7 +2082,9 @@ class TestToolApprovalRequestNodeToolCallPolicy:
         ) as record_verdict:
             await node.run(state_with([publish_message]))
 
-        record_verdict.assert_called_once_with("call_publish", "run_command", recorded)
+        record_verdict.assert_called_once_with(
+            "call_publish", "run_command", policy_verdict
+        )
 
     @pytest.mark.asyncio
     async def test_policy_denials_are_kept_for_the_approval_resume(
@@ -2148,7 +2116,7 @@ class TestToolApprovalRequestNodeToolCallPolicy:
             approval_skip_sources_key=approval_skip_sources_key_for(decision_key),
         )
         mock_toolset.resolve_approval_source.return_value = None
-        mock_toolset.tool_call_policy_verdict.side_effect = lambda name, _args: (
+        mock_toolset.tool_call_policy_verdict.side_effect = lambda name, _args, _id: (
             ToolCallVerdict("deny", "Publishing is blocked")
             if name == "run_command"
             else ALLOW
@@ -2179,3 +2147,125 @@ class TestToolApprovalRequestNodeToolCallPolicy:
         assert context["tool_approval_skip_sources"] == [
             {"id": "call_publish", "policy_denial": "Publishing is blocked"}
         ]
+
+
+class TestToolApprovalRequestNodeQuestionId:
+    """An answer names the question it's for, so a run with an inbox puts the question's ID on each approval card."""
+
+    @pytest.fixture(name="guarded_message")
+    def guarded_message_fixture(self):
+        return AIMessage(
+            id="ai-1",
+            content="",
+            tool_calls=[
+                {"id": "call_123", "name": "test_tool", "args": {"param": "value"}},
+                {"id": "call_456", "name": "test_tool", "args": {"param": "other"}},
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_every_card_carries_the_guarded_message_id_in_a_run_with_an_inbox(
+        self,
+        tool_approval_request_node,
+        state_with,
+        guarded_message,
+        runtime_with_inbox,
+    ):
+        result = await tool_approval_request_node.run(
+            state_with([guarded_message]), runtime_with_inbox()
+        )
+
+        assert [
+            (entry["message_id"], entry["correlation_id"])
+            for entry in result["ui_chat_log"]
+        ] == [("call_123", "ai-1"), ("call_456", "ai-1")]
+
+    @pytest.mark.asyncio
+    async def test_a_guarded_message_without_an_id_shows_no_card_in_a_run_with_an_inbox(
+        self,
+        tool_approval_request_node,
+        state_with,
+        guarded_message,
+        runtime_with_inbox,
+        ui_history,
+    ):
+        unanswerable = guarded_message.model_copy(update={"id": None})
+
+        with pytest.raises(RuntimeError, match="No message with an ID"):
+            await tool_approval_request_node.run(
+                state_with([unanswerable]), runtime_with_inbox()
+            )
+
+        assert ui_history.pop_state_updates() == {"ui_chat_log": []}
+
+    @pytest.mark.asyncio
+    async def test_a_card_carries_no_question_id_in_a_run_without_an_inbox(
+        self, tool_approval_request_node, state_with, guarded_message
+    ):
+        result = await tool_approval_request_node.run(state_with([guarded_message]))
+
+        assert [entry["correlation_id"] for entry in result["ui_chat_log"]] == [
+            None,
+            None,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_card_the_auto_mode_classifier_sent_to_the_user_carries_the_question_id_and_the_review(
+        self,
+        tool_metadata,
+        conversation_history_key,
+        status_key,
+        ui_history,
+        component_name,
+        state_with,
+        runtime_with_inbox,
+    ):
+        registry = ToolsRegistry(
+            enabled_tools=["read_write_files"],
+            preapproved_tools=[],
+            tool_metadata=tool_metadata,
+            promotion=Promotion(promoted=["edit_file"], promotable=["edit_file"]),
+            can_ask_user=True,
+        )
+        node = ToolApprovalRequestNode(
+            name=f"{component_name}#tool_approval_request",
+            conversation_history_key=RuntimeIOKey(
+                alias="conversation_history", factory=lambda _: conversation_history_key
+            ),
+            toolset=registry.toolset(["edit_file"]),
+            pre_approved_tools=[],
+            status_key=RuntimeIOKey(alias="status", factory=lambda _: status_key),
+            ui_history=ui_history,
+            classifier=ToolApprovalClassifier(
+                _FakeBackend(
+                    ToolApprovalReview(
+                        verdict=ToolApprovalVerdict.ASK, reason="Which file?"
+                    )
+                )
+            ),
+            denial_ui_history=UIHistory(
+                events=[UILogEventsAgent.ON_TOOL_EXECUTION_FAILED],
+                writer_class=default_ui_log_writer_class(
+                    events_class=UILogEventsAgent,
+                    ui_role_as="tool",
+                    component_name=component_name,
+                ),
+            ),
+        )
+        promoted = AIMessage(
+            id="ai-1",
+            content="",
+            tool_calls=[
+                {"id": "call_edit", "name": "edit_file", "args": {"file_path": "a.py"}}
+            ],
+        )
+
+        with patch(
+            f"{_NODE_MODULE}.is_feature_enabled",
+            side_effect=lambda flag: flag == "duo_auto_mode_classifier",
+        ):
+            result = await node.run(state_with([promoted]), runtime_with_inbox())
+
+        [card] = result["ui_chat_log"]
+        assert card["correlation_id"] == "ai-1"
+        assert card["tool_info"]["auto_mode_review"]["verdict"] == "ask"

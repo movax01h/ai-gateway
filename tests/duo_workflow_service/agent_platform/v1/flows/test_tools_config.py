@@ -1,6 +1,6 @@
 import pytest
 
-from duo_workflow_service.agent_platform.experimental.flows.tools_config import (
+from duo_workflow_service.agent_platform.v1.flows.tools_config import (
     parse_component_tools,
 )
 from duo_workflow_service.components.tools_registry import ToolSelector

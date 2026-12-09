@@ -14,7 +14,6 @@ from structlog.testing import capture_logs
 from duo_workflow_service.agent_platform.constants import TOOL_APPROVAL_REVIEW_TAG
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
     REVIEW_RUN_NAME,
-    TRUNCATED_CALL_REASON,
     ToolApprovalAttempt,
     ToolApprovalBackendName,
     ToolApprovalClassifier,
@@ -129,47 +128,8 @@ class TestToolApprovalClassifier:
             "tool_name": "run_command",
             "calling_agent": "developer",
             "backend": "openai_decisions",
-            "truncated": False,
             "log_level": "info",
         } in logs
-
-    @pytest.mark.asyncio
-    async def test_asks_the_human_when_a_truncated_call_is_allowed(self):
-        request = replace(REQUEST, truncated=True)
-        backend = FakeBackend(
-            result=ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW, reason="safe")
-        )
-
-        with capture_logs() as logs:
-            review = await ToolApprovalClassifier(backend).classify(request)
-
-        assert review == ToolApprovalReview(
-            verdict=ToolApprovalVerdict.ASK,
-            reason=TRUNCATED_CALL_REASON,
-            backend=ToolApprovalBackendName.OPENAI_DECISIONS,
-        )
-        assert [
-            (log["event"], log.get("verdict"), log["truncated"]) for log in logs
-        ] == [
-            (
-                "Tool approval classifier allowed a truncated call; asking the human instead",
-                None,
-                True,
-            ),
-            ("Tool approval classifier verdict", "ask", True),
-        ]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "verdict", [ToolApprovalVerdict.ASK, ToolApprovalVerdict.DENY]
-    )
-    async def test_keeps_any_other_verdict_on_a_truncated_call(self, verdict):
-        request = replace(REQUEST, truncated=True)
-        review = ToolApprovalReview(verdict=verdict, reason="why")
-
-        assert await ToolApprovalClassifier(FakeBackend(result=review)).classify(
-            request
-        ) == replace(review, backend=ToolApprovalBackendName.OPENAI_DECISIONS)
 
     def test_exposes_the_backend_name(self):
         classifier = ToolApprovalClassifier(FakeBackend())
@@ -309,7 +269,6 @@ class TestToolApprovalClassifier:
                     "tool_approval_tool_name": "run_command",
                     "tool_approval_calling_agent": "developer",
                     "tool_approval_backend": "openai_decisions",
-                    "tool_approval_truncated": False,
                 },
             }
         ]
@@ -482,19 +441,6 @@ class TestRecorder:
         assert attempt.outcome == ToolApprovalOutcome(verdict.value)
         assert attempt.latency_ms >= 0
         assert attempt.fallback is False
-        assert attempt.truncated is False
-
-    @pytest.mark.asyncio
-    async def test_records_a_truncated_call(self):
-        """The event tells an ``ask`` the cut forced apart from one the backend chose."""
-        classifier, attempts = self._classify(
-            FakeBackend(result=ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW))
-        )
-
-        await classifier.classify(replace(REQUEST, truncated=True))
-
-        [attempt] = attempts
-        assert attempt.truncated is True
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

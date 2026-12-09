@@ -34,6 +34,9 @@ AIGW_BILLING_EVENT__THREAD_COUNT: 5
 AIGW_BILLING_EVENT__APP_ID: "gitlab_duo_workflow-billing"
 DUO_WORKFLOW__VERTEX_LOCATION: "global"
 DUO_WORKFLOW_SHUTDOWN_GRACE_PERIOD_S: 5
+# End bl_security streams with a resumable stop before the 3600 s Cloud Run
+# request timeout cuts them. Unset turns the limit off.
+DUO_WORKFLOW_STREAM_LIMIT_S: 3420
 PYTHONFAULTHANDLER: 1
 PYTHONUNBUFFERED: 1
 AIGW_AUDIT_EVENT__ENABLED: "true"
@@ -42,3 +45,5 @@ AIGW_AUDIT_EVENT__ENABLED: "true"
 AIGW_MODEL_SELECTION__PAID_CREDIT_MODELS_GATE_MODE: "enforce"
 # Opt in to the Support KB search tool, which sends user text to support.gitlab.com. GitLab-operated only.
 AIGW_SUPPORT_KB_SEARCH__ENABLED: "true"
+# Feature flags that self-managed instances cannot turn on. Keep AI Gateway and DWS in sync.
+AIGW_FEATURE_FLAGS__DISALLOWED_FLAGS: '{"self-managed": ["expanded_ai_logging", "ai_model_release", "ai_model_catalog"]}'

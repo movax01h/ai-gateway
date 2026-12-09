@@ -387,7 +387,10 @@ class Toolset(collections.abc.Mapping):
         return ApprovalSource.SESSION_APPROVAL
 
     async def tool_call_policy_verdict(
-        self, tool_name: str, tool_args: dict[str, Any]
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        tool_call_id: str | None = None,
     ) -> ToolCallVerdict:
         tool = self._executable_tools.get(tool_name)
 
@@ -402,7 +405,7 @@ class Toolset(collections.abc.Mapping):
         except ToolException:
             return ALLOW
 
-        return await tool.tool_call_policy_verdict(resolved)
+        return await tool.tool_call_policy_verdict(resolved, tool_call_id)
 
     @staticmethod
     def _validate_tool_options(

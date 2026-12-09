@@ -7,10 +7,9 @@ feature flag is enabled) :class:`SupervisorAgentComponentV2` depending on
 whether ``subagents`` is present in the component configuration, so flow YAML
 configs always use ``type: AgentComponent`` regardless of mode.
 
-Note: This module must be imported **after** ``agent.component``,
-``supervisor.component``, and ``supervisor_v2.component`` have been loaded
-(as ``__init__.py`` ensures) so that the module-level imports below do not
-create circular dependencies.
+Note: This module imports ``agent.component``, ``supervisor.component``, and
+``supervisor_v2.component`` itself at module level, so it does not rely on the
+order of the imports in ``__init__.py``.
 """
 
 from typing import Any

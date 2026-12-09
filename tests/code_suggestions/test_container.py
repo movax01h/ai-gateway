@@ -26,7 +26,6 @@ def test_container(mock_ai_gateway_container: containers.DeclarativeContainer):
     )
     assert isinstance(completions.litellm_vertex_codestral_factory(), CodeCompletions)
 
-    assert isinstance(generations.vertex(), CodeGenerations)
     assert isinstance(
         generations.anthropic_chat_factory(
             model__name=KindAnthropicModel.CLAUDE_HAIKU_4_5
