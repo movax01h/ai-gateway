@@ -520,7 +520,7 @@ class SupervisorAgentComponent(AgentComponentBase):
         """Return a ``RuntimeIOKey`` scoped to a specific subagent's goal.
 
         The returned ``RuntimeIOKey`` reads the active subsession ID from state at runtime
-        and delegates to ``_subsession_goal_key``.  Passed into
+        and delegates to ``_subsession_goal_key_factory``.  Passed into
         ``AgentComponent.bind_to_supervisor`` so the subagent's ``AgentNode``
         can read the delegation prompt from the correct subsession-scoped location.
 
