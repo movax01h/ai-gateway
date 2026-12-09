@@ -17,6 +17,9 @@ __all__ = ["build_tool_approval_request", "render_tool_approval_request"]
 # payload past the cut. Its size is already bounded by the calling model's output limit, and a review that runs long
 # times out, which means the human decides. Only the context around the call is bounded.
 MAX_GOAL_CHARS = 4_000
+# The display message is rendered from the call's arguments, which the backend already sees in full. For
+# ``run_command`` it repeats the whole command, so bounding it keeps the copy from doubling the input.
+MAX_DISPLAY_MESSAGE_CHARS = 2_000
 MAX_USER_MESSAGES = 4
 MAX_USER_MESSAGE_CHARS = 1_000
 MAX_RECENT_ACTIONS = 6
@@ -45,7 +48,7 @@ def build_tool_approval_request(
         display_message: How the call is shown to the human, when the tool renders one.
 
     Returns:
-        The request: the pending call in full, the context around it bounded.
+        The request: the pending call's arguments in full, its display message and the context around it bounded.
     """
     goal = _value_or_none(goal_key, state)
     history = list(_value_or_none(conversation_history_key, state) or [])
@@ -56,7 +59,11 @@ def build_tool_approval_request(
         tool_args_json=_to_json(tool_args, indent=2),
         calling_agent=calling_agent,
         goal=_truncate(str(goal), MAX_GOAL_CHARS) if goal else None,
-        display_message=display_message or None,
+        display_message=(
+            _truncate(display_message, MAX_DISPLAY_MESSAGE_CHARS)
+            if display_message
+            else None
+        ),
         user_messages=_recent_user_messages(history),
         recent_actions=_recent_actions(history, pending_call_id=tool_call.get("id")),
         flow_context=_flow_context(state, calling_agent),
