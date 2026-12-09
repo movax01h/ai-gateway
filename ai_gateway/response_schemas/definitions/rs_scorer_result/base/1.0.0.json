@@ -1,0 +1,141 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "rs_scorer_result_response",
+    "description": "Structured output for the readiness-score scorer: its ratings of the plan, its ruling on the falsifier's defect, and what to change in the plan.",
+    "type": "object",
+    "properties": {
+        "dimensions": {
+            "type": "object",
+            "description": "The five ratings. Each is one of the anchor values 0, 5, 10, 15 and 20.",
+            "properties": {
+                "coverage": {
+                    "type": "integer",
+                    "enum": [
+                        0,
+                        5,
+                        10,
+                        15,
+                        20
+                    ],
+                    "description": "Every requirement of the spec maps to a plan step."
+                },
+                "groundedness": {
+                    "type": "integer",
+                    "enum": [
+                        0,
+                        5,
+                        10,
+                        15,
+                        20
+                    ],
+                    "description": "Every plan step traces back to the spec, and every file and symbol the plan cites exists in the repository."
+                },
+                "specificity": {
+                    "type": "integer",
+                    "enum": [
+                        0,
+                        5,
+                        10,
+                        15,
+                        20
+                    ],
+                    "description": "Steps name concrete files, modules, APIs or tables, not vague actions."
+                },
+                "feasibility": {
+                    "type": "integer",
+                    "enum": [
+                        0,
+                        5,
+                        10,
+                        15,
+                        20
+                    ],
+                    "description": "Dependencies are respected, no step needs a later one, and each track stands on its own."
+                },
+                "completeness": {
+                    "type": "integer",
+                    "enum": [
+                        0,
+                        5,
+                        10,
+                        15,
+                        20
+                    ],
+                    "description": "Tests, migrations, docs and edge cases are present where the spec implies them."
+                }
+            },
+            "required": [
+                "coverage",
+                "groundedness",
+                "specificity",
+                "feasibility",
+                "completeness"
+            ]
+        },
+        "claim": {
+            "type": "object",
+            "description": "Your ruling on the falsifier's defect.",
+            "properties": {
+                "ruling": {
+                    "type": "string",
+                    "description": "'confirmed' when the repository shows that the defect is real, 'refuted' when it shows that it is not, 'plausible' when you could not settle it, 'none' when the falsifier found no defect.",
+                    "enum": [
+                        "confirmed",
+                        "plausible",
+                        "refuted",
+                        "none"
+                    ]
+                },
+                "evidence": {
+                    "type": "string",
+                    "description": "The one thing you read that settles the ruling, quoted or named exactly, with no explanation. At most 200 characters. Required for 'confirmed' and 'refuted'. Empty otherwise."
+                },
+                "resolution": {
+                    "type": "string",
+                    "description": "For 'confirmed' only: the change to the plan that fixes the defect. At most 200 characters. Empty when you don't know the fix."
+                }
+            },
+            "required": [
+                "ruling",
+                "evidence",
+                "resolution"
+            ]
+        },
+        "items": {
+            "type": "array",
+            "description": "What to change in the plan, most important first. Only genuine items: an empty list is a correct answer. Leave out the falsifier's defect, which `claim` covers.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "The gap and the change that closes it. At most 200 characters."
+                    },
+                    "blocking": {
+                        "type": "boolean",
+                        "description": "True only when an implementer who follows the plan as written would build the wrong thing or get stuck, and `evidence` shows it."
+                    },
+                    "evidence": {
+                        "type": "string",
+                        "description": "For a blocking item: the one thing you read that proves it, quoted or named exactly, with no explanation. At most 200 characters. Empty for a non-blocking item."
+                    }
+                },
+                "required": [
+                    "text",
+                    "blocking",
+                    "evidence"
+                ]
+            }
+        },
+        "rationale": {
+            "type": "string",
+            "description": "One sentence on what drove the ratings."
+        }
+    },
+    "required": [
+        "dimensions",
+        "claim",
+        "items",
+        "rationale"
+    ]
+}
