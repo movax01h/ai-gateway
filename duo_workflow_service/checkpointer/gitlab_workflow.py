@@ -89,6 +89,7 @@ from duo_workflow_service.gitlab.http_client import (
     GitlabHttpClient,
     GitLabHttpResponse,
     checkpoint_decoder,
+    is_response_size_limit_error,
 )
 from duo_workflow_service.interceptors.authentication_interceptor import current_user
 from duo_workflow_service.json_encoder.encoder import dumps_checkpoint
@@ -145,16 +146,6 @@ CHECKPOINT_SAVE_EXPECTED_FAILURE_STATUSES = frozenset({401, 403, 404})
 # Checkpoint save responses meaning the session has no access any more. Unlike a 5xx, no later save can succeed,
 # so the flow stops instead of spending model calls whose results cannot be saved.
 CHECKPOINT_SAVE_ACCESS_DENIED_STATUSES = frozenset({401, 403})
-
-# Substring of the ToolException raised when Workhorse aborts a `runHTTPRequest`
-# action because the upstream Rails response didn't fit within a single gRPC
-# message. See `ActionResponseBodyLimit` / `nullResponseWriter` in
-# workhorse/internal/ai_assist/duoworkflow/actions.go: Workhorse deliberately
-# aborts (rather than truncates) oversized responses, since gRPC itself caps
-# message size at 4MB. This is expected to surface for `checkpoints` list pages
-# on workflows with a long or large history, since page size is bounded by
-# checkpoint *count*, not by response *byte size*.
-_RESPONSE_SIZE_LIMIT_ERROR_MARKER = "exceeded size limit"
 
 # Floor for the adaptive page-size shrink in `_iter_checkpoint_pages`.
 _MIN_CHECKPOINT_PAGE_SIZE = 1
@@ -247,11 +238,6 @@ def _flush_point_for(status: WorkflowStatusEventEnum) -> _FlushPoint:
 # the rest as a backstop. The single source of truth for both sending the
 # completion PATCHes and predicting the status they leave cached for billing.
 _COMPLETION_FLUSH_POINTS = (_FlushPoint.ON_COMPLETION, _FlushPoint.ON_NEXT_CHECKPOINT)
-
-
-def _is_response_size_limit_error(exc: BaseException) -> bool:
-    """Whether `exc` is Workhorse's oversized gRPC-message guard tripping."""
-    return _RESPONSE_SIZE_LIMIT_ERROR_MARKER in str(exc)
 
 
 def _requested_checkpoint_ns(config: RunnableConfig) -> str:
@@ -2127,7 +2113,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
 
         A page's byte size isn't bounded — it grows with both ``per_page`` and how much state each
         checkpoint carries — and Workhorse aborts (rather than truncates) any single action response
-        that can't fit in one gRPC message (see ``_is_response_size_limit_error``). When that happens,
+        that can't fit in one gRPC message (see ``is_response_size_limit_error``). When that happens,
         this halves ``per_page`` and resumes after the last checkpoint yielded instead of treating it as a
         failed request, since on workflows with large checkpoints even the default ``per_page=20`` can exceed
         the limit. Only once ``per_page`` can't shrink any further does it fall through to the same
@@ -2158,7 +2144,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                     )
             except ToolException as e:
                 if (
-                    _is_response_size_limit_error(e)
+                    is_response_size_limit_error(e)
                     and current_per_page > _MIN_CHECKPOINT_PAGE_SIZE
                 ):
                     current_per_page = max(
