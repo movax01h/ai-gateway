@@ -36,7 +36,11 @@ from duo_workflow_service.agent_platform.v1.flows.validation import (
     _make_validation_tools_registry,
 )
 from duo_workflow_service.components.tools_registry import ToolsRegistry
-from duo_workflow_service.workflows.registry import load_config_file
+from duo_workflow_service.workflows.registry import (
+    flow_factory,
+    get_flow_schema,
+    load_config_file,
+)
 from lib.feature_roots import default_features_dir
 from lib.internal_events.client import InternalEventsClient
 
@@ -49,12 +53,12 @@ V1_CONFIGS = sorted(FlowConfig.DIRECTORY_PATH.glob("**/*.yml")) + sorted(
 
 
 def _config_id(config_path: Path) -> str:
-    flow = (
-        config_path.parent.parent.name
-        if config_path.parent.name == "config"
-        else config_path.parent.name
-    )
-    return f"{flow}/{config_path.stem}"
+    flow_dir = config_path.parent
+    if flow_dir.name == "experimental":
+        flow_dir = flow_dir.parent
+    if flow_dir.name == "config":
+        flow_dir = flow_dir.parent
+    return f"{flow_dir.name}/{config_path.stem}"
 
 
 # Configs that accept catalog items. Derived from the configs themselves so a
@@ -67,7 +71,9 @@ V1_CATALOG_ITEM_CONFIGS = [
 
 TOOL_NAME_PATTERN = re.compile(r"[a-z0-9_]+")
 
-EXPERIMENTAL_CONFIGS = sorted(ExperimentalFlowConfig.DIRECTORY_PATH.glob("**/*.yml"))
+EXPERIMENTAL_CONFIGS = sorted(
+    ExperimentalFlowConfig.DIRECTORY_PATH.glob("**/*.yml")
+) + sorted(_FEATURES_DIR.glob("*/*/config/experimental/*.yml"))
 ALL_CONFIGS = V1_CONFIGS + EXPERIMENTAL_CONFIGS
 
 # The implicit terminal component. ``Flow._build_components`` seeds the component dict
@@ -101,11 +107,7 @@ def _qualified_config_id(config_path: Path) -> str:
     ``experimental`` ship a ``fix_pipeline/1.0.0``, so the shorter id is ambiguous for any
     sweep spanning both generations.
     """
-    generation = (
-        "experimental"
-        if config_path.is_relative_to(ExperimentalFlowConfig.DIRECTORY_PATH)
-        else "v1"
-    )
+    generation = "experimental" if config_path in EXPERIMENTAL_CONFIGS else "v1"
     return f"{generation}/{_config_id(config_path)}"
 
 
@@ -674,10 +676,20 @@ class TestExperimentalFlowConfigGraphs:
     a user triggers it.
     """
 
+    @pytest.mark.parametrize("config_path", EXPERIMENTAL_CONFIGS, ids=_config_id)
+    def test_flow_factory_accepts_the_config(self, config_path: Path):
+        """Run the checks the registry runs when it loads the flow: the prompt security scan and the prompt format."""
+        flow_id, version = _config_id(config_path).split("/")
+
+        flow_factory(
+            get_flow_schema("experimental").flow_cls,
+            load_config_file("experimental", config_path, flow_id, version),
+        )
+
     @pytest.mark.parametrize(
         "config_path",
         EXPERIMENTAL_CONFIGS,
-        ids=lambda p: f"{p.parent.name}/{p.stem}",
+        ids=_config_id,
     )
     def test_entry_point_names_a_declared_component(self, config_path: Path):
         config = yaml.safe_load(config_path.read_text()) or {}
@@ -685,7 +697,7 @@ class TestExperimentalFlowConfigGraphs:
         declared = _component_names(config)
 
         assert entry_point in declared, (
-            f"{config_path.parent.name}/{config_path.stem} has entry_point "
+            f"{_config_id(config_path)} has entry_point "
             f"{entry_point!r}, which is not a declared component. Declared: "
             f"{sorted(declared)}."
         )
@@ -693,7 +705,7 @@ class TestExperimentalFlowConfigGraphs:
     @pytest.mark.parametrize(
         "config_path",
         EXPERIMENTAL_CONFIGS,
-        ids=lambda p: f"{p.parent.name}/{p.stem}",
+        ids=_config_id,
     )
     def test_routers_reference_declared_components(self, config_path: Path):
         config = yaml.safe_load(config_path.read_text()) or {}
@@ -711,7 +723,7 @@ class TestExperimentalFlowConfigGraphs:
             )
 
         assert not dangling, (
-            f"{config_path.parent.name}/{config_path.stem} has routers referencing "
+            f"{_config_id(config_path)} has routers referencing "
             f"unknown components: {dangling}. Valid targets: {sorted(reachable)}."
         )
 

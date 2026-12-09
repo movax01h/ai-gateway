@@ -166,7 +166,7 @@ def _authored_template_sources() -> set[str]:
     ]
     flow_files = [
         *FlowConfig.DIRECTORY_PATH.glob("**/*.yml"),
-        *default_features_dir().glob("*/*/config/*.yml"),
+        *default_features_dir().glob("*/*/config/**/*.yml"),
         *ExperimentalFlowConfig.DIRECTORY_PATH.glob("**/*.yml"),
     ]
 

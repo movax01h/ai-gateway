@@ -13,7 +13,6 @@ import pytest
 from langchain_core.messages import SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
 
-from ai_gateway.prompts.feature_roots import discover_feature_prompts
 from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     FlowConfig,
 )
@@ -46,9 +45,8 @@ BASE_INPUTS: dict[str, Any] = {
 }
 
 
-@pytest.fixture(scope="module", name="chat_prompt")
+@pytest.fixture(name="chat_prompt")
 def chat_prompt_fixture() -> ChatPromptTemplate:
-    discover_feature_prompts()
     config = FlowConfig.from_yaml_config(FLOW_NAME, None)
     assert config.prompts is not None
     prompt_template = config.prompts[0].prompt_template
