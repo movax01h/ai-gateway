@@ -21,7 +21,13 @@ from langchain_core.runnables.config import ensure_config
 from ai_gateway.models.base import validate_custom_endpoint
 from ai_gateway.models.user_identity_header import inject_user_identity_header
 
-__all__ = ["EmbeddingBadRequestError", "EmbeddingLiteLLM", "EmbeddingRateLimitError"]
+__all__ = [
+    "EmbeddingAuthenticationError",
+    "EmbeddingBadRequestError",
+    "EmbeddingLiteLLM",
+    "EmbeddingRateLimitError",
+    "EmbeddingTimeoutError",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -122,10 +128,10 @@ class EmbeddingLiteLLM(RunnableSerializable[Dict[str, Any], AIMessage]):
     ) -> Dict[str, Any]:
         embedding_args: dict[str, Any] = {**self._default_params, "input": contents}
 
-        if dimensions:
+        if dimensions is not None:
             embedding_args["dimensions"] = dimensions
 
-        if drop_params:
+        if drop_params is not None:
             embedding_args["drop_params"] = drop_params
 
         # Override model from default params if it is set in kwargs (bound from model_metadata)
