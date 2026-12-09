@@ -263,8 +263,21 @@ class Toolset(collections.abc.Mapping):
             resolved[key] = value
         return resolved
 
+    def _no_workflow_project_for_pin(self, tool_name: str) -> bool:
+        """Return whether ``tool_name`` is pinned to the workflow's project and there is none.
+
+        Unlike ``_workflow_project_id``, this does not log.
+        """
+        return self._current_project_id() is None and any(
+            value == WORKFLOW_PROJECT_ID_OPTION
+            for value in self._tool_options.get(tool_name, {}).values()
+        )
+
+    def _current_project_id(self) -> Any:
+        return self._project.get("id") if self._project else None
+
     def _workflow_project_id(self, tool_name: str, key: str, model_value: Any) -> str:
-        project_id = self._project.get("id") if self._project else None
+        project_id = self._current_project_id()
         if project_id is None:
             log.warning(
                 "Tool call refused: tool is pinned to the workflow project",
@@ -377,14 +390,15 @@ class Toolset(collections.abc.Mapping):
         if not isinstance(tool, DuoBaseTool):
             return ALLOW
 
-        try:
-            resolved_args = self.resolve_tool_args(tool_name, tool_args)
-        except ToolException:
-            # A pin with no workflow project: the check before the tool runs refuses the call and logs it once, with
-            # no stack trace, so the verdict has nothing to add.
+        # A pin with no workflow project: the check before the tool runs refuses the call and logs it once, with no
+        # stack trace. Resolving the args here would log the refusal a second time, so the verdict allows the call
+        # without resolving them.
+        if self._no_workflow_project_for_pin(tool_name):
             return ALLOW
 
-        return await tool.tool_call_policy_verdict(resolved_args)
+        return await tool.tool_call_policy_verdict(
+            self.resolve_tool_args(tool_name, tool_args)
+        )
 
     @staticmethod
     def _validate_tool_options(

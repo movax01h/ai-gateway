@@ -929,9 +929,12 @@ class TestResolveToolArgs:
         assert logs == []
 
     @pytest.mark.asyncio
-    async def test_the_policy_verdict_allows_a_pin_without_a_workflow_project(self):
-        """The check before the tool runs refuses the call, so the verdict allows it and the refusal is logged once."""
-        toolset = _pinned_toolset(project=None)
+    @pytest.mark.parametrize("project", [None, {}, {"id": None}])
+    async def test_the_policy_verdict_allows_a_pin_without_a_workflow_project(
+        self, project
+    ):
+        """The check before the tool runs refuses the call, so the verdict allows it without logging."""
+        toolset = _pinned_toolset(project=project)
 
         with capture_logs() as logs:
             verdict = await toolset.tool_call_policy_verdict(
@@ -939,6 +942,17 @@ class TestResolveToolArgs:
             )
 
         assert verdict == ALLOW
+        assert logs == []
+
+    @pytest.mark.asyncio
+    async def test_the_verdict_and_the_run_log_a_no_project_refusal_once(self):
+        toolset = _pinned_toolset(project=None)
+        args = {"project_id": "999"}
+
+        with capture_logs() as logs, pytest.raises(ToolException):
+            await toolset.tool_call_policy_verdict("get_repository_file", args)
+            toolset.resolve_tool_args("get_repository_file", args)
+
         assert [e["reason"] for e in logs if "reason" in e] == ["no_workflow_project"]
 
     @pytest.mark.asyncio
@@ -956,6 +970,27 @@ class TestResolveToolArgs:
 
         assert result is verdict
         tool_verdict.assert_awaited_once_with({"project_id": "6"})
+
+    @pytest.mark.asyncio
+    async def test_the_policy_verdict_is_the_tools_for_a_plain_option_without_a_project(
+        self,
+    ):
+        tool = CreateMergeRequestNote(metadata={})
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"internal": True}},
+        )
+
+        with patch.object(
+            type(tool), "tool_call_policy_verdict", AsyncMock(return_value=ASK)
+        ) as tool_verdict:
+            result = await toolset.tool_call_policy_verdict(
+                tool.name, {"internal": False}
+            )
+
+        assert result is ASK
+        tool_verdict.assert_awaited_once_with({"internal": True})
 
     @pytest.mark.asyncio
     async def test_the_policy_verdict_allows_a_tool_without_a_policy(self):
