@@ -35,7 +35,7 @@ async def get_event(
 
         collector = get_audit_collector()
         if collector:
-            message = events[0].get("message", "")
+            message = events[0].get("message") or ""
             collector.capture(
                 UserInputReceivedEvent(
                     workflow_id=workflow_id,
