@@ -398,6 +398,8 @@ prompts, schemas, and tests in one place:
 ai/features/pipeline/fix_pipeline/
   config/
     1.0.0.yml
+    experimental/
+      1.0.0.yml
   prompts/
     subprompts_index.yml   # lists each prompt ID and its directory
     add_comment/
