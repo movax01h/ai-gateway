@@ -4,9 +4,10 @@ Publishes two keys:
 
 - `final_answer`: the list of the finding dicts of every readable unit
     answer, flattened in unit order.
-- `coverage`: the per-stage counts (emitted/dispatched/completed/errored/refused/unread, where `refused` is a subset of `errored`)
-    and the stage's `unit_noun` and `stage_label`. `bl_write_sast_report` turns them into the
-    report's coverage sentences.
+- `coverage`: the per-stage counts
+    (emitted/dispatched/completed/errored/refused/unread, where `refused` is a
+    subset of `errored`) and the stage's `unit_noun` and `stage_label`.
+    `bl_write_sast_report` turns them into the report's coverage sentences.
 """
 
 import json
@@ -226,7 +227,7 @@ class BlCollectAndFlatten(DuoBaseTool):
                 "completed": succeeded,
                 "errored": failed,
                 # Failed units the model refused to review, a subset of `errored`.
-                "refused": _refused_count(results),
+                "refused": min(_refused_count(results), failed),
                 "unread": succeeded - (len(read) - len(garbled)),
                 "unit_noun": unit_noun,
                 "stage_label": stage_label,

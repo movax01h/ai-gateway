@@ -159,6 +159,36 @@ async def test_refused_units_are_counted_apart_from_other_failures():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "results,succeeded,failed,expected_refused",
+    [
+        pytest.param(
+            [None, "not a record", item_error_record(ModelRefusalError("x"))],
+            2,
+            1,
+            1,
+            id="non-dict-results-are-ignored",
+        ),
+        pytest.param(
+            [item_error_record(ModelRefusalError("x"))],
+            1,
+            0,
+            0,
+            id="refused-is-clamped-to-failed",
+        ),
+    ],
+)
+async def test_refused_count_ignores_non_dict_results_and_is_clamped_to_failed(
+    results, succeeded, failed, expected_refused
+):
+    out = await BlCollectAndFlatten(metadata=None)._execute(
+        results=results, succeeded=succeeded, failed=failed
+    )
+
+    assert out["coverage"]["refused"] == expected_refused
+
+
+@pytest.mark.asyncio
 async def test_coverage_is_the_stage_s_counts_unit_noun_and_stage_label():
     """The report words the coverage; the tool publishes only the numbers."""
     out = await _collect(
