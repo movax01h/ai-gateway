@@ -12,6 +12,7 @@ def test_get_dws_capabilities():
         "flow_semantic_versioning",
         "inline_flow_config_binding",
         "fetch_flow_config",
+        "fetch_ai_catalog_items",
     ]
 
 
@@ -22,6 +23,7 @@ def test_get_dws_capabilities_with_metadata():
         CapabilityInfo(name="flow_semantic_versioning", metadata=""),
         CapabilityInfo(name="inline_flow_config_binding", metadata=""),
         CapabilityInfo(name="fetch_flow_config", metadata=""),
+        CapabilityInfo(name="fetch_ai_catalog_items", metadata=""),
     ]
 
 

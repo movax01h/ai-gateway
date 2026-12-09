@@ -136,13 +136,12 @@ class GitLabGraphQLError(Exception):
         )
 
 
-class _RetryableStatusError(Exception):
-    """Raised internally to trigger a retry when the executor returns a retryable HTTP status code.
+class RetryableStatusError(Exception):
+    """Raised inside an attempt so :data:`retry_on_transient_error` retries a GitLab answer with a retryable status.
 
-    This exception is never propagated to callers.  :meth:`ExecutorGitLabHttpClient._call` catches it
-    after all retry attempts are exhausted and converts it back to a :class:`GitLabHttpResponse`
-    carrying the original status code; :meth:`ExecutorGitLabHttpClient.graphql` converts it to a
-    descriptive :class:`Exception`.
+    Each caller converts it back after the last attempt: :meth:`ExecutorGitLabHttpClient._call` to a
+    :class:`GitLabHttpResponse` with the status, :meth:`ExecutorGitLabHttpClient.graphql` to an :class:`Exception`,
+    and the AI Catalog items pull to its last answer.
     """
 
     def __init__(self, status_code: int, body: str, headers: Any) -> None:
@@ -152,7 +151,8 @@ class _RetryableStatusError(Exception):
         self.headers = headers
 
 
-def _is_retryable_status(status_code: int) -> bool:
+def is_retryable_status(status_code: int) -> bool:
+    """Whether a GitLab answer with ``status_code`` is worth another attempt: any 5xx, a 401 or a 429."""
     return status_code >= 500 or status_code in _RETRYABLE_STATUS_CODES
 
 
@@ -266,7 +266,7 @@ class _WaitRetryAfter(wait_base):
 
         requested = (
             _RetryAfter(error.headers).seconds()
-            if isinstance(error, _RetryableStatusError)
+            if isinstance(error, RetryableStatusError)
             else None
         )
 
@@ -294,7 +294,7 @@ def _is_retryable_error(exc: BaseException) -> bool:
     # regardless of method.
     if isinstance(exc, ExecutorRequestTimeoutError):
         return exc.method.upper() in _TIMEOUT_RETRYABLE_METHODS
-    if isinstance(exc, (asyncio.TimeoutError, _RetryableStatusError)):
+    if isinstance(exc, (asyncio.TimeoutError, RetryableStatusError)):
         return True
     if isinstance(exc, Exception):
         message = str(exc).lower()
@@ -305,7 +305,7 @@ def _is_retryable_error(exc: BaseException) -> bool:
     return False
 
 
-_retry_on_transient_error = retry(
+retry_on_transient_error = retry(
     reraise=True,
     stop=stop_after_attempt(_MAX_RETRY_ATTEMPTS),
     wait=_WaitRetryAfter(
@@ -319,6 +319,27 @@ _retry_on_transient_error = retry(
     retry=retry_if_exception(_is_retryable_error),
     before_sleep=before_sleep_log(logger, logging.WARNING),
 )
+
+
+async def run_action_with_timeout(
+    outbox: Outbox, action: contract_pb2.Action, timeout: float
+) -> contract_pb2.ActionResponse:
+    """Send ``action`` to the executor and wait up to ``timeout`` seconds for its response.
+
+    On timeout the request is deregistered from the outbox before ``asyncio.TimeoutError`` propagates. Older
+    executors (Language Server before 8.20, VS Code before 6.49.7) don't echo ``requestID``, so the outbox hands
+    each of their responses to the first pending ``runHTTPRequest``. A timed-out request left registered would
+    take the response meant for its retry, and shift every later request in the session by one.
+    """
+    try:
+        return await asyncio.wait_for(
+            _execute_action_and_get_action_response({"outbox": outbox}, action),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError as error:
+        if action.requestID:
+            outbox.fail_action(action.requestID, error)
+        raise
 
 
 class ExecutorGitLabHttpClient(GitlabHttpClient):
@@ -354,7 +375,8 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
             # The executor is the client: one that never answers must not stall DWS,
             # e.g. before it reaches completion billing.
             try:
-                action_response = await self._run_http_action(
+                action_response = await run_action_with_timeout(
+                    self.outbox,
                     contract_pb2.Action(
                         runHTTPRequest=contract_pb2.RunHTTPRequest(
                             path=path, method=method, body=data
@@ -372,8 +394,8 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
                 )
                 raise ExecutorRequestTimeoutError(method, log_path, attempt_timeout)
             status_code = action_response.httpResponse.statusCode
-            if _is_retryable_status(status_code):
-                raise _RetryableStatusError(
+            if is_retryable_status(status_code):
+                raise RetryableStatusError(
                     status_code,
                     action_response.httpResponse.body,
                     action_response.httpResponse.headers,
@@ -390,14 +412,14 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
             )
 
         request = (
-            _retry_on_transient_error(_call_once)
+            retry_on_transient_error(_call_once)
             if retry_transient_errors
             else _call_once
         )
 
         try:
             return await request()
-        except _RetryableStatusError as exc:
+        except RetryableStatusError as exc:
             # All retry attempts exhausted.  Return the last response as a
             # regular response so callers can inspect the status code, matching
             # the pre-retry behaviour.
@@ -426,7 +448,8 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
 
         async def _graphql_once() -> str:
             try:
-                action_response = await self._run_http_action(
+                action_response = await run_action_with_timeout(
+                    self.outbox,
                     contract_pb2.Action(
                         runHTTPRequest=contract_pb2.RunHTTPRequest(
                             path="/api/graphql",
@@ -442,14 +465,14 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
             return self._graphql_response_body(action_response)
 
         request = (
-            _retry_on_transient_error(_graphql_once)
+            retry_on_transient_error(_graphql_once)
             if retry_transient_errors
             else _graphql_once
         )
 
         try:
             response = await request()
-        except _RetryableStatusError as exc:
+        except RetryableStatusError as exc:
             # All retry attempts exhausted.  GraphQL callers have no status code
             # to inspect, so surface the status in the message instead.
             raise Exception(
@@ -465,29 +488,6 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
             raise GitLabGraphQLError(data["errors"])
 
         return data["data"]
-
-    async def _run_http_action(
-        self, action: contract_pb2.Action, timeout: float
-    ) -> contract_pb2.ActionResponse:
-        """Send ``action`` to the executor and wait up to ``timeout`` seconds for its response.
-
-        On timeout the request is deregistered from the outbox before ``asyncio.TimeoutError`` propagates. Older
-        executors (Language Server before 8.20, VS Code before 6.49.7) don't echo ``requestID``, so the outbox hands
-        each of their responses to the first pending ``runHTTPRequest``. A timed-out request left registered would
-        take the response meant for its retry, and shift every later request in the session by one.
-        """
-        try:
-            return await asyncio.wait_for(
-                _execute_action_and_get_action_response(
-                    {"outbox": self.outbox}, action
-                ),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError as error:
-            # put_action assigns the request ID on this same Action object.
-            if action.requestID:
-                self.outbox.fail_action(action.requestID, error)
-            raise
 
     @staticmethod
     def _graphql_response_body(
@@ -507,8 +507,8 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
 
         if response_type == "httpResponse":
             status_code = action_response.httpResponse.statusCode
-            if _is_retryable_status(status_code):
-                raise _RetryableStatusError(
+            if is_retryable_status(status_code):
+                raise RetryableStatusError(
                     status_code,
                     action_response.httpResponse.body,
                     action_response.httpResponse.headers,
