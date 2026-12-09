@@ -169,9 +169,149 @@ class TestModelDetail:
         assert report["vulnerabilities"][0]["details"]["Model"]["value"] == (
             "Claude Sonnet 5.5 (standard scan effort)"
         )
+        # No discovery line here and no bound cap, so the message still names the effort.
         assert "Model: Claude Sonnet 5.5 (standard scan effort)" in [
             m["value"] for m in report["scan"]["messages"]
         ]
+
+    @staticmethod
+    def _set_model():
+        current_model_metadata_with_size_context.set(
+            TestModelDetail._by_tag("claude_sonnet_5_5_vertex")
+        )
+
+    @staticmethod
+    async def _written_report(bl_writer, **kwargs):
+        written = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runWriteFile"):
+                written["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        with patch.object(bl, "_execute_action", new_callable=AsyncMock) as execute:
+            execute.side_effect = _fake
+            await bl_writer._execute([{"file": "a.rb", "body": "x"}], **kwargs)
+        return written["contents"]
+
+    @pytest.mark.asyncio
+    async def test_the_model_message_sits_with_the_scan_disclosure(self, bl_writer):
+        self._set_model()
+        report = json.loads(await self._written_report(bl_writer))
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert "Model: Claude Sonnet 5.5" in values
+        assert values[-1].startswith(bl._ANCHOR_MESSAGE_PREFIX)
+
+    @pytest.mark.asyncio
+    async def test_the_model_message_keeps_the_level_when_no_other_line_states_it(
+        self, bl_writer
+    ):
+        self._set_model()
+        report = json.loads(await self._written_report(bl_writer, scan_effort="low"))
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
+
+    @pytest.mark.asyncio
+    async def test_the_model_message_leaves_the_level_to_the_discovery_line(
+        self, bl_writer
+    ):
+        self._set_model()
+        report = json.loads(
+            await self._written_report(
+                bl_writer,
+                scan_effort="low",
+                discovery_units=[{"name": "a", "files": ["a.rb"]}],
+            )
+        )
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert any(v.startswith("Discovery: effort low") for v in values)
+        assert "Model: Claude Sonnet 5.5" in values
+        assert not any("(low scan effort)" in v for v in values)
+
+    @pytest.mark.asyncio
+    async def test_the_model_message_keeps_the_level_when_the_stage_is_turned_off(
+        self, bl_writer
+    ):
+        # A stage that dispatched nothing emits a warning that names no level, so the
+        # model line has to keep it.
+        self._set_model()
+        report = json.loads(
+            await self._written_report(
+                bl_writer,
+                scan_effort="low",
+                review_coverage={
+                    "emitted": 10,
+                    "dispatched": 0,
+                    "completed": 0,
+                    "errored": 0,
+                    "unread": 0,
+                    "unit_noun": "file groups",
+                },
+            )
+        )
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert not any("This scan ran at the low effort level." in v for v in values)
+        assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
+
+    @pytest.mark.asyncio
+    async def test_the_model_message_keeps_the_level_when_a_findings_cap_binds(
+        self, bl_writer
+    ):
+        # The cap here is a findings cap, and `_file_group_cap_bound` only counts the
+        # file-group noun, so the model line keeps the level.
+        self._set_model()
+        report = json.loads(
+            await self._written_report(
+                bl_writer,
+                scan_effort="low",
+                triage_coverage={
+                    "emitted": 432,
+                    "dispatched": 150,
+                    "completed": 150,
+                    "errored": 0,
+                    "unread": 0,
+                    "unit_noun": "findings",
+                },
+            )
+        )
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
+
+    @pytest.mark.asyncio
+    async def test_the_model_message_keeps_the_level_for_an_undeclared_effort(
+        self, bl_writer
+    ):
+        # An effort the table does not know leaves `_model_detail` bare, so there is no
+        # level to drop and the line still names the model.
+        self._set_model()
+        report = json.loads(
+            await self._written_report(
+                bl_writer, scan_effort="turbo", review_coverage=_FILE_GROUP_CAP
+            )
+        )
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert "Model: Claude Sonnet 5.5" in values
+
+    @pytest.mark.asyncio
+    async def test_the_model_message_leaves_the_level_to_a_bound_cap_warning(
+        self, bl_writer
+    ):
+        self._set_model()
+        report = json.loads(
+            await self._written_report(
+                bl_writer, scan_effort="low", review_coverage=_FILE_GROUP_CAP
+            )
+        )
+        values = [m["value"] for m in report["scan"]["messages"]]
+
+        assert any("This scan ran at the low effort level." in v for v in values)
+        assert "Model: Claude Sonnet 5.5" in values
 
     @pytest.mark.asyncio
     async def test_execute_writes_no_row_when_no_metadata_reached_the_run(
@@ -315,8 +455,9 @@ class TestBuildReport:
         assert "reviewed_files" not in scan
 
     def test_the_model_row_names_the_model_and_effort(self, bl_writer):
+        # `model` is the bare name; the row adds the effort from `scan_effort`.
         report = bl_writer._build_report(
-            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low scan effort)"
+            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5", scan_effort="low"
         )
 
         assert report["vulnerabilities"][0]["details"] == {
@@ -326,15 +467,6 @@ class TestBuildReport:
                 "value": "Claude Sonnet 5.5 (low scan effort)",
             }
         }
-
-    def test_the_model_message_sits_with_the_scan_disclosure(self, bl_writer):
-        scan = bl_writer._build_report(
-            _parsed([{"file": "a.py"}]), model="Claude Sonnet 5.5 (low scan effort)"
-        )["scan"]
-        values = [m["value"] for m in scan["messages"]]
-
-        assert "Model: Claude Sonnet 5.5 (low scan effort)" in values
-        assert values[-1].startswith(bl._ANCHOR_MESSAGE_PREFIX)
 
     def test_empty_body_defaults_to_finding_name(self, bl_writer):
         report = _build_report(bl_writer, [{"file": "a.py"}])
