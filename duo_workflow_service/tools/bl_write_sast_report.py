@@ -965,6 +965,7 @@ def _coverage_sentences(
     unread: int = 0,
     stage_label: Optional[str] = None,
     scan_effort: Optional[str] = None,
+    refused: int = 0,
 ) -> dict:
     """Human-readable coverage sentences for the stage: `summary`, and `truncation`/`loss` when they apply.
 
@@ -995,8 +996,10 @@ def _coverage_sentences(
         parts = []
         if unread:
             parts.append(f"{unread} returned an answer that could not be read")
-        if errored:
-            parts.append(f"{errored} failed")
+        if refused:
+            parts.append(f"{refused} skipped: the model refused to review them")
+        if errored > refused:
+            parts.append(f"{errored - refused} failed")
         out["loss"] = (
             f"{lost} of {dispatched} {noun} are missing from the results "
             f"({'; '.join(parts)})."
@@ -1027,7 +1030,7 @@ def _coverage_messages(
             continue
         if not all(
             isinstance(record.get(key) or 0, int)
-            for key in ("completed", "errored", "unread")
+            for key in ("completed", "errored", "unread", "refused")
         ):
             continue
         sentences = _coverage_sentences(
@@ -1039,6 +1042,7 @@ def _coverage_messages(
             unread=record.get("unread") or 0,
             stage_label=record.get("stage_label") or None,
             scan_effort=scan_effort,
+            refused=record.get("refused") or 0,
         )
         messages.append({"level": "info", "value": sentences["summary"]})
         # A cap that bound is a CHOICE; findings the pipeline produced and then
