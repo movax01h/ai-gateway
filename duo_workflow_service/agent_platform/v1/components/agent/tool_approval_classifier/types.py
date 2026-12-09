@@ -91,7 +91,8 @@ class ToolApprovalRequest:
         calling_agent: The component that made the call.
         goal: The session's first request, bounded. For a subagent, the parent agent's delegation prompt. ``None`` when
             the flow has none.
-        display_message: How the call is shown to the human, when the tool renders one, in full.
+        display_message: How the call is shown to the human, when the tool renders one, bounded. It's rendered from
+            the arguments, so ``tool_args_json`` holds the full call.
         user_messages: The latest ``HumanMessage`` texts in the agent's history, oldest first, each bounded. See above
             for who writes them.
         recent_actions: The agent's latest tool calls before the pending one, as ``name {args}``, oldest first, each
