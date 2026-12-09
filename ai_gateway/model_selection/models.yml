@@ -1626,11 +1626,6 @@ models:
     max_context_tokens: 1_000_000  # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
     supports_vision: false  # 2026-12-04 - text-only input per the Bedrock model card
     model_class_provider: litellm
-    prompt_params:
-      # Bedrock rejects a cache point after a tool result for this model, so only the system prompt is cached.
-      cache_control_injection_points:
-        - location: message
-          index: 0
     params:
       model: bedrock/global.amazon.ergo-1.0
       custom_llm_provider: bedrock

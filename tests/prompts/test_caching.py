@@ -12,6 +12,7 @@ from ai_gateway.prompts.caching import (
     CACHE_CONTROL_INJECTION_POINTS_KEY,
     REQUIRE_PROMPT_CACHING_ENABLED_IN_REQUEST,
     CacheControlInjectionPointsConverter,
+    caches_conversation_history,
     default_cache_control_injection_points,
     filter_cache_control_injection_points,
     merges_system_messages,
@@ -25,6 +26,22 @@ def reset_prompt_cache_context():
     """Reset the prompt-caching ContextVar after each test to keep the suite order-independent."""
     yield
     set_prompt_caching_enabled_to_current_request(None)
+
+
+def _definition(
+    family: list[str],
+    uses_cache_breakpoints: bool = False,
+    base_model: str | None = None,
+):
+    return ChatLiteLLMDefinition(
+        name="Test model",
+        gitlab_identifier="test_model",
+        max_context_tokens=200000,
+        family=family,
+        uses_cache_breakpoints=uses_cache_breakpoints,
+        base_model=base_model,
+        params=ChatLiteLLMParams(model="test-model"),
+    )
 
 
 class TestFilterCacheControlInjectionPoints:
@@ -131,6 +148,39 @@ class TestFilterCacheControlInjectionPoints:
 
         assert CACHE_CONTROL_INJECTION_POINTS_KEY not in model_kwargs
 
+    @pytest.mark.parametrize(
+        "llm_definition,expected_cache_control_injection_points",
+        [
+            (
+                _definition([], base_model="amazon_ergo_1_0"),
+                [{"location": "message", "index": 0}],
+            ),
+            (
+                _definition(["claude"], base_model="claude_sonnet_5_5"),
+                [
+                    {"location": "message", "index": 0},
+                    {"location": "message", "index": -1},
+                ],
+            ),
+        ],
+    )
+    def test_filter_drops_history_point_for_system_prefix_only_models(
+        self, llm_definition, expected_cache_control_injection_points
+    ):
+        model_kwargs = {
+            CACHE_CONTROL_INJECTION_POINTS_KEY: [
+                {"location": "message", "index": 0},
+                {"location": "message", "index": -1},
+            ]
+        }
+
+        filter_cache_control_injection_points(model_kwargs, llm_definition)
+
+        assert (
+            model_kwargs[CACHE_CONTROL_INJECTION_POINTS_KEY]
+            == expected_cache_control_injection_points
+        )
+
 
 class TestDefaultCacheControlInjectionPoints:
     def test_always_includes_history_cache_breakpoint(self):
@@ -151,6 +201,13 @@ class TestDefaultCacheControlInjectionPoints:
         result = default_cache_control_injection_points(system_prefix_index=1)
 
         assert result[0] == {"location": "message", "index": 1}
+
+    def test_skips_history_breakpoint_when_history_is_not_cached(self):
+        result = default_cache_control_injection_points(
+            system_prefix_index=1, cache_history=False
+        )
+
+        assert result == [{"location": "message", "index": 1}]
 
 
 class TestDefaultCacheControlAppliedToPrompts:
@@ -323,6 +380,64 @@ class TestDefaultCacheControlAppliedToPrompts:
 
         model_kwargs = Prompt._build_model_kwargs(
             params=PromptParams(timeout=60),
+            model_metadata=model_metadata,
+            has_prompt=True,
+            model_class_provider=ModelClassProvider.LITE_LLM,
+        )
+
+        assert CACHE_CONTROL_INJECTION_POINTS_KEY not in model_kwargs
+
+    def test_ergo_on_bedrock_caches_only_the_system_prefix(self):
+        """Bedrock rejects a cache point after a tool result for Amazon Ergo 1.0, so the history breakpoint is dropped
+        even when the request enables prompt caching."""
+        set_prompt_caching_enabled_to_current_request("true")
+
+        model_metadata = Mock()
+        model_metadata.llm_definition = _definition([], base_model="amazon_ergo_1_0")
+        model_metadata.to_params.return_value = {"custom_llm_provider": "bedrock"}
+
+        model_kwargs = Prompt._build_model_kwargs(
+            params=PromptParams(timeout=60),
+            model_metadata=model_metadata,
+            has_prompt=True,
+            model_class_provider=ModelClassProvider.LITE_LLM,
+        )
+
+        assert model_kwargs[CACHE_CONTROL_INJECTION_POINTS_KEY] == [
+            {"location": "message", "index": 0},
+        ]
+
+    def test_ergo_drops_a_history_point_that_the_prompt_sets(self):
+        set_prompt_caching_enabled_to_current_request("true")
+
+        model_metadata = Mock()
+        model_metadata.llm_definition = _definition([], base_model="amazon_ergo_1_0")
+        model_metadata.to_params.return_value = {"custom_llm_provider": "bedrock"}
+
+        model_kwargs = Prompt._build_model_kwargs(
+            params=PromptParams(
+                cache_control_injection_points=[
+                    {"location": "message", "index": 0},
+                    {"location": "message", "index": -1},
+                ]
+            ),
+            model_metadata=model_metadata,
+            has_prompt=True,
+            model_class_provider=ModelClassProvider.LITE_LLM,
+        )
+
+        assert model_kwargs[CACHE_CONTROL_INJECTION_POINTS_KEY] == [
+            {"location": "message", "index": 0},
+        ]
+
+    def test_ergo_keeps_a_prompt_that_disables_caching(self):
+        """A prompt's own `cache_control_injection_points: []` still wins on Ergo, as on every other model."""
+        model_metadata = Mock()
+        model_metadata.llm_definition = _definition([], base_model="amazon_ergo_1_0")
+        model_metadata.to_params.return_value = {"custom_llm_provider": "bedrock"}
+
+        model_kwargs = Prompt._build_model_kwargs(
+            params=PromptParams(cache_control_injection_points=[]),
             model_metadata=model_metadata,
             has_prompt=True,
             model_class_provider=ModelClassProvider.LITE_LLM,
@@ -541,18 +656,18 @@ class TestShouldInjectDefaultCacheControl:
         )
 
 
-def _definition(
-    family: list[str],
-    uses_cache_breakpoints: bool = False,
-):
-    return ChatLiteLLMDefinition(
-        name="Test model",
-        gitlab_identifier="test_model",
-        max_context_tokens=200000,
-        family=family,
-        uses_cache_breakpoints=uses_cache_breakpoints,
-        params=ChatLiteLLMParams(model="test-model"),
+class TestCachesConversationHistory:
+    @pytest.mark.parametrize(
+        ("llm_definition", "expected"),
+        [
+            (_definition([], base_model="amazon_ergo_1_0"), False),
+            (_definition(["claude"], base_model="claude_sonnet_5_5"), True),
+            (_definition([]), True),
+            (None, True),
+        ],
     )
+    def test_caches_conversation_history(self, llm_definition, expected):
+        assert caches_conversation_history(llm_definition) is expected
 
 
 class TestMergesSystemMessages:
