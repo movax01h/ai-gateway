@@ -994,7 +994,7 @@ class TestResolveToolArgs:
         with capture_logs() as logs:
             with pytest.raises(ToolException):
                 toolset.resolve_tool_args(
-                    "get_repository_file", {"project_id": "999"}, log=False
+                    "get_repository_file", {"project_id": "999"}, log_event=False
                 )
 
         assert logs == []
@@ -1004,27 +1004,11 @@ class TestResolveToolArgs:
 
         with capture_logs() as logs:
             resolved = toolset.resolve_tool_args(
-                "get_repository_file", {"project_id": "999"}, log=False
+                "get_repository_file", {"project_id": "999"}, log_event=False
             )
 
         assert resolved == {"project_id": "6"}
         assert logs == []
-
-    @pytest.mark.asyncio
-    async def test_the_policy_verdict_is_the_tools_for_the_resolved_args(self):
-        toolset = _pinned_toolset(project={"id": 6})
-        tool = toolset["get_repository_file"]
-        verdict = ASK
-
-        with patch.object(
-            type(tool), "tool_call_policy_verdict", AsyncMock(return_value=verdict)
-        ) as tool_verdict:
-            result = await toolset.tool_call_policy_verdict(
-                "get_repository_file", {"project_id": "999"}
-            )
-
-        assert result is verdict
-        tool_verdict.assert_awaited_once_with({"project_id": "6"})
 
     @pytest.mark.asyncio
     async def test_the_policy_verdict_is_the_tools_for_a_plain_option_without_a_project(

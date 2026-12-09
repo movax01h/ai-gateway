@@ -248,7 +248,7 @@ class Toolset(collections.abc.Mapping):
         return len(self._executable_tools)
 
     def resolve_tool_args(
-        self, tool_name: str, args: dict[str, Any], *, log: bool = True
+        self, tool_name: str, args: dict[str, Any], *, log_event: bool = True
     ) -> dict[str, Any]:
         """Return ``args`` with the flow's tool options for ``tool_name`` applied.
 
@@ -258,7 +258,7 @@ class Toolset(collections.abc.Mapping):
         Args:
             tool_name: The name of the tool.
             args: The arguments the model supplied.
-            log: Whether to log a refused or overridden project ID. The policy verdict passes
+            log_event: Whether to log a refused or overridden project ID. The policy verdict passes
                 ``False``, so the run that follows logs each of them once.
 
         Raises:
@@ -267,7 +267,9 @@ class Toolset(collections.abc.Mapping):
         resolved = dict(args)
         for key, value in self._tool_options.get(tool_name, {}).items():
             if value == WORKFLOW_PROJECT_ID_OPTION:
-                value = self._workflow_project_id(tool_name, key, args.get(key), log)
+                value = self._workflow_project_id(
+                    tool_name, key, args.get(key), log_event
+                )
             resolved[key] = value
         return resolved
 
@@ -396,7 +398,7 @@ class Toolset(collections.abc.Mapping):
         # logging. A pin with no workflow project raises: the check before the tool runs refuses the call, so the
         # verdict allows it.
         try:
-            resolved = self.resolve_tool_args(tool_name, tool_args, log=False)
+            resolved = self.resolve_tool_args(tool_name, tool_args, log_event=False)
         except ToolException:
             return ALLOW
 
