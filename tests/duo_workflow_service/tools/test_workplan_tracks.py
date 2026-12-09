@@ -664,6 +664,36 @@ class TestPublish:
         assert "note_posted" not in result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("revised_plan", "revised_tracks", "status"),
+        [
+            # The revised plan has text: its tracks are the tracks, also when it has none.
+            ("## Revised", SERVERS, "published"),
+            ("## Revised", None, "skipped"),
+            # No revised plan: the first tracks, whatever the revision carries.
+            (None, None, "published"),
+            (" \n", [], "published"),
+        ],
+    )
+    async def test_the_tracks_of_a_revised_plan_replace_the_first_ones(
+        self, revised_plan, revised_tracks, status
+    ):
+        fake = FakeGitLab()
+        first = [_track("only", ["x"])] if revised_tracks else SERVERS
+
+        result = json.loads(
+            await _tool(fake)._arun(
+                url=PARENT_URL,
+                tracks=[t.model_dump() for t in first],
+                revised_plan=revised_plan,
+                revised_tracks=revised_tracks
+                and [t.model_dump() for t in revised_tracks],
+            )
+        )
+
+        assert result["status"] == status
+
+    @pytest.mark.asyncio
     async def test_creates_tracks_in_order_with_blocked_by_links(self):
         fake = FakeGitLab()
 
@@ -1417,6 +1447,30 @@ class TestDisplayMessage:
         )
         assert tool.format_display_message(args) == (
             "Publish 5 tracks of the Workplan as child work items"
+        )
+
+    @pytest.mark.parametrize(
+        ("revised_plan", "revised_tracks", "count"),
+        [
+            # As the tool picks them: the tracks of a revised plan with text, also when it has none.
+            ("## Revised", [_track("only", ["x"])], 1),
+            ("## Revised", None, 0),
+            (" \n", [_track("only", ["x"])], 5),
+        ],
+    )
+    def test_counts_the_tracks_of_the_plan_that_is_published(
+        self, revised_plan, revised_tracks, count
+    ):
+        tool = WorkplanPublishTracks(metadata={})
+        args = WorkplanPublishTracksInput(
+            url=PARENT_URL,
+            tracks=SERVERS,
+            revised_plan=revised_plan,
+            revised_tracks=revised_tracks,
+        )
+
+        assert tool.format_display_message(args) == (
+            f"Publish {count} tracks of the Workplan as child work items"
         )
 
     def test_a_response_that_is_not_json_reads_as_no_status(self):

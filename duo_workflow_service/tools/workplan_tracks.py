@@ -34,6 +34,7 @@ from duo_workflow_service.tools.work_items.queries.graphql_queries import (
     GET_WORKPLAN_TRACKS_LINKS_QUERY,
     GET_WORKPLAN_TRACKS_PARENT_QUERY,
 )
+from duo_workflow_service.tools.workplan_readiness import has_revised_plan
 
 __all__ = [
     "WorkplanPublishTracks",
@@ -83,6 +84,16 @@ class WorkplanPublishTracksInput(BaseModel):
     tracks: Optional[List[WorkplanTrack]] = Field(
         default=None,
         description="The tracks of the plan. Fewer than two tracks creates nothing.",
+    )
+    revised_plan: Optional[str] = Field(
+        default=None,
+        description="The revised plan, in a flow that revises the plan once. When it has text, `revised_tracks` "
+        "are the tracks of the plan, and `tracks` are not used.",
+    )
+    revised_tracks: Optional[List[WorkplanTrack]] = Field(
+        default=None,
+        description="The tracks of the revised plan. Used only with a `revised_plan` that has text, also when "
+        "there are none.",
     )
 
 
@@ -540,10 +551,26 @@ class WorkplanPublishTracks(WorkItemBaseTool):
     # text, which users can write.
     trust_level: ToolTrustLevel = ToolTrustLevel.UNTRUSTED_USER_CONTENT
 
+    @staticmethod
+    def _tracks_of_the_plan(
+        tracks: Optional[List[Any]],
+        revised_plan: Optional[str],
+        revised_tracks: Optional[List[Any]],
+    ) -> Optional[List[Any]]:
+        """The tracks of the plan that was scored and written: a revised plan with no tracks has none."""
+        return revised_tracks if has_revised_plan(revised_plan) else tracks
+
     def format_display_message(
         self, args: Any, tool_response: Any = None
     ) -> Optional[str]:
-        tracks = getattr(args, "tracks", None) or []
+        tracks = (
+            self._tracks_of_the_plan(
+                getattr(args, "tracks", None),
+                getattr(args, "revised_plan", None),
+                getattr(args, "revised_tracks", None),
+            )
+            or []
+        )
         try:
             status = json.loads(tool_response).get("status") if tool_response else None
         except (TypeError, ValueError):
@@ -556,8 +583,16 @@ class WorkplanPublishTracks(WorkItemBaseTool):
         self,
         url: Optional[str] = None,
         tracks: Optional[List[Any]] = None,
+        revised_plan: Optional[str] = None,
+        revised_tracks: Optional[List[Any]] = None,
         **_kwargs: Any,
     ) -> str:
+        return await self._publish(
+            url=url,
+            tracks=self._tracks_of_the_plan(tracks, revised_plan, revised_tracks),
+        )
+
+    async def _publish(self, url: Optional[str], tracks: Optional[List[Any]]) -> str:
         parsed = [
             track
             if isinstance(track, WorkplanTrack)

@@ -1,0 +1,41 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "rs_falsifier_result_response",
+    "description": "Structured output for the readiness-score falsifier (red team): the single most damaging gating defect, the cheapest experiment that settles it, and the plan's other weaknesses. 2.0.0 drops `evaluator`, `confidence` and `pros`, which only the cross-examination of 1.0.0 read.",
+    "type": "object",
+    "properties": {
+        "defect_class": {
+            "type": "string",
+            "description": "The class of the most damaging gating defect. Use 'none' only when you genuinely found no gating-class defect; do not invent one.",
+            "enum": [
+                "unverified-causal-premise",
+                "wrong-target",
+                "wrong-root-cause",
+                "criteria-pass-bug-persists",
+                "none"
+            ]
+        },
+        "defect": {
+            "type": "string",
+            "description": "The single most damaging defect. At most 200 characters. Empty string when defect_class is 'none'."
+        },
+        "falsification": {
+            "type": "string",
+            "description": "The cheapest experiment (minutes, not hours) that settles the defect. At most 200 characters. Empty string when defect_class is 'none'."
+        },
+        "cons": {
+            "type": "array",
+            "description": "The plan's other genuine weaknesses, most damaging first. The scorer reads them and decides which become review points. Only ones you actually found: an empty list is a correct answer.",
+            "items": {
+                "type": "string",
+                "description": "One weakness. At most 140 characters."
+            }
+        }
+    },
+    "required": [
+        "defect_class",
+        "defect",
+        "falsification",
+        "cons"
+    ]
+}
