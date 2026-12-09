@@ -26,6 +26,9 @@ ENABLE_DUO_WORKFLOW_SERVICE: "true"
 AIGW_GOOGLE_CLOUD_PLATFORM__PROJECT: "gitlab-ai-framework-stage"
 DUO_WORKFLOW__VERTEX_LOCATION: "global"
 DUO_WORKFLOW_SHUTDOWN_GRACE_PERIOD_S: 5
+# End bl_security streams with a resumable stop before the 3600 s Cloud Run
+# request timeout cuts them. Unset turns the limit off.
+DUO_WORKFLOW_STREAM_LIMIT_S: 3420
 AIGW_VERTEX_SEARCH__FALLBACK_DATASTORE_VERSION: "17.6"
 AIGW_BILLING_EVENT__ENABLED: "true"
 AIGW_BILLING_EVENT__ENDPOINT: "https://billing.stgsub.gitlab.net"

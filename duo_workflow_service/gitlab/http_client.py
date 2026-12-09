@@ -12,6 +12,20 @@ from duo_workflow_service.tracking.errors import log_exception
 # Setup logger
 logger = logging.getLogger(__name__)
 
+# Substring of the ToolException raised when Workhorse aborts a `runHTTPRequest`
+# action because the upstream Rails response didn't fit within a single gRPC
+# message. See `ActionResponseBodyLimit` / `nullResponseWriter` in
+# workhorse/internal/ai_assist/duoworkflow/actions.go: Workhorse deliberately
+# aborts (rather than truncates) oversized responses, since gRPC itself caps
+# message size at 4MB. It surfaces for list pages whose size is bounded by item
+# *count*, not by response *byte size*.
+_RESPONSE_SIZE_LIMIT_ERROR_MARKER = "exceeded size limit"
+
+
+def is_response_size_limit_error(exc: BaseException) -> bool:
+    """Whether `exc` is Workhorse's oversized gRPC-message guard tripping."""
+    return _RESPONSE_SIZE_LIMIT_ERROR_MARKER in str(exc)
+
 
 class GitLabHttpResponse:
     def __init__(

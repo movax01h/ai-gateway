@@ -89,6 +89,7 @@ from duo_workflow_service.flow_request import (
     normalize_flow_request,
 )
 from duo_workflow_service.gitlab.gitlab_api import extract_id_from_global_id
+from duo_workflow_service.gitlab.mailbox import MailboxListError
 from duo_workflow_service.interceptors.authentication_interceptor import (
     AuthenticationInterceptor,
     oidc_gitlab_url,
@@ -1362,6 +1363,11 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 # details: it varies per request and can carry conversation content.
                 context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
                 context.set_details(CreatedWorkflowHasCheckpoints.DETAILS)
+            elif isinstance(workflow.last_error, MailboxListError):
+                # GitLab could not list the session's messages: a fault on its side, not bad input. Not UNAVAILABLE,
+                # which has Workhorse tell the client to reconnect, and the reconnect would list again at once.
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(str(workflow.last_error))
             elif workflow.last_error and isinstance(
                 workflow.last_error, InvalidRequestException
             ):
