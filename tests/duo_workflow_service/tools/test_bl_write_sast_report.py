@@ -1466,7 +1466,9 @@ class TestScanCoverageIsDisclosedInTheReport:
             {"level": "warn", "value": bl._COVERAGE_UNAVAILABLE}
         ]
 
-    @pytest.mark.parametrize("key", ["emitted", "completed", "errored", "unread"])
+    @pytest.mark.parametrize(
+        "key", ["emitted", "completed", "errored", "refused", "unread"]
+    )
     def test_a_record_with_a_non_integer_count_contributes_nothing(
         self, bl_writer, key
     ):

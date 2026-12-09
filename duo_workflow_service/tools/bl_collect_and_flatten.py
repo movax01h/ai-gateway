@@ -4,7 +4,7 @@ Publishes two keys:
 
 - `final_answer`: the list of the finding dicts of every readable unit
     answer, flattened in unit order.
-- `coverage`: the per-stage counts (emitted/dispatched/completed/errored/unread)
+- `coverage`: the per-stage counts (emitted/dispatched/completed/errored/refused/unread, where `refused` is a subset of `errored`)
     and the stage's `unit_noun` and `stage_label`. `bl_write_sast_report` turns them into the
     report's coverage sentences.
 """
