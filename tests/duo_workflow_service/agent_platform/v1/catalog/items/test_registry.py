@@ -268,6 +268,45 @@ class TestWithAiCatalogAgents:
         assert updated.ai_catalog_skipped_reason == "duo_features_disabled"
 
 
+class TestWithWorkspaceAgents:
+    def test_binds_the_agents_in_place_of_its_own_and_keeps_them_to_save(self):
+        items = CatalogItems(
+            workspace_agents=[_agent(name="starter")],
+            ai_catalog_agents=[_catalog_agent()],
+        )
+
+        updated = items.with_workspace_agents([_agent(name="puller")])
+
+        assert (
+            updated.workspace_agents
+            == CatalogItems(workspace_agents=[_agent(name="puller")]).workspace_agents
+        )
+        assert updated.ai_catalog_agents == items.ai_catalog_agents
+        assert updated.saved_state == {"workspace_agents": [_agent(name="puller")]}
+        # A later copy keeps the save, and the items it was bound on keep their agents and save nothing.
+        assert updated.with_ai_catalog_agents([]).saved_state == updated.saved_state
+        assert items == CatalogItems(
+            workspace_agents=[_agent(name="starter")],
+            ai_catalog_agents=[_catalog_agent()],
+        )
+
+    @pytest.mark.parametrize(
+        "agents",
+        [
+            [_agent(name="")],
+            [
+                _agent(name=f"a{i}")
+                for i in range(CatalogItems.MAX_WORKSPACE_AGENTS + 1)
+            ],
+            [_agent(), _agent()],
+        ],
+        ids=["an invalid field", "over the limit", "duplicate names"],
+    )
+    def test_validates_the_agents_as_a_start_request(self, agents):
+        with pytest.raises(CatalogItemsError):
+            CatalogItems().with_workspace_agents(agents)
+
+
 class TestDescribe:
     @pytest.mark.parametrize(
         ("err", "message"),

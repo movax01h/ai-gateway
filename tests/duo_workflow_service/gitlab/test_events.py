@@ -1,7 +1,8 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from duo_workflow_service.audit_events.context import audit_collector_context
 from duo_workflow_service.gitlab.events import get_event
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 
@@ -58,6 +59,34 @@ async def test_get_events_with_ack():
         path="/api/v4/ai/duo_workflows/workflows/123/events/1",
         body='{"event_status": "delivered"}',
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_data, expected_content",
+    [
+        ({"id": 1, "event_type": "message", "message": "hello"}, "hello"),
+        ({"id": 1, "event_type": "message", "message": None}, ""),
+        ({"id": 1, "event_type": "message"}, ""),
+    ],
+)
+async def test_get_events_captures_audit_event(event_data, expected_content):
+    gitlab_client = AsyncMock()
+    gitlab_client.aget = AsyncMock(
+        return_value=GitLabHttpResponse(status_code=200, body=[event_data])
+    )
+    collector = Mock()
+    token = audit_collector_context.set(collector)
+
+    try:
+        event = await get_event(gitlab_client, "123", ack=False)
+    finally:
+        audit_collector_context.reset(token)
+
+    assert event == event_data
+    captured = collector.capture.call_args.args[0]
+    assert captured.content == expected_content
+    assert captured.content_length == len(expected_content)
 
 
 @pytest.mark.asyncio
