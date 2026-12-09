@@ -44,37 +44,40 @@ LEGACY_WORKFLOWS = [
     "issue_to_merge_request",
 ]
 
-V1_FLOW_REGISTRY_CONFIG_DIR = "duo_workflow_service/agent_platform/v1/flows/configs/"
-FLOW_REGISTRY_CONFIG_DIRS = [
-    "duo_workflow_service/agent_platform/experimental/flows/configs/",
-    V1_FLOW_REGISTRY_CONFIG_DIR,
+# Each tier's legacy root and the glob for the configs of moved features, which sit under
+# ai/features/<domain>/<feature>/config/ (v1) and config/experimental/ (experimental).
+# Experimental comes first, so it is documented before the v1 copy of the same version.
+FLOW_REGISTRY_TIERS = [
+    (
+        "duo_workflow_service/agent_platform/experimental/flows/configs/",
+        "ai/features/*/*/config/experimental/*.yml",
+    ),
+    (
+        "duo_workflow_service/agent_platform/v1/flows/configs/",
+        "ai/features/*/*/config/*.yml",
+    ),
 ]
-
-# Moved features keep their flow configs under ai/features/<domain>/<feature>/config/.
-FEATURE_CONFIG_GLOB = "ai/features/*/*/config/*.yml"
 
 
 def flow_registry_entries() -> list[tuple[str, Path]]:
-    """Collect the flow configs to document, one entry per (flow, version).
+    """Collect the flow configs to document, one entry per (flow, version) in each tier.
 
     Returns:
-        Alphabetically sorted ``(flow_name, config_path)`` pairs. A v1 legacy-root
-        copy wins a (flow, version) collision, matching runtime precedence. Only
-        v1 feature configs (``config/*.yml``) are collected, so an experimental
-        config never shadows one.
+        Alphabetically sorted ``(flow_name, config_path)`` pairs. Within a tier, the
+        legacy-root copy wins a (flow, version) collision, matching runtime precedence.
     """
     entries: list[tuple[str, Path]] = []
-    seen_versions = set()
-    for flow_registry_dir in FLOW_REGISTRY_CONFIG_DIRS:
-        for config_file in sorted(Path(flow_registry_dir).glob("*/*.yml")):
-            if flow_registry_dir == V1_FLOW_REGISTRY_CONFIG_DIR:
-                seen_versions.add((config_file.parent.name, config_file.stem))
+    for legacy_dir, feature_glob in FLOW_REGISTRY_TIERS:
+        seen_versions = set()
+        for config_file in sorted(Path(legacy_dir).glob("*/*.yml")):
+            seen_versions.add((config_file.parent.name, config_file.stem))
             entries.append((config_file.parent.name, config_file))
-    for config_file in sorted(Path(".").glob(FEATURE_CONFIG_GLOB)):
-        flow_name = config_file.parent.parent.name
-        if (flow_name, config_file.stem) in seen_versions:
-            continue
-        entries.append((flow_name, config_file))
+        for config_file in sorted(Path(".").glob(feature_glob)):
+            # ai/features/<domain>/<feature>/...
+            flow_name = config_file.parts[3]
+            if (flow_name, config_file.stem) in seen_versions:
+                continue
+            entries.append((flow_name, config_file))
     return sorted(entries, key=lambda entry: (entry[0], entry[1].stem))
 
 
