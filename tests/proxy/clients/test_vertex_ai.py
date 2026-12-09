@@ -185,7 +185,7 @@ def test_allowed_upstream_models_includes_anthropic():
     allowed_models = _load_allowed_upstream_models()
 
     assert "text-embedding-005" in allowed_models
-    assert "claude-sonnet-4-5@20250929" in allowed_models
+    assert "claude-sonnet-4-5@20250929" not in allowed_models
 
     # Newer Vertex model IDs carry neither an @version nor a -vertex suffix,
     # which the previous name-shape heuristic silently excluded.
@@ -210,7 +210,7 @@ def test_allowed_upstream_models_includes_anthropic():
         ("google", "gemini-4-neon", "streamGenerateContent?alt=sse"),
         ("google", "gemini-3.8-flash", "streamGenerateContent?alt=sse"),
         ("google", "gemini-3.5-flash", "streamGenerateContent?alt=sse"),
-        ("anthropic", "claude-sonnet-4-5@20250929", "streamRawPredict"),
+        ("anthropic", "claude-sonnet-4-6", "streamRawPredict"),
     ],
 )
 async def test_models_yml_vertex_location_selects_global_endpoint(
@@ -298,7 +298,7 @@ def test_upstream_locations_only_cover_vertex_proxy_models():
     assert locations["gemini-4-carbon"] == "global"
     assert locations["gemini-4-hydrogen"] == "global"
     assert locations["gemini-4-neon"] == "global"
-    assert locations["claude-sonnet-4-5@20250929"] == "global"
+    assert locations["claude-sonnet-4-6"] == "global"
     # Not tagged for the Vertex proxy, even though it sets vertex_location.
     assert "claude-opus-5-5" not in locations
     # Legacy text models have no model-level location.
@@ -468,7 +468,7 @@ class TestStreamFlagDetection:
             # Anthropic models - stream based on request body
             (
                 "http://0.0.0.0:5052/v1/proxy/vertex-ai/v1/projects/PROJECT/"
-                "locations/LOCATION/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict",
+                "locations/LOCATION/publishers/anthropic/models/claude-sonnet-4-6:streamRawPredict",
                 {
                     "anthropic_version": "vertex-2023-10-16",
                     "messages": [{"role": "user", "content": "test"}],
@@ -479,7 +479,7 @@ class TestStreamFlagDetection:
             ),
             (
                 "http://0.0.0.0:5052/v1/proxy/vertex-ai/v1/projects/PROJECT/"
-                "locations/LOCATION/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict",
+                "locations/LOCATION/publishers/anthropic/models/claude-sonnet-4-6:streamRawPredict",
                 {
                     "anthropic_version": "vertex-2023-10-16",
                     "messages": [{"role": "user", "content": "test"}],
@@ -563,12 +563,12 @@ class TestUpstreamPathGeneration:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "refs,allowed",
-    [(["claude_sonnet_4_5_20250929"], True), (["claude_fable_5"], False)],
+    [(["claude_sonnet_4_6"], True), (["claude_fable_5"], False)],
 )
 async def test_model_allowlist(vertex_factory, request_factory, refs, allowed):
     request = request_factory(
         request_url="http://0.0.0.0:5052/v1/proxy/vertex-ai/v1/projects/PROJECT/"
-        "locations/LOCATION/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict",
+        "locations/LOCATION/publishers/anthropic/models/claude-sonnet-4-6:streamRawPredict",
         request_body=b'{"messages": []}',
     )
     request.user = CloudConnectorUser(
@@ -580,7 +580,7 @@ async def test_model_allowlist(vertex_factory, request_factory, refs, allowed):
         with patch("ai_gateway.proxy.clients.vertex_ai.access_token"):
             model = await vertex_factory.factory(request)
 
-        assert model.model_name == "claude-sonnet-4-5@20250929"
+        assert model.model_name == "claude-sonnet-4-6"
     else:
         with pytest.raises(fastapi.HTTPException) as excinfo:
             await vertex_factory.factory(request)

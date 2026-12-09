@@ -31,7 +31,6 @@ def shipped_config_fixture() -> ModelSelectionConfig:
         ),
         ("bedrock/us.anthropic.claude-sonnet-4-5-20250929", None),
         ("vertex_ai/claude-sonnet-4-6@default", "claude_sonnet_4_6_vertex"),
-        ("vertex_ai/claude-sonnet-4-5@20250929", "claude_sonnet_4_5_20250929_vertex"),
         ("vertex_ai/gemini-3.5-flash", "gemini_3_5_flash_vertex"),
         ("vertex_ai/gemini-3.7-flash", "gemini_3_7_flash_vertex"),
         ("anthropic/claude-sonnet-4-6", "claude_sonnet_4_6"),
