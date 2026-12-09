@@ -616,6 +616,23 @@ async def test_other_triggers_are_classified_by_the_resource(event_type):
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("flag_on", "routable_context")
 @pytest.mark.parametrize(
+    ("event_type", "trigger_event"),
+    [
+        ("mention", "mention"),
+        ("assign", "assign"),
+        (None, None),
+        ("not an event name", None),
+    ],
+)
+async def test_the_decision_records_the_trigger_event(event_type, trigger_event):
+    decision, _ = await _route_triggered("large", _triggered_context(event_type))
+
+    assert decision.trigger_event == trigger_event
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on", "routable_context")
+@pytest.mark.parametrize(
     "content",
     [
         "{not json",
@@ -743,8 +760,15 @@ async def test_decision_carries_no_text_from_the_task(routable_context):
         ),
     ],
 )
+@pytest.mark.parametrize(
+    ("source_type", "tracked_source_type"),
+    [
+        ("flow_trigger", "flow_trigger"),
+        ("not an enum name", None),
+    ],
+)
 def test_track_routing_decision_emits_one_log_line_and_one_event(
-    outcome, log_level, log_event
+    outcome, log_level, log_event, source_type, tracked_source_type
 ):
     decision = RoutingDecision(
         feature_setting="duo_developer",
@@ -753,17 +777,22 @@ def test_track_routing_decision_emits_one_log_line_and_one_event(
         outcome=outcome,
         gitlab_identifier="claude_haiku_4_5_20251001_vertex",
         classifier_identifier="claude_haiku_4_5_20251001_vertex",
+        trigger_event="mention",
     )
     extra = {
+        "source": tracked_source_type,
         "feature_setting": "duo_developer",
         "matched_keywords": ["typo", "readme"],
         "gitlab_identifier": "claude_haiku_4_5_20251001_vertex",
         "classifier_identifier": "claude_haiku_4_5_20251001_vertex",
+        "trigger_event": "mention",
     }
     internal_event_client = Mock(spec=InternalEventsClient)
 
     with capture_logs() as cap_logs:
-        track_routing_decision(decision, "123", internal_event_client)
+        track_routing_decision(
+            decision, "123", internal_event_client, source_type=source_type
+        )
 
     assert cap_logs == [
         {
@@ -801,7 +830,7 @@ def test_tracking_error_does_not_raise_and_logs():
     internal_event_client.track_event.side_effect = RuntimeError("boom")
 
     with capture_logs() as cap_logs:
-        track_routing_decision(decision, "123", internal_event_client)
+        track_routing_decision(decision, "123", internal_event_client, source_type=None)
 
     failure_log = next(
         entry
