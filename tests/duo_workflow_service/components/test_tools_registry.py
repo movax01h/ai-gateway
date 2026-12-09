@@ -316,6 +316,7 @@ _outbox = MagicMock(spec=Outbox)
                 "resolve_vulnerability_target_branch",
                 "update_work_item",
                 "workplan_publish_tracks",
+                "workplan_readiness_verdict",
                 "revert_to_detected_vulnerability",
                 "create_vulnerability_issue",
                 "get_work_item",
@@ -684,6 +685,9 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         ),
         "update_work_item": tools.UpdateWorkItem(metadata=expected_metadata),
         "workplan_publish_tracks": tools.WorkplanPublishTracks(
+            metadata=expected_metadata
+        ),
+        "workplan_readiness_verdict": tools.WorkplanReadinessVerdict(
             metadata=expected_metadata
         ),
         "revert_to_detected_vulnerability": tools.RevertToDetectedVulnerability(
