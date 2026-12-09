@@ -16,7 +16,7 @@ import copy
 import json
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 import structlog
 from langchain_core.messages import AIMessage, BaseMessage
@@ -29,13 +29,13 @@ from duo_workflow_service.entities.server_tool_blocks import (
     _is_anthropic_server_tool_use_block,
     source_links,
 )
-from duo_workflow_service.security.prompt_security import PromptSecurity
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.security.secret_redaction import redact_secrets
 from duo_workflow_service.security.tool_output_security import (
     WEB_RESULTS_NOTE_TAG,
     ToolTrustLevel,
 )
+from lib.hidden_layer_log import set_hidden_layer_log_context
 
 __all__ = [
     "answer_text",
@@ -253,7 +253,7 @@ def _collect(block: Any, pending: list[_Pending]) -> None:
 
 
 def _secure(content: list) -> None:
-    """Sanitize every readable string in *content* and scan them, one scan per native tool kind present.
+    """Sanitize and scan every readable string in *content*, one scan per native tool kind present.
 
     Mutates the already-copied blocks in place, writing back only keys that existed.
     """
@@ -271,17 +271,18 @@ def _secure(content: list) -> None:
         values = redact_secrets(
             response=[item.value for item in group], tool_name=tool_name
         )
-        # Scanned as one joined string: in LOG_ONLY a list gets one background scan per string, so a single search
-        # would cost dozens of scanner calls. Only the per-string sanitization below is written back.
-        apply_security_scanning(
-            response="\n".join(values),
+        # One JSON string per tool kind: a list would get one LOG_ONLY background scan per string. PromptSecurity
+        # parses the JSON and sanitizes each value on its own, so a comment opened in one value can't strip the others
+        # from the scanned text, and what is scanned is exactly what is written back.
+        set_hidden_layer_log_context(tool_name)
+        scanned = apply_security_scanning(
+            response=json.dumps(values, ensure_ascii=False),
             tool_name=tool_name,
             trust_level=ToolTrustLevel.UNTRUSTED_EXTERNAL,
         )
-        sanitized = PromptSecurity.apply_security_to_tool_response(
-            response=values, tool_name=tool_name
-        )
-        for item, value in zip(group, sanitized):
+        # PromptSecurity returns a string for a string.
+        sanitized = json.loads(cast(str, scanned))
+        for item, value in zip(group, sanitized, strict=True):
             item.write(value)
 
 
