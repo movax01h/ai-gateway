@@ -1694,6 +1694,38 @@ class TestCoverageSentences:
                 id="loss-errored-and-unread",
             ),
             pytest.param(
+                "review units",
+                {
+                    "emitted": 62,
+                    "dispatched": 62,
+                    "completed": 59,
+                    "errored": 3,
+                    "refused": 2,
+                },
+                {
+                    "summary": "Reviewed 59 of 62 review units.",
+                    "loss": "3 of 62 review units are missing from the results "
+                    "(2 skipped: the model refused to review them; 1 failed).",
+                },
+                id="loss-refused",
+            ),
+            pytest.param(
+                "file groups",
+                {
+                    "emitted": 4,
+                    "dispatched": 4,
+                    "completed": 2,
+                    "errored": 2,
+                    "refused": 2,
+                },
+                {
+                    "summary": "Reviewed 2 of 4 file groups.",
+                    "loss": "2 of 4 file groups are missing from the results "
+                    "(2 skipped: the model refused to review them).",
+                },
+                id="loss-only-refused",
+            ),
+            pytest.param(
                 "findings",
                 {"emitted": 0, "dispatched": 0, "completed": 0, "errored": 0},
                 {"summary": "No findings were dispatched for this stage."},
@@ -1743,6 +1775,19 @@ class TestCoverageSentences:
                 "level: none of the 101 file groups were sent for review.",
             ),
         ]
+
+
+def test_a_stages_refused_count_reaches_the_report(bl_writer):
+    record = {"dispatched": 4, "completed": 3, "errored": 1, "refused": 1}
+    report = _build_report(
+        bl_writer, [{"file": "a.py"}], [{**record, "unit_noun": "file groups"}]
+    )
+
+    assert (
+        "warn",
+        "1 of 4 file groups are missing from the results "
+        "(1 skipped: the model refused to review them).",
+    ) in [(m["level"], m["value"]) for m in _messages(report)]
 
 
 class TestDiscardedUnitsAreDisclosedInTheReport:

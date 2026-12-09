@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -7,7 +8,9 @@ from structlog.testing import capture_logs
 from duo_workflow_service.agent_platform.experimental.components.for_each import (
     ITEM_ERROR_SUBKEY,
     failed_item_errors,
+    item_error_record,
 )
+from duo_workflow_service.errors.typing import ModelRefusalError
 from duo_workflow_service.tools.bl_collect_and_flatten import (
     BlCollectAndFlatten,
     BlCollectAndFlattenInput,
@@ -112,6 +115,25 @@ class TestFormatDisplayMessage:
         assert message == "Collecting and flattening 50 unit results"
         assert "x" * 100 not in message
 
+    def test_unreadable_results_still_get_a_session_log_line(self):
+        message = BlCollectAndFlatten(metadata={}).format_display_message(
+            SimpleNamespace(results=None), None
+        )
+        assert message == "Collecting and flattening ? unit results"
+
+    def test_names_refused_units_in_the_session_log(self):
+        refused = item_error_record(ModelRefusalError("x"))
+        args = BlCollectAndFlattenInput(
+            results=[{"final_answer": "x"}, refused, refused, _failed()],
+            succeeded=1,
+            failed=3,
+        )
+        message = BlCollectAndFlatten(metadata={}).format_display_message(args, None)
+        assert message == (
+            "Collecting and flattening 4 unit results; "
+            "2 skipped: the model refused to review them"
+        )
+
 
 @pytest.mark.asyncio
 class TestADictFinalAnswer:
@@ -125,6 +147,15 @@ class TestADictFinalAnswer:
         assert out["final_answer"] == [{"id": "d1"}]
         assert out["coverage"]["completed"] == 1
         assert out["coverage"]["unread"] == 0
+
+
+@pytest.mark.asyncio
+async def test_refused_units_are_counted_apart_from_other_failures():
+    refused = item_error_record(ModelRefusalError("x"))
+    out = await _collect([{"final_answer": _unit()}, refused, _failed()])
+
+    assert out["coverage"]["errored"] == 2
+    assert out["coverage"]["refused"] == 1
 
 
 @pytest.mark.asyncio
@@ -142,6 +173,7 @@ async def test_coverage_is_the_stage_s_counts_unit_noun_and_stage_label():
         "dispatched": 3,
         "completed": 2,
         "errored": 1,
+        "refused": 0,
         "unread": 1,
         "unit_noun": "findings",
         "stage_label": "per-finding check",
@@ -490,6 +522,7 @@ async def test_a_completed_unit_with_no_readable_answer_is_counted_unread(
         "dispatched": 1,
         "completed": 1,
         "errored": 0,
+        "refused": 0,
         "unread": 1,
         "unit_noun": None,
         "stage_label": None,
