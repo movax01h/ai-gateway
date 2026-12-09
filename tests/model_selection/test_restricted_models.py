@@ -69,7 +69,7 @@ def test_restricted_flows_for_matches_identifier_and_model_strings(
 @pytest.mark.parametrize(
     ("identifiers", "models"),
     [
-        (["claude_sonnet_4_5_20250929"], ["claude-sonnet-4-5-20250929"]),
+        (["claude_sonnet_4_6"], ["claude-sonnet-4-6"]),
         ([], ["not-claude-fake-restricted-1"]),
         ([], ["claude-fake-restricted-1.1"]),
         ([], ["anthropic/claude-fake-restricted-10"]),
@@ -187,8 +187,8 @@ def test_ensure_restricted_model_access_allows_authorized_flow():
 
 def test_ensure_restricted_model_access_allows_unrestricted_models():
     ensure_restricted_model_access(
-        identifiers=["claude_sonnet_4_5_20250929"],
-        models=["claude-sonnet-4-5-20250929"],
+        identifiers=["claude_sonnet_4_6"],
+        models=["claude-sonnet-4-6"],
     )
 
 
@@ -522,12 +522,12 @@ def test_validate_rejects_fallbacks_on_restricted_model(
 def test_validate_rejects_restricted_model_in_fallbacks(
     config: ModelSelectionConfig, monkeypatch, model: str
 ):
-    definition = config.get_llm_definitions()["claude_sonnet_4_5_20250929"]
+    definition = config.get_llm_definitions()["claude_sonnet_4_6"]
     _set_fallbacks(monkeypatch, definition, [{"model": model}])
 
     with pytest.raises(
         ValueError,
-        match=rf"'claude_sonnet_4_5_20250929' cannot list restricted model '{re.escape(model)}' "
+        match=rf"'claude_sonnet_4_6' cannot list restricted model '{re.escape(model)}' "
         r"in fallbacks: remove it from the fallbacks in its params",
     ):
         config.validate()
@@ -536,7 +536,7 @@ def test_validate_rejects_restricted_model_in_fallbacks(
 def test_validate_rejects_restricted_model_in_env_release_fallbacks(
     config: ModelSelectionConfig, monkeypatch
 ):
-    definition = config.get_llm_definitions()["claude_sonnet_4_5_20250929"]
+    definition = config.get_llm_definitions()["claude_sonnet_4_6"]
     release = definition.model_copy(update={"gitlab_identifier": "released_model"})
     _set_fallbacks(monkeypatch, release, [{"model": "claude-fake-restricted-1"}])
     monkeypatch.setitem(config._env_llm_definitions, "released_model", release)
@@ -558,7 +558,7 @@ def test_anthropic_params_declare_fallbacks():
 def test_validate_allows_unrestricted_fallbacks(
     config: ModelSelectionConfig, monkeypatch, fallbacks
 ):
-    definition = config.get_llm_definitions()["claude_sonnet_4_5_20250929"]
+    definition = config.get_llm_definitions()["claude_sonnet_4_6"]
     _set_fallbacks(monkeypatch, definition, fallbacks)
 
     config.validate()

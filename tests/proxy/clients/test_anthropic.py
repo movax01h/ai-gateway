@@ -170,6 +170,25 @@ async def test_rejects_model_outside_the_allowlist(
 
 
 @pytest.mark.asyncio
+async def test_rejects_retired_model(
+    anthropic_factory, request_factory, request_params, request_headers
+):
+    request = request_factory(
+        request_url="http://0.0.0.0:5052/v1/proxy/anthropic/v1/messages",
+        request_body=json.dumps(
+            {**request_params, "model": "claude-sonnet-4-5-20250929"}
+        ).encode("utf-8"),
+        request_headers=request_headers,
+    )
+
+    with pytest.raises(fastapi.HTTPException) as excinfo:
+        await anthropic_factory.factory(request)
+
+    assert excinfo.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert excinfo.value.detail == "Unsupported model"
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("mock_proxy_async_client")
 async def test_count_tokens_endpoint(
     anthropic_factory,

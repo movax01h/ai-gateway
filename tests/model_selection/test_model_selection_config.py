@@ -2584,8 +2584,6 @@ _LITELLM_PATHS = {
 _EFFORT_LEVELS_EXEMPT = {
     # The API rejects `output_config.effort` on these; litellm would turn a level
     # into budgeted thinking, which conflicts with their temperature of 0.0.
-    "claude_sonnet_4_5_20250929",
-    "claude_sonnet_4_5_20250929_vertex",
     "claude_sonnet_4_5_20250929_bedrock",
     "claude_haiku_4_5_20251001",
     "claude_haiku_4_5_20251001_vertex",
