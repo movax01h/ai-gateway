@@ -1602,7 +1602,10 @@ class AbstractWorkflow(ABC):
                 current_model_metadata_context.get()
             )
             track_routing_decision(
-                decision, self._workflow_id, self._internal_event_client
+                decision,
+                self._workflow_id,
+                self._internal_event_client,
+                source_type=self._workflow_config.get("source_type"),
             )
 
     async def _resolve_graph_invocation(
