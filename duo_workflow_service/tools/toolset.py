@@ -247,11 +247,19 @@ class Toolset(collections.abc.Mapping):
         """Return the number of executable tools."""
         return len(self._executable_tools)
 
-    def resolve_tool_args(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def resolve_tool_args(
+        self, tool_name: str, args: dict[str, Any], *, log: bool = True
+    ) -> dict[str, Any]:
         """Return ``args`` with the flow's tool options for ``tool_name`` applied.
 
         Executors call this before running a tool, so options override model-supplied
         values. ``args`` is not mutated.
+
+        Args:
+            tool_name: The name of the tool.
+            args: The arguments the model supplied.
+            log: Whether to log a refused or overridden project ID. The policy verdict passes
+                ``False``, so the run that follows logs each of them once.
 
         Raises:
             ToolException: If an option pins the workflow's project and there is none.
@@ -259,37 +267,31 @@ class Toolset(collections.abc.Mapping):
         resolved = dict(args)
         for key, value in self._tool_options.get(tool_name, {}).items():
             if value == WORKFLOW_PROJECT_ID_OPTION:
-                value = self._workflow_project_id(tool_name, key, args.get(key))
+                value = self._workflow_project_id(tool_name, key, args.get(key), log)
             resolved[key] = value
         return resolved
 
-    def _no_workflow_project_for_pin(self, tool_name: str) -> bool:
-        """Return whether ``tool_name`` is pinned to the workflow's project and there is none.
-
-        Unlike ``_workflow_project_id``, this does not log.
-        """
-        return self._current_project_id() is None and any(
-            value == WORKFLOW_PROJECT_ID_OPTION
-            for value in self._tool_options.get(tool_name, {}).values()
-        )
-
-    def _current_project_id(self) -> Any:
-        return self._project.get("id") if self._project else None
-
-    def _workflow_project_id(self, tool_name: str, key: str, model_value: Any) -> str:
-        project_id = self._current_project_id()
+    def _workflow_project_id(
+        self, tool_name: str, key: str, model_value: Any, log_event: bool
+    ) -> str:
+        project_id = self._project.get("id") if self._project else None
         if project_id is None:
-            log.warning(
-                "Tool call refused: tool is pinned to the workflow project",
-                tool_name=tool_name,
-                control_name=WORKFLOW_PROJECT_ID_OPTION,
-                reason="no_workflow_project",
-            )
+            if log_event:
+                log.warning(
+                    "Tool call refused: tool is pinned to the workflow project",
+                    tool_name=tool_name,
+                    control_name=WORKFLOW_PROJECT_ID_OPTION,
+                    reason="no_workflow_project",
+                )
             raise ToolException(
                 f"{tool_name} is limited to the workflow's project, "
                 "and this workflow has no project."
             )
-        if model_value is not None and str(model_value) != str(project_id):
+        if (
+            log_event
+            and model_value is not None
+            and str(model_value) != str(project_id)
+        ):
             log.info(
                 "Tool argument overridden by flow tool option",
                 tool_name=tool_name,
@@ -390,15 +392,15 @@ class Toolset(collections.abc.Mapping):
         if not isinstance(tool, DuoBaseTool):
             return ALLOW
 
-        # A pin with no workflow project: the check before the tool runs refuses the call and logs it once, with no
-        # stack trace. Resolving the args here would log the refusal a second time, so the verdict allows the call
-        # without resolving them.
-        if self._no_workflow_project_for_pin(tool_name):
+        # The run resolves the args again and logs a refused or overridden project ID, so resolve them here without
+        # logging. A pin with no workflow project raises: the check before the tool runs refuses the call, so the
+        # verdict allows it.
+        try:
+            resolved = self.resolve_tool_args(tool_name, tool_args, log=False)
+        except ToolException:
             return ALLOW
 
-        return await tool.tool_call_policy_verdict(
-            self.resolve_tool_args(tool_name, tool_args)
-        )
+        return await tool.tool_call_policy_verdict(resolved)
 
     @staticmethod
     def _validate_tool_options(

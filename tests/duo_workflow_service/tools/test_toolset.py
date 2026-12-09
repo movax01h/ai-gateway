@@ -945,15 +945,65 @@ class TestResolveToolArgs:
         assert logs == []
 
     @pytest.mark.asyncio
-    async def test_the_verdict_and_the_run_log_a_no_project_refusal_once(self):
-        toolset = _pinned_toolset(project=None)
+    @pytest.mark.parametrize(
+        "project, reason, raises",
+        [
+            (None, "no_workflow_project", True),
+            ({"id": 6}, "model_value_overridden", False),
+        ],
+    )
+    async def test_the_verdict_and_the_run_log_a_pin_event_once(
+        self, project, reason, raises
+    ):
+        toolset = _pinned_toolset(project=project)
         args = {"project_id": "999"}
 
-        with capture_logs() as logs, pytest.raises(ToolException):
+        with capture_logs() as logs:
             await toolset.tool_call_policy_verdict("get_repository_file", args)
-            toolset.resolve_tool_args("get_repository_file", args)
+            if raises:
+                with pytest.raises(ToolException):
+                    toolset.resolve_tool_args("get_repository_file", args)
+            else:
+                toolset.resolve_tool_args("get_repository_file", args)
 
-        assert [e["reason"] for e in logs if "reason" in e] == ["no_workflow_project"]
+        assert [e["reason"] for e in logs if "reason" in e] == [reason]
+
+    @pytest.mark.asyncio
+    async def test_the_policy_verdict_for_an_overridden_project_logs_nothing(self):
+        toolset = _pinned_toolset(project={"id": 6})
+        tool = toolset["get_repository_file"]
+
+        with (
+            capture_logs() as logs,
+            patch.object(
+                type(tool), "tool_call_policy_verdict", AsyncMock(return_value=ASK)
+            ) as tool_verdict,
+        ):
+            result = await toolset.tool_call_policy_verdict(
+                "get_repository_file", {"project_id": "999"}
+            )
+
+        assert result is ASK
+        assert logs == []
+        tool_verdict.assert_awaited_once_with({"project_id": "6"})
+
+    @pytest.mark.parametrize("project", [None, {"id": 6}])
+    def test_resolving_without_logging_still_refuses_or_resolves(self, project):
+        toolset = _pinned_toolset(project=project)
+
+        with capture_logs() as logs:
+            if project is None:
+                with pytest.raises(ToolException):
+                    toolset.resolve_tool_args(
+                        "get_repository_file", {"project_id": "999"}, log=False
+                    )
+            else:
+                resolved = toolset.resolve_tool_args(
+                    "get_repository_file", {"project_id": "999"}, log=False
+                )
+                assert resolved == {"project_id": "6"}
+
+        assert logs == []
 
     @pytest.mark.asyncio
     async def test_the_policy_verdict_is_the_tools_for_the_resolved_args(self):
