@@ -26,6 +26,7 @@ ENV POETRY_VERSION=${POETRY_VERSION} \
     DUO_WORKFLOW_LOGGING__JSON_FORMAT=true
 
 RUN useradd --create-home --user-group aigateway \
+    && chmod 0755 /home/aigateway \
     && install --owner aigateway --group aigateway -d /home/aigateway/app
 
 WORKDIR /home/aigateway/app
@@ -102,6 +103,10 @@ RUN --mount=type=bind,rw,from=hardening,source=/,target=/hardening \
     for f in /hardening/*.sh; do \
         sh "$f"; \
     done
+
+# OpenShift restricted-v2 runs an arbitrary UID in GID 0; fail the build if a UID other than the owner cannot reach the app.
+USER 65534:0
+RUN test -x /home/aigateway/app/scripts/run.sh && ls /home/aigateway/app > /dev/null
 
 USER aigateway
 
