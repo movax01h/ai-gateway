@@ -45,15 +45,28 @@ def test_the_default_model_sends_no_sampling_params(selection_config):
     assert getattr(params, "top_p", None) is None
 
 
-def test_fable_5_2_is_selectable_for_bl_security_but_not_a_default(selection_config):
+@pytest.mark.parametrize("identifier", ["claude_fable_5_2", "gemini_4_neon_vertex"])
+def test_model_is_selectable_for_bl_security_but_not_a_default(
+    selection_config, identifier
+):
     setting = selection_config.get_unit_primitive_config_map()[_FEATURE_SETTING]
-    assert "claude_fable_5_2" in setting.selectable_models
-    assert "claude_fable_5_2" not in setting.default_model_identifiers
+    assert identifier in setting.selectable_models
+    assert identifier not in setting.default_model_identifiers
 
 
-def test_fable_5_2_is_not_restricted_to_bl_security(selection_config):
-    # Fable 5.2 is also used outside BLSA, so restricting it would break those flows.
-    assert selection_config.restricted_flows_for(["claude_fable_5_2"]) is None
+@pytest.mark.parametrize(
+    ("identifier", "model_string"),
+    [
+        pytest.param("claude_fable_5_2", "claude-fable-5-2", id="fable-5-2"),
+        pytest.param("gemini_4_neon_vertex", "gemini-4-neon", id="gemini-4-neon"),
+    ],
+)
+def test_model_is_not_restricted_to_bl_security(
+    selection_config, identifier, model_string
+):
+    # These models are also used outside BLSA, so restricting them would break those flows.
+    assert selection_config.restricted_flows_for([identifier]) is None
+    assert selection_config.restricted_flows_for(models=[model_string]) is None
 
 
 _MYTHOS_VERSIONS = ["5_1", "5_2"]

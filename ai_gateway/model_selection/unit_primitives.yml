@@ -669,6 +669,7 @@ configurable_unit_primitives:
       - "claude_sonnet_5_5"
       - "claude_sonnet_5_5_vertex"
       - "claude_sonnet_5_vertex"
+      - "gemini_4_neon_vertex"
   - feature_setting: "risk_assessment"
     unit_primitives:
       - "duo_agent_platform"
