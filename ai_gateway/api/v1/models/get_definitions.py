@@ -1,7 +1,9 @@
+from typing import Callable
+
 from fastapi import APIRouter, status
 from gitlab_cloud_connector import GitLabFeatureCategory, GitLabUnitPrimitive
 from pydantic import BaseModel
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from ai_gateway.api.feature_category import feature_category
 from ai_gateway.model_metadata import DEFAULT_MODEL_REF_PREFIX
@@ -11,6 +13,7 @@ from ai_gateway.model_selection.types import (
     DevConfig,
     FeatureDeprecatedModel,
 )
+from lib.feature_flags import FeatureFlag, is_feature_enabled
 from lib.jwt.model_boundary import MODEL_BOUNDARY_VERSION
 
 router = APIRouter()
@@ -31,6 +34,43 @@ _LOAD_BALANCED_PROVIDER = "Multiple providers"
 _LOAD_BALANCED_DESCRIPTION = (
     "GitLab balances requests across model providers to maintain availability."
 )
+
+# Flags that change the response body. Shared caches cannot tell the bodies apart, so any of them gives `no-store`,
+# even if the edge bypass rule fails. `ai_model_catalog` selects another catalog version, which is part of the
+# `_ResponseBodyCache` key.
+_BODY_CHANGING_FLAGS = (FeatureFlag.AI_MODEL_RELEASE, FeatureFlag.AI_MODEL_CATALOG)
+_CACHE_CONTROL_SHARED = "public, max-age=300"
+_CACHE_CONTROL_PRIVATE = "private, no-store"
+
+
+_BodyKey = tuple[ModelSelectionConfig, str, bool]
+
+
+class _ResponseBodyCache:
+    """Built response bodies, keyed by config object, catalog version and `ai_model_release` value.
+
+    Holds both catalogs of a catalog rollout. When full, it empties and starts again, so no client header can grow it. A
+    race builds the same bytes twice, which is harmless.
+    """
+
+    MAX_ENTRIES = 4
+
+    def __init__(self) -> None:
+        self._bodies: dict[_BodyKey, bytes] = {}
+
+    def get(self, key: _BodyKey, build: Callable[[], bytes]) -> bytes:
+        body = self._bodies.get(key)
+        if body is None:
+            if len(self._bodies) >= self.MAX_ENTRIES:
+                self._bodies = {}
+            body = self._bodies[key] = build()
+        return body
+
+    def clear(self) -> None:
+        self._bodies = {}
+
+
+_response_bodies = _ResponseBodyCache()
 
 
 class _GetModelResponseModel(BaseModel):
@@ -115,8 +155,28 @@ def _shared_effort_levels(definitions: list[LLMDefinition | None]) -> list[str]:
     description="List of available large language models powering GitLab Duo features",
 )
 @feature_category(GitLabFeatureCategory.AI_ABSTRACTION_LAYER)
-async def get_models():
+async def get_models() -> Response:
+    shareable = not any(is_feature_enabled(flag) for flag in _BODY_CHANGING_FLAGS)
+    return Response(
+        content=_response_body(is_feature_enabled(FeatureFlag.AI_MODEL_RELEASE)),
+        media_type="application/json",
+        headers={
+            "Cache-Control": (
+                _CACHE_CONTROL_SHARED if shareable else _CACHE_CONTROL_PRIVATE
+            )
+        },
+    )
+
+
+def _response_body(release: bool) -> bytes:
     selection_config = ModelSelectionConfig.instance()
+    return _response_bodies.get(
+        (selection_config, selection_config.catalog_version, release),
+        lambda: _build_response_body(selection_config),
+    )
+
+
+def _build_response_body(selection_config: ModelSelectionConfig) -> bytes:
     llm_definitions = selection_config.get_resolved_llm_definitions()
     unit_primitives = []
     # Collect pseudo-models to add for unit primitives with multiple default models.
@@ -207,4 +267,4 @@ async def get_models():
         unit_primitives=unit_primitives,
     )
 
-    return JSONResponse(content=response.model_dump(mode="json"))
+    return bytes(JSONResponse(content=response.model_dump(mode="json")).body)

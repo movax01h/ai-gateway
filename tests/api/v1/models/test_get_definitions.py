@@ -7,7 +7,13 @@ from gitlab_cloud_connector import GitLabUnitPrimitive
 from starlette.middleware import Middleware
 from starlette_context.middleware import RawContextMiddleware
 
-from ai_gateway.api.v1.models.get_definitions import _shared_effort_levels, router
+from ai_gateway.api.middleware import FeatureFlagMiddleware
+from ai_gateway.api.v1.models.get_definitions import (
+    _response_bodies,
+    _ResponseBodyCache,
+    _shared_effort_levels,
+    router,
+)
 from ai_gateway.model_selection import (
     UnitPrimitiveConfig,
 )
@@ -19,14 +25,43 @@ from ai_gateway.model_selection.types import DefaultModelEntry
 from lib.jwt.model_boundary import parse_model_boundary
 
 
-@pytest.fixture(name="client")
-def client_fixture():
+@pytest.fixture(name="clear_response_bodies", autouse=True)
+def clear_response_bodies_fixture():
+    """Start every test with an empty body cache."""
+    _response_bodies.clear()
+    yield
+    _response_bodies.clear()
+
+
+def _app():
     from fastapi import FastAPI
 
     # The endpoint's feature_category decorator writes to the request context
-    app = FastAPI(middleware=[Middleware(RawContextMiddleware)])
+    app = FastAPI(
+        middleware=[
+            Middleware(RawContextMiddleware),
+            # Strips the body-changing flags for self-managed, as production does.
+            Middleware(
+                FeatureFlagMiddleware,
+                disallowed_flags={
+                    "self-managed": {"ai_model_release", "ai_model_catalog"}
+                },
+            ),
+        ]
+    )
     app.include_router(router)
-    return TestClient(app)
+    return app
+
+
+@pytest.fixture(name="client")
+def client_fixture():
+    return TestClient(_app())
+
+
+@pytest.fixture(name="error_client")
+def error_client_fixture():
+    """A client that answers a server error with a 500 response, not the exception."""
+    return TestClient(_app(), raise_server_exceptions=False)
 
 
 @pytest.fixture(name="mock_model_config")
@@ -527,6 +562,165 @@ def test_shared_effort_levels(members, expected):
     ]
 
     assert _shared_effort_levels(definitions) == expected
+
+
+_RELEASE_HEADERS = {"X-Gitlab-Enabled-Feature-Flags": "ai_model_release"}
+
+
+@pytest.mark.usefixtures("mock_model_config")
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        pytest.param({}, "public, max-age=300", id="no-flags"),
+        pytest.param(
+            {"X-Gitlab-Enabled-Feature-Flags": "expanded_ai_logging"},
+            "public, max-age=300",
+            id="other-flag",
+        ),
+        pytest.param(_RELEASE_HEADERS, "private, no-store", id="release-flag"),
+        pytest.param(
+            {
+                "X-Gitlab-Enabled-Feature-Flags": "foo,ai_model_release",
+                "X-Gitlab-Realm": "saas",
+            },
+            "private, no-store",
+            id="release-flag-among-others-saas",
+        ),
+        pytest.param(
+            {**_RELEASE_HEADERS, "X-Gitlab-Realm": "self-managed"},
+            "public, max-age=300",
+            id="release-flag-stripped-for-self-managed",
+        ),
+        pytest.param(
+            {
+                "X-Gitlab-Enabled-Feature-Flags": "ai_model_catalog",
+                "X-Gitlab-Realm": "saas",
+            },
+            "private, no-store",
+            id="catalog-flag-saas",
+        ),
+        pytest.param(
+            {
+                "X-Gitlab-Enabled-Feature-Flags": "ai_model_catalog",
+                "X-Gitlab-Realm": "self-managed",
+            },
+            "public, max-age=300",
+            id="catalog-flag-stripped-for-self-managed",
+        ),
+    ],
+)
+def test_cache_control_follows_the_body_changing_flags(client, headers, expected):
+    response = client.get("/definitions", headers=headers)
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == expected
+    assert response.headers["content-type"] == "application/json"
+
+
+def test_body_is_built_once_per_flag_value_and_catalog_version(
+    client, mock_model_config
+):
+    build = mock_model_config.get_resolved_llm_definitions
+    mock_model_config.catalog_version = "v1"
+
+    first = client.get("/definitions")
+    second = client.get("/definitions", headers={"X-Gitlab-Realm": "saas"})
+    assert build.call_count == 1
+    assert first.content == second.content
+
+    client.get("/definitions", headers=_RELEASE_HEADERS)
+    client.get("/definitions", headers=_RELEASE_HEADERS)
+    assert build.call_count == 2
+
+    mock_model_config.catalog_version = "v2"
+    client.get("/definitions")
+    assert build.call_count == 3
+
+    # During a catalog rollout, requests switch between two versions; both stay cached.
+    mock_model_config.catalog_version = "v1"
+    client.get("/definitions")
+    assert build.call_count == 3
+
+
+def test_a_new_config_object_builds_again(client, mock_model_config):
+    """A config with other overrides can share the catalog version, so it must not get the old body."""
+    mock_model_config.catalog_version = "v1"
+    client.get("/definitions")
+
+    with patch(
+        "ai_gateway.api.v1.models.get_definitions.ModelSelectionConfig",
+    ) as mock_cls:
+        other_config = MagicMock()
+        other_config.catalog_version = "v1"
+        other_config.get_resolved_llm_definitions.return_value = {}
+        other_config.get_resolved_unit_primitive_config_map.return_value = {}
+        mock_cls.instance.return_value = other_config
+        response = client.get("/definitions")
+
+    assert response.json()["models"] == []
+
+
+def test_response_body_cache_stays_bounded():
+    cache = _ResponseBodyCache()
+    config = MagicMock()
+    builds: list[str] = []
+
+    def get(version: str) -> bytes:
+        def build() -> bytes:
+            builds.append(version)
+            return b"body"
+
+        return cache.get((config, version, False), build)
+
+    for version in range(_ResponseBodyCache.MAX_ENTRIES):
+        get(str(version))
+    get("0")
+    assert len(builds) == _ResponseBodyCache.MAX_ENTRIES
+
+    # A new key when full empties the cache, so an earlier key builds again.
+    get("new")
+    get("0")
+    assert builds[-2:] == ["new", "0"]
+
+
+def test_base_and_release_bodies_are_kept_apart(client, mock_model_config):
+    from lib.feature_flags import FeatureFlag, is_feature_enabled
+
+    base = mock_model_config.get_llm_definitions.return_value
+    release = {
+        **base,
+        "release-model": ChatLiteLLMDefinition(
+            name="Release Model",
+            gitlab_identifier="release-model",
+            max_context_tokens=200000,
+            params={},
+        ),
+    }
+    mock_model_config.get_resolved_llm_definitions.side_effect = lambda: (
+        release if is_feature_enabled(FeatureFlag.AI_MODEL_RELEASE) else base
+    )
+
+    def identifiers(headers):
+        response = client.get("/definitions", headers=headers)
+        return {m["identifier"] for m in response.json()["models"]}
+
+    # Fill both entries, then read each again from the cache.
+    for _ in range(2):
+        assert "release-model" in identifiers(_RELEASE_HEADERS)
+        assert "release-model" not in identifiers({})
+
+
+def test_error_response_has_no_cache_control(error_client, mock_model_config):
+    mock_model_config.get_resolved_llm_definitions.side_effect = RuntimeError("boom")
+
+    response = error_client.get("/definitions")
+
+    assert response.status_code == 500
+    assert "cache-control" not in response.headers
+
+    # A failed build is not cached: the next request builds again.
+    mock_model_config.get_resolved_llm_definitions.side_effect = None
+    assert error_client.get("/definitions").status_code == 200
 
 
 @pytest.mark.parametrize(
