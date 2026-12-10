@@ -12,11 +12,14 @@
     ``tracks``, instead of a split between sub-agents that no step creates.
 -   A ``publish_tracks`` deterministic step runs ``workplan_publish_tracks``
     between the planner and the scoring tail.
--   The planner has the read-only ``gitlab_graphql`` and never has
-    ``create_work_item``: a child that the planner creates has no track marker,
-    so ``publish_tracks`` would create that track again. The comparison with
-    1.2.0 leaves out both tools, so it holds whether or not the 1.2.0 planner
-    has them.
+-   No authored component has ``create_work_item``: a child that the planner
+    creates has no track marker, so ``publish_tracks`` would create that track
+    again. No authored component has ``gitlab_graphql`` either: any query can
+    read internal notes, so the flow does not rely only on
+    gitlab-org/gitlab!279033 hiding them from the session token. Workspace
+    agents bring their own toolset, so this does not cover them. The
+    comparison with 1.2.0 leaves out both tools, so it holds whether or not
+    the 1.2.0 planner has them.
 
 Everything else must match 1.2.0 exactly, so the versions stay comparable.
 """
@@ -32,7 +35,7 @@ PREVIOUS_VERSION = "1.2.0"
 PLANNER_PROMPT_ID = "workplan_planner_prompt"
 TRACKS_SCHEMA_ID = "workplan_decision_tracks"
 
-PLANNER_READ_TOOL = "gitlab_graphql"
+GRAPHQL_TOOL = "gitlab_graphql"
 CREATE_TOOL = "create_work_item"
 
 
@@ -149,10 +152,9 @@ class TestWorkplanV130PublishTracks:
             assert CREATE_TOOL not in names, component["name"]
             assert "workplan_publish_tracks" not in names, component["name"]
 
-    def test_only_the_planner_has_the_graphql_read_tool(self):
+    def test_no_component_has_the_generic_graphql_tool(self):
         for component in _config().components:
-            has_tool = PLANNER_READ_TOOL in _tool_names(component)
-            assert has_tool == (component["name"] == "planner"), component["name"]
+            assert GRAPHQL_TOOL not in _tool_names(component), component["name"]
 
     def test_planner_uses_the_inline_tracks_schema(self):
         planner = _component(_config(), "planner")
@@ -238,13 +240,13 @@ class TestWorkplanV130MatchesV120OutsideChanges:
 
     def test_planner_differs_only_by_the_schema_and_its_tool_rule(self):
         planner = _without_tools(
-            _component(_config(), "planner"), {PLANNER_READ_TOOL, CREATE_TOOL}
+            _component(_config(), "planner"), {GRAPHQL_TOOL, CREATE_TOOL}
         )
         planner["response_schema_id"] = "workplan_decision"
         planner["response_schema_version"] = "^1.0.0"
 
         assert planner == _without_tools(
-            _component(self._v120(), "planner"), {PLANNER_READ_TOOL, CREATE_TOOL}
+            _component(self._v120(), "planner"), {GRAPHQL_TOOL, CREATE_TOOL}
         )
 
     def test_routers_differ_only_by_publish_tracks(self):

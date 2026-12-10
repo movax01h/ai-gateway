@@ -29,6 +29,10 @@
 -   ``publish_tracks`` is not doubled either: it gets the tracks of both
     plans, and its tool uses the revised ones when the revised plan has text.
 -   There is one revision: the second verdict never asks for another.
+-   No authored component has ``gitlab_graphql``, as in 1.3.0: any query can
+    read internal notes, so the flow does not rely only on
+    gitlab-org/gitlab!279033 hiding them from the session token. Workspace
+    agents bring their own toolset, so this does not cover them.
 
 The research stage and the gates must match 1.3.0 exactly.
 """
@@ -92,6 +96,7 @@ READ_ONLY_REPOSITORY_TOOLS = [
     "gitlab_blob_search",
 ]
 WRITE_TOOLS = {"update_work_item", "create_work_item", "workplan_publish_tracks"}
+GRAPHQL_TOOL = "gitlab_graphql"
 # Each agent of the second round, and the agent of the first round that it copies.
 SECOND_ROUND = {
     "re_planner": "planner",
@@ -891,6 +896,10 @@ class TestWorkplanV200Steps:
     def test_no_agent_can_write_the_plan_or_create_work_items(self):
         for component in _config().components:
             assert not WRITE_TOOLS & set(_tool_names(component)), component["name"]
+
+    def test_no_component_has_the_generic_graphql_tool(self):
+        for component in _config().components:
+            assert GRAPHQL_TOOL not in _tool_names(component), component["name"]
 
     def test_the_verdict_is_computed_by_the_deterministic_tool(self):
         verdict = _component(_config(), "verdict")

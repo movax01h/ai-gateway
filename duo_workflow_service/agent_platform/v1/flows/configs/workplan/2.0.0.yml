@@ -18,11 +18,10 @@ environment: ambient
 # with the deterministic `workplan_publish_tracks` tool. The tool creates the
 # tracks in dependency order and gives each dependency a BLOCKED_BY link,
 # because GitLab accepts a link only when the item is created. The planner
-# gets the read-only `gitlab_graphql`, and never `create_work_item`: a child
-# that the planner creates has no track marker, so `publish_tracks` would
-# create that track again. The Parallel work bullet of the plan describes
-# the returned tracks, not a split between sub-agents. The rest of 1.2.0 is
-# unchanged.
+# never gets `create_work_item`: a child that the planner creates has no
+# track marker, so `publish_tracks` would create that track again. The
+# Parallel work bullet of the plan describes the returned tracks, not a
+# split between sub-agents. The rest of 1.2.0 is unchanged.
 #
 # 2.0.0 scores the plan before anything is published. The planner returns the
 # plan and its announcement, a falsifier and one scorer with read-only
@@ -126,10 +125,6 @@ components:
       # workspace_agent_skills manifest advertises (~/.agents/skills/...).
       # Repository reads still go through get_repository_files.
       - read_files
-      # Read-only GraphQL queries. No create_work_item here: a child that the
-      # planner creates has no track marker, so publish_tracks would create
-      # that track again.
-      - gitlab_graphql
       - "create_work_item_note":
           "internal": false
           "start_discussion": true
@@ -332,7 +327,6 @@ components:
       - list_repository_tree
       - gitlab_blob_search
       - read_files
-      - gitlab_graphql
     ui_log_events:
       - on_tool_execution_success
       - on_agent_final_answer
