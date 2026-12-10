@@ -78,7 +78,7 @@ ToolApprovalRecorder = Callable[[ToolApprovalAttempt], None]
 
 
 class ToolApprovalBackend(Protocol):
-    """One way of reviewing a pending tool call, such as a decision model or an LLM reviewer agent.
+    """One way of reviewing a pending tool call, such as a decision model or an LLM reviewer.
 
     A backend must:
 
@@ -284,8 +284,7 @@ def _backend_config(
     in the trace. Its tags, which every run inside it inherits:
 
     - ``TAG_NOSTREAM``, so the review's tokens aren't streamed as the calling agent's.
-    - ``TOOL_APPROVAL_REVIEW_TAG``, so callback handlers can tell the review's runs from the calling agent's, for
-        example to keep a reviewer agent's nodes off the flow's node lifecycle log.
+    - ``TOOL_APPROVAL_REVIEW_TAG``, so callback handlers can tell the review's runs from the calling agent's.
     """
     merged: RunnableConfig = {**(config or {})}
     tags = list(merged.get("tags") or [])

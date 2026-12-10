@@ -49,7 +49,7 @@ either.
 | No verdict | The approval card shows. |
 
 The classifier fails closed: a timeout, an error, a refusal, an answer that doesn't fit the response schema, or an
-approval the reviewer itself would need all mean no verdict, so the user decides.
+approval a backend itself would need all mean no verdict, so the user decides.
 
 If a call's arguments were cut before the review, an `allow` becomes `ask`, because the backend didn't see all of them.
 
@@ -58,7 +58,7 @@ If a call's arguments were cut before the review, an `allow` becomes `ask`, beca
 | Backend | How it reviews | Reason | Speed |
 |---|---|---|---|
 | `openai_decisions` | One call to a decision model through the [OpenAI Decisions API](model_selection.md#decision-models), with the `tool_approval_decision` prompt. No tools. | None | Under a second |
-| `llm` | A read-only reviewer agent with the `tool_approval_review` prompt, built by auto mode, not declared in the flow. It can read the workspace with `read_file`, `read_files`, `grep`, `find_files` and `list_dir`, and answers through the `tool_approval_review` response schema. | Yes | Seconds |
+| `llm` | One call to a generic LLM with the `tool_approval_review` prompt. No tools: it sees the request, not the workspace. It answers through the `tool_approval_review` response schema. | Yes | Seconds |
 
 The classifier asks `openai_decisions` first. The decision model picks `allow`, `ask` or `deny` and gives each a
 probability. If the probability of its own choice is below 0.8, the model is unsure: that's no verdict, so the `llm`
@@ -73,8 +73,7 @@ code change. The `tool_approval_classifier/` package is
 | Setting | Where | Value |
 |---|---|---|
 | Flows that get it | `AUTO_MODE_CLASSIFIER_FLOWS` in `duo_workflow_service/agent_platform/constants.py` | `developer/2.1.0-interactive`, `developer/4.0.0` |
-| Reviewer | `tool_approval_reviewer_config` in `tool_approval_classifier/llm_backend.py` | `tool_approval_review` prompt `^1.1.0` and response schema `^1.0.0`, `model_tags: small`, read-only tools |
-| Reviewer's loop bound | `MAX_TOOL_APPROVAL_REVIEWER_CYCLES` in `tool_approval_classifier/llm_backend.py` | 10 cycles |
+| Reviewer | `TOOL_APPROVAL_REVIEW_*` in `tool_approval_classifier/llm_backend.py` | `tool_approval_review` prompt `^1.2.0` and response schema `^1.0.0`, model tag `small`, no tools |
 | Decision model and prompt | `DEFAULT_DECISION_MODEL` and `DEFAULT_DECISION_PROMPT_*` in `tool_approval_classifier/decisions_backend.py` | `gpt_6_luna`, `tool_approval_decision` `^1.0.0` |
 | Probability a decision needs | `DEFAULT_MIN_PROBABILITY` in `tool_approval_classifier/decisions_backend.py` | 0.8 |
 | Time for one review, fallback included | `DEFAULT_TIMEOUT_SECONDS` in `tool_approval_classifier/classifier.py` | 30 seconds |

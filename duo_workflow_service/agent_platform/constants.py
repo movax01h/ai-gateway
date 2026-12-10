@@ -3,8 +3,8 @@
 # before it recovers the design-time component name.
 NODE_ROLE_SEPARATOR = "#"
 
-# Tags every run inside an auto mode tool approval review, and the runs it makes, such as the reviewer agent's nodes,
-# model calls and reads. Callback handlers use it to tell a review's runs apart from the calling agent's own.
+# Tags every run inside an auto mode tool approval review, and the runs it makes, such as its model calls. Callback
+# handlers use it to tell a review's runs apart from the calling agent's own.
 TOOL_APPROVAL_REVIEW_TAG = "tool_approval_review"
 
 # Number of steps LangGraph is allowed to execute in a single workflow run before raising

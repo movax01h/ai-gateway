@@ -30,11 +30,12 @@ class ToolApprovalBackendName(StrEnum):
 
     # A single call to a decision model through the OpenAI Decisions API.
     OPENAI_DECISIONS = "openai_decisions"
-    # A read-only reviewer agent on a generic LLM.
+    # A single call to a generic LLM with the review prompt, answering through its response schema.
     LLM = "llm"
 
 
-# A ``deny`` reason goes back to the calling agent, and an LLM reviewer may have read untrusted files to write it.
+# A ``deny`` reason goes back to the calling agent, and an LLM reviewer writes it from the call and the session, which
+# can hold untrusted text.
 MAX_REASON_CHARS = 1_000
 
 
@@ -97,9 +98,8 @@ class ToolApprovalRequest:
             for who writes them.
         recent_actions: The agent's latest tool calls before the pending one, as ``name {args}``, oldest first, each
             bounded. Calls batched with the pending one are included.
-        flow_context: The calling flow's ``context``, without the calling agent's own entry. A backend that runs a
-            flow component reads its inputs from it, such as the project and the workspace rules. Never render it
-            whole.
+        flow_context: The calling flow's ``context``, without the calling agent's own entry. A backend reads its
+            prompt inputs from it, such as the project and today's date. Never render it whole.
     """
 
     tool_name: str

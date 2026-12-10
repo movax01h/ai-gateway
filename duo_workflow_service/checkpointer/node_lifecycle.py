@@ -112,9 +112,8 @@ class NodeLifecycleCallbackHandler(AsyncCallbackHandler):  # pylint: disable=too
     ends and resuming re-runs the node under a new run id — so it is recorded as
     ``ENDED``. Only non-interrupt errors are recorded as ``ERRORED``.
 
-    Runs inside an auto mode tool approval review (tagged ``TOOL_APPROVAL_REVIEW_TAG``) aren't recorded. The reviewer
-    agent runs as a graph of its own inside the calling node, and its nodes, such as its ``terminate_flow``, are no
-    component of the flow's canvas.
+    Runs inside an auto mode tool approval review (tagged ``TOOL_APPROVAL_REVIEW_TAG``) aren't recorded. A review runs
+    inside the calling node, and its runs are no component of the flow's canvas.
     """
 
     def __init__(self, event_log: NodeEventLog) -> None:
