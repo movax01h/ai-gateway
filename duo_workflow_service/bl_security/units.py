@@ -688,7 +688,7 @@ class TunerPattern:
 
     __slots__ = ("_set", "pattern")
 
-    def __init__(self, pattern: str):
+    def __init__(self, pattern: str) -> None:
         self.pattern = pattern
         self._set = re2.Set.SearchSet(_RE2_OPTIONS)
         translated = _PY_END_OF_STRING.sub(r"\1\\z", pattern)

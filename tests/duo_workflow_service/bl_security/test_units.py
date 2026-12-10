@@ -2,6 +2,7 @@
 
 import collections
 import time
+from unittest import mock
 
 import pytest
 import structlog
@@ -1135,9 +1136,10 @@ class TestResolveExtraAnchorPatterns:
         (event,) = [e for e in logs if e.get("reason") == "regex_compile_error"]
         assert "invalid perl operator" in event["err"]
 
-    def test_a_set_only_rejection_still_drops_the_pattern(self, monkeypatch):
-        monkeypatch.setattr(bl_units.re2, "compile", lambda *args, **kwargs: None)
-        assert bl_units.resolve_extra_anchor_patterns([r"(?<=api/)x"]) == []
+    def test_a_set_only_rejection_still_drops_the_pattern(self):
+        with mock.patch.object(bl_units.re2, "compile", return_value=None) as compile_:
+            assert bl_units.resolve_extra_anchor_patterns([r"(?<=api/)x"]) == []
+        compile_.assert_called_once()
 
     def test_a_path_with_a_lone_surrogate_is_matched_not_raised_on(self):
         (rx,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb$"])
