@@ -19,6 +19,9 @@ class EventEnum(StrEnum):
     WORKFLOW_TOOL_APPROVAL_RESOLVED = "resolve_duo_workflow_tool_approval"
     WORKFLOW_TOOL_BLOCKED = "block_denied_duo_workflow_tool"
     WORKFLOW_TOOL_APPROVAL_UNAVAILABLE = "halt_unanswerable_duo_workflow_tool_approval"
+    WORKFLOW_TOOL_APPROVAL_DENIED_UNANSWERABLE = (
+        "deny_unanswerable_duo_workflow_tool_approval"
+    )
     WORKFLOW_TOOL_CALL_CLASSIFIED = "classify_duo_workflow_tool_call"
     WORKFLOW_ROUTE_DECISION = "duo_workflow_flow_route_decision"
     WORKFLOW_MODEL_ROUTING_DECISION = "duo_workflow_model_routing_decision"

@@ -54,7 +54,7 @@ from duo_workflow_service.conversation.history_optimizer.schema import (
 )
 from duo_workflow_service.entities import MessageTypeEnum
 from duo_workflow_service.entities.state import ToolStatus, WorkflowStatusEnum
-from duo_workflow_service.tools.toolset import Toolset
+from duo_workflow_service.tools.toolset import OnApprovalNeeded, Toolset
 from lib.context import client_capabilities
 from lib.feature_flags import FeatureFlag
 from tests.duo_workflow_service.ui_chat_log_contract import (
@@ -2708,6 +2708,52 @@ class TestAgentComponentToolApprovalExecutionFlow:
             await compiled.ainvoke(state)
 
         assert exc_info.value.tool_names == ["test_tool"]
+
+    @pytest.mark.asyncio
+    async def test_integration_on_approval_needed_is_denied_and_returns_to_the_agent(
+        self,
+        make_agent_component,
+        mock_router,
+        mock_toolset,
+        base_flow_state,
+        component_name,
+    ):
+        """Integration: a toolset that denies unanswered approvals sends the batch back to the agent, not to tools."""
+        mock_toolset.resolve_approval_source.return_value = None
+        mock_toolset.on_approval_needed = OnApprovalNeeded.DENY
+        component = make_agent_component(
+            require_tool_approval=True,
+            environment="chat",
+            allow_agent_to_request_user=False,
+            toolset=mock_toolset,
+            pre_approved_tools=[],
+        )
+        graph = StateGraph(FlowState)
+        component.attach(graph, mock_router)
+        graph.set_entry_point(f"{component_name}#tool_approval_request")
+        compiled = graph.compile()
+
+        ai_message = AIMessage(
+            content="",
+            tool_calls=[{"id": "call_1", "name": "test_tool", "args": {"path": "x"}}],
+        )
+        state = {
+            **base_flow_state,
+            FlowStateKeys.CONVERSATION_HISTORY: {component_name: [ai_message]},
+        }
+
+        started = []
+        async for event in compiled.astream(state, stream_mode="tasks"):
+            if "result" in event:
+                continue
+            started.append(event["name"])
+            if len(started) == 2:
+                break
+
+        assert started == [
+            f"{component_name}#tool_approval_request",
+            f"{component_name}#agent",
+        ]
 
     def _state_with_decision(self, base_flow_state, component_name, decision):
         """Return a copy of base_flow_state with the approval decision set in context."""

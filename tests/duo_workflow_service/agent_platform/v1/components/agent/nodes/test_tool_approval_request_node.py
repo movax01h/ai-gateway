@@ -1,7 +1,7 @@
 """Test suite for v1 ToolApprovalRequestNode class."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -16,6 +16,8 @@ from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_approval_request_node import (
+    _NO_APPROVER_CANCELLED_RESULT,
+    _NO_APPROVER_RESULT,
     ToolApprovalRequestNode,
     _review_info,
     approval_requests_key_for,
@@ -2255,3 +2257,289 @@ class TestToolApprovalRequestNodeQuestionId:
         [card] = result["ui_chat_log"]
         assert card["correlation_id"] == "ai-1"
         assert card["tool_info"]["auto_mode_review"]["verdict"] == "ask"
+
+
+class TestToolApprovalRequestNodeDenyUnanswerableApproval:
+    """A session that cannot prompt can deny what needs approval and keep going, instead of halting."""
+
+    @pytest.fixture(name="mock_tracker")
+    def mock_tracker_fixture(self):
+        return Mock(spec=ToolEventTracker)
+
+    @pytest.fixture(name="denial_ui_history")
+    def denial_ui_history_fixture(self, make_ui_history):
+        return make_ui_history(events=[UILogEventsAgent.ON_TOOL_EXECUTION_FAILED])
+
+    @pytest.fixture(name="make_denying_node")
+    def make_denying_node_fixture(
+        self, make_node, denial_ui_history, mock_tracker, mock_toolset
+    ):
+        mock_toolset.on_approval_needed = OnApprovalNeeded.DENY
+
+        def _make(**kwargs):
+            return make_node(
+                **{
+                    "tracker": mock_tracker,
+                    "denial_ui_history": denial_ui_history,
+                    "halt_on_unanswerable_approval": True,
+                    **kwargs,
+                }
+            )
+
+        return _make
+
+    @pytest.fixture(name="run_node")
+    def run_node_fixture(self, state_with):
+        async def _run(node, tool_calls):
+            state = state_with([AIMessage(content="", tool_calls=tool_calls)])
+            init_approval_sources()
+            try:
+                result = await node.run(state)
+                sources = {
+                    call["id"]: get_approval_source(call["id"]) for call in tool_calls
+                }
+            finally:
+                approval_sources.set(None)
+            return result, sources
+
+        return _run
+
+    MCP_CALL = {"id": "call_mcp", "name": "mcp_tool", "args": {"q": "secret-arg"}}
+    READ_CALL = {"id": "call_read", "name": "read_file", "args": {"file_path": "a"}}
+
+    @staticmethod
+    def _tool_messages(result):
+        [history] = result["conversation_history"].values()
+        return [m for m in history if isinstance(m, ToolMessage)]
+
+    @pytest.mark.asyncio
+    async def test_a_call_that_needs_approval_is_denied_and_the_run_continues(
+        self, make_denying_node, run_node, mock_toolset
+    ):
+        """Covers a client-injected MCP tool: Rails can't rule on it, so it never resolves to a skip source."""
+        mock_toolset.resolve_approval_source.return_value = None
+
+        result, _ = await run_node(make_denying_node(), [self.MCP_CALL])
+
+        assert result["status"] == WorkflowStatusEnum.EXECUTION.value
+        [message] = self._tool_messages(result)
+        assert message.tool_call_id == "call_mcp"
+        assert message.name == "mcp_tool"
+        assert message.content == _NO_APPROVER_RESULT
+        assert FlowStateKeys.UI_CHAT_LOG in result
+
+    @pytest.mark.asyncio
+    async def test_a_first_party_ask_tool_is_denied_not_halted(
+        self,
+        run_node,
+        tool_metadata,
+        conversation_history_key,
+        status_key,
+        ui_history,
+        denial_ui_history,
+    ):
+        registry = ToolsRegistry(
+            enabled_tools=["read_write_files"],
+            preapproved_tools=[],
+            tool_metadata=tool_metadata,
+            ask_tools=["create_file_with_contents"],
+            on_approval_needed=OnApprovalNeeded.DENY,
+        )
+        call = {
+            "id": "call_ask",
+            "name": "create_file_with_contents",
+            "args": {"file_path": "a.py", "contents": "x"},
+        }
+
+        node = ToolApprovalRequestNode(
+            name="test_agent#tool_approval_request",
+            conversation_history_key=RuntimeIOKey(
+                alias="conversation_history", factory=lambda _: conversation_history_key
+            ),
+            toolset=registry.toolset(["create_file_with_contents"]),
+            pre_approved_tools=[],
+            status_key=RuntimeIOKey(alias="status", factory=lambda _: status_key),
+            ui_history=ui_history,
+            denial_ui_history=denial_ui_history,
+            halt_on_unanswerable_approval=True,
+        )
+
+        result, sources = await run_node(node, [call])
+
+        [message] = self._tool_messages(result)
+        assert message.content == _NO_APPROVER_RESULT
+        assert sources.get("call_ask") is None
+
+    @pytest.mark.asyncio
+    async def test_a_mixed_batch_is_answered_whole(
+        self, make_denying_node, run_node, mock_toolset
+    ):
+        """A denied call records no approval source: it never starts, and sources are read only when a tool starts."""
+        mock_toolset.resolve_approval_source.side_effect = lambda name, args: (
+            ApprovalSource.PREAPPROVED_CONFIG if name == "read_file" else None
+        )
+
+        result, sources = await run_node(
+            make_denying_node(), [self.READ_CALL, self.MCP_CALL]
+        )
+
+        messages = self._tool_messages(result)
+        assert [(m.tool_call_id, m.content) for m in messages] == [
+            ("call_read", _NO_APPROVER_CANCELLED_RESULT),
+            ("call_mcp", _NO_APPROVER_RESULT),
+        ]
+        assert sources == {
+            "call_read": ApprovalSource.PREAPPROVED_CONFIG,
+            "call_mcp": None,
+        }
+        entries = result[FlowStateKeys.UI_CHAT_LOG]
+        assert [e["message_id"] for e in entries] == ["call_read", "call_mcp"]
+        assert all(e["status"] == ToolStatus.FAILURE for e in entries)
+        assert [e["content"] for e in entries] == [
+            "read_file was cancelled because another call in this batch needed approval",
+            "mcp_tool was denied: it needs approval and nobody can approve it in this session",
+        ]
+        assert [e["tool_info"]["name"] for e in entries] == ["read_file", "mcp_tool"]
+        for entry in entries:
+            assert_client_valid_tool_info(entry["tool_info"])
+
+    @pytest.mark.asyncio
+    async def test_a_policy_denied_call_keeps_its_own_message_in_a_mixed_batch(
+        self, make_denying_node, run_node, mock_toolset
+    ):
+        edit_call = {"id": "call_edit", "name": "edit_file", "args": {"file_path": "a"}}
+        mock_toolset.resolve_approval_source.side_effect = lambda name, args: (
+            ApprovalSource.PREAPPROVED_CONFIG if name == "read_file" else None
+        )
+        verdicts = {
+            "mcp_tool": ToolCallVerdict("ask", "Policy wants a human."),
+            "edit_file": ToolCallVerdict("deny", "Editing is blocked"),
+        }
+        mock_toolset.tool_call_policy_verdict.side_effect = lambda name, args, call_id: (
+            verdicts.get(name, ALLOW)
+        )
+
+        result, _ = await run_node(
+            make_denying_node(), [self.MCP_CALL, edit_call, self.READ_CALL]
+        )
+
+        messages = self._tool_messages(result)
+        assert [(m.tool_call_id, m.content) for m in messages] == [
+            ("call_mcp", f"{_NO_APPROVER_RESULT} Policy wants a human."),
+            ("call_edit", "Editing is blocked"),
+            ("call_read", _NO_APPROVER_CANCELLED_RESULT),
+        ]
+        entries = result[FlowStateKeys.UI_CHAT_LOG]
+        assert [(e["message_id"], e["content"]) for e in entries] == [
+            (
+                "call_mcp",
+                "mcp_tool was denied: it needs approval and nobody can approve it in this session. Policy wants a human.",
+            ),
+            ("call_edit", "Editing is blocked"),
+            (
+                "call_read",
+                "read_file was cancelled because another call in this batch needed approval",
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_policy_denial_without_a_reason_gets_a_generic_message(
+        self, make_denying_node, run_node, mock_toolset
+    ):
+        edit_call = {"id": "call_edit", "name": "edit_file", "args": {"file_path": "a"}}
+        mock_toolset.tool_call_policy_verdict.side_effect = lambda name, args, call_id: (
+            ToolCallVerdict("deny", "") if name == "edit_file" else ALLOW
+        )
+
+        result, _ = await run_node(make_denying_node(), [self.MCP_CALL, edit_call])
+
+        messages = self._tool_messages(result)
+        assert [(m.tool_call_id, m.content) for m in messages] == [
+            ("call_mcp", _NO_APPROVER_RESULT),
+            ("call_edit", "edit_file is blocked by a tool call policy."),
+        ]
+        entries = result[FlowStateKeys.UI_CHAT_LOG]
+        assert entries[1]["content"] == "edit_file is blocked by a tool call policy."
+
+    @pytest.mark.asyncio
+    async def test_it_tracks_a_deny_event_per_denied_call_and_no_request(
+        self, make_denying_node, run_node, mock_tracker
+    ):
+        other = {"id": "call_other", "name": "other_tool", "args": {}}
+
+        await run_node(make_denying_node(), [self.MCP_CALL, other])
+
+        assert mock_tracker.track_tool_governance_event.call_args_list == [
+            call(
+                event_name=EventEnum.WORKFLOW_TOOL_APPROVAL_DENIED_UNANSWERABLE,
+                tool_name=name,
+            )
+            for name in ("mcp_tool", "other_tool")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_it_emits_no_approval_request(
+        self, make_denying_node, run_node, ui_history, mock_tracker
+    ):
+        approval_requests_key = IOKey(target="context", subkeys=["requests"])
+
+        result, _ = await run_node(
+            make_denying_node(
+                approval_requests_key=RuntimeIOKey(
+                    alias="requests", factory=lambda _: approval_requests_key
+                )
+            ),
+            [self.MCP_CALL],
+        )
+
+        assert ui_history.pop_state_updates()[FlowStateKeys.UI_CHAT_LOG] == []
+        assert all(
+            entry["status"] == ToolStatus.FAILURE
+            for entry in result[FlowStateKeys.UI_CHAT_LOG]
+        )
+        assert "context" not in result
+        assert WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED.value not in str(result)
+        assert EventEnum.WORKFLOW_TOOL_APPROVAL_REQUESTED not in [
+            c.kwargs["event_name"]
+            for c in mock_tracker.track_tool_governance_event.call_args_list
+        ]
+
+    def test_it_needs_a_denial_ui_history(self, make_node, mock_toolset):
+        mock_toolset.on_approval_needed = OnApprovalNeeded.DENY
+        with pytest.raises(ValueError, match="needs a denial_ui_history"):
+            make_node(halt_on_unanswerable_approval=True)
+
+    def test_a_deny_toolset_needs_no_denial_ui_history_when_the_session_can_ask(
+        self, make_node, mock_toolset
+    ):
+        """Experimental flows build the node without the halt flag, and the deny branch needs it."""
+        mock_toolset.on_approval_needed = OnApprovalNeeded.DENY
+
+        assert make_node() is not None
+
+    @pytest.mark.asyncio
+    async def test_a_session_that_can_ask_is_asked_not_denied(
+        self, make_denying_node, run_node, mock_tracker
+    ):
+        """Denying is a variant of halting: without the halt flag the session can prompt, so it is asked."""
+        result, _ = await run_node(
+            make_denying_node(halt_on_unanswerable_approval=False), [self.MCP_CALL]
+        )
+
+        assert result["status"] == WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED.value
+        assert "conversation_history" not in result
+        assert [
+            c.kwargs["event_name"]
+            for c in mock_tracker.track_tool_governance_event.call_args_list
+        ] == [EventEnum.WORKFLOW_TOOL_APPROVAL_REQUESTED]
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_denied_when_all_calls_are_pre_approved(
+        self, make_denying_node, run_node, mock_tracker
+    ):
+        result, _ = await run_node(
+            make_denying_node(pre_approved_tools=["mcp_tool"]), [self.MCP_CALL]
+        )
+
+        assert result == {"status": WorkflowStatusEnum.EXECUTION.value}
+        mock_tracker.track_tool_governance_event.assert_not_called()

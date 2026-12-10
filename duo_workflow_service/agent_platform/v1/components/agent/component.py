@@ -112,7 +112,7 @@ from duo_workflow_service.conversation.history_optimizer.schema import (
 )
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.entities.state import get_model_max_context_token_limit
-from duo_workflow_service.tools.toolset import Toolset
+from duo_workflow_service.tools.toolset import OnApprovalNeeded, Toolset
 from duo_workflow_service.tracking.tool_governance import (
     track_tool_approval_classification,
 )
@@ -867,6 +867,7 @@ class AgentComponentBase(PromptReference, BaseComponent):
                     ),
                 )
                 if classifier is not None
+                or self.toolset.on_approval_needed is OnApprovalNeeded.DENY
                 else None
             ),
         )

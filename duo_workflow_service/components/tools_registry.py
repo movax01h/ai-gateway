@@ -701,7 +701,12 @@ class ToolsRegistry:
         preapproved_tools = workflow_config.get(
             "pre_approved_agent_privileges_names", []
         )
-        can_ask_user = workflow_config.get("allow_agent_to_request_user", False)
+        if on_approval_needed is None:
+            on_approval_needed = (
+                OnApprovalNeeded.ASK
+                if workflow_config.get("allow_agent_to_request_user", False)
+                else OnApprovalNeeded.HALT
+            )
         tool_metadata = ToolMetadata(
             workflow_id=workflow_config.get("workflow_id", ""),
             outbox=outbox,
@@ -716,7 +721,7 @@ class ToolsRegistry:
             web_search_blocked_domains=workflow_config.get(
                 "web_search_denied_domains", []
             ),
-            can_ask_user=can_ask_user,
+            can_ask_user=on_approval_needed is OnApprovalNeeded.ASK,
         )
         if session_files is not None:
             tool_metadata["session_files"] = session_files
@@ -734,8 +739,7 @@ class ToolsRegistry:
             admin_allowed_preapprovals=admin_allowed_preapprovals,
             first_party_tools=first_party_tools or {},
             promotion=Promotion(promoted_tools or [], promotable_tools or []),
-            on_approval_needed=on_approval_needed
-            or (OnApprovalNeeded.ASK if can_ask_user else OnApprovalNeeded.HALT),
+            on_approval_needed=on_approval_needed,
             gl_http_client=gl_http_client,
             workflow_id=workflow_id,
             registry_flow_id=registry_flow_id,

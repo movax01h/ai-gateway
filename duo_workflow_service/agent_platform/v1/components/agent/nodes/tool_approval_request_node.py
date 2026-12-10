@@ -71,6 +71,7 @@ from duo_workflow_service.tools import (
     UnknownToolError,
     format_tool_display_message,
 )
+from duo_workflow_service.tools.toolset import OnApprovalNeeded
 from lib.context import record_approval_source
 from lib.feature_flags.context import FeatureFlag, is_feature_enabled
 from lib.internal_events.event_enum import EventEnum
@@ -126,7 +127,9 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
     5. Generates UI chat log entries for approval
     6. Sets workflow status to TOOL_CALL_APPROVAL_REQUIRED (or EXECUTION
         when nothing needs approval), or halts with ToolApprovalUnavailableError
-        when approval is needed but the session cannot prompt a human
+        when approval is needed but the session cannot prompt a human. When the
+        toolset says ``OnApprovalNeeded.DENY`` it instead denies the batch and keeps
+        the run going (only where halting would apply)
 
     Entries must stay attributed: the notifier streams a PENDING card carrying
     ``component_name`` for each tool call, and ``_merge_ui_chat_log`` matches on
@@ -159,11 +162,14 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         component_name: The calling component's name, shown to the classifier.
         goal_key: The calling component's goal key, read for the classifier.
         denial_ui_history: UI logging history for calls the classifier denies. Its events must include
-            ``ON_TOOL_EXECUTION_FAILED``. Required with ``classifier``: the client streamed a pending card for
-            every call in the batch, and only these entries resolve them.
+            ``ON_TOOL_EXECUTION_FAILED``. Required with ``classifier``, and when
+            ``halt_on_unanswerable_approval`` is set and the toolset says ``OnApprovalNeeded.DENY``: the client
+            streamed a pending card for every call in the batch, and only these entries resolve them.
 
     Raises:
-        ValueError: If ``classifier`` is set without ``denial_ui_history``.
+        ValueError: If ``classifier`` is set without ``denial_ui_history``, or if
+            ``halt_on_unanswerable_approval`` is set, the toolset says ``OnApprovalNeeded.DENY`` and
+            ``denial_ui_history`` is missing.
     """
 
     def __init__(
@@ -190,6 +196,15 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         if classifier is not None and denial_ui_history is None:
             raise ValueError(
                 f"{name}: a tool approval classifier needs a denial_ui_history, "
+                "or a deny leaves the client's pending tool cards spinning."
+            )
+        if (
+            halt_on_unanswerable_approval
+            and toolset.on_approval_needed is OnApprovalNeeded.DENY
+            and denial_ui_history is None
+        ):
+            raise ValueError(
+                f"{name}: a toolset that denies unanswered approvals needs a denial_ui_history, "
                 "or a deny leaves the client's pending tool cards spinning."
             )
 
@@ -320,6 +335,22 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
                 WorkflowStatusEnum.EXECUTION, state
             )
             return status_dict
+
+        # A session that cannot prompt has no one to answer (the halt flag says so). In the dont_ask approval mode, deny
+        # the batch and keep the run going instead of halting. A session that can ask is still asked.
+        if (
+            self._halt_on_unanswerable_approval
+            and self._toolset.on_approval_needed is OnApprovalNeeded.DENY
+        ):
+            return self._deny_unanswerable(
+                state,
+                history_iokey,
+                history,
+                last_message,
+                needs_approval,
+                policy_messages,
+                policy_denials,
+            )
 
         # A session that cannot prompt has no one to answer, so halt with an
         # explicit error instead of parking on the fetch node's interrupt() forever.
@@ -635,6 +666,86 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
 
         return {**result, **self._denial_ui_history.pop_state_updates()}
 
+    def _deny_unanswerable(
+        self,
+        state: FlowState,
+        history_iokey: IOKey,
+        history: list,
+        last_message: AIMessage,
+        needs_approval: list,
+        policy_messages: dict[str, str],
+        policy_denials: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Answer the whole batch when approval is needed and no one in the session can give it.
+
+        Like ``_deny_batch``, every call gets a ``ToolMessage`` and a failed tool card keyed on its id: the calls that
+        need approval are denied, the others cancelled. A call the tool call policy denied keeps its own message,
+        or a generic blocked-by-policy one when the policy gave no reason. Its verdict was already recorded when it
+        was fetched, and no tool node runs here to read it again. A call that needs approval and carries a policy
+        message gets it after the denial. The router sees the batch answered and routes back to the agent, so the run
+        goes on. No approval request is emitted, and neither ``approval_requests_key`` nor
+        ``approval_skip_sources_key`` is persisted, since nothing waits for an answer.
+        """
+        assert self._denial_ui_history is not None  # checked in __init__
+        needs_approval_ids = {call["id"] for call in needs_approval}
+        policy_denial_by_id = {
+            entry["id"]: entry["policy_denial"] for entry in policy_denials
+        }
+        session_id = self._session_id(state)
+
+        tool_messages = []
+        for call in last_message.tool_calls:
+            if call["id"] in policy_denial_by_id:
+                content = (
+                    policy_denial_by_id[call["id"]]
+                    or f"{call['name']} is blocked by a tool call policy."
+                )
+                card_message = content
+            elif call["id"] in needs_approval_ids:
+                content = _NO_APPROVER_RESULT
+                card_message = (
+                    f"{call['name']} was denied: it needs approval "
+                    "and nobody can approve it in this session"
+                )
+                if policy_message := policy_messages.get(call["id"] or ""):
+                    content = f"{content} {policy_message}"
+                    card_message = f"{card_message}. {policy_message}"
+            else:
+                content = _NO_APPROVER_CANCELLED_RESULT
+                card_message = (
+                    f"{call['name']} was cancelled because another call "
+                    "in this batch needed approval"
+                )
+            tool_messages.append(
+                ToolMessage(tool_call_id=call["id"], name=call["name"], content=content)
+            )
+            self._denial_ui_history.log.error(
+                card_message,
+                event=UILogEventsAgent.ON_TOOL_EXECUTION_FAILED,
+                message_id=call["id"],
+                message_sub_type=call["name"],
+                tool_info=build_tool_info(call["name"], call["args"], content),
+                additional_context=None,
+                subsession_id=session_id,
+            )
+
+        for call in needs_approval:
+            log.info(
+                "Tool call denied: approval needed and no one can approve it in this session",
+                tool_name=call["name"],
+            )
+            if self._tracker:
+                self._tracker.track_tool_governance_event(
+                    event_name=EventEnum.WORKFLOW_TOOL_APPROVAL_DENIED_UNANSWERABLE,
+                    tool_name=call["name"],
+                )
+
+        return {
+            **history_iokey.to_nested_dict(history + tool_messages),
+            **self._status_key.to_nested_dict(WorkflowStatusEnum.EXECUTION, state),
+            **self._denial_ui_history.pop_state_updates(),
+        }
+
     @staticmethod
     def _apply_policy_verdicts(
         valid_calls: list,
@@ -735,6 +846,15 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
 
 _CANCELLED_BY_DENIAL = (
     "Tool call cancelled because auto mode denied another call in this batch."
+)
+
+_NO_APPROVER_RESULT = (
+    "This tool call was denied: it needs approval, and nobody can approve it in this session. Don't retry it. "
+    "If you can finish the task without it, continue. If you can't, stop and say which tool needs approval and why."
+)
+_NO_APPROVER_CANCELLED_RESULT = (
+    "Tool call cancelled because another call in this batch needed approval "
+    "that no one can give in this session."
 )
 
 
