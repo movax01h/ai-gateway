@@ -43,6 +43,7 @@ __all__ = [
     "InternalDirective",
     "InvalidInput",
     "Message",
+    "Notice",
     "Recovery",
     "Sender",
     "User",
@@ -408,14 +409,36 @@ class Answer(_WithParts):
         return self
 
 
+class Notice(_WithParts):
+    """What the user's client tells the agent about a request's situation, such as where the user mentioned it.
+
+    Nobody typed it, so the session page doesn't show it, and a template frames it apart from what people wrote. It
+    has no sender: it carries nobody's authority, so it can't be a directive or an answer and doesn't start the cycle
+    budget again. Unaddressed, it is claimed with the message it came with.
+    """
+
+    type: Literal["notice"] = "notice"
+    recipient: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _says_something(self) -> Self:
+        if not self.content:
+            raise ValueError("A notice needs at least one part.")
+        return self
+
+    @property
+    def decision(self) -> None:
+        return None
+
+
 # What a client sends or a checkpoint holds, saved with its `type` so it loads back as its own class. It has no
 # internal kind, so none can load from either.
 InboundMessage = Annotated[
-    Message | UserDirective | Answer, Field(discriminator="type")
+    Message | UserDirective | Answer | Notice, Field(discriminator="type")
 ]
 
 # What a run's inbox holds: the inputs, and the directives the engine puts beside them.
-InboxItem: TypeAlias = Message | UserDirective | Answer | InternalDirective
+InboxItem: TypeAlias = Message | UserDirective | Answer | Notice | InternalDirective
 
 
 def inbound_message(

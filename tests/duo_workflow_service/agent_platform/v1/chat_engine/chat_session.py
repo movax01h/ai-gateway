@@ -20,6 +20,7 @@ from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.state import MessageTypeEnum
 from duo_workflow_service.errors.typing import InvalidRequestException
 from duo_workflow_service.tools.toolset import Toolset
+from duo_workflow_service.workflows.type_definitions import AdditionalContext
 from tests.duo_workflow_service.agent_platform.v1.chat_engine.template_chat import (
     RecordingModel,
     template_chat_flow,
@@ -178,6 +179,7 @@ class ChatSession:
         before_call: Optional[Callable[[int], None]] = None,
         faults: Optional[dict[int, str]] = None,
         holds: Optional[dict[int, asyncio.Event]] = None,
+        additional_context: Optional[list[AdditionalContext]] = None,
     ) -> ChatRequest:
         """Run one request to its end.
 
@@ -191,6 +193,7 @@ class ChatSession:
             before_call: Called with each model call's number before it is answered.
             faults: What happens to the nth checkpoint save of the request, on a `MailboxRails`.
             holds: The nth checkpoint save of the request waits for its event, on a `MailboxRails`.
+            additional_context: The envelopes the request brings.
         """
         model = ScriptedModel(
             responses=list(responses),
@@ -211,6 +214,7 @@ class ChatSession:
         flow._http_client = cast(Any, self.rails)
         # Tool governance is not what these requests are about.
         flow._merge_governance_policies = AsyncMock()
+        flow._additional_context = additional_context
         request = ChatRequest(flow=flow, model=model)
 
         send_event = UserInterface.send_event

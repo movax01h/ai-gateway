@@ -29,9 +29,11 @@ from ai_gateway.prompts.in_memory_registry import InMemoryPromptRegistry
 from ai_gateway.prompts.registry import LocalPromptRegistry
 from duo_workflow_service.agent_platform.core.inbox.message import (
     InvalidInput,
+    Notice,
     User,
     inbound_message,
 )
+from duo_workflow_service.agent_platform.core.inbox.part import TextPart
 from duo_workflow_service.agent_platform.core.inbox.view import (
     InboundMessagesView,
     inbound_messages_view,
@@ -390,6 +392,43 @@ class TestTheTail:
 
         # No `message` block: the platform default renders them as they were sent.
         assert rendered.text == "first\n\nsecond"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("people_wrote", "expected"),
+        [
+            (
+                ("fix it",),
+                "<context>\nMentioned in !1.\n</context>\n\n"
+                "<context>\nPipeline #1 passed.\n</context>\n\n"
+                "fix it",
+            ),
+            (
+                (),
+                "<context>\nMentioned in !1.\n</context>\n\n"
+                "<context>\nPipeline #1 passed.\n</context>",
+            ),
+        ],
+        ids=["with_a_message", "notices_alone"],
+    )
+    async def test_the_default_frames_each_notice_apart_from_what_people_wrote(
+        self, people_wrote, expected
+    ):
+        prompt = _prompt({"system": "x"})
+        notices = [
+            Notice(id=f"n{index}", content=(TextPart(type="text", text=text),))
+            for index, text in enumerate(["Mentioned in !1.", "Pipeline #1 passed."])
+        ]
+
+        rendered = await prompt.render_message(
+            {
+                "inbound_messages": inbound_messages_view(
+                    [*notices, *_batch(*people_wrote)]
+                )
+            }
+        )
+
+        assert rendered.text == expected
 
     @pytest.mark.asyncio
     async def test_a_template_can_iterate_the_messages(self):

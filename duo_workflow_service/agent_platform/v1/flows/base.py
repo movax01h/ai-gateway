@@ -544,7 +544,7 @@ class Flow(AbstractWorkflow):
         Args:
             invocation: What the run streams from.
             messages: What the request brought for this run, in the order it arrived. Beside rows, only items that
-                aren't the turn's message: an answer, or an internal directive.
+                aren't the turn's message: an answer, a notice, or an internal directive.
             rows: The session's queued mailbox messages, from `_mailbox_rows`, for a run that takes its messages
                 from them.
 

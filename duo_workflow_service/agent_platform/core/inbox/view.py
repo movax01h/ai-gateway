@@ -1,8 +1,9 @@
 """What a prompt's `message` block reads when it renders the messages a component claims together.
 
 A template never sees a message object. Every kind of message reads through the same four fields (ADR-004 §6), so a
-template that doesn't branch on `type` works for all of them, a typo in a template can't reach a field the contract
-doesn't name, and a field the message model gains later reaches templates only when it is added here on purpose.
+typo in a template can't reach a field the contract doesn't name, and a field the message model gains later reaches
+templates only when it is added here on purpose. `inbound_messages.text` renders them all, each kind its way, and a
+template that wants another rendering iterates and branches on `type`.
 """
 
 from collections.abc import Iterable
@@ -33,7 +34,7 @@ class MessageView(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    type: Literal["message", "directive", "answer"]
+    type: Literal["message", "directive", "answer", "notice"]
     text: str
     # The parts as they arrived. A content block is built from them later, when attachments join the rendered message.
     content: tuple[Part, ...] = ()
@@ -63,8 +64,17 @@ class InboundMessagesView(list[MessageView]):
 
     @property
     def text(self) -> str:
-        """The messages' text, joined with blank lines; a message without text adds none."""
-        return "\n\n".join(message.text for message in self if message.text)
+        """The messages as the model reads them by default, joined with blank lines; a message without text adds none.
+
+        A notice is framed in `<context>`, so the model can tell it from what people wrote.
+        """
+        return "\n\n".join(
+            f"<context>\n{message.text}\n</context>"
+            if message.type == "notice"
+            else message.text
+            for message in self
+            if message.text
+        )
 
 
 def inbound_messages_view(messages: Iterable[InboxItem]) -> InboundMessagesView:

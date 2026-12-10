@@ -1,10 +1,12 @@
 """What a prompt's `message` block reads, for every kind of message."""
 
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
 from duo_workflow_service.agent_platform.core.inbox import (
+    InboundMessage,
+    Notice,
     Recovery,
     User,
     inbound_message,
@@ -37,6 +39,9 @@ def _message(**kwargs: Any):
 _A_MESSAGE = _message(content=[_text("fix the pipeline")])
 _A_DIRECTIVE = _message(content=[_text("/compact")])
 _AN_ANSWER = _message(content=[], in_reply_to="call-1", choice="approve")
+_A_NOTICE = Notice(
+    id="notice-1", content=(TextPart(type="text", text="Pipeline #1 passed."),)
+)
 
 
 class TestOneMessage:
@@ -48,6 +53,13 @@ class TestOneMessage:
             "content",
             "decision",
         )
+
+    def test_it_reads_every_kind_an_input_can_be(self):
+        # The view spells the kinds out, as the contract templates branch on, so a new kind can't be left out.
+        union, _discriminator = get_args(InboundMessage)
+        defaults = {kind.model_fields["type"].default for kind in get_args(union)}
+
+        assert set(get_args(MessageView.model_fields["type"].annotation)) == defaults
 
     @pytest.mark.parametrize(
         ("message", "expected"),
@@ -96,3 +108,27 @@ class TestTheMessagesRenderedTogether:
 
         assert view == [MessageView.of(_A_MESSAGE)]
         assert view.text == "fix the pipeline"
+
+    @pytest.mark.parametrize(
+        ("messages", "expected"),
+        [
+            (
+                [_A_NOTICE, _A_MESSAGE],
+                "<context>\nPipeline #1 passed.\n</context>\n\nfix the pipeline",
+            ),
+            ([_A_NOTICE], "<context>\nPipeline #1 passed.\n</context>"),
+        ],
+        ids=["with_a_message", "on_its_own"],
+    )
+    def test_a_notice_reads_framed_apart_from_what_people_wrote(
+        self, messages, expected
+    ):
+        assert inbound_messages_view(messages).text == expected
+
+    def test_a_template_that_iterates_reads_a_notice_unframed(self):
+        view = inbound_messages_view([_A_NOTICE, _A_MESSAGE])
+
+        assert [(message.type, message.text) for message in view] == [
+            ("notice", "Pipeline #1 passed."),
+            ("message", "fix the pipeline"),
+        ]

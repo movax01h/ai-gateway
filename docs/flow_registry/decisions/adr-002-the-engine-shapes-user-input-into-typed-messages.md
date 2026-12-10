@@ -42,19 +42,19 @@ Constraints:
 
 ### 1. One shape for every message
 
-Every input is one of three kinds, and each kind carries only the fields it uses:
+Every input is one of four kinds, and each kind carries only the fields it uses:
 
-| Field | Meaning | `message` | `directive` | `answer` |
-|---|---|---|---|---|
-| `type` | The kind, as templates see it | `message` | `directive` | `answer` |
-| `id` | Unique per input, set by its writer (§2) | required | required | required |
-| `content` | Typed parts, such as text | required | none | required, except with a `decision`: none for an approval, optional feedback for a rejection |
-| `text` | The text parts joined with newlines | computed | as the user typed it | computed |
-| `sender` | Who wrote it: the user, or a named component | required | the user: only the user runs a directive | the user: only the user answers |
-| `recipient` | The addressee: stamped by the client, or set by a supervisor (ADR-003 §5, §7) | optional | optional | ignored: a reply is found by `in_reply_to` |
-| `in_reply_to` | The approval or question it answers (ADR-003 §6) | none | none | required |
-| `decision` | A decision on an approval: `choice`, `approval_source` and `policy_ref` | none | none | optional |
-| `command`, `argument` | The directive and its instruction, such as `compact` and `keep the plan` | none | parsed from `text` | none |
+| Field | Meaning | `message` | `directive` | `answer` | `notice` |
+|---|---|---|---|---|---|
+| `type` | The kind, as templates see it | `message` | `directive` | `answer` | `notice` |
+| `id` | Unique per input, set by its writer (§2) | required | required | required | required |
+| `content` | Typed parts, such as text | required | none | required, except with a `decision`: none for an approval, optional feedback for a rejection | required |
+| `text` | The text parts joined with newlines | computed | as the user typed it | computed | computed |
+| `sender` | Who wrote it: the user, or a named component | required | the user: only the user runs a directive | the user: only the user answers | none: nobody typed it |
+| `recipient` | The addressee: stamped by the client, or set by a supervisor (ADR-003 §5, §7) | optional | optional | ignored: a reply is found by `in_reply_to` | optional |
+| `in_reply_to` | The approval or question it answers (ADR-003 §6) | none | none | required | none |
+| `decision` | A decision on an approval: `choice`, `approval_source` and `policy_ref` | none | none | optional | none |
+| `command`, `argument` | The directive and its instruction, such as `compact` and `keep the plan` | none | parsed from `text` | none | none |
 
 - A part is an object with a `type`, such as `{type: text, text: ...}`, and maps one to one to a LangChain content
   block. It holds only JSON values. A media part holds a reference, never bytes (§6), and a part type the gateway
@@ -68,6 +68,11 @@ Every input is one of three kinds, and each kind carries only the fields it uses
   does. Only a `message` can come from a component: a `directive` and an `answer` are always the user's, and a saved
   one that names anyone else doesn't load. So a component's input never acts with the user's authority. A component
   without a name, or a blank `recipient`, is invalid.
+- A `notice` tells the agent something nobody typed, such as where the user mentioned it or that a pipeline passed.
+  It is an input like the others: it can come with a message or on its own, and whatever an agent claims together
+  renders as one user message (ADR-004 §6). It has no `sender`, so it carries no one's authority and doesn't start the
+  cycle budget again (ADR-003 §3). The session page never shows it as something people wrote. A notice that comes with
+  a message carries that message's `recipient`, so both reach the same agent.
 - A `decision`'s choice is approve or reject and nothing else, because a gate can't guess what an unknown choice means
   for consent. `in_reply_to` stays outside the `decision`, because an input gate's answer has one without a decision.
 - A decision carries its approval attribution, so the gate still records it for each tool call. It's the same
@@ -93,7 +98,7 @@ kind validates follows from who can make it:
 | Reaches a template | yes | never |
 
 An internal directive isn't an input. No client sends one, and it lives only in the run's inbox (ADR-003), which is
-never stored, so it is never a mailbox row. What a client sends or a checkpoint holds loads only as one of the three
+never stored, so it is never a mailbox row. What a client sends or a checkpoint holds loads only as one of the four
 kinds of input above, so no data can become one. The view a template reads leaves it out (ADR-004 §6).
 
 The first is `recovery`. The engine puts it beside the user's message when that message recovers a turn that stopped
@@ -113,6 +118,7 @@ In code, `Directive` is the family and is never built itself. `UserDirective` is
 | A platform directive, such as `/compact` | `directive` | The engine, from the mailbox row (stage 2) |
 | An input or external gate answer, or an approval decision with or without feedback | `answer` | The engine, or the gate when the feedback rides the resume (ADR-003 §8) |
 | A delegation from a supervisor to its subagent | `message` | The supervisor, inside the graph, as its `sender`. It isn't a mailbox row (ADR-003 §7) |
+| What the client says about the situation of a request | `notice` | The engine, from the request's `agent_platform_client_context` envelope (§5). Later, a client's mailbox row |
 
 The type follows from the fields, whoever builds the message:
 
@@ -148,7 +154,8 @@ so validation never sees what older clients and older GitLab send.
 
 `chat_engine.md`'s stages 1 and 2 stay: attachments are claimed into content parts, and platform directives are told
 from messages. Stage 3 changes from "render the user message once" to "build the typed message". The receiving
-component renders it (ADR-004).
+component renders it (ADR-004), by default through `inbound_messages.text`, which a template can replace by iterating
+the items.
 
 The engine doesn't run a directive either. It delivers it as a `directive` message, and the component that claims it
 runs it, because running `/compact` needs the component's internals.
@@ -158,6 +165,15 @@ runs it, because running `/compact` needs the component's internals.
 Additional context, such as page context, is flow-scoped. It stays in `context:inputs`, refreshed at the
 start of every run that carries input, a turn-start message or a resume (stage 4). A steer can't write state mid-run,
 so it doesn't refresh them. The message has no context field.
+
+The exception is `agent_platform_client_context`, the text a client writes about the situation of one request. A
+client will send that as a `notice` row in the mailbox (ADR-003). Until clients do, the envelope is the way to send a
+notice: it belongs to that request, not to the flow, so the engine turns it into a `notice` beside the request's
+message (§1) instead of keeping it in `context:inputs`, where a later request would still read it. The engine reads it
+for the agent, so the engine declares its version constraint and schema, and checks it like any other envelope. A
+request without one brings no notice. A flow that declares the envelope reads it from `context:inputs` itself, as
+before. A request that answers a waiting approval or question brings no notice yet, because the gate claims the answer
+and no message enters with it.
 
 ### 6. Media parts hold references, never bytes
 
@@ -183,7 +199,8 @@ A part type is different, because nothing in a gateway can render one it doesn't
 turns into bytes in that gateway's prompt registry (§6). So the engine refuses an input with a part type it doesn't
 read, and logs the type. The client gets an error that names the type and says to upgrade the AI Gateway or send the
 input without it (§3), rather than a model that silently never sees the part. A gateway supports a part type before a
-client sends it, which is the usual deploy order: the Duo Workflow Service first, then GitLab.
+client sends it, which is the usual deploy order: the Duo Workflow Service first, then GitLab. A new kind, such as
+`notice`, follows the same order, because an older gateway can't load a row of a kind it doesn't know.
 
 ## Consequences
 

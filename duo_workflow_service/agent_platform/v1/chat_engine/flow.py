@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any, Callable, Final, Optional, Sequence, override
 from uuid import uuid4
@@ -7,12 +8,20 @@ from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
 from langgraph.types import Command, StateSnapshot
 
 from duo_workflow_service.agent_platform.core.inbox.message import (
+    Answer,
     InboundMessage,
     InboxItem,
     InvalidInput,
+    Notice,
     Recovery,
     User,
     inbound_message,
+)
+from duo_workflow_service.agent_platform.v1.chat_engine.client_context import (
+    CLIENT_CONTEXT_CATEGORY,
+    CLIENT_CONTEXT_SCHEMA,
+    CLIENT_CONTEXT_VERSION_CONSTRAINT,
+    client_context_notices,
 )
 from duo_workflow_service.agent_platform.v1.chat_engine.dispatch import (
     EntryEvent,
@@ -41,6 +50,7 @@ from duo_workflow_service.entities.state import (
     WorkflowStatusEnum,
 )
 from duo_workflow_service.workflows.abstract_workflow import GraphInvocation
+from duo_workflow_service.workflows.type_definitions import AdditionalContext
 
 __all__ = ["ChatFlow"]
 
@@ -245,6 +255,10 @@ class ChatFlow(Flow):
         the message again. Without the mailbox the message is made from ``goal``, and one it refuses is rejected before
         the run starts. A recovery's ``Recovery`` goes beside the message, or beside the rows.
 
+        What the client said about the request's situation goes into the same inbox as a notice, in arrival order: before
+        the message it came with, and after the rows, which were queued before the request. Each recipient of the
+        message or the rows gets it, so every agent that claims one of them claims the notice too.
+
         Raises:
             EntryRejectedException: When the message can't be delivered, or no row is queued for it.
             InvalidRequestException: When the rows can't be listed, or one of them can't be delivered.
@@ -258,7 +272,7 @@ class ChatFlow(Flow):
             message = self._message(goal)
             return self._with_inbox(
                 GraphInvocation(graph_input_for(goal, [goal]), graph_config),
-                [message, *beside],
+                [*self._notices([message]), message, *beside],
             )
 
         if not rows.messages:
@@ -272,9 +286,11 @@ class ChatFlow(Flow):
                 workflow_id=self._workflow_id,
                 queued_messages=len(delivered),
             )
+        # Arrival order: the rows were written before this request, so its notice comes after them. Once clients write
+        # notices to the mailbox, they set the order themselves, so context text must not rely on its position.
         return self._with_inbox(
             GraphInvocation(graph_input_for(goal, delivered), graph_config),
-            beside,
+            [*self._notices(rows.messages), *beside],
             rows=rows,
         )
 
@@ -304,6 +320,54 @@ class ChatFlow(Flow):
             raise EntryRejectedException(message.reason)
 
         return message
+
+    def _declared_categories(self) -> Collection[str]:
+        return self._config.input_json_schemas_by_category().keys()
+
+    def _notices(self, messages: Sequence[InboundMessage]) -> list[Notice]:
+        """The notices for the client context the request brought, addressed where the turn's messages go.
+
+        Raises:
+            NotifiableAgentException: When no client context satisfies the engine's version constraint.
+            ValueError: When the one that does can't be read or doesn't match the engine's schema.
+        """
+        envelopes = [
+            item
+            for item in self._additional_context or []
+            if item.category == CLIENT_CONTEXT_CATEGORY
+        ]
+        if not envelopes or CLIENT_CONTEXT_CATEGORY in self._declared_categories():
+            return []
+        payload = self._resolve_envelope_content(
+            CLIENT_CONTEXT_CATEGORY,
+            envelopes,
+            CLIENT_CONTEXT_SCHEMA,
+            CLIENT_CONTEXT_VERSION_CONSTRAINT,
+        )
+        return client_context_notices(
+            payload,
+            recipients=[
+                None if isinstance(message, Answer) else message.recipient
+                for message in messages
+            ],
+        )
+
+    @override
+    def _process_additional_context(
+        self,
+        additional_context: list[AdditionalContext],
+        discarded_ui_chat_log: Optional[list[UiChatLog]] = None,
+    ) -> dict[str, Any]:
+        """The envelopes a request brought, without a client context that reaches the agent as a notice instead."""
+        if CLIENT_CONTEXT_CATEGORY not in self._declared_categories():
+            additional_context = [
+                item
+                for item in additional_context
+                if item.category != CLIENT_CONTEXT_CATEGORY
+            ]
+        return super()._process_additional_context(
+            additional_context, discarded_ui_chat_log
+        )
 
     def _first_message_state(
         self, goal: str, delivered: Sequence[str]

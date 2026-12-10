@@ -31,6 +31,7 @@ from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
     InboxItem,
     InternalDirective,
+    Notice,
     RunInbox,
     TextPart,
     User,
@@ -965,11 +966,11 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
 
         # A message from the user starts the budget again: whoever writes to the agent can break its loop. A message
         # a component wrote can't, so agents writing to each other don't restart their own budgets, and neither can a
-        # directive the engine issued, which has no sender.
+        # directive the engine issued or a client's notice, which have no sender.
         cycle_count, cycle_count_state_update = self._check_and_increment_cycle_count(
             state,
             start_again=any(
-                not isinstance(message, InternalDirective)
+                not isinstance(message, (InternalDirective, Notice))
                 and isinstance(message.sender, User)
                 for message in claimed
             ),
