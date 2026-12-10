@@ -2,7 +2,7 @@
 
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import IO, Any, Optional
 
 import structlog
 from pydantic import Field, field_validator, model_validator
@@ -32,6 +32,9 @@ class LoggingConfig(BaseSettings):
         default="development", alias="DUO_WORKFLOW_SERVICE_ENVIRONMENT"
     )
 
+    # https://no-color.org: any non-empty value disables ANSI colors.
+    no_color: str = Field(default="", alias="NO_COLOR")
+
     @field_validator("level")
     @classmethod
     def level_to_upper(cls, v: str) -> str:
@@ -43,6 +46,16 @@ class LoggingConfig(BaseSettings):
         if self.json_format is None:
             self.json_format = self.environment != "development"
         return self
+
+    def colors_enabled(self, stream: Optional[IO[Any]]) -> bool:
+        """Return whether ANSI colors may be written to the stream.
+
+        Colors are only used when NO_COLOR is unset or empty and the stream is a TTY, so container logs that are
+        collected by a log shipper stay free of escape codes.
+        """
+        if self.no_color:
+            return False
+        return bool(stream is not None and stream.isatty())
 
 
 def setup_logging(cache_logger_on_first_use: bool = True):
@@ -122,20 +135,7 @@ def setup_logging(cache_logger_on_first_use: bool = True):
         structlog.processors.StackInfoRenderer(),
         structlog.processors.TimeStamper(fmt="iso"),
     ]
-    processor: JSONRenderer | ConsoleRenderer
-    # Configure formatter based on environment
-    if logging_config.json_format:
-        shared_processors.append(structlog.processors.format_exc_info)
-        processor = structlog.processors.JSONRenderer()
-    else:
-        processor = structlog.dev.ConsoleRenderer(colors=True)
-
-    formatter = structlog.stdlib.ProcessorFormatter(
-        foreign_pre_chain=shared_processors,
-        processor=processor,
-    )
-
-    # Apply formatter to handler
+    # Create the handler first: the console renderer needs to know where it writes
     handler: logging.Handler
     if logging_config.to_file:
         try:
@@ -147,6 +147,21 @@ def setup_logging(cache_logger_on_first_use: bool = True):
             )  # switch to logs stream when logging to file fails
     else:
         handler = logging.StreamHandler()
+
+    processor: JSONRenderer | ConsoleRenderer
+    # Configure formatter based on environment
+    if logging_config.json_format:
+        shared_processors.append(structlog.processors.format_exc_info)
+        processor = structlog.processors.JSONRenderer()
+    else:
+        processor = structlog.dev.ConsoleRenderer(
+            colors=logging_config.colors_enabled(getattr(handler, "stream", None))
+        )
+
+    formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=shared_processors,
+        processor=processor,
+    )
 
     handler.setFormatter(formatter)
 
