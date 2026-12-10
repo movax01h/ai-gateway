@@ -46,6 +46,7 @@ components:
           - "gitlab_graphql"
           - "todo_write"
           - "start_flow"
+          - "web_search"
           # These have no native tool, so DWS skips them when Rails sends no GitLab MCP server.
           - "save_work_item"
           - "save_note"

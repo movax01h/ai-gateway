@@ -68,7 +68,13 @@ def test_gitlab_writes_come_from_the_gitlab_mcp_server():
     native = [name for name in names if registry.get(name) is not None]
     mcp_only = [name for name in names if registry.get(name) is None]
 
-    assert native == ["gitlab_api_get", "gitlab_graphql", "todo_write", "start_flow"]
+    assert native == [
+        "gitlab_api_get",
+        "gitlab_graphql",
+        "todo_write",
+        "start_flow",
+        "web_search",
+    ]
     assert mcp_only == [
         "save_work_item",
         "save_note",
