@@ -1,6 +1,8 @@
+import json
 from typing import Type
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx2
 import pytest
 from anthropic import (
     NOT_GIVEN,
@@ -10,8 +12,8 @@ from anthropic import (
     BadRequestError,
     UnprocessableEntityError,
 )
+from anthropic.types import Message as AMessage
 from anthropic.types import (
-    Completion,
     MessageDeltaUsage,
     RawContentBlockDeltaEvent,
     RawContentBlockStartEvent,
@@ -24,14 +26,12 @@ from anthropic.types import (
     Usage,
     raw_message_delta_event,
 )
-from anthropic.types import Message as AMessage
 
 from ai_gateway.models import (
     AnthropicAPIConnectionError,
     AnthropicAPIStatusError,
     AnthropicAPITimeoutError,
     AnthropicChatModel,
-    AnthropicModel,
     KindAnthropicModel,
     Message,
     Role,
@@ -39,384 +39,16 @@ from ai_gateway.models import (
 from ai_gateway.models.base_text import TextGenModelOutput
 from ai_gateway.safety_attributes import SafetyAttributes
 
+_SAMPLING_PARAMS = ("temperature", "top_k", "top_p")
 
-class TestAnthropicModel:
-    @pytest.mark.parametrize(
-        "model_name_version",
-        ["claude-sonnet-4-5-20250929"],
-    )
-    def test_anthropic_model_from_name(self, model_name_version: str):
-        model = AnthropicModel.from_model_name(model_name_version, Mock())
 
-        assert model.metadata.name == model_name_version
-        assert model.metadata.engine == "anthropic"
-
-    @pytest.mark.parametrize(
-        ("model_name_version", "opts", "opts_client", "opts_model"),
-        [
-            (
-                "claude-sonnet-4-5-20250929",
-                {},
-                AnthropicModel.OPTS_CLIENT,
-                AnthropicModel.OPTS_MODEL,
-            ),
-            (
-                "claude-sonnet-4-5-20250929",
-                {"version": "2020-10-10"},
-                AnthropicModel.OPTS_CLIENT,
-                AnthropicModel.OPTS_MODEL,
-            ),
-            (
-                "claude-sonnet-4-5-20250929",
-                {
-                    "timeout": 6,
-                    "max_tokens_to_sample": 5,
-                    "stop_sequences": ["\n\n"],
-                    "temperature": 0.1,
-                    "top_k": 40,
-                    "top_p": 0.95,
-                    "version": "2020-10-10",
-                    "default_headers": {
-                        "Custom Header": "custom",
-                        "anthropic-version": "2010-10-10",
-                    },
-                    "max_retries": 2,
-                },
-                {
-                    "default_headers": {
-                        "Custom Header": "custom",
-                        "anthropic-version": "2010-10-10",
-                    },
-                    "max_retries": 2,
-                },
-                {
-                    "timeout": 6,
-                    "max_tokens_to_sample": 5,
-                    "stop_sequences": ["\n\n"],
-                    "temperature": 0.1,
-                    "top_k": 40,
-                    "top_p": 0.95,
-                },
-            ),
-        ],
-    )
-    def test_anthropic_provider_opts(
-        self,
-        model_name_version: str,
-        opts: dict,
-        opts_client: dict,
-        opts_model: dict,
-    ):
-        client = Mock()
-        model = AnthropicModel.from_model_name(model_name_version, client, **opts)
-
-        headers = opts_client["default_headers"]
-        if not headers.get("anthropic-version", None):
-            headers["anthropic-version"] = opts.get(
-                "version", AnthropicModel.DEFAULT_VERSION
-            )
-
-        client.with_options.assert_called_with(**opts_client)
-        assert model.model_opts == opts_model
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("model_name_version", "exception", "expected_exception"),
-        [
-            ("claude-sonnet-4-5-20250929", BadRequestError, AnthropicAPIStatusError),
-            (
-                "claude-sonnet-4-5-20250929",
-                UnprocessableEntityError,
-                AnthropicAPIStatusError,
-            ),
-            (
-                "claude-sonnet-4-5-20250929",
-                APIConnectionError,
-                AnthropicAPIConnectionError,
-            ),
-            ("claude-sonnet-4-5-20250929", APITimeoutError, AnthropicAPITimeoutError),
-        ],
-    )
-    async def test_anthropic_model_error(
-        self, model_name_version: str, exception: Type, expected_exception: Type
-    ):
-        def _client_predict(*_args, **_kwargs):
-            if issubclass(exception, APITimeoutError):
-                raise exception(request=Mock())
-
-            if issubclass(exception, APIConnectionError):
-                raise exception(message="exception", request=Mock())
-
-            raise exception(message="exception", response=Mock(), body=Mock())
-
-        model = AnthropicModel.from_model_name(
-            model_name_version, Mock(spec=AsyncAnthropic)
-        )
-        model.client.completions.create = AsyncMock(side_effect=_client_predict)
-
-        with pytest.raises(expected_exception):
-            _ = await model.generate("prefix", "suffix")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        (
-            "model_name_version",
-            "prompt",
-            "suggestion",
-            "opts",
-            "opts_model",
-            "expected_opts_model",
-            "expected_output",
-        ),
-        [
-            (
-                "claude-sonnet-4-5-20250929",
-                "random_prompt",
-                "random_text",
-                {},
-                {},
-                {**AnthropicModel.OPTS_MODEL, **{"stream": False}},
-                TextGenModelOutput(
-                    text="random_text",
-                    score=10_000,
-                    safety_attributes=SafetyAttributes(),
-                ),
-            ),
-            (
-                "claude-sonnet-4-5-20250929",
-                "random_prompt",
-                "random_text",
-                {"top_k": 10},
-                {},
-                {**AnthropicModel.OPTS_MODEL, **{"top_k": 10, "stream": False}},
-                TextGenModelOutput(
-                    text="random_text",
-                    score=10_000,
-                    safety_attributes=SafetyAttributes(),
-                ),
-            ),
-            (
-                "claude-sonnet-4-5-20250929",
-                "random_prompt",
-                "random_text",
-                {"temperature": 1},
-                {},
-                {
-                    **AnthropicModel.OPTS_MODEL,
-                    **{"temperature": 1, "stream": False},
-                },
-                TextGenModelOutput(
-                    text="random_text",
-                    score=10_000,
-                    safety_attributes=SafetyAttributes(),
-                ),
-            ),
-            (
-                "claude-sonnet-4-5-20250929",
-                "random_prompt",
-                "random_text",
-                {"temperature": 1},
-                {"temperature": 0.1},  # Override the temperature when calling the model
-                {
-                    **AnthropicModel.OPTS_MODEL,
-                    **{"temperature": 0.1, "stream": False},
-                },
-                TextGenModelOutput(
-                    text="random_text",
-                    score=10_000,
-                    safety_attributes=SafetyAttributes(),
-                ),
-            ),
-            (
-                "claude-sonnet-4-5-20250929",
-                "random_prompt",
-                "random_text",
-                {},
-                {
-                    "temperature": 0.1,
-                    "top_p": 0.95,
-                },  # Override the temperature when calling the model
-                {
-                    **AnthropicModel.OPTS_MODEL,
-                    **{"temperature": 0.1, "top_p": 0.95, "stream": False},
-                },
-                TextGenModelOutput(
-                    text="random_text",
-                    score=10_000,
-                    safety_attributes=SafetyAttributes(),
-                ),
-            ),
-        ],
-    )
-    async def test_anthropic_model_generate(
-        self,
-        model_name_version: str,
-        prompt: str,
-        suggestion: str,
-        opts: dict,
-        opts_model: dict,
-        expected_opts_model: dict,
-        expected_output: TextGenModelOutput,
-    ):
-        def _client_predict(*_args, **_kwargs):
-            return Completion(
-                id="compl_01CtvorJWMstkmATFkR7qVYM",
-                completion=suggestion,
-                model=model_name_version,
-                stop_reason="max_tokens",
-                type="completion",
-            )
-
-        model = AnthropicModel.from_model_name(
-            model_name_version,
-            Mock(spec=AsyncAnthropic),
-            **opts,
-        )
-
-        model.client.completions.create = AsyncMock(side_effect=_client_predict)
-
-        actual_output = await model.generate(prompt, "", **opts_model)
-        # Create another dictionary to avoid modifying the original one.
-        expected_opts_model = {
-            **expected_opts_model,
-            **{
-                "model": model_name_version,
-                "prompt": prompt,
-            },
-        }
-
-        model.client.completions.create.assert_called_with(**expected_opts_model)
-        assert actual_output.text == expected_output.text
-
-    @pytest.mark.asyncio
-    async def test_anthropic_model_generate_instrumented(self):
-        model = AnthropicModel(
-            model_name=KindAnthropicModel.CLAUDE_SONNET_4_5.value,
-            client=Mock(spec=AsyncAnthropic),
-        )
-        model.client.completions.create = AsyncMock()
-
-        with patch(
-            "ai_gateway.instrumentators.model_requests.ModelRequestInstrumentator.watch"
-        ) as mock_watch:
-            await model.generate("Wolf, what time is it?")
-
-            mock_watch.assert_called_once_with(stream=False)
-
-    @pytest.mark.asyncio
-    async def test_anthropic_model_generate_stream_instrumented(self):
-        async def mock_stream(*_args, **_kwargs):
-            completions = [
-                Completion(
-                    id="compl_01CtvorJWMstkmATFkR7qVYM",
-                    completion="hello",
-                    model=KindAnthropicModel.CLAUDE_SONNET_4_5.value,
-                    stop_reason="stop_sequence",
-                    type="completion",
-                ),
-                Completion(
-                    id="compl_02CtvorJWMstkmATFkR7qVYM",
-                    completion="world",
-                    model=KindAnthropicModel.CLAUDE_SONNET_4_5.value,
-                    stop_reason="stop_sequence",
-                    type="completion",
-                ),
-                "break here",
-            ]
-            for item in completions:
-                if item == "break here":
-                    raise ValueError("broken")
-                yield item
-
-        model = AnthropicModel(
-            model_name=KindAnthropicModel.CLAUDE_SONNET_4_5.value,
-            client=Mock(spec=AsyncAnthropic),
-        )
-        model.client.completions.create = AsyncMock(side_effect=mock_stream)
-
-        with patch(
-            "ai_gateway.instrumentators.model_requests.ModelRequestInstrumentator.watch"
-        ) as mock_watch:
-            watcher = Mock()
-            mock_watch.return_value.__enter__.return_value = watcher
-
-            r = await model.generate("Wolf, what time is it?", stream=True)
-
-            # Make sure we haven't called finish before completions are consumed
-            watcher.finish.assert_not_called()
-
-            with pytest.raises(ValueError):
-                _ = [item async for item in r]
-
-            mock_watch.assert_called_once_with(stream=True)
-            watcher.finish.assert_called_once()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        (
-            "model_name_version",
-            "prompt",
-            "completion_chunks",
-            "expected_chunks",
-        ),
-        [
-            (
-                "claude-sonnet-4-5-20250929",
-                "random_prompt",
-                [
-                    Completion(
-                        id="compl_01CtvorJWMstkmATFkR7qVYM",
-                        completion="def hello_",
-                        stop_reason="stop_sequence",
-                        model="claude-sonnet-4-5-20250929",
-                        type="completion",
-                    ),
-                    Completion(
-                        id="compl_02CtvorJWMstkmATFkR7qVYM",
-                        completion="world():",
-                        stop_reason="stop_sequence",
-                        model="claude-sonnet-4-5-20250929",
-                        type="completion",
-                    ),
-                ],
-                [
-                    "def hello_",
-                    "world():",
-                ],
-            ),
-        ],
-    )
-    async def test_anthropic_model_generate_stream(
-        self,
-        model_name_version: str,
-        prompt: str,
-        completion_chunks: list[Completion],
-        expected_chunks: list[str],
-    ):
-        async def _stream_generator(*_args, **_kwargs):
-            for chunk in completion_chunks:
-                yield chunk
-
-        model = AnthropicModel.from_model_name(
-            model_name_version,
-            Mock(spec=AsyncAnthropic),
-        )
-
-        model.client.completions.create = AsyncMock(side_effect=_stream_generator)
-
-        actual_output = await model.generate(prompt, stream=True)
-        expected_opts_model = {
-            **AnthropicModel.OPTS_MODEL,
-            **{"model": model_name_version, "prompt": prompt, "stream": True},
-        }
-
-        chunks = []
-        async for content in actual_output:
-            chunks += content
-
-        assert chunks == expected_chunks
-
-        model.client.completions.create.assert_called_with(**expected_opts_model)
+def _create_kwargs(opts: dict) -> dict:
+    return {
+        **{k: v for k, v in opts.items() if k not in _SAMPLING_PARAMS},
+        "extra_body": {
+            k: opts[k] for k in _SAMPLING_PARAMS if opts[k] is not NOT_GIVEN
+        },
+    }
 
 
 class TestAnthropicChatModel:
@@ -701,8 +333,47 @@ class TestAnthropicChatModel:
             },
         }
 
-        model.client.messages.create.assert_called_with(**expected_opts_model)
+        model.client.messages.create.assert_called_with(
+            **_create_kwargs(expected_opts_model)
+        )
         assert actual_output.text == expected_output.text
+
+    @pytest.mark.asyncio
+    async def test_anthropic_model_generate_request_body(self):
+        requests = []
+
+        def _respond(request: httpx2.Request) -> httpx2.Response:
+            requests.append(json.loads(request.content))
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "msg_01PE3CarfxWEG2taV9AygzH9",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": KindAnthropicModel.CLAUDE_HAIKU_4_5.value,
+                    "content": [{"type": "text", "text": "random_text"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 21, "output_tokens": 81},
+                },
+            )
+
+        client = AsyncAnthropic(
+            api_key="test",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_respond)),
+        )
+        model = AnthropicChatModel.from_model_name(
+            KindAnthropicModel.CLAUDE_HAIKU_4_5, client
+        )
+
+        output = await model.generate(
+            [Message(role=Role.USER, content="write code")], top_k=10
+        )
+
+        assert output.text == "random_text"
+        assert requests[0]["temperature"] == 0.2
+        assert requests[0]["top_k"] == 10
+        assert "top_p" not in requests[0]
 
     @pytest.mark.asyncio
     async def test_anthropic_model_generate_instrumented(self):
@@ -884,4 +555,6 @@ class TestAnthropicChatModel:
 
         assert chunks == expected_chunks
 
-        model.client.messages.create.assert_called_with(**expected_opts_model)
+        model.client.messages.create.assert_called_with(
+            **_create_kwargs(expected_opts_model)
+        )

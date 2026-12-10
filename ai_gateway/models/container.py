@@ -6,7 +6,7 @@ from ai_gateway.config import ConfigModelLimits
 from ai_gateway.models import mock
 from ai_gateway.models.agent_model import AgentModel
 from ai_gateway.models.amazon_q import AmazonQModel
-from ai_gateway.models.anthropic import AnthropicChatModel, AnthropicModel
+from ai_gateway.models.anthropic import AnthropicChatModel
 from ai_gateway.models.base import init_anthropic_client
 from ai_gateway.models.litellm import LiteLlmChatModel, LiteLlmTextGenModel
 from ai_gateway.proxy.clients import (
@@ -37,7 +37,7 @@ def _init_async_fireworks_client(
 
 class ContainerModels(containers.DeclarativeContainer):
     # We need to resolve the model based on the model name provided by the upstream container.
-    # Hence, `AnthropicModel.from_model_name` is only partially applied here.
+    # Hence, `AnthropicChatModel.from_model_name` is only partially applied here.
 
     config = providers.Configuration(strict=True)
     integrations = providers.DependenciesContainer()
@@ -56,14 +56,6 @@ class ContainerModels(containers.DeclarativeContainer):
     )
 
     http_client_anthropic = providers.Singleton(init_anthropic_client)
-
-    anthropic_claude = providers.Selector(
-        _mock_selector,
-        original=providers.Factory(
-            AnthropicModel.from_model_name, client=http_client_anthropic
-        ),
-        mocked=providers.Factory(mock.LLM),
-    )
 
     anthropic_claude_chat = providers.Selector(
         _mock_selector,

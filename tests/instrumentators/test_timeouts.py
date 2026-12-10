@@ -2,6 +2,7 @@ import asyncio
 from typing import Optional
 
 import httpx
+import httpx2
 import pytest
 from litellm.exceptions import MidStreamFallbackError
 
@@ -19,6 +20,7 @@ class TestIsTimeoutError:
         ("exc", "expected"),
         [
             (httpx.ReadTimeout("read timed out"), True),
+            (httpx2.ReadTimeout(""), True),
             (asyncio.TimeoutError(), True),
             # litellm surfaces the aiohttp idle-read timeout as a generic
             # connection error carrying a fixed message.

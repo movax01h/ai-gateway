@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from httpx import AsyncClient, Limits
+from httpx2 import AsyncClient, Limits
 from pydantic import SecretStr
 from structlog.testing import capture_logs
 

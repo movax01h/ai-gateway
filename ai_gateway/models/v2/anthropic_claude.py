@@ -225,12 +225,13 @@ class ChatAnthropic(_LChatAnthropic):
         stop: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> dict:
+        if is_deprecated_temperature_model(self.model):
+            # Overrides `self.temperature` before the parent validates and builds the payload.
+            kwargs["temperature"] = None
+
         payload = remove_blank_text_blocks(
             super()._get_request_payload(input_, stop=stop, **kwargs)
         )
-
-        if is_deprecated_temperature_model(self.model):
-            payload.pop("temperature", None)
 
         if supports_assistant_prefill(self.model):
             return payload

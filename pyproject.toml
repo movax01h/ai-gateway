@@ -43,11 +43,12 @@ tiktoken = "^0.14.0"
 tree-sitter = "^0.27.0"
 transformers = "^5.24.1"
 snowplow-tracker = "^1.0.3"
-anthropic = "^0.116.0"
+anthropic = "^2.0.0"
 pydantic = "^2.7.4"
 pydantic-settings = "^2.1.0"
 starlette = "^1.3.1"
 httpx = {version = "^0.28.0", extras = ["socks"]}
+httpx2 = ">=2.16.2,<3"
 prometheus-client = "^0.26.0"
 # Keep below 1.0: later releases download the parsers at runtime, and the
 # container has no writable cache directory. 0.13.0 ships them in the wheel.
