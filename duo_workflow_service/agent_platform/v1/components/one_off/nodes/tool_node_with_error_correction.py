@@ -434,6 +434,7 @@ class ToolNodeWithErrorCorrection:  # pylint: disable=too-many-instance-attribut
             # ToolInvokedEvent the callback handler emits carries the source. A falsy
             # tool_call_id no-ops here, so no branch is needed.
             record_approval_source(tool_call_id, ApprovalSource.PREAPPROVED_CONFIG)
+            tool_call_args = self._toolset.resolve_tool_args(tool.name, tool_call_args)
 
             with (
                 duo_workflow_metrics.time_tool_call(

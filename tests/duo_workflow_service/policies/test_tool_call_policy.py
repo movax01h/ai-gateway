@@ -1274,10 +1274,15 @@ async def test_tool_call_policy_verdict_describes_the_args_the_tool_runs_with(
             "workflow_id": "workflow-1",
         }
     )
-    setattr(tool, "_tool_options", tool_options)
+    toolset = Toolset(
+        pre_approved={tool.name},
+        all_tools={tool.name: tool},
+        tool_options=tool_options,
+        project={"id": 2},
+    )
     given_args = dict(args)
 
-    await tool.tool_call_policy_verdict(given_args)
+    await toolset.tool_call_policy_verdict(tool.name, given_args)
 
     body = json.loads(gitlab_client.apost.await_args.kwargs["body"])
     assert body["command"] == {"raw": raw}

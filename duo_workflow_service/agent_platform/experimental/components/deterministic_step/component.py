@@ -143,6 +143,7 @@ class DeterministicStepComponent(BaseComponent):
             ),
             validated_tool=self.validated_tool,
             tracker=tracker,
+            toolset=self.toolset,
         )
 
         graph.add_node(self.__entry_hook__(), node.run)

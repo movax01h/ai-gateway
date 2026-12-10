@@ -188,24 +188,6 @@ class DuoBaseTool(BaseTool):
                 f"{cls.__name__} must not override _arun. Implement _execute instead."
             )
 
-    def _apply_tool_options(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """Apply flow-level tool_options overrides to the given kwargs.
-
-        Tool options take precedence over LLM-provided values for matching
-        parameter names. This allows flows to enforce specific parameter
-        values (e.g., internal=True) that the LLM cannot override.
-
-        Args:
-            kwargs: The keyword arguments to apply overrides to.
-
-        Returns:
-            The kwargs dict with overrides applied.
-        """
-        tool_opts = getattr(self, "_tool_options", {}).get(self.name, {})
-        if tool_opts:
-            kwargs.update(tool_opts)
-        return kwargs
-
     @override
     @final
     async def _arun(self, *args: Any, **kwargs: Any) -> Any:
@@ -225,13 +207,11 @@ class DuoBaseTool(BaseTool):
         ``truncate_redacted_window`` drops that margin again. If truncating the window fails, the call fails. The end
         of the window can hold part of a split secret, so it is not returned untruncated.
         """
-        saved_kwargs = dict(kwargs)
-        kwargs = self._apply_tool_options(kwargs)
         await self._enforce_tool_call_policies(kwargs)
         await enforce_target_tool_governance(self, kwargs)
         tool_result = await self._execute(*args, **kwargs)
 
-        feature = self._get_required_feature_for_tier_check(saved_kwargs)
+        feature = self._get_required_feature_for_tier_check(kwargs)
 
         if feature:
             checker = TierAccessChecker(
@@ -240,7 +220,7 @@ class DuoBaseTool(BaseTool):
                 project=self.project,
                 relative_url_root=self.gitlab_relative_url_root,
             )
-            await checker.check_tier_access(feature, tool_result, saved_kwargs)
+            await checker.check_tier_access(feature, tool_result, kwargs)
 
         if isinstance(tool_result, str):
             window = redact_window(tool_result, self.truncation_config)
@@ -281,9 +261,7 @@ class DuoBaseTool(BaseTool):
         ).enforce_before_run(self.name, lambda: self._tool_calls_to_check(kwargs))
 
     def _run_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        return self._apply_tool_options(
-            dict(cast(dict[str, Any], self._parse_input(kwargs, None)))
-        )
+        return dict(cast(dict[str, Any], self._parse_input(kwargs, None)))
 
     def _tool_calls_to_check(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         return self._tool_call_descriptions(kwargs) or [other_tool_call(self.name)]

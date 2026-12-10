@@ -455,6 +455,12 @@ class ToolsExecutor:
                         " Try a simpler request or using a different tool."
                     )
 
+                tool_call = {
+                    **tool_call,
+                    "args": self._toolset.resolve_tool_args(
+                        tool_name, tool_call["args"]
+                    ),
+                }
                 tool_response = await tool.ainvoke(tool_call)
 
             self._track_internal_event(

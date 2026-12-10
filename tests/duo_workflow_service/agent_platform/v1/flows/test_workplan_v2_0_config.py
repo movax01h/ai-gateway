@@ -290,6 +290,8 @@ async def _run_steps(user, names: tuple[str, ...], context: dict):
     toolset = Mock(spec=Toolset)
     toolset.__getitem__ = lambda _self, name: tools[name]
     toolset.__contains__ = lambda _self, name: name in tools
+    # The flow sets no tool options, so the args reach the tool as they are.
+    toolset.resolve_tool_args.side_effect = lambda _name, args, **_kwargs: args
     graph = StateGraph(FlowState)
     steps = [
         DeterministicStepComponent(
