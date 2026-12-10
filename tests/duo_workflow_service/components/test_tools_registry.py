@@ -55,6 +55,7 @@ from duo_workflow_service.components.tools_registry import (
     discover_feature_tools,
     pre_approved_tool_names,
 )
+from duo_workflow_service.entities.attachments import SessionFiles
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient, GitLabHttpResponse
@@ -198,6 +199,7 @@ _outbox = MagicMock(spec=Outbox)
                 "get_repository_files",
                 "list_epic_notes",
                 "get_session_context",
+                "view_attachment",
                 "list_vulnerabilities",
                 "get_security_scan_coverage",
                 "list_security_scan_profiles",
@@ -287,6 +289,7 @@ _outbox = MagicMock(spec=Outbox)
                 "get_repository_files",
                 "list_epic_notes",
                 "get_session_context",
+                "view_attachment",
                 "list_vulnerabilities",
                 "get_security_scan_coverage",
                 "list_security_scan_profiles",
@@ -639,6 +642,7 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "get_repository_files": tools.GetRepositoryFiles(metadata=expected_metadata),
         "list_epic_notes": tools.ListEpicNotes(metadata=expected_metadata),
         "get_session_context": tools.GetSessionContext(metadata=expected_metadata),
+        "view_attachment": tools.ViewAttachment(metadata=expected_metadata),
         "list_vulnerabilities": tools.ListVulnerabilities(metadata=expected_metadata),
         "get_security_scan_coverage": tools.GetSecurityScanCoverage(
             metadata=expected_metadata
@@ -884,6 +888,29 @@ async def test_registry_plumbs_features(
             "enabled_flows": expected,
         }
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_files", [SessionFiles(), None])
+async def test_registry_hands_the_tools_the_session_files(
+    gl_http_client, project_mock, session_files
+):
+    """The tools get the workflow's own object, which it fills only after the registry is built."""
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["read_only_gitlab"],
+            "gitlab_host": "gitlab.example.com",
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+        session_files=session_files,
+    )
+
+    assert (
+        registry.get("view_attachment").metadata.get("session_files") is session_files
+    )
 
 
 @pytest.mark.asyncio
@@ -4150,6 +4177,7 @@ _EXPECTED_CEILING_EXEMPT = [
     "resolve_vulnerability_target_branch",
     "run_glql_query",
     "start_flow",
+    "view_attachment",
 ]
 
 

@@ -64,7 +64,7 @@ import re
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 import structlog
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel
 
 from duo_workflow_service.entities.image_blocks import (
@@ -83,11 +83,14 @@ __all__ = [
     "MAX_ATTACHMENTS",
     "MAX_ATTACHMENT_BYTES",
     "MAX_TOTAL_ATTACHMENT_BYTES",
+    "VIEW_ATTACHMENT_TOOL_NAME",
     "Attachment",
     "AttachmentsNotAllowedError",
+    "SessionFiles",
     "attachment_content_blocks",
     "attachment_reference_envelopes",
     "attachment_rejection_block",
+    "fetch_session_attachment",
     "parse_attachments",
     "partition_attachment_envelopes",
     "payload_matches_mime_type",
@@ -903,3 +906,97 @@ def session_file_id(url: Optional[str]) -> Optional[int]:
     """Return the GitLab id of the session file *url* names, or ``None`` if it names none."""
     match = _SESSION_FILE_PATH.fullmatch(url) if url else None
     return int(match.group("file_id")) if match else None
+
+
+async def fetch_session_attachment(
+    url: str,
+    gitlab_client: GitlabHttpClient,
+    workflow_id: str,
+    attachment_id: int,
+) -> Attachment:
+    """Fetch the session file *url* names and validate it as an attachment.
+
+    Held to the same fetch and type, size and signature checks as a file the user attaches. Errors name the file by
+    *attachment_id*, the N the model asked for, because the model is never given the url.
+
+    Raises:
+        ValueError: If the file could not be fetched or fails validation. The message is phrased for the model.
+    """
+    body = await _fetch_session_file(url, gitlab_client, workflow_id)
+    filename = _clean_filename(body.get("filename"), attachment_id)
+    attachment = _validated_attachment(
+        body.get("content_type"), body.get("data"), filename or f"#{attachment_id}"
+    )
+    return attachment.model_copy(update={"filename": filename, "url": url})
+
+
+VIEW_ATTACHMENT_TOOL_NAME = "view_attachment"
+
+
+class SessionFiles:
+    """The session files a run may view again, and how many more views this turn allows.
+
+    The chat workflow creates one empty and hands it to the tools through their metadata, because the tools are built
+    before the checkpoint is read. It then gives it a way to read the conversation, which runs only when the model first
+    views a file, so a turn that views none never decodes the checkpoint for it.
+
+    A turn shares one budget, :data:`MAX_ATTACHMENTS`, between the session files the user attached and the files the
+    model views again. A tool approval starts a new run within the same turn, so the budget is counted from the
+    conversation rather than kept here.
+    """
+
+    def __init__(self) -> None:
+        self.records: dict[int, dict[str, Any]] = {}
+        self.remaining = 0
+        self._read_conversation: Optional[Callable[[], Sequence[BaseMessage]]] = None
+
+    def read_conversation_from(
+        self, read_conversation: Callable[[], Sequence[BaseMessage]]
+    ) -> None:
+        """Set how to read the conversation, for :meth:`load_if_needed` to call on the first view of the run."""
+        self._read_conversation = read_conversation
+
+    def load_if_needed(self) -> None:
+        """Load the conversation set by :meth:`read_conversation_from`, once, so later views in the run reuse it."""
+        if self._read_conversation is None:
+            return
+
+        read_conversation, self._read_conversation = self._read_conversation, None
+        self.load_files_and_views_left(read_conversation())
+
+    def load_files_and_views_left(self, messages: Sequence[BaseMessage]) -> None:
+        """Record every session file *messages* name, and the views left in the turn of the last user message.
+
+        Args:
+            messages: The conversation, ending with or after this turn's user message.
+        """
+        self.records = self._records_by_file_id(messages)
+        self.remaining = max(MAX_ATTACHMENTS - self._views_spent_this_turn(messages), 0)
+
+    @staticmethod
+    def _records_by_file_id(
+        messages: Sequence[BaseMessage],
+    ) -> dict[int, dict[str, Any]]:
+        """Map the id of every session file *messages* name to its record, which keeps its url."""
+        records: dict[int, dict[str, Any]] = {}
+        for message in messages:
+            for record in session_files_in(message):
+                file_id = session_file_id(record["url"])
+                if file_id is not None:
+                    records[file_id] = record
+        return records
+
+    @staticmethod
+    def _views_spent_this_turn(messages: Sequence[BaseMessage]) -> int:
+        """Count the session files the last user message attached, and the images viewed again since."""
+        spent = 0
+        for message in reversed(messages):
+            if isinstance(message, HumanMessage):
+                return spent + len(session_files_in(message))
+            if (
+                isinstance(message, ToolMessage)
+                and message.name == VIEW_ATTACHMENT_TOOL_NAME
+                and isinstance(message.content, list)
+            ):
+                spent += 1
+        return spent
