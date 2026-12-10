@@ -1050,7 +1050,10 @@ class TestTriageVerdictAudit:
                 ]
             )
         assert len(out) == 1
-        report = _build_report(bl_writer, out)
+        # Verified, so the quote is reported.
+        out[0]["anchor_status"] = bl._ANCHOR_VERIFIED
+        source = "\n" * 41 + "func Handle(w, r) {\n"
+        report = _build_report(bl_writer, out, sources={"svc/hooks.py": source})
         vuln = report["vulnerabilities"][0]
         # The vulnerability object must not grow audit fields: it carries only
         # the fixed set below. `details` holds only the writer's own rows, the model
@@ -1067,6 +1070,7 @@ class TestTriageVerdictAudit:
             "identifiers",
             "raw_source_code_extract",
             "solution",
+            "tracking",
         }
         assert "details" not in vuln
         assert not {"verdict", "clause", "evidence", "triage_evidence"} & set(vuln)
@@ -2068,6 +2072,7 @@ class TestAnchorVerificationIsDisclosed:
                     "anchor_status": bl._ANCHOR_VERIFIED,
                 }
             ],
+            sources={"a.go": "\n\nupload.Commit()\n"},
         )
 
         # The evidence the check was made against is auditable downstream.
@@ -3256,7 +3261,7 @@ TOP = load()
             vulns = _build_report(
                 bl_writer, findings, sources={"app/orders.py": self.SOURCE}
             )["vulnerabilities"]
-            return {v["raw_source_code_extract"]: self._signature(v) for v in vulns}
+            return {v["id"]: self._signature(v) for v in vulns}
 
         quotes = ["db.update(order_id)", "update(order_id)"]
         assert _run(quotes) == _run(list(reversed(quotes)))
