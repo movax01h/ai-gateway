@@ -63,6 +63,11 @@ from duo_workflow_service.tools.start_flow import (
     StartFlowError,
 )
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, ToolType
+from duo_workflow_service.tools.web_search import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
+    AgentCoreWebSearch,
+)
 from lib.context import (
     client_capabilities,
     current_tool_call_id,
@@ -72,6 +77,7 @@ from lib.context.tool_executions import init_tool_executions, tool_executions
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventAdditionalProperties
 from lib.internal_events.event_enum import EventEnum, EventLabelEnum
+from tests.duo_workflow_service.tools.test_web_search import _response
 from tests.duo_workflow_service.ui_chat_log_contract import (
     assert_client_valid_tool_info,
 )
@@ -1821,6 +1827,85 @@ async def test_skipped_tool_calls_get_the_given_notice(
     )
     card = result["ui_chat_log"][-1]
     assert card["tool_info"]["error"]["message"] == SKIPPED_TOOL_CALL_CARD_TEXT
+
+
+class TestWebSearchLimit:
+    @pytest.fixture(name="all_tools")
+    def all_tools_fixture(self) -> dict[str, ToolType]:
+        web_search = MagicMock(AgentCoreWebSearch)
+        web_search.name = "web_search"
+        web_search.args_schema = None
+        web_search.ainvoke.return_value = ToolMessage(
+            content="results", name="web_search", tool_call_id="fake-call-1"
+        )
+        return {"web_search": web_search, "a": mock_tool(name="a", content="tool a")}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("earlier", "current", "max_tool_calls", "expected_skipped", "expected_cards"),
+        [
+            (
+                [],
+                ["web_search"] * 6 + ["a"],
+                None,
+                1,
+                [None] * 5 + [SEARCH_LIMIT_REACHED_CARD_TEXT, None],
+            ),
+            (
+                _response("r1", *["web_search"] * 3),
+                ["web_search"] * 4 + ["a"],
+                3,
+                1,
+                [None] * 2
+                + [SEARCH_LIMIT_REACHED_CARD_TEXT]
+                + [SKIPPED_TOOL_CALL_CARD_TEXT] * 2,
+            ),
+        ],
+        ids=["over_limit_other_tool_still_runs", "tool_call_limit_applies_first"],
+    )
+    async def test_searches_past_the_request_limit_are_skipped(
+        self,
+        workflow_state,
+        tools_executor,
+        all_tools,
+        earlier,
+        current,
+        max_tool_calls,
+        expected_skipped,
+        expected_cards,
+    ):
+        workflow_state["conversation_history"]["planner"] = [
+            *earlier,
+            *_response("now", *current)[:1],
+        ]
+
+        responses = await tools_executor.run(
+            workflow_state, max_tool_calls=max_tool_calls
+        )
+
+        allowed = current[:max_tool_calls]
+        assert (
+            all_tools["web_search"].ainvoke.await_count
+            == allowed.count("web_search") - expected_skipped
+        )
+        assert all_tools["a"].ainvoke.await_count == allowed.count("a")
+        skipped = [
+            r
+            for r in responses
+            if isinstance(r, dict)
+            and r["conversation_history"]["planner"][0].content
+            == SEARCH_LIMIT_REACHED_NOTICE
+        ]
+        assert len(skipped) == expected_skipped
+        cards = [
+            (
+                card["tool_info"]["error"]["message"]
+                if card["status"] == ToolStatus.FAILURE
+                else None
+            )
+            for card in responses[-1].update["ui_chat_log"]
+        ]
+        assert cards == expected_cards
 
 
 @pytest.mark.asyncio

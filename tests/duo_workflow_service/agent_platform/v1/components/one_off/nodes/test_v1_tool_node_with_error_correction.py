@@ -3,10 +3,11 @@
 # pylint: disable=file-naming-for-tests,import-outside-toplevel
 
 import json
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool
 from pydantic import ValidationError, create_model
 
 from duo_workflow_service.agent_platform.utils.exceptions import (
@@ -32,8 +33,14 @@ from duo_workflow_service.agent_platform.v1.state import FlowStateKeys, IOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
+from duo_workflow_service.tools.web_search import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
+    AgentCoreWebSearch,
+)
 from lib.context import current_tool_call_id, current_tool_call_name
 from lib.internal_events.event_enum import EventEnum
+from tests.duo_workflow_service.tools.test_web_search import _response
 
 V1_MODULE = (
     "duo_workflow_service.agent_platform.v1"
@@ -1205,3 +1212,85 @@ class TestToolNodeWithErrorCorrectionToolOptions:
         mock_tool.ainvoke.assert_called_once_with(
             {**tool_call, "args": {"project_id": "6"}, "type": "tool_call"}
         )
+
+
+class TestToolNodeWithErrorCorrectionWebSearchLimit:
+    @pytest.fixture(name="web_search")
+    def web_search_fixture(self):
+        tool = MagicMock(AgentCoreWebSearch)
+        tool.name = "web_search"
+        tool.ainvoke = AsyncMock(return_value="results")
+        return tool
+
+    @pytest.fixture(name="other_tool")
+    def other_tool_fixture(self):
+        tool = Mock(spec=BaseTool)
+        tool.name = "a"
+        tool.ainvoke = AsyncMock(return_value="tool a")
+        return tool
+
+    @pytest.fixture(name="mock_toolset")
+    def mock_toolset_fixture(self, web_search, other_tool):
+        return Toolset(
+            pre_approved=set(),
+            all_tools={"web_search": web_search, "a": other_tool},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("earlier", "current", "expected_skipped"),
+        [
+            ([], ["web_search"] * 6 + ["a"], [5]),
+            (
+                [*_response("r1", *["web_search"] * 5), HumanMessage("Try again")],
+                ["web_search", "a"],
+                [],
+            ),
+        ],
+        ids=["over_limit_other_tool_still_runs", "limit_resets_after_feedback"],
+    )
+    async def test_searches_past_the_request_limit_are_skipped(
+        self,
+        tool_node_with_error_correction,
+        component_name,
+        ui_history_one_off,
+        web_search,
+        other_tool,
+        earlier,
+        current,
+        expected_skipped,
+    ):
+        response = _response("now", *current)[0]
+        state = {
+            "status": "execution",
+            FlowStateKeys.CONVERSATION_HISTORY: {component_name: [*earlier, response]},
+            "ui_chat_log": [],
+            "context": {},
+        }
+
+        result = await tool_node_with_error_correction.run(state)
+
+        tool_messages = result[FlowStateKeys.CONVERSATION_HISTORY][component_name][
+            len(earlier) + 1 : -1
+        ]
+        assert [
+            index
+            for index, message in enumerate(tool_messages)
+            if message.content == SEARCH_LIMIT_REACHED_NOTICE
+        ] == expected_skipped
+        assert (
+            SUCCESS_SENTINEL
+            in result[FlowStateKeys.CONVERSATION_HISTORY][component_name][-1].content
+        )
+        assert web_search.ainvoke.await_count == current.count("web_search") - len(
+            expected_skipped
+        )
+        assert other_tool.ainvoke.await_count == current.count("a")
+        skip_cards = [
+            call
+            for call in ui_history_one_off.log.error.call_args_list
+            if call.kwargs.get("message") == SEARCH_LIMIT_REACHED_CARD_TEXT
+        ]
+        assert [call.kwargs["message_id"] for call in skip_cards] == [
+            response.tool_calls[index]["id"] for index in expected_skipped
+        ]

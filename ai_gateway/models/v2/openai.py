@@ -9,18 +9,12 @@ from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI as _LChatOpenAI
 
 from ai_gateway.models.base import validate_custom_endpoint
-from ai_gateway.models.v2.web_search_support import blocked_sites_note
+from ai_gateway.models.v2.web_search_support import (
+    WEB_SEARCH_MAX_PER_REQUEST,
+    blocked_sites_note,
+)
 
 __all__ = ["ChatOpenAI"]
-
-_WEB_SEARCH_MAX_TOOL_CALLS = 5
-"""Cap on built-in tool calls per request, matching Anthropic's `web_search` `max_uses`.
-
-The Responses API has no per-tool limit. `max_tool_calls` counts every built-in call, and `web_search` is the only
-built-in tool bound here, so it caps searches. Page reads (`open_page`, `find_in_page`) count against it too.
-Past it, the API ignores further calls and the model
-answers from what it already found.
-"""
 
 _WEB_SEARCH_INCLUDES = (
     # Which search matched what; citations alone do not say.
@@ -94,7 +88,8 @@ class ChatOpenAI(_LChatOpenAI):
             if blocked := web_search_options.get("blocked_domains"):
                 web_search_tool["filters"] = {"blocked_domains": blocked}
             tools_list.append(web_search_tool)
-            kwargs["max_tool_calls"] = _WEB_SEARCH_MAX_TOOL_CALLS
+            # No per-tool limit; this counts every built-in call, page reads included.
+            kwargs["max_tool_calls"] = WEB_SEARCH_MAX_PER_REQUEST
             # A bound `include` wins over the field; carry the field's entries along.
             bound = kwargs["include"] if "include" in kwargs else self.include
             kwargs["include"] = list(

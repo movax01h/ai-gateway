@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
 
 from ai_gateway.model_selection.models import ModelClassProvider
@@ -19,6 +20,7 @@ from duo_workflow_service.tools.web_search import (
     _extract_mcp_payload,
     _negotiated_protocol_version,
     _parse_results,
+    searches_over_limit,
     web_search_boto_session,
 )
 from lib.context import current_model_metadata_context
@@ -862,3 +864,57 @@ class TestUsageEvent:
             e["additional_properties"].extra["status"]
             for e in self._tracked(internal_event_client)
         ] == ["failure"]
+
+
+def _response(prefix: str, *tool_names: str) -> list[AIMessage | ToolMessage]:
+    calls = [
+        {"id": f"{prefix}-{i}", "name": name, "args": {}}
+        for i, name in enumerate(tool_names)
+    ]
+    return [
+        AIMessage(content="", tool_calls=calls),
+        *(ToolMessage(content="result", tool_call_id=c["id"]) for c in calls),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("earlier", "current", "expected"),
+    [
+        ([], ["web_search"] * 5, set()),
+        ([], ["web_search"] * 3 + ["a"] + ["web_search"] * 3, {6}),
+        (
+            _response("r0", "web_search", "a") + _response("r1", *["web_search"] * 3),
+            ["web_search"] * 3,
+            {2},
+        ),
+        (
+            _response("r1", *["web_search"] * 3) + _response("r2", *["web_search"] * 2),
+            ["web_search"],
+            {0},
+        ),
+        (_response("r1", "web_search", "a"), ["web_search"] * 5, set()),
+        (
+            _response("r1", *["web_search"] * 5) + [HumanMessage(content="next")],
+            ["web_search"] * 5,
+            set(),
+        ),
+    ],
+    ids=[
+        "at_limit",
+        "over_limit_skips_only_searches",
+        "count_stops_at_billed_response",
+        "limit_shared_across_search_only_chain",
+        "reset_after_billed_mixed_response",
+        "reset_after_user_message",
+    ],
+)
+def test_searches_over_limit(earlier, current, expected):
+    current_response = _response("now", *current)[0]
+    toolset = {"web_search": MagicMock(AgentCoreWebSearch), "a": MagicMock()}
+
+    assert (
+        searches_over_limit(
+            [*earlier, current_response], current_response.tool_calls, toolset
+        )
+        == expected
+    )
