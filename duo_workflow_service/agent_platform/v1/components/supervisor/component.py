@@ -207,6 +207,17 @@ class SupervisorAgentComponent(AgentComponentBase):
         ],
         optional=True,
     )
+    # How a subagent's delegation ended, next to its final answer. Only a run with an inbox writes it.
+    _subsession_outcome_key: ClassVar[IOKeyTemplate] = IOKeyTemplate(
+        target="context",
+        subkeys=[
+            IOKeyTemplate.SUPERVISOR_NAME_TEMPLATE,
+            IOKeyTemplate.COMPONENT_NAME_TEMPLATE,
+            IOKeyTemplate.SUBSESSION_ID_TEMPLATE,
+            "outcome",
+        ],
+        optional=True,
+    )
     _subsession_cycle_count_key: ClassVar[IOKeyTemplate] = IOKeyTemplate(
         target="context",
         subkeys=[
@@ -520,7 +531,7 @@ class SupervisorAgentComponent(AgentComponentBase):
         """Return a ``RuntimeIOKey`` scoped to a specific subagent's goal.
 
         The returned ``RuntimeIOKey`` reads the active subsession ID from state at runtime
-        and delegates to ``_subsession_goal_key``.  Passed into
+        and delegates to ``_subsession_goal_key_factory``.  Passed into
         ``AgentComponent.bind_to_supervisor`` so the subagent's ``AgentNode``
         can read the delegation prompt from the correct subsession-scoped location.
 
@@ -534,6 +545,48 @@ class SupervisorAgentComponent(AgentComponentBase):
                 self._resolved_active_subsession_key.value_from_state(state),
             ),
         )
+
+    def _delivers_as_message(self, subagent_name: str) -> bool:
+        """Whether ``DelegationNode`` sends a delegation to this subagent as a message in the run's inbox.
+
+        Only a subagent whose prompt has a ``message`` block renders one. Any other reads its task from its goal, and a
+        resumed subsession from the message ``DelegationNode`` appends to its history.
+        """
+        return bool(self.subagent_components[subagent_name].renders_messages())
+
+    def _subagent_outcome_key_for(self, subagent_name: str) -> RuntimeIOKey:
+        """Return a ``RuntimeIOKey`` that resolves where a subagent writes how its active delegation ended.
+
+        Passed into ``AgentComponent.bind_to_supervisor``: the subagent's ``FinalResponseNode`` writes it, and its
+        ``AgentNode`` reads it to tell that a delegation starts.
+
+        Args:
+            subagent_name: The name of the subagent this key is scoped to.
+        """
+        return RuntimeIOKey(
+            alias="outcome",
+            factory=lambda state: self._subsession_outcome_key.to_iokey(
+                {
+                    IOKeyTemplate.SUPERVISOR_NAME_TEMPLATE: self.name,
+                    IOKeyTemplate.COMPONENT_NAME_TEMPLATE: subagent_name,
+                    IOKeyTemplate.SUBSESSION_ID_TEMPLATE: str(
+                        self._resolved_active_subsession_key.value_from_state(state)
+                    ),
+                }
+            ),
+        )
+
+    @property
+    def _active_subagent_outcome_key(self) -> RuntimeIOKey:
+        """Return a ``RuntimeIOKey`` that resolves the outcome of whichever subagent just handed back."""
+
+        def _factory(state: FlowState) -> IOKey:
+            active_name = self._resolved_active_subagent_name_key.value_from_state(
+                state
+            )
+            return self._subagent_outcome_key_for(active_name).to_iokey(state)
+
+        return RuntimeIOKey(alias="outcome", factory=_factory)
 
     def _subagent_final_answer_key_for(self, subagent_name: str) -> RuntimeIOKey:
         """Return a ``RuntimeIOKey`` that resolves the final_answer IOKey for a specific subagent.
@@ -780,6 +833,7 @@ class SupervisorAgentComponent(AgentComponentBase):
             supervisor_history_key=supervisor_history_key,
             subsession_history_key_factory=self._subsession_history_key_factory,
             subsession_goal_key_factory=self._subsession_goal_key_factory,
+            delivers_as_message=self._delivers_as_message,
             ui_history=UIHistory(
                 events=[
                     UILogEventsSupervisor.ON_DELEGATION,
@@ -801,6 +855,7 @@ class SupervisorAgentComponent(AgentComponentBase):
             active_subsession_key=self._resolved_active_subsession_key,
             active_subagent_name_key=self._resolved_active_subagent_name_key,
             final_answer_key=self._active_subagent_final_answer_key,
+            outcome_key=self._active_subagent_outcome_key,
             supervisor_history_key=supervisor_history_key,
             ui_history=UIHistory(
                 events=[UILogEventsSupervisor.ON_DELEGATION_RETURNS],
@@ -866,6 +921,7 @@ class SupervisorAgentComponent(AgentComponentBase):
                     agent_name
                 ),
                 cycle_count_key=self._subagent_cycle_count_key_for(agent_name),
+                outcome_key=self._subagent_outcome_key_for(agent_name),
             )
             nodes_before = len(graph.nodes)
             subagent.attach(graph, subagent_router)

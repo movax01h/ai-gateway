@@ -9,6 +9,7 @@ from duo_workflow_service.tools.work_item import CreateWorkItem, CreateWorkItemI
 from duo_workflow_service.tools.work_items.base_tool import (
     ResolvedParent,
     WorkItemBaseTool,
+    WorkItemValidationError,
 )
 
 
@@ -318,18 +319,31 @@ async def test_create_work_item_with_project_url(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload,validation_error",
+    [
+        pytest.param(
+            {"workItem": None, "errors": ["Title cannot be blank"]},
+            True,
+            id="errors",
+        ),
+        # GitLab sent no errors, so a second run can succeed. The workplan
+        # outcome note then keeps its "run again" advice.
+        pytest.param({"workItem": None, "errors": []}, False, id="null work item"),
+        pytest.param({}, False, id="empty payload"),
+    ],
+)
 async def test_create_work_item_with_error_response(
-    gitlab_client_mock, metadata, work_item_type_data_fixture
+    gitlab_client_mock,
+    metadata,
+    work_item_type_data_fixture,
+    payload,
+    validation_error,
 ):
     gitlab_client_mock.graphql = AsyncMock()
     gitlab_client_mock.graphql.side_effect = [
         work_item_type_data_fixture,
-        {
-            "workItemCreate": {
-                "workItem": None,
-                "errors": ["Title cannot be blank"],
-            }
-        },
+        {"workItemCreate": payload},
     ]
 
     tool = CreateWorkItem(description="create work item", metadata=metadata)
@@ -340,11 +354,12 @@ async def test_create_work_item_with_error_response(
     with pytest.raises(ToolException) as exc_info:
         await tool._arun(
             group_id="namespace/group",
-            title="",  # Empty title to trigger error
+            title="New Work Item",
             type_name="Issue",
         )
 
-    assert "Title cannot be blank" in str(exc_info.value)
+    assert f"Work item errors: {payload.get('errors', [])}" in str(exc_info.value)
+    assert isinstance(exc_info.value, WorkItemValidationError) is validation_error
 
 
 @pytest.mark.asyncio

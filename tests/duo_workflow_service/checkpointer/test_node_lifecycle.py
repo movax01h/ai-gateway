@@ -255,8 +255,8 @@ async def test_handler_against_real_langgraph_stream():
 
 @pytest.mark.asyncio
 async def test_handler_against_real_langgraph_ignores_a_tool_approval_review():
-    # The classifier runs the reviewer agent's graph inside the calling node, with a config tagged
-    # TOOL_APPROVAL_REVIEW_TAG. Its nodes carry graph:step tags too, but are no component of the flow.
+    # A run inside the calling node with a config tagged TOOL_APPROVAL_REVIEW_TAG, such as a tool approval review,
+    # can carry graph:step tags too, but is no component of the flow.
     class State(TypedDict):
         steps: Annotated[list, lambda a, b: a + b]
 

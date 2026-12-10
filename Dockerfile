@@ -10,7 +10,8 @@ ENV PYTHONUNBUFFERED=1 \
   POETRY_VIRTUALENVS_PATH=/home/aigateway/app/venv \
   POETRY_CONFIG_DIR=/home/aigateway/app/.config/pypoetry \
   POETRY_DATA_DIR=/home/aigateway/app/.local/share/pypoetry \
-  POETRY_CACHE_DIR=/home/aigateway/app/.cache/pypoetry
+  POETRY_CACHE_DIR=/home/aigateway/app/.cache/pypoetry \
+  DUO_WORKFLOW_LOGGING__JSON_FORMAT=true
 
 WORKDIR /home/aigateway/app
 

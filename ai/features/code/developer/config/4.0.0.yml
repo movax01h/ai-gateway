@@ -39,6 +39,10 @@ components:
       - "mkdir"
       - "todo_write"
       - "run_command"
+      - "notify_me_when"
+      # Offered only when the session may search (the user's opt-in, the group setting,
+      # the client capability); binding picks native or fallback per model.
+      - "web_search"
 
     identical_tool_call_limit: 3
     max_cycles: 2800

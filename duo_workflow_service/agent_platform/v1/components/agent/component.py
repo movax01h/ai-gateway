@@ -61,10 +61,12 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery imp
     InterruptedCallSettler,
     is_recovering,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
+    SubagentOutcome,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
-    MAX_TOOL_APPROVAL_REVIEWER_CYCLES,
-    READ_ONLY_REVIEWER_TOOLS,
-    TOOL_APPROVAL_REVIEW_SCHEMA_ID,
+    TOOL_APPROVAL_REVIEW_MODEL_TAGS,
+    TOOL_APPROVAL_REVIEWER_AGENT_NAME,
     LLMReviewerBackend,
     OpenAIDecisionsBackend,
     ToolApprovalAttempt,
@@ -330,12 +332,9 @@ class AgentComponentBase(PromptReference, BaseComponent):
     _iteration_warning_offset: Optional[int] = PrivateAttr()
     # Set for a subagent, whose address its dispatcher makes for each run of it.
     _run_address: Optional[Callable[[FlowState], Address]] = PrivateAttr(default=None)
-    # Set when compiled as the auto mode classifier's reviewer (see `compile_as_tool_approval_reviewer`), which runs
-    # inside another agent's turn.
-    _reviews_tool_approvals: bool = PrivateAttr(default=False)
-    # The reviewer the auto mode classifier's `llm` backend runs, set only by `FlowGraphBuilder` (see
-    # `use_tool_approval_reviewer`). Private, so no flow config can set it.
-    _tool_approval_reviewer: Optional[Any] = PrivateAttr(default=None)
+    # Whether the auto mode classifier reviews this component's promoted calls, set only by `FlowGraphBuilder` (see
+    # `use_tool_approval_classifier`). Private, so no flow config can set it.
+    _uses_tool_approval_classifier: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def initialize_tool_approval_decision_key(self) -> Self:
@@ -772,10 +771,9 @@ class AgentComponentBase(PromptReference, BaseComponent):
     def _accepts_unaddressed(self) -> bool:
         """Whether this component takes inbox messages that name no recipient.
 
-        A subagent never does, and neither does a tool approval reviewer: it runs inside the calling agent's turn, so a
-        message the user sends meanwhile is for that agent.
+        A subagent never does.
         """
-        return not self._is_subagent() and not self._reviews_tool_approvals
+        return not self._is_subagent()
 
     def _claimant(self, state: FlowState) -> Claimant:
         """Which inbox messages this component's agent takes."""
@@ -871,7 +869,6 @@ class AgentComponentBase(PromptReference, BaseComponent):
                 if classifier is not None
                 else None
             ),
-            promoted_calls_need_review=not self._reviews_tool_approvals,
         )
 
         node_tool_approval_fetch = ToolApprovalFetchNode(
@@ -934,15 +931,12 @@ class AgentComponentBase(PromptReference, BaseComponent):
         """
         return self._max_cycles_threshold
 
-    def use_tool_approval_reviewer(self, reviewer: Any) -> None:
+    def use_tool_approval_classifier(self) -> None:
         """Review this component's promoted tool calls with the auto mode classifier.
 
         ``FlowGraphBuilder`` calls this for every component with ``require_tool_approval`` in the flows in
         ``AUTO_MODE_CLASSIFIER_FLOWS``, while ``duo_auto_mode_classifier`` is on. The classifier asks the
-        ``openai_decisions`` backend first, then ``reviewer``, through the ``llm`` backend, when that reaches no verdict.
-
-        Args:
-            reviewer: This component's own copy of the reviewer, built from ``tool_approval_reviewer_config``.
+        ``openai_decisions`` backend first, then the ``llm`` backend when that reaches no verdict.
 
         Raises:
             ValueError: If this component doesn't require tool approval, since the classifier runs inside its tool
@@ -952,31 +946,35 @@ class AgentComponentBase(PromptReference, BaseComponent):
             raise ValueError(
                 f"Component '{self.name}' doesn't require tool approval, so it has no promoted calls to review."
             )
-        self._tool_approval_reviewer = reviewer
+        self._uses_tool_approval_classifier = True
 
     def _build_tool_approval_classifier(self) -> Optional[ToolApprovalClassifier]:
-        """Build the auto mode classifier, when ``FlowGraphBuilder`` gave this component a reviewer.
+        """Build the auto mode classifier, when ``FlowGraphBuilder`` turned it on for this component.
 
-        The reviewer itself never gets one: its own promoted reads run unreviewed. The backends use their module
-        defaults: auto mode owns those settings, not the flow config.
+        The backends use their module defaults: auto mode owns those settings, not the flow config.
         """
-        reviewer = self._tool_approval_reviewer
-        if reviewer is None or self._reviews_tool_approvals:
+        if not self._uses_tool_approval_classifier:
             return None
 
+        internal_event_extra = {
+            "agent_name": self.name,
+            "workflow_id": self.flow_id,
+            "workflow_type": self.flow_type.value,
+        }
         decisions = OpenAIDecisionsBackend(
             prompt_registry=self.prompt_registry,
             user=self.user,
-            internal_event_extra={
-                "agent_name": self.name,
-                "workflow_id": self.flow_id,
-                "workflow_type": self.flow_type.value,
-            },
+            internal_event_extra=internal_event_extra,
         )
         llm = LLMReviewerBackend(
-            reviewer_name=reviewer.name,
-            compiled_graph=reviewer.compile_as_tool_approval_reviewer(),
-            model=_model_identifier(reviewer.model_tags),
+            prompt_registry=self.prompt_registry,
+            schema_registry=self.schema_registry,
+            user=self.user,
+            internal_event_extra={
+                **internal_event_extra,
+                "agent_name": TOOL_APPROVAL_REVIEWER_AGENT_NAME,
+            },
+            model=_model_identifier(TOOL_APPROVAL_REVIEW_MODEL_TAGS),
         )
         return ToolApprovalClassifier(
             decisions, fallback=llm, recorder=self._track_tool_approval_attempt
@@ -993,7 +991,6 @@ class AgentComponentBase(PromptReference, BaseComponent):
             outcome=attempt.outcome.value,
             latency_ms=attempt.latency_ms,
             fallback=attempt.fallback,
-            truncated=attempt.truncated,
         )
 
     def _goal_input_key(self) -> BaseIOKey:
@@ -1094,6 +1091,10 @@ class AgentComponent(AgentComponentBase):
     _session_id_key: BaseIOKey = PrivateAttr()
     _tool_approval_decision_key: RuntimeIOKey = PrivateAttr()
     _is_bound_to_supervisor: bool = PrivateAttr(default=False)
+    # Where this component writes how a delegation ended, next to its final answer. Set by bind_to_supervisor.
+    _outcome_key: Optional[RuntimeIOKey] = PrivateAttr(default=None)
+    # The prompt the component's agent runs with, known once the component is attached.
+    _attached_prompt: Optional[Prompt] = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def initialize_key_factories(self) -> Self:
@@ -1131,6 +1132,7 @@ class AgentComponent(AgentComponentBase):
         session_id_key: BaseIOKey = DEFAULT_SESSION_ID_KEY,
         tool_approval_decision_key: RuntimeIOKey,
         cycle_count_key: RuntimeIOKey,
+        outcome_key: Optional[RuntimeIOKey] = None,
     ) -> None:
         """Bind this agent to a supervisor.
 
@@ -1162,6 +1164,12 @@ class AgentComponent(AgentComponentBase):
                 cycle count key at runtime. The cycle count key is stored under a
                 subsession-scoped key, preventing race conditions when the same
                 subagent runs in multiple subsessions in parallel.
+            outcome_key: ``RuntimeIOKey`` that resolves where this component
+                writes how the active subsession's delegation ended, next to
+                its final answer. Its agent reads it to tell that a delegation
+                starts. With nothing to claim then, it reads a new
+                subsession's task from its goal and fails any other delegation
+                as undelivered. ``None`` for a supervisor that reads none.
 
         Raises:
             ValueError: If description is not set when binding to supervisor.
@@ -1175,6 +1183,7 @@ class AgentComponent(AgentComponentBase):
         self._session_id_key = session_id_key
         self._tool_approval_decision_key = tool_approval_decision_key
         self._cycle_count_key = cycle_count_key
+        self._outcome_key = outcome_key
         self._is_bound_to_supervisor = True
 
         # Ensure subagent does not read shared `context:goal` directly
@@ -1184,6 +1193,18 @@ class AgentComponent(AgentComponentBase):
             if inp.template_variable_name != goal_key.template_variable_name
         ]
         self.inputs.append(goal_key)
+
+    def renders_messages(self) -> bool:
+        """Whether this component's agent renders messages through its prompt's ``message`` block.
+
+        A supervisor asks when it delegates, to send the delegation as a message to a subagent that renders one. It's
+        read then and not when the component is attached, because a dry-run compile attaches a prompt that is never
+        invoked and has no blocks to ask about.
+        """
+        return (
+            self._attached_prompt is not None
+            and self._attached_prompt.message_tpl is not None
+        )
 
     def compile_as_subagent(
         self, address: Callable[[FlowState], Address]
@@ -1278,71 +1299,11 @@ class AgentComponent(AgentComponentBase):
         self._run_address = address
         return self._compile_standalone()
 
-    def compile_as_tool_approval_reviewer(self) -> CompiledStateGraph:
-        """Compile this component's ReAct loop as the auto mode classifier's reviewer.
-
-        The same isolated graph as ``compile_as_subagent``, with these differences:
-
-        - ``checkpointer=False``: a review is a throwaway run inside ``ToolApprovalRequestNode``, never resumed. So one
-            node can run several reviews, since LangGraph allows only one checkpointed subgraph call per node, and an
-            ``interrupt()`` inside the reviewer, such as an approval for one of its own tools, is an error the
-            classifier treats as no verdict, instead of a pause of the whole flow.
-        - Its toolset must be read-only: the reviewer only inspects the workspace. So its own promoted reads run
-            unreviewed, even with ``duo_auto_mode_classifier`` on.
-        - No ``description`` is needed: nothing delegates to it.
-        - It never takes an inbox message that names no recipient (see ``_accepts_unaddressed``).
-        - ``max_cycles`` must be at most ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, so a review ends on its own loop bound
-            rather than being cancelled by the classifier's timeout.
-        - It must answer through the ``TOOL_APPROVAL_REVIEW_SCHEMA_ID`` response schema, which the LLM backend reads
-            its verdict from. Past ``max_cycles``, only that schema's tool stays bound, so the reviewer must answer.
-
-        The last three are checked by ``check_tool_approval_reviewer``.
-
-        Raises:
-            ValueError: If the toolset holds a tool outside ``READ_ONLY_REVIEWER_TOOLS``, ``max_cycles`` is above
-                ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, or the response schema isn't ``TOOL_APPROVAL_REVIEW_SCHEMA_ID``.
-        """
-        self.check_tool_approval_reviewer()
-
-        self._reviews_tool_approvals = True
-        return self._compile_standalone(checkpointer=False)
-
-    def check_tool_approval_reviewer(self) -> None:
-        """Check that this component can run as the auto mode classifier's reviewer.
-
-        It may only hold read-only tools, must answer through the ``TOOL_APPROVAL_REVIEW_SCHEMA_ID`` response schema,
-        and its ``max_cycles`` must be at most ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``. ``FlowGraphBuilder`` runs this when
-        it builds the reviewer, so a bad reviewer fails the flow build, and compiling the reviewer runs it again.
-
-        Raises:
-            ValueError: If any of the above doesn't hold.
-        """
-        writable = sorted(set(self.toolset) - READ_ONLY_REVIEWER_TOOLS)
-        if writable:
-            raise ValueError(
-                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so it may only hold read-only "
-                f"tools ({', '.join(sorted(READ_ONLY_REVIEWER_TOOLS))}), but it holds {', '.join(writable)}."
-            )
-
-        if self.response_schema_id != TOOL_APPROVAL_REVIEW_SCHEMA_ID:
-            raise ValueError(
-                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so its response_schema_id must be "
-                f"'{TOOL_APPROVAL_REVIEW_SCHEMA_ID}', but it is {self.response_schema_id!r}."
-            )
-
-        if self._max_cycles_threshold > MAX_TOOL_APPROVAL_REVIEWER_CYCLES:
-            raise ValueError(
-                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so its max_cycles must be at most "
-                f"{MAX_TOOL_APPROVAL_REVIEWER_CYCLES}, but it is {self._max_cycles_threshold}."
-            )
-
-    def _compile_standalone(
-        self, checkpointer: Optional[Literal[False]] = None
-    ) -> CompiledStateGraph:
+    def _compile_standalone(self) -> CompiledStateGraph:
         """Compile this component as an independent graph, terminated by its own ``EndComponent``.
 
-        ``None`` inherits the parent's checkpointer when the graph is invoked with the parent's config (see
-        ``compile_as_subagent``); ``False`` opts out of checkpointing (see ``compile_as_tool_approval_reviewer``).
+        It inherits the parent's checkpointer when the graph is invoked with the parent's config (see
+        ``compile_as_subagent``).
         """
         self._session_id_key = RuntimeIOKey(
             alias="session_id",
@@ -1370,14 +1331,30 @@ class AgentComponent(AgentComponentBase):
         # one.
         Router(from_component=self, to_component=end_component).attach(graph)
         graph.set_entry_point(self.__entry_hook__())
-        return graph.compile(checkpointer=checkpointer)
+        return graph.compile()
 
-    def _agent_node_router(self, state: FlowState) -> str:
-        # The agent of a subagent left the message that recovers the turn for its supervisor, so the history ends in a
-        # turn nobody answered. The end of its run is where a subagent hands control back (see `FinalResponseNode`).
+    def _subagent_hand_back_route(self, state: FlowState) -> Optional[str]:
+        """Where a subagent's agent goes to hand control back before its model answered, or ``None`` to route as usual.
+
+        The agent of a subagent left the message that recovers the turn for its supervisor, so the history ends in a
+        turn nobody answered. A delegation whose task never reached the agent ends there too, so the supervisor learns
+        of it and can delegate again: the agent wrote nothing to its history, which may still be empty. The end of its
+        run is where a subagent hands control back (see `FinalResponseNode`).
+        """
         if (
             redirect := self._recovery_route(state, "final_response", subagent=True)
         ) is not None:
+            return redirect
+        if (
+            self._outcome_key is not None
+            and self._outcome_key.to_iokey(state).value_from_state(state)
+            == SubagentOutcome.UNDELIVERED
+        ):
+            return f"{self.name}{NODE_ROLE_SEPARATOR}final_response"
+        return None
+
+    def _agent_node_router(self, state: FlowState) -> str:
+        if (redirect := self._subagent_hand_back_route(state)) is not None:
             return redirect
 
         history_iokey = self._conversation_history_key.to_iokey(state)
@@ -1481,6 +1458,7 @@ class AgentComponent(AgentComponentBase):
         tool_choice: Literal["any", "auto"] = "auto"
 
         prompt = self._build_prompt(tools=tools, tool_choice=tool_choice)
+        self._attached_prompt = prompt
         # Past max_cycles only the schema tool stays bound, so the agent can't keep exploring.
         # Not tracked: it stands in for `prompt`, which already recorded the request.
         wrap_up_prompt: Optional[WrapUpPrompt] = None
@@ -1567,8 +1545,13 @@ class AgentComponent(AgentComponentBase):
             tracker=tracker,
         )
 
+        # Only a prompt with a `message` block starts a delegation from its outcome, so any other writes none.
+        outcome_key = self._outcome_key if self.renders_messages() else None
         node_agent.claimant = self._claimant
+        node_agent.outcome_key = outcome_key
+        node_agent.goal_key = self._goal_input_key()
         node_agent.is_subagent = self._is_subagent()
+        node_final_response.outcome_key = outcome_key
         node_final_response.is_subagent = self._is_subagent()
         graph.add_node(self.__entry_hook__(), node_agent.run)
         graph.add_node(node_tools.name, node_tools.run)

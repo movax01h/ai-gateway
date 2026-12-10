@@ -646,10 +646,10 @@ A session started by a mention is read differently, because the comment is the t
 - The task is the discussion that ends with the mention (`triggering_conversation` in the `agent_platform_trigger_context` additional context).
 - The issue or merge request is added after it as context.
 
-The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, `large`, or `unsure` under a five-second timeout.
+The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, or `large` under an eight-second timeout. When the classifier is torn between two tiers, or the request does not state exactly what the task is, it picks `medium`. When it was torn, its one-sentence reason on the second line names both tiers. A timed-out call is canceled in the background, so a slow cancel doesn't delay the session.
 An answer that names a tag in `models_for_tags` makes that tag's model the request's `default`.
 A `small` answer is raised to `medium` when a `large` keyword matched, because the task may be harder than it reads. HTML comments, such as the guidance in issue and merge request templates, are removed from the issue or merge request text before routing, so they cannot match a keyword. This needs a `medium` tag in `models_for_tags`. The log line keeps the classifier's answer as `raw_answer`.
-`unsure`, a timeout, or an error keeps the configured `default_models`, and requests that name an explicit model `identifier` are never routed.
+A timeout, an error, or an answer that isn't a tag keeps the configured `default_models`, and requests that name an explicit model `identifier` are never routed.
 
 Before the classifier runs, the task is scored against each tag's `keywords` with BM25, and the first matching tag (in the order tags are declared in `models_for_tags`) is passed to the classifier as a hint.
 A keyword matches when the task scores at least 75% of what the keyword scores against itself: a one-word keyword matches wherever it appears, but half of a phrase, such as `race` for `race condition`, does not.
@@ -678,12 +678,16 @@ With the flag on, every workflow start where the classifier answers with a tag e
 | `workflow_id`           | `value` (numeric) and `ai_context.workflow_id` | The workflow ID from the start request.                                                                                                                                                  |
 | `tag`                   | `label`                                        | The tag the request was routed to.                                                                                                                                                       |
 | `outcome`               | `property`                                     | `routed` when the tag resolved to its own model; `fallback_default` when the tag has no resolvable model and the request kept the default. A fallback is also logged at `warning` level. |
+| `source`                | `extra.source`                                 | Which entry point started the session: the workflow's `source_type` in GitLab, such as `web_chat`, `duo_cli_run`, or `flow_trigger`. Null when GitLab sent none, or a value that is not a lowercase enum name of up to 64 characters. |
+| `trigger_event`         | `extra.trigger_event`                          | The event that started a flow-triggered session, such as `mention` or `assign`. Null for sessions that no event started. |
 | `feature_setting`       | `extra.feature_setting`                        | The feature setting whose `models_for_tags` was matched.                                                                                                                                 |
 | `matched_keywords`      | `extra.matched_keywords`                       | The keyword hint: every keyword of the first matching tag found in the task, in policy order. Empty when no keyword matched. Can belong to another tag when the classifier overrode it.  |
 | `gitlab_identifier`     | `extra.gitlab_identifier`                      | The model the request is served by.                                                                                                                                                      |
 | `classifier_identifier` | `extra.classifier_identifier`                  | The classifier model that picked the tag: the `classifier` tag's model, or the `small` tag's when there is none.                                                                         |
 
-Nothing is emitted on the bypass paths (flag off, explicit `identifier`, an `unsure` answer, a timeout, or an error), because nothing was routed.
+No routing log line or event is emitted on the bypass paths (flag off, explicit `identifier`, an answer that isn't a tag, a timeout, or an error), because nothing was routed.
+
+Separately, the `Classified goal tier` log line is written for every classifier call that answers or times out, so it also covers an answer that isn't a tag and a timeout. It carries the model's `stop_reason` and, only where request data may be logged (the `expanded_ai_logging` feature flag, request logging with `AIGW_LOGGING__ENABLE_REQUEST_LOGGING`, or verbose AI logs on custom models), its `reasoning`: the text after the tier. Use them to investigate why the classifier picked a tier.
 
 `tag` and `matched_keywords` never contain text from the task. `matched_keywords` is copied from the `keywords` lists in `unit_primitives.yml`, and a classifier answer that isn't a tag declared in `models_for_tags` produces no event.
 

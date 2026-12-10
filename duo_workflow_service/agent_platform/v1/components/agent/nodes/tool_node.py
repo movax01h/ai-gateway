@@ -49,6 +49,11 @@ from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.tools.toolset import Toolset
+from duo_workflow_service.tools.web_search import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
+    searches_over_limit,
+)
 from lib.context import (
     is_orbit_tool,
     orbit_tool_call_count,
@@ -157,16 +162,22 @@ class ToolNode(BaseAgentComponentNode):
                     history_iokey, conversation_history, tool_calls, chain, session_id
                 )
 
+        over_limit = searches_over_limit(
+            conversation_history, tool_calls, self._toolset
+        )
+
         # Counters are incremented here, in the parent task's context, because
         # asyncio.gather runs each coroutine as a Task with its own context copy:
         # ContextVar writes inside a task never propagate back to the caller.
-        for tool_call in tool_calls:
-            if tool_call["name"] in self._toolset:
+        for index, tool_call in enumerate(tool_calls):
+            if tool_call["name"] in self._toolset and index not in over_limit:
                 total_tool_call_count.set(total_tool_call_count.get() + 1)
                 if is_orbit_tool(tool_call["name"]):
                     orbit_tool_call_count.set(orbit_tool_call_count.get() + 1)
 
-        tools_responses = await self._execute_tool_calls(tool_calls, session_id)
+        tools_responses = await self._execute_tool_calls(
+            tool_calls, session_id, over_limit
+        )
 
         # Recorded after execution because the repeat metrics key on the result
         # as well as the call: an identical call returning an identical result is
@@ -175,8 +186,10 @@ class ToolNode(BaseAgentComponentNode):
         record_tool_calls(
             [
                 (tool_call["name"], tool_call.get("args", {}), response.content)
-                for tool_call, response in zip(tool_calls, tools_responses)
-                if tool_call["name"] in self._toolset
+                for index, (tool_call, response) in enumerate(
+                    zip(tool_calls, tools_responses)
+                )
+                if tool_call["name"] in self._toolset and index not in over_limit
             ]
         )
 
@@ -296,7 +309,10 @@ class ToolNode(BaseAgentComponentNode):
         }
 
     async def _execute_tool_calls(
-        self, tool_calls: list[dict], session_id: Optional[str]
+        self,
+        tool_calls: list[dict],
+        session_id: Optional[str],
+        over_limit: frozenset[int] = frozenset(),
     ) -> list[ToolMessage]:
         """Run tool_calls concurrently, preserving order and cancellation safety.
 
@@ -307,7 +323,12 @@ class ToolNode(BaseAgentComponentNode):
         incident.
         """
         tasks = [
-            asyncio.create_task(self._execute_one(tc, session_id)) for tc in tool_calls
+            asyncio.create_task(
+                self._skip_search_over_limit(tc, session_id)
+                if index in over_limit
+                else self._execute_one(tc, session_id)
+            )
+            for index, tc in enumerate(tool_calls)
         ]
         try:
             results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -325,6 +346,21 @@ class ToolNode(BaseAgentComponentNode):
 
         # All BaseException entries were raised above, so every remaining item is a ToolMessage.
         return list(results)  # type: ignore[arg-type]
+
+    async def _skip_search_over_limit(
+        self, tool_call: dict, session_id: Optional[str]
+    ) -> ToolMessage:
+        self._ui_history.log.error(
+            tool=self._toolset[tool_call["name"]],
+            tool_call_args=tool_call.get("args", {}),
+            message=SEARCH_LIMIT_REACHED_CARD_TEXT,
+            event=UILogEventsAgent.ON_TOOL_EXECUTION_FAILED,
+            message_id=tool_call.get("id"),
+            subsession_id=session_id,
+        )
+        return ToolMessage(
+            content=SEARCH_LIMIT_REACHED_NOTICE, tool_call_id=tool_call.get("id")
+        )
 
     async def _execute_one(
         self, tool_call: dict, session_id: Optional[str]
@@ -372,11 +408,12 @@ class ToolNode(BaseAgentComponentNode):
         session_id: Optional[str] = None,
     ) -> str:
         try:
+            tool_call_args = self._toolset.resolve_tool_args(tool.name, tool_call_args)
             with (
                 duo_workflow_metrics.time_tool_call(
                     tool_name=tool.name, flow_type=self._tracker.flow_type.value
                 ),
-                running_tool_call(tool_call_id),
+                running_tool_call(tool_call_id, tool.name),
             ):
                 # A bare args dict silently yields tool_call_id=None in on_tool_start,
                 # breaking approval_source lookup in the audit callback handler; wrap as a

@@ -11,7 +11,7 @@ from duo_workflow_service.agent_platform.v1.catalog.errors import (
     CatalogItemsError,
     CatalogItemsFetchError,
 )
-from duo_workflow_service.agent_platform.v1.catalog.fetch import (
+from duo_workflow_service.agent_platform.v1.catalog.transport import (
     FetchedCatalogAgents,
     FetchedCatalogFlow,
 )

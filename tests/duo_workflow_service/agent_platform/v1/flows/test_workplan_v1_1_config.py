@@ -422,7 +422,7 @@ class TestWorkplanV110GraphBuilds:
                 prompt_data=prompt_config.to_prompt_data(),
             )
         flow_prompt_registry.get_on_behalf = MagicMock(
-            return_value=Mock(spec=Prompt, binds_web_search=False)
+            return_value=Mock(spec=Prompt, binds_web_search=False, message_tpl=None)
         )
         return FlowGraphBuilder(
             tools_registry=ToolsRegistry(

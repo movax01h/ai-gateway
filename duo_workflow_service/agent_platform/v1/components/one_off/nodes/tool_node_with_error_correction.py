@@ -28,7 +28,12 @@ from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.tools.toolset import Toolset
-from lib.context import record_approval_source
+from duo_workflow_service.tools.web_search import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
+    searches_over_limit,
+)
+from lib.context import record_approval_source, running_tool_call
 from lib.hidden_layer_log import set_hidden_layer_log_context
 from lib.internal_events.event_enum import EventEnum
 
@@ -180,12 +185,30 @@ class ToolNodeWithErrorCorrection:  # pylint: disable=too-many-instance-attribut
             Tuple of (tool_responses, updated_result)
         """
         tool_responses = []
+        over_limit = searches_over_limit(
+            conversation_history, tool_calls, self._toolset
+        )
 
         # Execute each tool call
-        for tool_call in tool_calls:
+        for index, tool_call in enumerate(tool_calls):
             tool_name = tool_call["name"]
             tool_call_args = tool_call.get("args", {})
             tool_call_id = tool_call.get("id")
+
+            if index in over_limit:
+                self._ui_history.log.error(
+                    tool=self._toolset[tool_name],
+                    tool_call_args=tool_call_args,
+                    message=SEARCH_LIMIT_REACHED_CARD_TEXT,
+                    event=UILogEventsOneOff.ON_TOOL_EXECUTION_FAILED,
+                    message_id=tool_call_id,
+                )
+                tool_responses.append(
+                    ToolMessage(
+                        content=SEARCH_LIMIT_REACHED_NOTICE, tool_call_id=tool_call_id
+                    )
+                )
+                continue
 
             if tool_name not in self._toolset:
                 response = f"Tool {tool_name} not found"
@@ -434,9 +457,13 @@ class ToolNodeWithErrorCorrection:  # pylint: disable=too-many-instance-attribut
             # ToolInvokedEvent the callback handler emits carries the source. A falsy
             # tool_call_id no-ops here, so no branch is needed.
             record_approval_source(tool_call_id, ApprovalSource.PREAPPROVED_CONFIG)
+            tool_call_args = self._toolset.resolve_tool_args(tool.name, tool_call_args)
 
-            with duo_workflow_metrics.time_tool_call(
-                tool_name=tool.name, flow_type=self._tracker.flow_type.value
+            with (
+                duo_workflow_metrics.time_tool_call(
+                    tool_name=tool.name, flow_type=self._tracker.flow_type.value
+                ),
+                running_tool_call(tool_call_id, tool.name),
             ):
                 # Wrap as a ToolCall dict (not bare args) so tool_call_id threads through
                 # to on_tool_start for approval_source lookup; unwrap the resulting

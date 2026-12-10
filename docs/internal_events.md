@@ -172,6 +172,34 @@ See `AIGW_INTERNAL_EVENT` prefixed variables in the [application settings](appli
 When testing locally, make sure that `AIGW_INTERNAL_EVENT__BATCH_SIZE` is `1`.
 Otherwise, no events are visible in the UI until the batch size has been reached.
 
+## Events routed through the events proxy
+
+Some events are sent only through the events proxy sidecar and not through the Snowplow SDK.
+The list is in `lib/internal_events/proxy_routed_events.py`, one set of event names per environment.
+Callers do not change: `track_event` checks the list.
+
+Every event sent to the events proxy is counted in the Prometheus metric
+`unified_events_total{event_name, outcome, reason}`. That includes events that are not on the list, such as the
+`sidecar_test_request_*` copies. The series of the listed events start at 0.
+
+| `outcome` | Meaning |
+|---|---|
+| `accepted` | The proxy answered `202`. |
+| `rejected` | The proxy answered any other HTTP status. The event is not sent again. |
+| `dropped` | The request to the proxy raised an error. Delivery is unknown, and the event is not sent again. |
+| `fallback` | The event was not queued for the proxy and went through the Snowplow SDK instead. `reason` says why. |
+
+`reason` is `none` for every outcome except `fallback`:
+
+| `reason` | Meaning |
+|---|---|
+| `ai_context` | The caller passed an explicit `ai_context`, which is not forwarded to the proxy. |
+| `invalid` | The event failed validation before it was queued. |
+| `queue_full` | Too many requests to the proxy were pending. |
+| `not_queued` | An error was raised before the event was queued. With the events sidecar disabled, no event is routed, so none is counted. |
+
+A `rejected` or `dropped` routed event is lost, because it has no copy on the Snowplow path.
+
 ## Internal Event Middleware
 
 Some of the fundamental event arguments are collected at `InternalEventMiddleware` and set to all events automatically.

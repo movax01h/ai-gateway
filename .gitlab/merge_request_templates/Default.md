@@ -1,29 +1,47 @@
-## What does this merge request do and why?
+<!-- Write for humans first, then for agents. In every section, start with what a reader
+can understand in 30 seconds. Put any further detail that might be useful in a collapsed
+<details> block under it. -->
 
-<!-- Briefly describe what this merge request does and why. -->
+## Why
 
-%{first_multiline_commit}
+<!-- Start with the product context: who is affected, what they experience today, and what
+changes for them. Link the issue, production data, or decision. Add engineering context
+only where it's needed to understand the change. For changes without a product angle
+(refactors, CI, tooling), state the engineering reason instead. Keep it short; put
+implementation details in "What changes". -->
 
-## How to set up and validate locally
+## What changes
 
-_Numbered steps to set up and validate the change are strongly suggested._
+<!-- The behavior after this MR, from the user's or operator's view. If nothing is visible
+yet (behind a flag, or stacked on another MR), say so and name the MR that turns it on.
+Put implementation notes in a collapsed <details> block, not a file-by-file list:
+reviewers read the diff. -->
 
-<!--
-Example below:
+## References
 
-1. Check out to this merge request's branch.
-1. Ensure a local Docker image built successfully.
-   ```shell
-   docker build --platform linux/amd64 -t ai-gateway:dev .
-   ```
-1. Run a local service on Docker.
-   ```shell
-   docker run --platform linux/amd64 --rm \
-     -p 5052:5052 \
-     -e AIGW_AUTH__BYPASS_EXTERNAL=true \
-     -v $PWD:/app -it ai-gateway:dev
-   ```
--->
+<!-- Optional: related issues, MRs, docs, or design discussions that give background but are
+not the reason for the change. Link the reason itself in "Why". Don't list changed files:
+reviewers read the diff. Delete this section if there are none. -->
+
+## Evidence
+
+<!-- What you actually ran, where (GDK, Caproni, Duo CLI, a remote flow), and what you saw:
+screenshots, screen recordings, log lines, LangSmith traces, request and response, or
+before/after numbers. Don't list "tests pass": the pipeline shows that. Never describe a
+check you did not run. If you couldn't run the product, say so. -->
+
+## How to validate locally
+
+<!-- Numbered end-to-end steps a reviewer can repeat to check that the change works as
+intended and to try the edge cases, with the expected result for each step on this
+branch and on main. Don't list pytest or linters: CI runs them. Most changes here
+have no user-facing part, so give the steps as commands or scripts that a reviewer or
+an agent can run as they are, with the expected output. -->
+
+## Notes for reviewers
+
+<!-- Optional: open questions, what you didn't test, rollout or rollback concerns.
+Delete this section if there are none. -->
 
 ## Merge request checklist
 

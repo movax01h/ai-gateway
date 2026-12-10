@@ -1734,6 +1734,25 @@ graph TD;
     classDef subagent fill:#e0f2f1,stroke-dasharray:5 5;
 ```
 
+## Graph: `slack_assistant 1.0.0 (experimental)` (Flow Registry)
+
+```mermaid
+---
+config:
+    flowchart:
+        curve: linear
+---
+graph TD;
+    __start__(__start__):::first;
+    __end__(__end__):::last;
+    __start__ --> slack_agent;
+    slack_agent(slack_agent<br>#91;AgentComponent#93;);
+    slack_agent --> __end__;
+    classDef default fill:#f2f0ff,line-height:1.2;
+    classDef first fill-opacity:0;
+    classDef last fill:#bfb6fc;
+```
+
 ## Graph: `slack_assistant 1.0.0 (v1)` (Flow Registry)
 
 ```mermaid
@@ -2080,4 +2099,70 @@ graph TD;
     classDef first fill-opacity:0;
     classDef last fill:#bfb6fc;
     classDef subagent fill:#e0f2f1,stroke-dasharray:5 5;
+```
+
+## Graph: `workplan 2.0.0 (v1)` (Flow Registry)
+
+```mermaid
+---
+config:
+    flowchart:
+        curve: linear
+---
+graph TD;
+    __start__(__start__):::first;
+    __end__(__end__):::last;
+    __start__ --> research;
+    research(research<br>#91;AgentComponent#93;);
+    research_gate(research_gate<br>#91;HumanInputComponent#93;);
+    planner(planner<br>#91;AgentComponent#93;);
+    plan_gate(plan_gate<br>#91;HumanInputComponent#93;);
+    context_gate(context_gate<br>#91;HumanInputComponent#93;);
+    score_fetch(score_fetch<br>#91;DeterministicStepComponent#93;);
+    score_fetch_notes(score_fetch_notes<br>#91;DeterministicStepComponent#93;);
+    falsifier(falsifier<br>#91;AgentComponent#93;);
+    scorer(scorer<br>#91;AgentComponent#93;);
+    verdict(verdict<br>#91;DeterministicStepComponent#93;);
+    re_planner(re_planner<br>#91;AgentComponent#93;);
+    re_falsifier(re_falsifier<br>#91;AgentComponent#93;);
+    re_scorer(re_scorer<br>#91;AgentComponent#93;);
+    write_plan(write_plan<br>#91;DeterministicStepComponent#93;);
+    re_write_plan(re_write_plan<br>#91;DeterministicStepComponent#93;);
+    publish_tracks(publish_tracks<br>#91;DeterministicStepComponent#93;);
+    announce(announce<br>#91;DeterministicStepComponent#93;);
+    research -.->|"ready"| planner;
+    research -.->|"needs_input"| research_gate;
+    research -.->|"needs_context"| context_gate;
+    research -.->|"default_route"| research_gate;
+    research_gate --> research;
+    planner -.->|"ask_question"| plan_gate;
+    planner -.->|"needs_context"| context_gate;
+    planner -.->|"plan_ready"| score_fetch;
+    planner -.->|"default_route"| plan_gate;
+    plan_gate --> planner;
+    context_gate --> research;
+    score_fetch -.->|"success"| score_fetch_notes;
+    score_fetch -.->|"default_route"| verdict;
+    score_fetch_notes -.->|"success"| falsifier;
+    score_fetch_notes -.->|"default_route"| verdict;
+    falsifier --> scorer;
+    scorer --> verdict;
+    verdict -.->|"revise"| re_planner;
+    verdict -.->|"publish"| write_plan;
+    verdict -.->|"publish_revised"| re_write_plan;
+    verdict -.->|"default_route"| abort;
+    re_planner -.->|"None"| verdict;
+    re_planner -.->|"(empty)"| verdict;
+    re_planner -.->|"default_route"| re_falsifier;
+    re_falsifier --> re_scorer;
+    re_scorer --> verdict;
+    write_plan -.->|"success"| publish_tracks;
+    write_plan -.->|"default_route"| abort;
+    re_write_plan -.->|"success"| publish_tracks;
+    re_write_plan -.->|"default_route"| abort;
+    publish_tracks --> announce;
+    announce --> __end__;
+    classDef default fill:#f2f0ff,line-height:1.2;
+    classDef first fill-opacity:0;
+    classDef last fill:#bfb6fc;
 ```

@@ -1481,3 +1481,80 @@ class TestShippedConfigOptionalStateLookups:
             "Component input(s) may raise KeyError when the merge_request "
             "context is absent:\n" + "\n".join(offenders)
         )
+
+
+class TestToolKeys:
+    """A flow uses `tools:` or `toolset:` in its components, not both, and `tools:` holds valid selectors."""
+
+    @staticmethod
+    def _make_config(*components: dict, **fields) -> FlowConfig:
+        return FlowConfig(
+            flow=FlowConfigMetadata(entry_point=components[0]["name"]),
+            components=list(components),
+            routers=[],
+            environment="chat",
+            version="v1",
+            **fields,
+        )
+
+    @pytest.mark.parametrize(
+        "toolset_component",
+        [
+            {"name": "b", "type": "OneOffComponent", "toolset": ["read_file"]},
+            # It gets the automatic MCP tools, like a `toolset:` component.
+            {"name": "b", "type": "AgentComponent"},
+        ],
+    )
+    def test_components_on_both_keys_are_a_config_error(self, toolset_component):
+        with pytest.raises(ValidationError) as exc:
+            self._make_config(
+                {"name": "a", "type": "AgentComponent", "tools": []},
+                toolset_component,
+            )
+
+        assert (
+            'A flow can use "tools" or "toolset" in its components, not both: '
+            "\"tools\" in ['a'], \"toolset\" in ['b']. "
+            'An AgentComponent with neither key counts as "toolset".'
+        ) in str(exc.value)
+
+    def test_one_component_with_both_keys_is_a_config_error(self):
+        with pytest.raises(ValidationError, match='"tools" or "toolset"'):
+            self._make_config(
+                {"name": "a", "type": "AgentComponent", "tools": [], "toolset": []}
+            )
+
+    def test_a_tool_name_step_does_not_count(self):
+        self._make_config(
+            {"name": "a", "type": "AgentComponent", "tools": []},
+            {"name": "b", "type": "DeterministicStepComponent", "tool_name": "x"},
+        )
+
+    def test_subagents_from_include_do_not_count(self):
+        ref = {"source": "workspace", "item_type": "agent_template", "item_id": "*"}
+
+        self._make_config(
+            {
+                "name": "a",
+                "type": "AgentComponent",
+                "tools": [{"server": "gitlab", "name": ["read_file"]}],
+                "subagents": [ref],
+            },
+            include=[ref],
+        )
+
+    def test_an_invalid_selector_is_a_config_error(self):
+        with pytest.raises(ValidationError) as exc:
+            self._make_config(
+                {"name": "a", "type": "AgentComponent", "tools": []},
+                {
+                    "name": "b",
+                    "type": "AgentComponent",
+                    "tools": [{"server": "jira", "name": ["x"]}],
+                },
+            )
+
+        assert (
+            'Component "b": "server" must be "gitlab", "orbit" or "slack", got \'jira\''
+            in str(exc.value)
+        )

@@ -3,11 +3,14 @@
 import threading
 import uuid
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
+from prometheus_client import REGISTRY
+from structlog.testing import capture_logs
 
+from lib.internal_events.ai_context import AI_CONTEXT_SCHEMA
 from lib.internal_events.context import (
     EventContext,
     InternalEventAdditionalProperties,
@@ -18,6 +21,56 @@ from lib.internal_events.context import (
 )
 from lib.unified_events.metrics import ProxyRoutedFallbackReason
 from lib.unified_events.service import UnifiedEventService
+
+_STANDARD_FIELD_SAMPLES = [
+    ("client_name", "claude-code", "client_name"),
+    ("client_type", "cli", "client_type"),
+    ("client_version", "1.2.3", "client_version"),
+    ("correlation_id", "corr-override", "correlation_id"),
+    ("deployment_type", "dedicated", "deployment_type"),
+    ("environment", "staging", "environment"),
+    ("feature_enabled_by_namespace_ids", [7, 8], "feature_enabled_by_namespace_ids"),
+    ("feature_enablement_type", "duo_enterprise", "feature_enablement_type"),
+    ("global_user_id", "global-override", "global_user_id"),
+    ("host_name", "override.example.com", "host_name"),
+    ("input_tokens", 11, "input_tokens"),
+    ("instance_id", "instance-override", "instance_id"),
+    ("instance_version", "19.0.0", "instance_version"),
+    ("interface", "cli", "interface"),
+    ("is_gitlab_team_member", True, "is_gitlab_team_member"),
+    ("model_engine", "anthropic-engine", "model_engine"),
+    ("model_name", "claude-sonnet-5", "model_name"),
+    ("model_provider", "anthropic", "model_provider"),
+    ("namespace_id", 20, "namespace_id"),
+    ("organization_id", 40, "organization_id"),
+    ("output_tokens", 12, "output_tokens"),
+    ("plan", "premium", "plan"),
+    ("project_id", 10, "project_id"),
+    ("realm", "dedicated", "realm"),
+    ("source", "override-source", "source"),
+    ("total_tokens", 23, "total_tokens"),
+    ("ultimate_parent_namespace_id", 30, "root_namespace_id"),
+    ("unique_instance_id", "unique-override", "unique_instance_id"),
+    ("user_id", "user-override", "user_id"),
+    ("user_type", "service_account", "user_type"),
+]
+
+
+def _sample(event_name, outcome, reason="none"):
+    return REGISTRY.get_sample_value(
+        "unified_events_total",
+        {"event_name": event_name, "outcome": outcome, "reason": reason},
+    )
+
+
+def _counter(event_name, outcome, reason="none"):
+    return (
+        REGISTRY.get_sample_value(
+            "unified_events_total",
+            {"event_name": event_name, "outcome": outcome, "reason": reason},
+        )
+        or 0
+    )
 
 
 class InlineExecutor:
@@ -149,7 +202,7 @@ class TestUnifiedEventServiceTrack:
             == UnifiedEventService.REQUEST_TIMEOUT
         )
         schemas = [ctx["schema"] for ctx in posted_body()["contexts"]]
-        assert schemas == [UnifiedEventService.AI_CONTEXT_SCHEMA]
+        assert schemas == [AI_CONTEXT_SCHEMA]
 
     def test_event_construct_envelope(
         self, service, posted_body, event_context, tracked_events
@@ -248,6 +301,8 @@ class TestUnifiedEventServiceTrack:
                 "request_duo_chat",
                 additional_properties=additional_properties,
                 input_tokens=10,
+                output_tokens=20,
+                total_tokens=30,
             )
         finally:
             merge_request_url_context.reset(mr_token)
@@ -261,38 +316,69 @@ class TestUnifiedEventServiceTrack:
             "pipeline_source": "web",
         }
 
-        ai_context = _find_context(body, UnifiedEventService.AI_CONTEXT_SCHEMA)
+        ai_context = _find_context(body, AI_CONTEXT_SCHEMA)
         assert ai_context["session_id"] == "7"
         assert ai_context["workflow_id"] == "wf-1"
         assert ai_context["agent_name"] == "agent"
         assert ai_context["input_tokens"] == 10
+        assert ai_context["output_tokens"] == 20
+        assert ai_context["total_tokens"] == 30
 
-    def test_non_token_kwargs_land_in_metadata(
+    @pytest.mark.parametrize(
+        ("field", "value", "body_key"),
+        _STANDARD_FIELD_SAMPLES,
+        ids=[sample[0] for sample in _STANDARD_FIELD_SAMPLES],
+    )
+    def test_standard_field_kwarg_goes_to_its_event_construct_field(
+        self,
+        service,
+        posted_body,
+        event_context,
+        tracked_events,
+        field,
+        value,
+        body_key,
+    ):
+        service.track("token_usage_duo_chat", **{field: value})
+
+        body = posted_body()
+        assert body[body_key] == value
+        assert field not in body["metadata"]
+
+    def test_samples_cover_every_standard_field_kwarg(self):
+        assert {sample[0] for sample in _STANDARD_FIELD_SAMPLES} == (
+            UnifiedEventService.STANDARD_FIELD_KWARGS
+        )
+
+    def test_kwargs_without_an_event_construct_field_go_to_metadata(
         self, service, posted_body, event_context, tracked_events
     ):
         service.track(
             "token_usage_duo_chat",
-            model_name="claude-sonnet-5",
-            model_provider="anthropic",
-            input_tokens=10,
+            context_generated_at="2026-12-07T00:00:00Z",
+            billing_subject_id="subject-1",
         )
 
-        body = posted_body()
-        assert body["metadata"] == {
-            "model_name": "claude-sonnet-5",
-            "model_provider": "anthropic",
+        assert posted_body()["metadata"] == {
+            "context_generated_at": "2026-12-07T00:00:00Z",
+            "billing_subject_id": "subject-1",
         }
-        ai_context = _find_context(body, UnifiedEventService.AI_CONTEXT_SCHEMA)
-        assert ai_context["input_tokens"] == 10
 
-    def test_routed_flag_is_not_sent_as_an_event_property(
-        self, service, posted_body, event_context, tracked_events
+    def test_standard_field_kwargs_do_not_mutate_event_context(
+        self, service, event_context, tracked_events
     ):
-        service.track("request_duo_chat", routed=True, model_name="claude-sonnet-5")
+        service.track("token_usage_duo_chat", client_name="claude-code")
 
-        body = posted_body()
-        assert body["metadata"] == {"model_name": "claude-sonnet-5"}
-        assert "routed" not in body
+        assert event_context.client_name == "vscode"
+        assert current_event_context.get() is event_context
+
+    def test_invalid_standard_field_kwarg_is_not_posted(
+        self, service, mock_session, event_context, tracked_events
+    ):
+        service.track("token_usage_duo_chat", model_name="m" * 65)
+
+        mock_session.post.assert_not_called()
+        assert "token_usage_duo_chat" not in tracked_events
 
     def test_callers_extra_is_not_mutated(self, service, event_context, tracked_events):
         additional_properties = InternalEventAdditionalProperties(workflow_id="wf-1")
@@ -326,25 +412,12 @@ class TestUnifiedEventServiceTrack:
             "workflow_id": "wf-1",
         }
 
-    @pytest.mark.parametrize(
-        ("realm", "unique_instance_id", "expected"),
-        [
-            ("saas", None, "gitlab-com-uuid"),
-            ("saas", "instance-uid", "instance-uid"),
-            ("self-managed", None, None),
-        ],
-    )
-    def test_unique_instance_id_falls_back_to_instance_id_on_saas(
-        self,
-        service,
-        posted_body,
-        tracked_events,
-        realm,
-        unique_instance_id,
-        expected,
+    @pytest.mark.parametrize("unique_instance_id", [None, ""])
+    def test_gitlab_com_event_without_unique_instance_id_leaves_it_out(
+        self, service, posted_body, tracked_events, unique_instance_id
     ):
         context = EventContext(
-            realm=realm,
+            realm="saas",
             instance_id="gitlab-com-uuid",
             unique_instance_id=unique_instance_id,
         )
@@ -354,7 +427,7 @@ class TestUnifiedEventServiceTrack:
         finally:
             current_event_context.reset(token)
 
-        assert posted_body().get("unique_instance_id") == expected
+        assert "unique_instance_id" not in posted_body()
 
     @pytest.mark.parametrize(
         ("user_type", "expected"),
@@ -591,3 +664,80 @@ class TestUnifiedEventServiceTrackResult:
         mock_session.post.side_effect = requests.ConnectionError("down")
 
         assert service.track("request_duo_chat") is None
+
+
+class TestUnifiedEventServiceCounter:
+    @pytest.mark.parametrize(
+        ("status_code", "outcome"),
+        [(202, "accepted"), (400, "rejected"), (500, "rejected"), (200, "rejected")],
+    )
+    def test_http_status_outcomes(
+        self, service, mock_session, event_context, tracked_events, status_code, outcome
+    ):
+        name = f"counted_status_{status_code}"
+        mock_session.post.return_value = Mock(status_code=status_code, text="")
+        before = {o: _counter(name, o) for o in ("accepted", "rejected", "dropped")}
+
+        service.track(name)
+
+        deltas = {o: _counter(name, o) - value for o, value in before.items()}
+        assert deltas == {**dict.fromkeys(before, 0), outcome: 1}
+
+    @pytest.mark.parametrize(
+        "error",
+        [requests.ConnectionError("sidecar down"), requests.Timeout("slow")],
+        ids=["connection_error", "timeout"],
+    )
+    def test_exception_while_sending_is_dropped(
+        self, service, mock_session, event_context, tracked_events, error
+    ):
+        name = f"counted_dropped_{type(error).__name__}"
+        mock_session.post.side_effect = error
+        before = _counter(name, "dropped")
+
+        service.track(name)
+
+        assert mock_session.post.call_count == 1
+        assert _counter(name, "dropped") == before + 1
+
+    def test_series_of_named_events_start_at_zero(self):
+        UnifiedEventService(enabled=True, event_names=["zero_event"])
+
+        for outcome in ("accepted", "rejected", "dropped"):
+            assert _sample("zero_event", outcome) == 0
+        for reason in ProxyRoutedFallbackReason:
+            assert _sample("zero_event", "fallback", reason) == 0
+
+    def test_series_are_not_created_when_the_sidecar_is_disabled(self):
+        UnifiedEventService(enabled=False, event_names=["zero_disabled_event"])
+
+        assert _sample("zero_disabled_event", "dropped") is None
+
+    @pytest.mark.parametrize("reason", list(ProxyRoutedFallbackReason))
+    def test_record_fallback_counts_the_reason(self, service, reason):
+        before = _counter("routed_fallback", "fallback", reason)
+
+        service.record_fallback("routed_fallback", reason)
+
+        assert _counter("routed_fallback", "fallback", reason) == before + 1
+
+    def test_failing_counter_does_not_break_record_fallback(self, service):
+        broken = Mock()
+        broken.labels.side_effect = RuntimeError("registry broken")
+
+        with (
+            patch("lib.unified_events.service.UNIFIED_EVENTS_COUNTER", broken),
+            capture_logs() as logs,
+        ):
+            service.record_fallback(
+                "routed_fallback_broken", ProxyRoutedFallbackReason.QUEUE_FULL
+            )
+
+        assert {
+            "event": "Failed to record unified event metric",
+            "event_name": "routed_fallback_broken",
+            "outcome": "fallback",
+            "reason": "queue_full",
+            "error": "registry broken",
+            "log_level": "warning",
+        } in logs

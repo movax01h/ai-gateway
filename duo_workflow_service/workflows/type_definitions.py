@@ -1,3 +1,4 @@
+import asyncio
 from typing import Optional
 
 from pydantic import BaseModel
@@ -6,6 +7,7 @@ __all__ = [
     "AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST",
     "AIO_CANCEL_STOP_WORKFLOW_REQUEST",
     "DWS_SERVER_SHUTDOWN_STOP_REASON",
+    "DWS_STREAM_LIMIT_STOP_REASON",
     "INFRA_STOP_REASONS",
     "MAX_MESSAGE_SIZE",
     "OUTGOING_MESSAGE_TOO_LARGE",
@@ -13,6 +15,7 @@ __all__ = [
     "AdditionalContext",
     "OsInformationContext",
     "ShellInformationContext",
+    "cancel_message",
 ]
 
 # Mirrored into the server's grpc.max_send_message_length / max_receive_message_length
@@ -28,6 +31,23 @@ AIO_CANCEL_STOP_WORKFLOW_REQUEST = "AIO_CANCEL_STOP_WORKFLOW_REQUEST"
 # ``MonitoringContext`` with a new responsibility.
 AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST = "AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST"
 OUTGOING_MESSAGE_TOO_LARGE = "OUTGOING_MESSAGE_TOO_LARGE"
+
+
+def cancel_message(exc: Optional[BaseException]) -> Optional[str]:
+    """Return the message a task was cancelled with, or ``None`` if ``exc`` is not a cancellation.
+
+    Compare this, not ``str(exc)``, with the ``AIO_CANCEL_*`` messages. A cancellation that reaches the task while
+    LangGraph's loop unwinds gets the loop's exit task appended to its ``args``, so ``str(exc)`` is no longer the
+    message.
+    """
+    if (
+        isinstance(exc, asyncio.CancelledError)
+        and exc.args
+        and isinstance(exc.args[0], str)
+    ):
+        return exc.args[0]
+    return None
+
 
 # Stop reasons that originate from infrastructure events (e.g. Workhorse pod rotation,
 # WebSocket ping failures) rather than an explicit user action.  When DWS receives a
@@ -52,8 +72,11 @@ INFRA_STOP_REASONS = frozenset(
 
 # Recorded by DWS itself when SIGTERM drains in-flight workflows, so it never arrives in a stopWorkflow request.
 DWS_SERVER_SHUTDOWN_STOP_REASON = "DWS_SERVER_SHUTDOWN"
+# Recorded by DWS itself when a stream reaches DUO_WORKFLOW_STREAM_LIMIT_S, so the session ends resumably
+# before the platform's request timeout cuts it.
+DWS_STREAM_LIMIT_STOP_REASON = "DWS_STREAM_LIMIT"
 
-# Stop reasons for which the RPC returns UNAVAILABLE so Workhorse retries the session on another instance.
+# Stop reasons for which the RPC returns UNAVAILABLE so the client reconnects and resumes the session.
 # WORKHORSE_RUN_LIMIT is here for the acknowledgment alone: Workhorse's stop handshake only treats
 # UNAVAILABLE as the ack, and would otherwise wait out its stop timeout.
 SERVER_SHUTDOWN_STOP_REASONS = frozenset(
@@ -61,6 +84,7 @@ SERVER_SHUTDOWN_STOP_REASONS = frozenset(
         "WORKHORSE_SERVER_SHUTDOWN",
         "WORKHORSE_RUN_LIMIT",
         DWS_SERVER_SHUTDOWN_STOP_REASON,
+        DWS_STREAM_LIMIT_STOP_REASON,
     }
 )
 

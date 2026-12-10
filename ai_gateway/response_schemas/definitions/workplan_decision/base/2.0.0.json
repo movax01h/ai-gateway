@@ -1,0 +1,71 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "workplan_decision_response",
+    "description": "Response schema for the workplan agent declaring the outcome of this turn, and the plan, its announcement and its tracks when it finished a plan. 2.0.0 adds `plan`, `announcement` and `tracks`: the agent returns the plan, and later steps of the flow write and announce it.",
+    "type": "object",
+    "properties": {
+        "decision": {
+            "type": "string",
+            "description": "Use 'ask_question' when you posted one or more clarifying questions this turn - or confirmed that an equivalent question you posted earlier is still unresolved, in which case you stop without posting a duplicate - and are stopping without writing a plan. Use 'needs_context' when you posted a request for the work item to be given more context this turn and research has to run again once it is. Use 'plan_ready' when you return the finished plan in 'plan' and its announcement in 'announcement'.",
+            "enum": [
+                "ask_question",
+                "needs_context",
+                "plan_ready"
+            ]
+        },
+        "plan": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "The finished plan, as Markdown in the plan format. Required with plan_ready, and left out otherwise: never return it empty or blank. A later step writes it into the Workplan widget."
+        },
+        "announcement": {
+            "type": "string",
+            "description": "The one comment that tells the author the plan is drafted, with its @mention. Required with plan_ready, and left out otherwise. A later step posts it."
+        },
+        "tracks": {
+            "type": "array",
+            "description": "The plan's tracks, one child work item each. Empty when the work is one sequential track, and always empty unless decision is plan_ready. At most 10 tracks.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Stable identifier of the track: short, lowercase, hyphens."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "The child work item's title."
+                    },
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Every file the track creates or edits. A path that ends in '/' is a directory the track owns."
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Keys of the tracks whose child items must close before this track can start."
+                    },
+                    "workplan": {
+                        "type": "string",
+                        "description": "The child's Workplan, scoped to this track. It must stand on its own: the implementer never sees the parent's plan."
+                    }
+                },
+                "required": [
+                    "key",
+                    "title",
+                    "files",
+                    "depends_on",
+                    "workplan"
+                ]
+            }
+        }
+    },
+    "required": [
+        "decision"
+    ]
+}

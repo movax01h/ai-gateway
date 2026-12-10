@@ -40,9 +40,11 @@ class EventConstructContext(BaseModel):
     """The unified event construct: a single self-describing context carrying
     product-usage + billing information.
 
-    This model mirrors the ``com.gitlab/event_construct/jsonschema/1-0-1`` iglu
-    schema field-for-field. Fields are grouped in the same order as the schema:
-    ENVELOPE, WHO, WHERE, WHAT, BILLING, METADATA.
+    This model follows the ``com.gitlab/event_construct/jsonschema/1-0-2`` iglu
+    schema, except that ``feature_category``, ``billing_entity_type`` and
+    ``billing_entity_id`` are left out and ``is_billable`` is extra (the proxy
+    rejects it, so it must stay unset). Fields are grouped in the same order as
+    the schema: ENVELOPE, WHO, WHERE, WHAT, BILLING, METADATA.
 
     See https://gitlab.com/gitlab-org/iglu/-/tree/master/public/schemas/com.gitlab/event_construct
     about the spec of the GitLab unified event construct.
@@ -217,6 +219,39 @@ class EventConstructContext(BaseModel):
         default=None,
         max_length=32,
         description="Google Analytics ID from the marketing site.",
+    )
+    model_engine: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Model engine used for the AI request.",
+    )
+    model_name: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Model name used for the AI request.",
+    )
+    model_provider: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Model provider used for the AI request.",
+    )
+    input_tokens: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=2147483647,
+        description="Total tokens used in request to model provider.",
+    )
+    output_tokens: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=2147483647,
+        description="Total output tokens received from model provider.",
+    )
+    total_tokens: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=2147483647,
+        description="Total tokens consumed by the model provider.",
     )
 
     # -- BILLING ---------------------------------------------------------------

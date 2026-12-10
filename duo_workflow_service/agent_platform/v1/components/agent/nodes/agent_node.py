@@ -32,11 +32,16 @@ from duo_workflow_service.agent_platform.core.inbox import (
     InboxItem,
     InternalDirective,
     RunInbox,
+    TextPart,
     User,
     current_task_id,
     uses_inbox,
 )
-from duo_workflow_service.agent_platform.core.inbox.view import inbound_messages_view
+from duo_workflow_service.agent_platform.core.inbox.view import (
+    InboundMessagesView,
+    MessageView,
+    inbound_messages_view,
+)
 from duo_workflow_service.agent_platform.node_naming import component_name_from_node
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     WorkflowEventTracker,
@@ -51,6 +56,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery imp
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
     DEFAULT_SESSION_ID_KEY,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
+    SubagentOutcome,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
@@ -322,6 +330,12 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         # Which inbox messages this agent takes, set by the component that owns the node. Without one the agent
         # claims nothing.
         self.claimant: Optional[Callable[[FlowState], Claimant]] = None
+        # Where a subagent's component writes how its last delegation ended, set by the component that owns the
+        # node. Without one the agent can't tell that a delegation starts, so it requires nothing to claim.
+        self.outcome_key: Optional[RuntimeIOKey] = None
+        # Where a subagent's goal is stored, set by the component that owns the node. A subsession's first delegation
+        # is read from it when the delegation started and the agent had nothing to claim.
+        self.goal_key: Optional[BaseIOKey] = None
         super().__init__(
             name=name,
             conversation_history_key=conversation_history_key,
@@ -703,8 +717,133 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
 
         return runtime.context.claim(current_task_id(runtime), self.claimant(state))
 
+    def _claim_and_log(
+        self, state: FlowState, runtime: Optional[Runtime[Optional[RunInbox]]]
+    ) -> tuple[InboxItem, ...]:
+        claimed = self._claim_inbound_messages(state, runtime)
+        if claimed:
+            # Claimed before the model call, so nothing else in the run takes what is this agent's.
+            log.info(
+                "Claimed messages from the run's inbox",
+                agent=self.name,
+                message_ids=[message.id for message in claimed],
+            )
+        return claimed
+
+    def _starts_delegation(
+        self,
+        state: FlowState,
+        runtime: Optional[Runtime[Optional[RunInbox]]],
+        history: Sequence[BaseMessage],
+    ) -> bool:
+        """Whether this entry into a subagent's agent starts a delegation, so the agent must have its task to claim.
+
+        A delegation starts when the subsession has no history yet, or when the last one left an outcome, which the
+        agent clears when it renders the next. Any other entry is the agent's own loop, back from a tool or an
+        approval. It's read from the subagent's own state and not from the shape of its history, which a delegation
+        cut off mid-loop leaves looking like the loop.
+
+        Only a run with an inbox delivers a delegation as a message, and only a prompt with a `message` block renders
+        one. Any other subagent reads its task from `goal` and requires nothing.
+        """
+        if (
+            not self.is_subagent
+            or self.outcome_key is None
+            or not uses_inbox(runtime)
+            or self._prompt.message_tpl is None
+        ):
+            return False
+
+        return not history or self._outcome(state) is not None
+
+    def _outcome(self, state: FlowState) -> Optional[str]:
+        """How the subsession's last delegation ended.
+
+        Only asked once the component gave the agent its key.
+        """
+        return (
+            cast(RuntimeIOKey, self.outcome_key).to_iokey(state).value_from_state(state)
+        )
+
+    def _inbound_view(
+        self,
+        state: FlowState,
+        history: Sequence[BaseMessage],
+        claimed: Sequence[InboxItem],
+        starts_delegation: bool,
+    ) -> Optional[InboundMessagesView]:
+        """What the `message` block reads at this entry, or None for a delegation whose task never reached the agent.
+
+        It reads what the agent claimed. A delegation that started with nothing to claim reads its task from the
+        subsession's goal, when the goal holds it.
+        """
+        if claimed or not starts_delegation:
+            return inbound_messages_view(claimed)
+        return self._first_delegation_from_goal(state, history)
+
+    def _first_delegation_from_goal(
+        self, state: FlowState, history: Sequence[BaseMessage]
+    ) -> Optional[InboundMessagesView]:
+        """A subsession's first delegation as the `message` block reads it, from its goal, or None for any other.
+
+        The run's inbox isn't stored, so a run that stops before the agent stores its first render loses the message.
+        The delegation's text isn't lost with it: ``DelegationNode`` writes a new subsession's task to its goal, and the
+        goal still holds that task for as long as the subsession has no history and no delegation of its ended. A later
+        delegation to the subsession isn't written there.
+        """
+        if history or self.goal_key is None or self._outcome(state) is not None:
+            return None
+
+        goal = self.goal_key.value_from_state(state)
+        if not isinstance(goal, str) or not goal.strip():
+            return None
+
+        log.warning(
+            "A subsession's first delegation started and the agent had nothing to claim, so its task is read from "
+            "its goal",
+            agent=self.name,
+        )
+        return InboundMessagesView(
+            [
+                MessageView(
+                    type="message",
+                    text=goal,
+                    content=(TextPart(type="text", text=goal),),
+                )
+            ]
+        )
+
+    def _undelivered(self, state: FlowState) -> dict[str, Any]:
+        """End a delegation whose task never reached the agent, without calling the model.
+
+        Whatever carried the delegation lost it: the run that put it in the inbox stopped before this agent rendered
+        it, or it never arrived. A subsession's first delegation is still read from its goal, so this ends a later one.
+        The component's router sends the agent to the end of its run, and the supervisor reads the outcome as a
+        delegation to make again.
+        """
+        log.warning(
+            "A delegation started and the agent had nothing to claim, so its task never reached the model",
+            agent=self.name,
+        )
+        return (
+            cast(RuntimeIOKey, self.outcome_key)
+            .to_iokey(state)
+            .to_nested_dict(SubagentOutcome.UNDELIVERED.value)
+        )
+
+    def _delegation_rendered_update(
+        self, state: FlowState, starts_delegation: bool
+    ) -> dict[str, Any]:
+        """Clear the last delegation's outcome in the update that holds the render of the new one.
+
+        So the agent's next step is its own loop, and a step that fails leaves the outcome for the next request.
+        """
+        if not starts_delegation or self._outcome(state) is None:
+            return {}
+        return cast(RuntimeIOKey, self.outcome_key).to_iokey(state).to_nested_dict(None)
+
     async def _render_inbound_messages(
-        self, messages: Sequence[InboxItem], variables: dict[str, Any]
+        self, view: InboundMessagesView, variables: dict[str, Any]
     ) -> list[BaseMessage]:
         """Render the messages this agent claimed, together, into the one message its history keeps.
 
@@ -712,13 +851,12 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         flow author can frame every message, not only the first.
 
         Args:
-            messages: The messages the agent claimed.
+            view: The messages the agent claimed, as a template reads them.
             variables: The prompt variables this call renders with.
 
         Returns:
             The rendered message to append to history, or nothing when no claimed message has text.
         """
-        view = inbound_messages_view(messages)
         if not view.text:
             # Nothing for the model to read. The prompt's own check only catches a render with no text at all, which
             # an author's framing would hide, so the decision is taken here, from the messages.
@@ -804,20 +942,18 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         runtime: Optional[Runtime[Optional[RunInbox]]] = None,
     ) -> dict:
         self._settle_interrupted_calls(state)
-        claimed = self._claim_inbound_messages(state, runtime)
-        if claimed:
-            # Claimed before the model call, so nothing else in the run takes what is this agent's.
-            log.info(
-                "Claimed messages from the run's inbox",
-                agent=self.name,
-                message_ids=[message.id for message in claimed],
-            )
+        claimed = self._claim_and_log(state, runtime)
         history_iokey = self._history_iokey(state)
         history = history_iokey.value_from_state(state) or []
+        starts_delegation = self._starts_delegation(state, runtime, history)
+        if (
+            inbound := self._inbound_view(state, history, claimed, starts_delegation)
+        ) is None:
+            return self._undelivered(state)
         variables = get_vars_from_state(self._inputs, state)
         history = [
             *history,
-            *await self._render_inbound_messages(claimed, variables),
+            *await self._render_inbound_messages(inbound, variables),
         ]
         # Count before the trimmer drops empty replies: each text-only turn is its own run.
         text_only_turns = self._text_only_turns(history)
@@ -984,7 +1120,10 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                 )
                 return merge_nested_dict(
                     merge_nested_dict(result, cycle_count_state_update),
-                    self._recovered_update(state),
+                    merge_nested_dict(
+                        self._recovered_update(state),
+                        self._delegation_rendered_update(state, starts_delegation),
+                    ),
                 )
             except ContextOverflowError as e:
                 model_error = ModelError(

@@ -273,6 +273,18 @@ Note that you should never publicly share LangSmith traces, you should just shar
 
 On local environment, set `DEBUG=1` to enable extended log output.
 
+#### Log format and colors
+
+The container image sets `DUO_WORKFLOW_LOGGING__JSON_FORMAT=true`, so logs are JSON without ANSI escape codes. This
+keeps them parseable by log collectors such as Splunk. Without that variable, the format depends on
+`DUO_WORKFLOW_SERVICE_ENVIRONMENT`: JSON unless it is `development` (the default). Set
+`DUO_WORKFLOW_LOGGING__JSON_FORMAT=false` to get human-readable console logs, as `example.env` does for local
+development.
+
+Console logs use ANSI colors only when the output is a terminal (TTY) and the
+[`NO_COLOR`](https://no-color.org) environment variable is unset or empty. Set `NO_COLOR=1` to disable colors even
+in a terminal.
+
 #### Controlling gRPC logging and tracing
 
 Please refer to official guidelines for:

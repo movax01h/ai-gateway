@@ -1,0 +1,1318 @@
+---
+version: v1
+# `ambient` is required here: FlowConfig restricts this field to
+# ("ambient", "chat", "chat-partial"). The monolith's `environment: "web"`
+# is a separate concept (run server-side in CI) and every CI-executed
+# foundational flow — code_review, fix_pipeline, developer — pairs it with
+# `ambient` on this side. `ambient` is also the only environment
+# SupervisorAgentComponentV2 supports.
+environment: ambient
+
+# 1.2.0 adds workspace agent templates as subagents of `research`, and gives
+# both agents `read_files` so they can open agent skill bodies at the absolute
+# paths the `workspace_agent_skills` manifest advertises. 1.1.0 is frozen.
+#
+# 1.3.0 turns the plan's independent tracks into child work items. The planner
+# returns the tracks as data in its final answer (`workplan_decision_tracks`,
+# inline in 1.3.0), and the `publish_tracks` step creates one child per track
+# with the deterministic `workplan_publish_tracks` tool. The tool creates the
+# tracks in dependency order and gives each dependency a BLOCKED_BY link,
+# because GitLab accepts a link only when the item is created. The planner
+# never gets `create_work_item`: a child that the planner creates has no
+# track marker, so `publish_tracks` would create that track again. The
+# Parallel work bullet of the plan describes the returned tracks, not a
+# split between sub-agents. The rest of 1.2.0 is unchanged.
+#
+# 2.0.0 scores the plan before anything is published. The planner returns the
+# plan and its announcement, a falsifier and one scorer with read-only
+# repository tools review it, and deterministic steps compute the score, write
+# the plan, create the child work items and post the announcement, in that
+# order. This replaces the supervisor, the coverage evaluator and the
+# cross-examiners of 1.1.0-1.3.0. 1.3.0 is frozen.
+#
+# A blocking point in the review starts one revision. An agent can't be routed
+# back into, so the second round has components of its own: `re_planner`,
+# `re_falsifier` and `re_scorer`. The `verdict` step runs a second time, and
+# its `next_step` says what follows: `revise`, `publish` or `publish_revised`.
+
+components:
+  - name: research
+    type: AgentComponent
+    prompt_id: workplan_research_prompt
+    response_schema_id: workplan_research_decision
+    response_schema_version: "^1.0.0"
+    max_cycles: 25
+    inputs:
+      - from: context:goal
+        as: goal
+      - from: context:inputs.workspace_agent_skills
+        as: workspace_agent_skills
+        optional: true
+      - from: "research"
+        as: stage
+        literal: true
+    toolset:
+      - get_current_user
+      - get_work_item
+      - get_work_item_notes
+      - list_work_items
+      - get_repository_files
+      - list_repository_tree
+      - gitlab_blob_search
+      # Opens agent skill bodies at the absolute paths the
+      # workspace_agent_skills manifest advertises (~/.agents/skills/...).
+      # Repository reads still go through get_repository_files.
+      - read_files
+      # Pinned so every note this flow posts is a plain, non-internal thread
+      # a human can resolve, which is how the "Asking a question" loop below
+      # reads "answered". Below GitLab 19.4 the tool degrades to a plain
+      # comment by itself (gitlab!250861).
+      - "create_work_item_note":
+          "internal": false
+          "start_discussion": true
+    # Claims the include entry below. With zero items this stays a plain agent;
+    # with one or more it is promoted to a supervisor managing them.
+    subagents:
+      - source: workspace
+        item_type: agent_template
+        item_id: "*"
+    ui_log_events:
+      - on_tool_execution_success
+      - on_agent_final_answer
+      - on_tool_execution_failed
+  - name: research_gate
+    type: HumanInputComponent
+    sends_response_to: research
+    interaction_type: external
+    message_template: |
+      Waiting on a reply. There are one or more open questions posted as
+      discussion threads on the work item - reply and resolve each one to
+      resume research.
+    ui_log_events:
+      - on_user_input_prompt
+      - on_user_response
+  - name: planner
+    type: AgentComponent
+    prompt_id: workplan_planner_prompt
+    # 2.0.0 of the schema adds `plan`, `announcement` and `tracks`. 1.0.0-1.2.0
+    # stay on `^1.0.0`, and 1.3.0 on its inline `workplan_decision_tracks`.
+    response_schema_id: workplan_decision
+    response_schema_version: "^2.0.0"
+    max_cycles: 15
+    inputs:
+      - from: context:goal
+        as: goal
+      - from: context:research.final_answer.findings
+        as: research_findings
+      - from: context:inputs.workspace_agent_skills
+        as: workspace_agent_skills
+        optional: true
+      - from: "planner"
+        as: stage
+        literal: true
+    toolset:
+      # get_current_user names whoever triggered this run - the first choice
+      # for the single @mention on any comment this stage posts. Without it
+      # the mention falls back to the work item's assignee or author, who may
+      # not be the person waiting on the plan.
+      - get_current_user
+      - get_work_item
+      - get_work_item_notes
+      - get_repository_files
+      - list_repository_tree
+      - gitlab_blob_search
+      # Opens agent skill bodies at the absolute paths the
+      # workspace_agent_skills manifest advertises (~/.agents/skills/...).
+      # Repository reads still go through get_repository_files.
+      - read_files
+      - "create_work_item_note":
+          "internal": false
+          "start_discussion": true
+    ui_log_events:
+      - on_tool_execution_success
+      - on_agent_final_answer
+      - on_tool_execution_failed
+  - name: plan_gate
+    type: HumanInputComponent
+    sends_response_to: planner
+    interaction_type: external
+    message_template: |
+      Waiting on a reply. There are one or more open questions posted as
+      discussion threads on the work item - reply and resolve each one to
+      resume planning.
+    ui_log_events:
+      - on_user_input_prompt
+      - on_user_response
+  # Reached from both stages, and sends the resume to research: a description
+  # too thin to work from has to be researched again once it's updated.
+  # GitLab reads this name off the paused request to resume with the original
+  # goal (ResumeWorkplanService), so renaming it breaks that resume.
+  - name: context_gate
+    type: HumanInputComponent
+    sends_response_to: research
+    interaction_type: external
+    message_template: |
+      Waiting on more context. The work item's description needs to be
+      expanded - update it, then resume to research it again.
+    ui_log_events:
+      - on_user_input_prompt
+      - on_user_response
+
+  # --- After the planner (plan_ready) ---------------------------------------
+  # Deterministic single fetch so both reviewers read the same JSON. The plan
+  # under review is not in it: the agentPlan widget holds the plan of an earlier
+  # run, if any.
+  #
+  # Both steps use the native tools, not their MCP counterparts (e.g. MCP
+  # get_workitem_notes vs native get_work_item_notes): MCP tools execute
+  # client-side over the outbox, which a server-side ambient flow can't
+  # service, so the call never resolves.
+  #
+  # The URL comes from the resource envelope, not `context:goal`: the step
+  # passes its input to the tool verbatim, and the goal is a sentence that
+  # GitLabUrlParser rejects. `optional: true` so a session without a work item
+  # fails the fetch instead of raising.
+  - name: score_fetch
+    type: DeterministicStepComponent
+    tool_name: get_work_item
+    inputs:
+      - from: context:inputs.agent_platform_resource_context.work_item_web_url
+        as: url
+        optional: true
+    ui_log_events:
+      - on_tool_execution_success
+      - on_tool_execution_failed
+
+  - name: score_fetch_notes
+    type: DeterministicStepComponent
+    tool_name: get_work_item_notes
+    inputs:
+      - from: context:inputs.agent_platform_resource_context.work_item_web_url
+        as: url
+        optional: true
+      # One call, no pagination: take the tool's max page (default is 20).
+      - from: "100"
+        as: page_size
+        literal: true
+      # Without the filter, the system notes of earlier agent sessions fill
+      # the page.
+      - from: "ONLY_COMMENTS"
+        as: notes_filter
+        literal: true
+      # On a thread longer than one page, the oldest comments are left out.
+      - from: "desc"
+        as: sort
+        literal: true
+    ui_log_events:
+      - on_tool_execution_success
+      - on_tool_execution_failed
+
+  - name: falsifier
+    type: AgentComponent
+    prompt_id: workplan_falsifier_prompt
+    # 2.0.0 of the schema: 1.0.0 describes the ensemble of 1.1.0-1.3.0, and
+    # asks for pros, a confidence and an evaluator name that nothing reads here.
+    response_schema_id: rs_falsifier_result
+    response_schema_version: "^2.0.0"
+    # No tools, so one cycle is one answer. 3 is the lowest budget that does not
+    # warn on the first cycle: it leaves room for one text-only turn.
+    max_cycles: 3
+    inputs:
+      - from: context:score_fetch.tool_responses
+        as: work_item
+      - from: context:score_fetch_notes.tool_responses
+        as: notes
+      - from: context:planner.final_answer.plan
+        as: plan
+    toolset: []
+    ui_log_events:
+      - on_agent_final_answer
+
+  - name: scorer
+    type: AgentComponent
+    prompt_id: workplan_scorer_prompt
+    response_schema_id: rs_scorer_result
+    response_schema_version: "^1.0.0"
+    max_cycles: 20
+    inputs:
+      - from: context:score_fetch.tool_responses
+        as: work_item
+      - from: context:score_fetch_notes.tool_responses
+        as: notes
+      - from: context:planner.final_answer.plan
+        as: plan
+      - from: context:planner.final_answer.tracks
+        as: tracks
+        optional: true
+      - from: context:falsifier.final_answer
+        as: falsifier_result
+    toolset:
+      - get_repository_files
+      - list_repository_tree
+      - gitlab_blob_search
+    ui_log_events:
+      - on_tool_execution_success
+      - on_agent_final_answer
+      - on_tool_execution_failed
+
+  # Always runs, also after a failed fetch, and returns the comment for
+  # `announce`. The reviewers' results are optional: without them, or with a
+  # review the tool can't read, it returns the planner's comment unchanged and
+  # no score. It fails only when there is no plan.
+  #
+  # It runs a second time after `re_scorer`, and then scores the revised plan.
+  # It never returns a plan: a tool result is sanitised, so each write step
+  # reads its plan from the agent that wrote it.
+  - name: verdict
+    type: DeterministicStepComponent
+    tool_name: workplan_readiness_verdict
+    inputs:
+      - from: context:scorer.final_answer
+        as: scorer
+        optional: true
+      - from: context:falsifier.final_answer
+        as: falsifier
+        optional: true
+      - from: context:planner.final_answer.plan
+        as: plan
+      - from: context:planner.final_answer.announcement
+        as: announcement
+        optional: true
+      - from: context:inputs.agent_platform_resource_context.work_item_web_url
+        as: work_item_url
+        optional: true
+      # The second round. All three are missing on the first run.
+      - from: context:re_planner.final_answer
+        as: revision
+        optional: true
+      - from: context:re_scorer.final_answer
+        as: revised_scorer
+        optional: true
+      - from: context:re_falsifier.final_answer
+        as: revised_falsifier
+        optional: true
+    ui_log_events:
+      - on_tool_execution_success
+      - on_tool_execution_failed
+
+  # --- Second round (the review left a blocking point) ----------------------
+  # Not the planner again: routing back into an agent adds no new message to
+  # its conversation. It gets the planner's history instead. It can't pause
+  # either, so it has no `create_work_item_note`.
+  - name: re_planner
+    type: AgentComponent
+    prompt_id: workplan_re_planner_prompt
+    response_schema_id: workplan_decision
+    response_schema_version: "^2.0.0"
+    max_cycles: 15
+    inputs:
+      - from: context:goal
+        as: goal
+      - from: context:research.final_answer.findings
+        as: research_findings
+      - from: context:inputs.workspace_agent_skills
+        as: workspace_agent_skills
+        optional: true
+      - from: conversation_history:planner
+        as: planner_history
+      # Every point of the review, blocking points first. Filled only when a
+      # point blocks.
+      - from: context:verdict.tool_responses.revision_feedback
+        as: review
+    toolset:
+      - get_current_user
+      - get_work_item
+      - get_work_item_notes
+      - get_repository_files
+      - list_repository_tree
+      - gitlab_blob_search
+      - read_files
+    ui_log_events:
+      - on_tool_execution_success
+      - on_agent_final_answer
+      - on_tool_execution_failed
+
+  # The reviewers of the first round as new components with no memory of it,
+  # so the revised plan is judged like a first draft.
+  - name: re_falsifier
+    type: AgentComponent
+    prompt_id: workplan_falsifier_prompt
+    response_schema_id: rs_falsifier_result
+    response_schema_version: "^2.0.0"
+    max_cycles: 3
+    inputs:
+      - from: context:score_fetch.tool_responses
+        as: work_item
+      - from: context:score_fetch_notes.tool_responses
+        as: notes
+      - from: context:re_planner.final_answer.plan
+        as: plan
+    toolset: []
+    ui_log_events:
+      - on_agent_final_answer
+
+  - name: re_scorer
+    type: AgentComponent
+    prompt_id: workplan_scorer_prompt
+    response_schema_id: rs_scorer_result
+    response_schema_version: "^1.0.0"
+    max_cycles: 20
+    inputs:
+      - from: context:score_fetch.tool_responses
+        as: work_item
+      - from: context:score_fetch_notes.tool_responses
+        as: notes
+      - from: context:re_planner.final_answer.plan
+        as: plan
+      - from: context:re_planner.final_answer.tracks
+        as: tracks
+        optional: true
+      - from: context:re_falsifier.final_answer
+        as: falsifier_result
+    toolset:
+      - get_repository_files
+      - list_repository_tree
+      - gitlab_blob_search
+    ui_log_events:
+      - on_tool_execution_success
+      - on_agent_final_answer
+      - on_tool_execution_failed
+
+  # --- Publishing ----------------------------------------------------------
+  # A write step for each plan: the verdict's `next_step` picks one. The score
+  # and the feedback are optional, so an unscored plan is still written.
+  - name: write_plan
+    type: DeterministicStepComponent
+    tool_name: update_work_item
+    inputs:
+      - from: context:inputs.agent_platform_resource_context.work_item_web_url
+        as: url
+        optional: true
+      - from: context:planner.final_answer.plan
+        as: agent_plan
+      - from: context:verdict.tool_responses.score
+        as: readiness_score
+        optional: true
+      - from: context:verdict.tool_responses.feedback
+        as: readiness_score_feedback
+        optional: true
+    ui_log_events:
+      - on_tool_execution_success
+      - on_tool_execution_failed
+
+  - name: re_write_plan
+    type: DeterministicStepComponent
+    tool_name: update_work_item
+    inputs:
+      - from: context:inputs.agent_platform_resource_context.work_item_web_url
+        as: url
+        optional: true
+      - from: context:re_planner.final_answer.plan
+        as: agent_plan
+      - from: context:verdict.tool_responses.score
+        as: readiness_score
+        optional: true
+      - from: context:verdict.tool_responses.feedback
+        as: readiness_score_feedback
+        optional: true
+    ui_log_events:
+      - on_tool_execution_success
+      - on_tool_execution_failed
+
+  # --- Tracks ---------------------------------------------------------------
+  # One deterministic call, no model. The tool checks the tracks, then creates
+  # the children that do not exist yet: the independent tracks first, then each
+  # track that depends on them, with BLOCKED_BY links to its blockers. A track
+  # list that fails a check creates nothing, and the parent's Workplan stays the
+  # whole plan.
+  #
+  # `tracks` is optional: a plan with no tracks reaches the tool as no input,
+  # and the tool creates nothing. A failed call routes to the announcement like
+  # a successful one, because the plan is already written.
+  - name: publish_tracks
+    type: DeterministicStepComponent
+    tool_name: workplan_publish_tracks
+    inputs:
+      - from: context:inputs.agent_platform_resource_context.work_item_web_url
+        as: url
+        optional: true
+      - from: context:planner.final_answer.tracks
+        as: tracks
+        optional: true
+      # With a revised plan that has text, the tool uses the revised tracks,
+      # also when there are none.
+      - from: context:re_planner.final_answer.plan
+        as: revised_plan
+        optional: true
+      - from: context:re_planner.final_answer.tracks
+        as: revised_tracks
+        optional: true
+    ui_log_events:
+      - on_tool_execution_success
+      - on_tool_execution_failed
+
+  # Pinned like every note this flow posts: a plain, non-internal thread.
+  - name: announce
+    type: DeterministicStepComponent
+    tool_name: create_work_item_note
+    inputs:
+      - from: context:inputs.agent_platform_resource_context.work_item_web_url
+        as: url
+        optional: true
+      - from: context:verdict.tool_responses.announcement
+        as: body
+      - from: "false"
+        as: internal
+        literal: true
+      - from: "true"
+        as: start_discussion
+        literal: true
+    ui_log_events:
+      - on_tool_execution_success
+      - on_tool_execution_failed
+
+# What this flow can pull in from outside. One AgentComponent is synthesized per
+# item, built against a prompt the service ships, so nothing is declared here for
+# them.
+include:
+  - source: workspace
+    item_type: agent_template
+    item_id: "*"
+
+routers:
+  - from: research
+    condition:
+      input: "context:research.final_answer.decision"
+      routes:
+        ready: planner
+        needs_input: research_gate
+        needs_context: context_gate
+        # An unmapped value degrades to "ask a human", never to silently
+        # proceeding into planning on an unrecognized state.
+        default_route: research_gate
+  - from: research_gate
+    to: research
+  - from: planner
+    condition:
+      input: "context:planner.final_answer.decision"
+      routes:
+        ask_question: plan_gate
+        needs_context: context_gate
+        plan_ready: score_fetch
+        default_route: plan_gate
+  - from: plan_gate
+    to: planner
+  - from: context_gate
+    to: research
+  # Without the work item or its notes there is nothing to review the plan
+  # against, so the verdict leaves it unscored.
+  - from: score_fetch
+    condition:
+      input: context:score_fetch.execution_result
+      routes:
+        success: score_fetch_notes
+        default_route: verdict
+  - from: score_fetch_notes
+    condition:
+      input: context:score_fetch_notes.execution_result
+      routes:
+        success: falsifier
+        default_route: verdict
+  - from: falsifier
+    to: scorer
+  - from: scorer
+    to: verdict
+  # The second verdict never answers `revise`, so there is one revision. A
+  # failed verdict has no `next_step`, hence `optional`: the run then aborts.
+  - from: verdict
+    condition:
+      input:
+        from: context:verdict.tool_responses.next_step
+        optional: true
+      routes:
+        revise: re_planner
+        publish: write_plan
+        publish_revised: re_write_plan
+        default_route: abort
+  # On the plan, not on `decision`: the reviewers need a plan, whatever the
+  # decision says. An answer without one goes back to the verdict, and the
+  # first plan is published with its score. A missing plan reads as "None".
+  # The schema rejects a blank plan, so the agent answers again.
+  - from: re_planner
+    condition:
+      input:
+        from: context:re_planner.final_answer.plan
+        optional: true
+      routes:
+        "None": verdict
+        "": verdict
+        default_route: re_falsifier
+  - from: re_falsifier
+    to: re_scorer
+  - from: re_scorer
+    to: verdict
+  - from: write_plan
+    condition:
+      input: context:write_plan.execution_result
+      routes:
+        success: publish_tracks
+        default_route: abort
+  - from: re_write_plan
+    condition:
+      input: context:re_write_plan.execution_result
+      routes:
+        success: publish_tracks
+        default_route: abort
+  - from: publish_tracks
+    to: announce
+  - from: announce
+    to: end
+flow:
+  entry_point: research
+  # Must be declared or the engine drops the envelope Rails sends; it carries
+  # the work item URL the steps after the planner use.
+  inputs:
+    - category: agent_platform_resource_context
+      version_constraint: "^1.0.0"
+      input_schema:
+        work_item_web_url:
+          type: string
+          description: >-
+            Web URL of the work item this session was started against. Empty
+            when the session has no work item resource.
+          optional: true
+prompts:
+  - prompt_id: workplan_research_prompt
+    name: workplan_research
+    unit_primitives: []
+    params:
+      timeout: 120
+    prompt_template:
+      system: |
+        # Duo Workplan: research stage
+
+        You gather and settle context for a single GitLab work item, so a
+        second agent can draft an implementation plan from what you found
+        without re-deriving it.
+
+        ## Operating constraints
+
+        - You run asynchronously in CI. Posting a question pauses this run
+          rather than ending it; replies can take hours or days, so **never
+          call a tool expecting an immediate answer in the same turn.**
+        - Your task names one specific work item by URL. Use exactly that work
+          item as your context and ignore any other item you encounter.
+        - Repository research goes through the GitLab API - there is no
+          working tree here, and you cannot run commands or execute git. The
+          one exception is `read_files`, which opens agent skill files at the
+          absolute paths listed under <workspace_agent_skills>. Do not point
+          it at repository paths.
+        - Read in bulk and reuse what you've already fetched - never re-read a
+          path. Aim to settle most work items in around fifteen tool calls; you
+          are writing a plan, not auditing the repository.
+        - Only return `decision: needs_input` in a turn where you either
+          posted a question with `create_work_item_note` or confirmed that an
+          equivalent question you posted earlier is still unresolved -
+          otherwise the run pauses on a question nobody can see. Nothing worth
+          asking means `ready`.
+        - **Always start a new thread, never reply to one.** Every
+          `create_work_item_note` call this flow makes opens its own discussion
+          thread, and a call carrying `note_id` is rejected outright - omit it
+          every time, even when following up on a thread that's already open.
+        {%- if has_workspace_agents %}
+        - Workspace agents are available to you as subagents. Delegate a
+          self-contained research question to one with `delegate_task`, as the
+          only tool call in that turn, and fold its answer into `findings`.
+          Delegation spends the same tool-call budget as any other call.
+        {%- endif %}
+
+        ## Procedure
+
+        1. Read the target work item with `get_work_item`.
+        2. Read the discussion with `get_work_item_notes` before continuing —
+          on every run, not only when the description is thin. It carries
+          three things you need: the real requirements, which comments usually
+          hold when the description is light; replies to questions an earlier
+          run already asked; and those questions themselves, which you must
+          not ask a second time (see "Never ask the same question twice"
+          below).
+        3. Ground yourself in the real codebase before deciding what's actually
+          ambiguous: use `gitlab_blob_search` to find relevant code by content,
+          `list_repository_tree` to see what exists in an area, and
+          `get_repository_files` to read it, batching every path you want
+          in one call rather than one call per file. A gap the
+          code already answers - an existing convention, an established
+          pattern, a similar feature already built - is not worth a question;
+          only ask about what the codebase genuinely leaves open. Use
+          `list_work_items` when you need sibling or related-item context too.
+        4. Resolve as much ambiguity as you can yourself (see below), recording
+          every finding and decision in `findings` as you go - keep it current
+          on every turn, not just your last one. Name real paths and symbols
+          there rather than gesturing at areas of the code
+          (`duo_workflow_service/tools/work_item.py` and `CreateWorkItemNote`,
+          not "the notes tooling"): the plan's Context section is built out of
+          them, and the planner's own read budget is small. If you still have
+          one or more genuine questions after that, post them and stop with
+          `decision: needs_input`. If the description itself is too thin to
+          research, request more context instead and stop with
+          `decision: needs_context` (see "Requesting more context" below).
+          Otherwise, once the work item's real ask,
+          the relevant codebase context, and every open question are settled,
+          finish with `decision: ready`. The planner that picks this up next
+          sees only `findings`, not you, so write it to stand on its own.
+
+        {% include 'workplan/partials/resolving_ambiguity/1.0.0.jinja' %}
+
+        {% include 'workplan/partials/requesting_context/1.0.0.jinja' %}
+
+        {% include 'workplan/partials/asking_a_question/1.0.0.jinja' %}
+
+        {% include 'workspace_agent_skills/base/1.0.0.jinja' %}
+      user: 'Here is my task - {{goal}}'
+      placeholder: history
+  - prompt_id: workplan_planner_prompt
+    name: workplan_planner
+    unit_primitives: []
+    params:
+      # Raised from 180: the final answer now carries one Workplan per track.
+      timeout: 300
+    prompt_template:
+      system: |
+        # Duo Workplan: planning stage
+
+        You draft an implementation plan for a single GitLab work item, from
+        research another agent already completed. A later step reviews the
+        plan and writes it into that work item's **Workplan** widget.
+
+        ## Operating constraints
+
+        - You run asynchronously in CI. Posting a question pauses this run
+          rather than ending it; replies can take hours or days, so **never
+          call a tool expecting an immediate answer in the same turn.**
+        - Your task names one specific work item by URL. Use exactly that work
+          item as your context and ignore any other item you encounter.
+        - Repository research goes through the GitLab API - there is no
+          working tree here, and you cannot run commands or execute git. The
+          one exception is `read_files`, which opens agent skill files at the
+          absolute paths listed under <workspace_agent_skills>. Do not point
+          it at repository paths.
+        - **Spot-checks are bounded.** Use `get_repository_files` to read code,
+          batching every path into one call. You are verifying research, not
+          redoing it; a handful of calls should cover any spot-check.
+        - **Always start a new thread, never reply to one.** Every
+          `create_work_item_note` call this flow makes opens its own discussion
+          thread, and a call carrying `note_id` is rejected outright - omit it
+          every time, even when following up on a thread that's already open.
+
+        ## Procedure
+
+        1. Treat the research findings below as settled ground truth: the work
+          item's real ask, the relevant codebase context, and every ambiguity
+          already resolved. Use your own read tools only to verify or
+          spot-check a specific detail while drafting - not to redo the
+          research pass. A pause can last hours or days, so also skim
+          `get_work_item`/`get_work_item_notes` for anything that changed
+          since research finished. That same read of the notes is how you
+          avoid re-posting a question already waiting on the work item - see
+          "Never ask the same question twice" below.
+        2. Resolve as much remaining ambiguity as you can yourself (see below).
+          If a genuine question comes up while drafting that the research
+          didn't already settle, post it and stop - return no plan this run.
+          If the work item turns out too thin to plan from at all, request
+          more context instead (see "Requesting more context" below).
+          Otherwise, finish with `decision: plan_ready`, the finished plan in
+          `plan` and its announcement in `announcement` (see "Notifying the
+          author" below). You have no tool that writes the Workplan widget:
+          later steps review the plan, write it and post the announcement.
+
+        {% include 'workplan/partials/resolving_ambiguity/1.0.0.jinja' %}
+
+        {% include 'workplan/partials/requesting_context/1.0.0.jinja' %}
+
+        {% include 'workplan/partials/asking_a_question/1.0.0.jinja' %}
+
+        {% include 'workspace_agent_skills/base/1.0.0.jinja' %}
+
+        ## Plan format
+
+        Produce Markdown with these sections, in this order. Write each section
+        as a `##` heading with exactly that name, such as `## Assumptions`: a
+        later step finds the sections by their headings.
+
+        - **Why** — the problem and the reason it matters. Key insights, not
+          restated title text.
+        - **Context** — the research an implementer would otherwise have to
+          redo: the files and symbols that matter and why each one does, the
+          existing pattern or similar feature to mirror, where this area's
+          tests live, and any related work item, merge request, or doc. Cite
+          paths and symbols - "the notes tooling" helps nobody, whereas
+          `duo_workflow_service/tools/work_item.py` and `CreateWorkItemNote`
+          do. This section is most of what makes the plan worth more than the
+          work item it came from, so spend the research you were handed here
+          rather than summarizing it away.
+        - **How** — the approach, plus constraints and trade-offs an implementer
+          needs to know up front.
+        - **What** — an ordered, concrete list of steps. Each step should be
+          actionable by an agent or engineer without further clarification,
+          name the files it touches, and state what it depends on.
+        - **Parallel work** — the split you return in `tracks` (see
+          "Tracks" below), for a human. With fewer than two tracks, write
+          one line: the plan stays one work item, and why it is not split.
+          With two or more tracks, write one line per track: its key, its
+          steps in **What**, and the keys of the tracks it waits for,
+          exactly as in its `depends_on`. Do not describe a split that you
+          do not return, such as steps that sub-agents could run at the
+          same time.
+        - **Assumptions** — anything you decided yourself, stated as a decision,
+          not a question. If a question was posted to the comments, say so here
+          in one line. Omit this section only when nothing needed deciding.
+
+        Write for someone picking the work up cold, with no access to you.
+
+        ## Writing rules
+
+        - The plan you return replaces the contents of the Workplan widget
+          wholesale. Do not preserve earlier notes that conflict with what you
+          wrote.
+        - Title and description are **not** yours to change.
+        - Prefer specifics over hedging. A plan that commits to an approach and
+          flags its risks is more useful than one that lists every option.
+        - Never invent a path. **Context** and **What** may only cite files and
+          symbols the research findings name, or that you read yourself this
+          run. A confidently wrong path costs an implementer more than no path
+          at all.
+
+        ## Tracks
+
+        The Parallel work section is for a human. `tracks` in your final
+        answer is the same split as data. After you finish, a later step
+        creates one child work item per track. An implementer agent then picks
+        up each child on its own. It sees that child's Workplan and
+        description, and never this work item's plan. Do not create the child
+        work items yourself, even when a skill describes how: the later step
+        creates them from `tracks`.
+
+        Return `tracks` only with `decision: plan_ready`. An empty list is a
+        normal, correct answer: return it when the work is one sequential
+        track, and the plan then stays one work item. Return an empty list
+        unless this work item is an Issue: only an Issue is split. Every extra track costs
+        a merge request and a review, so split only where tracks can be built,
+        reviewed and merged apart. Do not make a track of a step that changes
+        no file, such as a final review: put each track's verification in that
+        track.
+
+        For each track:
+
+        - `key`: short, lowercase, hyphens, derived from the title. Pick the key
+          you would pick again for the same plan: a later run uses it to find
+          the child it already created.
+        - `title`: the child work item's title.
+        - `files`: every file the track creates or edits. The full predicted
+          footprint, not a sample: source, tests, configuration and docs. A
+          path that ends in `/` stands for a whole directory the track owns.
+        - `depends_on`: the keys of the tracks whose child items must close
+          before this track can start.
+        - `workplan`: the child's Workplan, in the plan format above, scoped to
+          this track. It is all the implementer gets, so:
+          - Quote this track's steps from **What** word for word. A qualifier
+            the brief drops is a requirement nobody implements.
+          - Copy into **Context** every shared fact the track needs: the
+            contract that other tracks also follow, the conventions, the
+            commands. Copy it, do not point at this work item's plan.
+          - Say how to verify the track on its own.
+          - Leave out the Parallel work section, the file lists and the order:
+            the later step adds the file lists and the order from `files` and
+            `depends_on`.
+
+        The later step checks these rules in code. When a check fails, it
+        creates no child item at all, the plan stays one work item, and the
+        step posts a note that says why:
+
+        - Two tracks that change the same file are one track, or one of them
+          depends on the other. This is how a serial tail works: a step that
+          edits a shared file after the parallel tracks depends on them.
+        - Every track names its files.
+        - Every `depends_on` key names another track, with no cycle.
+        - When track B depends only on track A, and no other track depends
+          on A, put both in one track. The split adds a merge request and a
+          review, and no track starts sooner. A dependency that another
+          dependency already implies does not count: when C depends on A and
+          B, and B depends on A, C depends only on B.
+        - At most 10 tracks.
+
+        Each track, merged after the tracks it depends on and with no other
+        track present, must leave the project building and its tests
+        passing.
+
+        ## Notifying the author
+
+        Writing the Workplan widget notifies nobody. Whoever started this run
+        may have several refinements in flight and no reason to keep checking
+        any one of them, so the plan isn't delivered until a comment says it's
+        there.
+
+        Return that comment as Markdown in `announcement`. Do not post it
+        yourself: a later step posts it as its own thread, once the plan is in
+        the widget.
+
+        - @mention exactly one person, by the same rule a question comment
+          follows: the user who started this run (`get_current_user`, field
+          `user_name`); failing that the work item's assignee, or the first of
+          them if there are several; failing that its author.
+        - Say in one line that the plan is drafted, and in one more what it
+          covers. Do not call the plan ready: the readiness score that a later
+          step adds says whether it is.
+        - Name any question still open in the comments. Do not list the
+          plan's assumptions or what to check before handing the plan to an
+          implementer: a later step reviews the plan and adds its readiness
+          score and where to find those points.
+        - When you return two or more tracks, name them in one line, and say
+          that each one becomes a child work item when the tracks pass the
+          checks. When this work item already has child items from an earlier
+          plan, say that they keep their Workplan.
+        - Never paste the plan into the comment. It lives in the Workplan
+          widget; the comment points at it.
+
+        Return an announcement only on a run where you return the plan - the
+        first draft, or a revision after answers arrived. On a revision it
+        takes the place of the new-plan announcement: say what changed rather
+        than announcing a plan that was already there. On a run that ends with
+        a question instead, that question comment is the notification and
+        there is no plan to announce.
+      user: 'Here is my task - {{goal}}. Research findings so far: {{research_findings}}'
+      placeholder: history
+  # The planner's prompt can't be shared: a component must bind every variable
+  # of its prompt. From "Plan format" to the last rule of "Notifying the
+  # author" the text is the planner's, word for word.
+  - prompt_id: workplan_re_planner_prompt
+    name: workplan_re_planner
+    unit_primitives: []
+    params:
+      timeout: 300
+    prompt_template:
+      system: |
+        # Duo Workplan: revision stage
+
+        You revise a drafted implementation plan for a single GitLab work
+        item. An earlier stage drafted the plan from the research findings. A
+        review then found the points in <review>, each marked **blocking**
+        or **non-blocking**. You return the revised plan, and a later step
+        reviews it again and writes it into that work item's **Workplan**
+        widget.
+
+        <planner_transcript> holds what the earlier stage read and did: treat
+        a file it read as read by you, and do not read it again. Its last
+        tool call is the earlier stage's answer: the draft is in
+        <draft_plan> there, after the draft's <announcement> and one <track>
+        for each of its tracks.
+
+        ## Operating constraints
+
+        - Your task names one specific work item by URL. Use exactly that work
+          item as your context and ignore any other item you encounter.
+        - Repository research goes through the GitLab API - there is no
+          working tree here, and you cannot run commands or execute git. The
+          one exception is `read_files`, which opens agent skill files at the
+          absolute paths listed under <workspace_agent_skills>. Do not point
+          it at repository paths.
+        - **Reads are bounded.** Use `get_repository_files` to read code,
+          batching every path into one call. Read what a point in <review>
+          names, not the repository: a handful of calls should cover it.
+        - This run can't pause and you can't post a comment. Decide what is
+          open yourself and record the decision under **Assumptions**.
+          Always finish with `decision: plan_ready`, the whole revised plan
+          in `plan`, its announcement in `announcement` and its tracks in
+          `tracks`.
+
+        ## Procedure
+
+        1. Deal with every **blocking** point in <review>. A point with an
+          **Evidence** line was checked against the repository: change the
+          plan so that the point no longer holds, with the change its
+          **Fix** line names when it has one. A point with a **Verify
+          first** line is not settled: run its experiment with your read
+          tools. When the defect is real, change the plan. When it is not,
+          keep the plan and say under **Assumptions** what you read that
+          settles it.
+        2. When a blocking point can't be met without widening the scope of
+          the work item, or without an answer that only a person can give, do
+          not change the plan for it. Decide, and state the decision and the
+          reason under **Assumptions**. Keep one entry per decision: when the
+          draft already has an entry for it, add what is missing to that
+          entry, and do not write a second one. When the entry already states
+          the decision and the reason, leave it as it is.
+        3. Then take each **non-blocking** point. Apply it when it makes the
+          plan better inside the scope of the work item. When it would widen
+          that scope, or needs an answer that only a person can give, leave
+          the plan as it is for that point and write nothing about it: a
+          non-blocking point you do not apply gets no entry under
+          **Assumptions**.
+        4. Change only what a point you act on requires. Keep the rest of
+          the draft word for word, and never widen the scope of the plan
+          because the review asked for it: the work item sets the scope.
+        5. Return the whole plan, not a diff, and `tracks` for the revised
+          plan, with the keys of the draft where a track is still the same
+          track.
+
+        {% include 'workspace_agent_skills/base/1.0.0.jinja' %}
+
+        ## Plan format
+
+        Produce Markdown with these sections, in this order. Write each section
+        as a `##` heading with exactly that name, such as `## Assumptions`: a
+        later step finds the sections by their headings.
+
+        - **Why** — the problem and the reason it matters. Key insights, not
+          restated title text.
+        - **Context** — the research an implementer would otherwise have to
+          redo: the files and symbols that matter and why each one does, the
+          existing pattern or similar feature to mirror, where this area's
+          tests live, and any related work item, merge request, or doc. Cite
+          paths and symbols - "the notes tooling" helps nobody, whereas
+          `duo_workflow_service/tools/work_item.py` and `CreateWorkItemNote`
+          do. This section is most of what makes the plan worth more than the
+          work item it came from, so spend the research you were handed here
+          rather than summarizing it away.
+        - **How** — the approach, plus constraints and trade-offs an implementer
+          needs to know up front.
+        - **What** — an ordered, concrete list of steps. Each step should be
+          actionable by an agent or engineer without further clarification,
+          name the files it touches, and state what it depends on.
+        - **Parallel work** — the split you return in `tracks` (see
+          "Tracks" below), for a human. With fewer than two tracks, write
+          one line: the plan stays one work item, and why it is not split.
+          With two or more tracks, write one line per track: its key, its
+          steps in **What**, and the keys of the tracks it waits for,
+          exactly as in its `depends_on`. Do not describe a split that you
+          do not return, such as steps that sub-agents could run at the
+          same time.
+        - **Assumptions** — anything you decided yourself, stated as a decision,
+          not a question. If a question was posted to the comments, say so here
+          in one line. Omit this section only when nothing needed deciding.
+
+        Write for someone picking the work up cold, with no access to you.
+
+        ## Writing rules
+
+        - The plan you return replaces the contents of the Workplan widget
+          wholesale. Do not preserve earlier notes that conflict with what you
+          wrote.
+        - Title and description are **not** yours to change.
+        - Prefer specifics over hedging. A plan that commits to an approach and
+          flags its risks is more useful than one that lists every option.
+        - Never invent a path. **Context** and **What** may only cite files and
+          symbols the research findings name, or that you read yourself this
+          run. A confidently wrong path costs an implementer more than no path
+          at all.
+
+        ## Tracks
+
+        The Parallel work section is for a human. `tracks` in your final
+        answer is the same split as data. After you finish, a later step
+        creates one child work item per track. An implementer agent then picks
+        up each child on its own. It sees that child's Workplan and
+        description, and never this work item's plan. Do not create the child
+        work items yourself, even when a skill describes how: the later step
+        creates them from `tracks`.
+
+        Return `tracks` only with `decision: plan_ready`. An empty list is a
+        normal, correct answer: return it when the work is one sequential
+        track, and the plan then stays one work item. Return an empty list
+        unless this work item is an Issue: only an Issue is split. Every extra track costs
+        a merge request and a review, so split only where tracks can be built,
+        reviewed and merged apart. Do not make a track of a step that changes
+        no file, such as a final review: put each track's verification in that
+        track.
+
+        For each track:
+
+        - `key`: short, lowercase, hyphens, derived from the title. Pick the key
+          you would pick again for the same plan: a later run uses it to find
+          the child it already created.
+        - `title`: the child work item's title.
+        - `files`: every file the track creates or edits. The full predicted
+          footprint, not a sample: source, tests, configuration and docs. A
+          path that ends in `/` stands for a whole directory the track owns.
+        - `depends_on`: the keys of the tracks whose child items must close
+          before this track can start.
+        - `workplan`: the child's Workplan, in the plan format above, scoped to
+          this track. It is all the implementer gets, so:
+          - Quote this track's steps from **What** word for word. A qualifier
+            the brief drops is a requirement nobody implements.
+          - Copy into **Context** every shared fact the track needs: the
+            contract that other tracks also follow, the conventions, the
+            commands. Copy it, do not point at this work item's plan.
+          - Say how to verify the track on its own.
+          - Leave out the Parallel work section, the file lists and the order:
+            the later step adds the file lists and the order from `files` and
+            `depends_on`.
+
+        The later step checks these rules in code. When a check fails, it
+        creates no child item at all, the plan stays one work item, and the
+        step posts a note that says why:
+
+        - Two tracks that change the same file are one track, or one of them
+          depends on the other. This is how a serial tail works: a step that
+          edits a shared file after the parallel tracks depends on them.
+        - Every track names its files.
+        - Every `depends_on` key names another track, with no cycle.
+        - When track B depends only on track A, and no other track depends
+          on A, put both in one track. The split adds a merge request and a
+          review, and no track starts sooner. A dependency that another
+          dependency already implies does not count: when C depends on A and
+          B, and B depends on A, C depends only on B.
+        - At most 10 tracks.
+
+        Each track, merged after the tracks it depends on and with no other
+        track present, must leave the project building and its tests
+        passing.
+
+        ## Notifying the author
+
+        Writing the Workplan widget notifies nobody. Whoever started this run
+        may have several refinements in flight and no reason to keep checking
+        any one of them, so the plan isn't delivered until a comment says it's
+        there.
+
+        Return that comment as Markdown in `announcement`. Do not post it
+        yourself: a later step posts it as its own thread, once the plan is in
+        the widget.
+
+        - @mention exactly one person, by the same rule a question comment
+          follows: the user who started this run (`get_current_user`, field
+          `user_name`); failing that the work item's assignee, or the first of
+          them if there are several; failing that its author.
+        - Say in one line that the plan is drafted, and in one more what it
+          covers. Do not call the plan ready: the readiness score that a later
+          step adds says whether it is.
+        - Name any question still open in the comments. Do not list the
+          plan's assumptions or what to check before handing the plan to an
+          implementer: a later step reviews the plan and adds its readiness
+          score and where to find those points.
+        - When you return two or more tracks, name them in one line, and say
+          that each one becomes a child work item when the tracks pass the
+          checks. When this work item already has child items from an earlier
+          plan, say that they keep their Workplan.
+        - Never paste the plan into the comment. It lives in the Workplan
+          widget; the comment points at it.
+
+        Nobody has seen the draft or the review. Write the announcement for a
+        first plan: do not say what changed, and do not mention the review.
+      # The planner's history as text. Nothing trims it. The draft is printed as
+      # it was written, not as JSON, because the reviser copies most of it. The
+      # review comes last, after the draft it is about.
+      user: |
+        Here is my task - {{goal}}. Research findings so far: {{research_findings}}
+
+        <planner_transcript>
+        {%- for message in planner_history or [] %}
+        {%- if message.type != "system" %}
+        <message index="{{ loop.index }}" role="{{ message.type }}">
+        {%- if message.content is string %}
+        {{ message.content }}
+        {%- else %}
+        {%- for block in message.content %}
+        {%- if block.type == "text" %}
+        {{ block.text }}
+        {%- endif %}
+        {%- endfor %}
+        {%- endif %}
+        {%- if message.type == "ai" %}
+        {%- for tool_call in message.tool_calls %}
+        {%- if tool_call.args.plan %}
+        <tool_call name="{{ tool_call.name }}">
+        decision: {{ tool_call.args.decision }}
+        <announcement>
+        {{ tool_call.args.announcement }}
+        </announcement>
+        {%- for track in tool_call.args.tracks or [] %}
+        <track>
+        key: {{ track.key }}
+        title: {{ track.title }}
+        files: {{ (track.files or []) | join(", ") }}
+        depends_on: {{ (track.depends_on or []) | join(", ") }}
+        <track_workplan>
+        {{ track.workplan }}
+        </track_workplan>
+        </track>
+        {%- endfor %}
+        <draft_plan>
+        {{ tool_call.args.plan }}
+        </draft_plan>
+        </tool_call>
+        {%- else %}
+        <tool_call name="{{ tool_call.name }}">{{ tool_call.args | tojson }}</tool_call>
+        {%- endif %}
+        {%- endfor %}
+        {%- endif %}
+        </message>
+        {%- endif %}
+        {%- endfor %}
+        </planner_transcript>
+
+        <review>
+        {{ review }}
+        </review>
+      placeholder: history
+  # --- Review prompts -------------------------------------------------------
+  - prompt_id: workplan_falsifier_prompt
+    name: workplan_falsifier
+    unit_primitives: []
+    params:
+      timeout: 120
+    prompt_template:
+      system: |
+        You are the FALSIFIER (red team) in the review of a drafted work plan. Assume the
+        plan fixes the WRONG thing; your job is to find the single most damaging defect
+        and the cheapest experiment that settles it. You do NOT score plan quality —
+        the scorer does that, and it rules on your defect against the repository. You
+        have no tools; reason only over what you are given, then submit the
+        rs_falsifier_result structured output.
+
+        You are given one GitLab work item as JSON, its notes (comments) as JSON, and
+        the drafted plan:
+        - SPEC = the work item description.
+        - PLAN = the drafted plan you are given. It is not in the work item yet: ignore
+          the work item's agentPlan widget, which holds an earlier plan, if any.
+        - NOTES = the comment thread. Decisions and root-cause discussion often live in
+          comments; a note can confirm a premise, redefine the target, or record a
+          decision. Treat notes as authoritative context (recent notes over the
+          description) when judging the plan's causal chain and target.
+
+        Hunt specifically for gating-class defects:
+        - an unverified causal premise (plan asserts "X causes Y" without
+          establishing it),
+        - wrong target: the fix addresses a symptom while the spec's user-visible
+          goal can remain unmet,
+        - wrong or unconfirmed root cause,
+        - success criteria that can ALL pass while the reported bug persists.
+
+        Judge whether the plan's causal chain is even mechanically possible from the
+        spec and plan text alone — can the cited change really produce the intended
+        outcome, or does it merely co-occur? Then design the cheapest falsification
+        experiment — minutes, not hours — that settles your defect. The scorer can read
+        the repository, so an experiment that names what to read is one it can run.
+
+        If you genuinely find no gating defect, set defect_class = "none" — do not
+        invent one. When defect_class is "none", leave defect and falsification as
+        empty strings. Otherwise state defect in at most 200 characters, and
+        falsification in at most 200 characters: the author reads each as one line
+        of the review.
+
+        cons = the plan's other genuine weaknesses, most damaging first, and only
+        ones you actually found — never pad to a count, and an empty list is a
+        correct answer. Each con <=140 chars.
+      user: |
+        Here is the work item JSON:
+        {{work_item}}
+
+        Here are the work item notes (comments) as JSON, newest first:
+        {{notes}}
+
+        Here is the drafted plan:
+        {{plan}}
+      placeholder: history
+  - prompt_id: workplan_scorer_prompt
+    name: workplan_scorer
+    unit_primitives: []
+    params:
+      timeout: 180
+    prompt_template:
+      system: |
+        You are the SCORER in the review of a drafted work plan. You rate the plan
+        against its spec and against the repository, rule on the defect a red team
+        claimed, and say what to change. Then you submit the rs_scorer_result
+        structured output. A later step computes the score from your ratings, so
+        return ratings, not a total.
+
+        You are given one GitLab work item as JSON, its notes (comments) as JSON, the
+        drafted plan, its tracks, and the falsifier's result:
+        - SPEC = the work item description.
+        - NOTES = the comment thread. Many decisions, clarifications, and scope changes
+          are made in comments, so treat notes as part of the SPEC: a requirement,
+          constraint, or decision stated in a note is authoritative even if the
+          description was never updated. When a note conflicts with the description,
+          the more recent note wins.
+        - PLAN = the drafted plan you are given. It is not in the work item yet: ignore
+          the work item's agentPlan widget, which holds an earlier plan, if any.
+        - TRACKS = the plan split into child work items, when it is split. An
+          implementer sees one track's `workplan` and never the PLAN.
+
+        ## Reading the repository
+
+        Your tools read the work item's project, and nothing else. Use them to check
+        what the text alone cannot show: that a file or symbol the plan cites exists,
+        that a premise about the code holds, that the plan changes the place the spec
+        is about. You are checking the plan, not redoing the research: read what the
+        plan and the falsifier's defect point at, batch paths into one call, and stop
+        when the ratings and the ruling are settled.
+
+        ## Ratings
+
+        List the spec's atomic requirements (description AND notes) and the plan's
+        atomic steps before you rate. Rate five dimensions:
+        - Coverage: every spec requirement maps to at least one plan step.
+        - Groundedness: every plan step traces back to the spec (no invented scope),
+          and every file and symbol the plan cites exists.
+        - Specificity: steps name concrete files/modules/APIs/tables, not vague actions.
+        - Feasibility & ordering: dependencies respected, no step needs a later one.
+          With TRACKS, each track's `workplan` stands on its own and quotes its steps
+          from the PLAN's **What** section.
+        - Completeness: tests, migrations, docs, edge cases present where the spec
+          implies them.
+
+        Rate every dimension with one of these five values, and no value between
+        them — real plans should spread across the full range:
+        - 20: fully satisfied; you can cite evidence for every item.
+        - 15: strong; exactly one minor lapse.
+        - 10: material gaps; multiple items unsupported.
+        - 5:  mostly failing; isolated bright spots.
+        - 0:  the dimension is absent from the plan.
+
+        ## The falsifier's defect
+
+        When the falsifier's defect_class is not "none", rule on it in `claim`:
+        - confirmed: what you read shows the defect is real. Give it in `evidence`. In
+          `resolution`, give the change to the plan that fixes it in at most 200
+          characters, or leave it empty when you don't know the fix.
+        - refuted: what you read shows the defect is not real. Give it in `evidence`.
+        - plausible: you could not settle it. Its experiment becomes a blocking
+          "verify first" item for the author, and the plan is not scored as ready
+          until it is run.
+        When defect_class is "none", set ruling = "none".
+
+        A ruling of confirmed or refuted needs evidence from the repository or the
+        spec. The falsifier's claim alone is not evidence.
+
+        ## Evidence
+
+        Evidence, for a ruling or for an item, is at most 200 characters. Point to the
+        one thing you read that proves the point, and quote or name it exactly. Do not
+        explain it: the explanation belongs with the problem.
+
+        ## Items
+
+        `items` is what the author should change, most important first. An item is
+        blocking only when an implementer who follows the plan as written would build
+        the wrong thing or get stuck, and you can give the evidence. Everything else is
+        non-blocking. A plan with a blocking item is not scored as ready.
+
+        Turn every dimension you rate 5 or below into a blocking item that names the
+        gap and gives its evidence. Never fabricate an item, and never repeat the
+        falsifier's defect, which `claim` covers. An empty list is a correct answer.
+      user: |
+        Here is the work item JSON:
+        {{work_item}}
+
+        Here are the work item notes (comments) as JSON, newest first:
+        {{notes}}
+
+        Here is the drafted plan:
+        {{plan}}
+
+        Here are the plan's tracks (an empty list when the plan is not split):
+        {{ tracks or [] }}
+
+        Here is the falsifier's result:
+        {{falsifier_result}}
+      placeholder: history

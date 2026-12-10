@@ -78,7 +78,11 @@ from duo_workflow_service.tools import Toolset
 from duo_workflow_service.tools.version_compatibility import (
     supports_chat_tool_call_limits,
 )
-from duo_workflow_service.tools.web_search import AgentCoreWebSearch, WebSearchState
+from duo_workflow_service.tools.web_search import (
+    WebSearchState,
+    all_searches_skipped,
+    is_agentcore_search_only,
+)
 from duo_workflow_service.tracking.errors import log_exception
 from lib.billing_events.service import LLMOperationType
 from lib.context import (
@@ -322,7 +326,9 @@ class ChatAgent:
         self, tool_name: str, tool_args: dict, tool_call_id: str | None
     ) -> ToolCallVerdict:
         try:
-            verdict = await self.toolset.tool_call_policy_verdict(tool_name, tool_args)
+            verdict = await self.toolset.tool_call_policy_verdict(
+                tool_name, tool_args, tool_call_id
+            )
         except ToolCallPolicyUnavailable:
             return ALLOW
         except Exception:
@@ -333,10 +339,7 @@ class ChatAgent:
             )
             return ALLOW
 
-        if verdict.decision == "ask" and not self._allow_agent_to_request_user:
-            log_applied_verdict(tool_name, tool_call_id, "ask", "deny")
-            verdict = ToolCallVerdict("deny", verdict.message)
-        elif verdict.decision != "allow":
+        if verdict.decision != "allow":
             log_applied_verdict(
                 tool_name, tool_call_id, verdict.decision, verdict.decision
             )
@@ -430,18 +433,37 @@ class ChatAgent:
         if not history or not isinstance(history[-1], ToolMessage):
             return None
 
-        last_ai = next((m for m in reversed(history) if isinstance(m, AIMessage)), None)
-        if (
-            last_ai
-            and last_ai.tool_calls
-            and all(
-                isinstance(self.toolset.get(call["name"]), AgentCoreWebSearch)
-                for call in last_ai.tool_calls
-            )
-        ):
-            return LLMOperationType.WEB_SEARCH_AGENTCORE
+        ai_index = next(
+            (
+                i
+                for i in reversed(range(len(history)))
+                if isinstance(history[i], AIMessage)
+            ),
+            None,
+        )
+        if ai_index is None:
+            return None
 
-        return None
+        last_ai = history[ai_index]
+        if not is_agentcore_search_only(last_ai, self.toolset):
+            return None
+
+        # The call after the first fully skipped response stays unbilled; the call after
+        # each one that follows it in a row is billed, so a model that keeps searching pays.
+        previous = next(
+            (
+                i
+                for i in reversed(range(ai_index))
+                if not isinstance(history[i], ToolMessage)
+            ),
+            -1,
+        )
+        if all_searches_skipped(
+            history[: ai_index + 1], self.toolset
+        ) and all_searches_skipped(history[: previous + 1], self.toolset):
+            return None
+
+        return LLMOperationType.WEB_SEARCH_AGENTCORE
 
     async def _build_response(
         self, agent_response: BaseMessage, state: ChatWorkflowState

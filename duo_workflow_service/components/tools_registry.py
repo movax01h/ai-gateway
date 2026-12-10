@@ -29,6 +29,7 @@ from pydantic import BaseModel
 
 from duo_workflow_service import tools
 from duo_workflow_service.client_capabilities import is_client_capable
+from duo_workflow_service.entities.attachments import SessionFiles
 from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.gitlab_api import (
     Project,
@@ -76,6 +77,8 @@ class ToolMetadata(TypedDict):
     # tools without a registry.
     granted_privileges: NotRequired[frozenset[str]]
     web_search_blocked_domains: NotRequired[list[str]]
+    can_ask_user: NotRequired[bool]
+    session_files: NotRequired[SessionFiles]
 
 
 # This tools agent uses to interact with its internal state, they are required for
@@ -181,6 +184,7 @@ _READ_ONLY_GITLAB_TOOLS: list[Type[BaseTool]] = [
     tools.GetCommitDiff,
     tools.GetCommitComments,
     tools.GetSessionContext,
+    tools.ViewAttachment,
     tools.ListVulnerabilities,
     tools.GetSecurityScanCoverage,
     tools.ListSecurityScanProfiles,
@@ -266,6 +270,7 @@ _AGENT_PRIVILEGES: dict[str, list[Type[BaseTool]]] = {
         tools.LinkVulnerabilityToMergeRequest,
         tools.UpdateWorkItem,
         tools.WorkplanPublishTracks,
+        tools.WorkplanReadinessVerdict,
         tools.RevertToDetectedVulnerability,
         tools.CreateVulnerabilityIssue,
         SubmitMrReview,
@@ -658,6 +663,7 @@ class ToolsRegistry:
     _policy_permitted_preapprovals: Optional[set[str]]
     _mcp_tool_names: list[str]
     _enabled_privileges: set[str]
+    _project: Optional[Project]
 
     @classmethod
     async def configure(
@@ -678,6 +684,7 @@ class ToolsRegistry:
         first_party_tools: Optional[Mapping[str, FirstPartyVerdict]] = None,
         promoted_tools: Optional[list[str]] = None,
         promotable_tools: Optional[list[str]] = None,
+        session_files: Optional[SessionFiles] = None,
     ):
         if not workflow_config:
             raise RuntimeError("Failed to find tools configuration for workflow")
@@ -691,6 +698,7 @@ class ToolsRegistry:
         preapproved_tools = workflow_config.get(
             "pre_approved_agent_privileges_names", []
         )
+        can_ask_user = workflow_config.get("allow_agent_to_request_user", False)
         tool_metadata = ToolMetadata(
             workflow_id=workflow_config.get("workflow_id", ""),
             outbox=outbox,
@@ -705,7 +713,10 @@ class ToolsRegistry:
             web_search_blocked_domains=workflow_config.get(
                 "web_search_denied_domains", []
             ),
+            can_ask_user=can_ask_user,
         )
+        if session_files is not None:
+            tool_metadata["session_files"] = session_files
 
         return cls(
             enabled_tools=agent_privileges,
@@ -720,7 +731,7 @@ class ToolsRegistry:
             admin_allowed_preapprovals=admin_allowed_preapprovals,
             first_party_tools=first_party_tools or {},
             promotion=Promotion(promoted_tools or [], promotable_tools or []),
-            can_ask_user=workflow_config.get("allow_agent_to_request_user", False),
+            can_ask_user=can_ask_user,
             gl_http_client=gl_http_client,
             workflow_id=workflow_id,
             registry_flow_id=registry_flow_id,
@@ -768,6 +779,7 @@ class ToolsRegistry:
         # Always enable mcp tools until it's reliably passed by clients as an agent privilege
         enabled_tools.append(_RUN_MCP_TOOLS_PRIVILEGE)
         self._enabled_privileges = set(enabled_tools)
+        self._project = tool_metadata.get("project")
 
         # Tools that gate a step on a privilege read it from their metadata, so the
         # superset rules stay in this one place.
@@ -1291,6 +1303,7 @@ class ToolsRegistry:
             tool_options=tool_options or {},
             approval_policy=self,
             denied_tools=denied_tools,
+            project=self._project,
         )
 
     def _unavailable_reason(self, tool_name: str) -> UnavailableReason:

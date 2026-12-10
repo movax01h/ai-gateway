@@ -2,9 +2,10 @@
 
 A request builds a fresh ``ChatFlow`` and calls ``run``, as the server does. So the saver is the one the run loop
 makes, and the entry, the stream, the failure handling and the saver's exit are production's. Nothing survives between
-two requests but what the in-memory GitLab keeps.
+two requests but what the in-memory GitLab keeps, which is what a gateway that died leaves behind.
 """
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -16,17 +17,21 @@ from langchain_core.tools import tool
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
 from duo_workflow_service.checkpointer.notifier import UserInterface
 from duo_workflow_service.components.tools_registry import ToolsRegistry
+from duo_workflow_service.entities.state import MessageTypeEnum
+from duo_workflow_service.errors.typing import InvalidRequestException
 from duo_workflow_service.tools.toolset import Toolset
 from tests.duo_workflow_service.agent_platform.v1.chat_engine.template_chat import (
     RecordingModel,
     template_chat_flow,
 )
 from tests.duo_workflow_service.checkpointer.in_memory_rails import InMemoryRails
+from tests.duo_workflow_service.checkpointer.mailbox_rails import MailboxRails
 
 __all__ = [
     "SESSION",
     "ChatRequest",
     "ChatSession",
+    "Killed",
     "ScriptedModel",
     "tool_after_each_user_message",
     "tool_then_done",
@@ -36,19 +41,37 @@ __all__ = [
 SESSION = "1"
 
 
+class Killed(Exception):
+    """The gateway died inside a model call."""
+
+
 class ScriptedModel(RecordingModel):
-    """A fake model that can answer from what it reads, and can fail inside one of its calls."""
+    """A fake model that can answer from what it reads, and can fail or die inside one of its calls."""
 
     # Answers each call from the messages it reads, in place of the scripted list.
     respond: Optional[Callable[[list[BaseMessage]], AIMessage]] = None
     # The number of the call that fails, counted from 1.
     fail_on_call: Optional[int] = None
+    # The number of the call the gateway dies in, and what tells the in-memory GitLab so.
+    kill_on_call: Optional[int] = None
+    on_kill: Optional[Callable[[], None]] = None
+    # Called with the call's number before the call is answered, from the model's worker thread.
+    before_call: Optional[Callable[[int], None]] = None
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
         return self
 
     def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> Any:
-        if self.fail_on_call == len(self.calls) + 1:
+        number = len(self.calls) + 1
+        if self.before_call is not None:
+            self.before_call(number)
+        if self.kill_on_call == number:
+            # The model was called with this, and the gateway died before the answer came back.
+            self.calls.append(list(messages))
+            if self.on_kill is not None:
+                self.on_kill()
+            raise Killed("The gateway died inside a model call.")
+        if self.fail_on_call == number:
             self.calls.append(list(messages))
             raise RuntimeError("The model call failed.")
         if self.respond is not None:
@@ -123,6 +146,14 @@ class ChatRequest:
         """What each model call of the request read, the system prompt left out."""
         return [self.model.conversation(call) for call in range(len(self.model.calls))]
 
+    def user_entries(self) -> list[str]:
+        """The user's messages in the transcript the client was sent last."""
+        return [
+            entry["content"]
+            for entry in self.client_events[-1]["ui_chat_log"]
+            if entry["message_type"] == MessageTypeEnum.USER
+        ]
+
 
 @dataclass
 class ChatSession:
@@ -131,6 +162,9 @@ class ChatSession:
     rails: InMemoryRails
     # Whether the agent has a tool to call, so a turn can take several steps: the agent, the tool, the agent again.
     tools: bool = False
+    requests: list[ChatRequest] = field(default_factory=list)
+    # The task of the request that is running, for a test that stops it.
+    running: Optional[asyncio.Task] = None
 
     async def request(
         self,
@@ -140,6 +174,10 @@ class ChatSession:
         responses: Sequence[AIMessage] = (AIMessage(content="answer"),),
         respond: Optional[Callable[[list[BaseMessage]], AIMessage]] = None,
         fail_on_call: Optional[int] = None,
+        kill_on_call: Optional[int] = None,
+        before_call: Optional[Callable[[int], None]] = None,
+        faults: Optional[dict[int, str]] = None,
+        holds: Optional[dict[int, asyncio.Event]] = None,
     ) -> ChatRequest:
         """Run one request to its end.
 
@@ -149,12 +187,23 @@ class ChatSession:
             responses: What the model answers, call by call.
             respond: Answers each model call from what it reads, in place of `responses`.
             fail_on_call: The number of the model call that fails, counted from 1.
+            kill_on_call: The number of the model call the gateway dies in.
+            before_call: Called with each model call's number before it is answered.
+            faults: What happens to the nth checkpoint save of the request, on a `MailboxRails`.
+            holds: The nth checkpoint save of the request waits for its event, on a `MailboxRails`.
         """
         model = ScriptedModel(
             responses=list(responses),
             respond=respond,
             fail_on_call=fail_on_call,
+            kill_on_call=kill_on_call,
+            before_call=before_call,
         )
+        if isinstance(self.rails, MailboxRails):
+            self.rails.begin_request(faults, holds)
+            # A gateway that died sends nothing more. The model answers in a worker thread, so it only sets the
+            # mark, and the call's own error ends the run.
+            model.on_kill = lambda: setattr(self.rails, "dead", True)
         flow = template_chat_flow(
             model, SESSION, toolset=["run_command"] if self.tools else []
         )
@@ -188,6 +237,35 @@ class ChatSession:
             ),
             patch.object(UserInterface, "send_event", record_and_send),
         ):
-            await flow.run(goal)
+            self.running = asyncio.ensure_future(flow.run(goal))
+            if isinstance(self.rails, MailboxRails):
+                # A gateway that died at a save runs nothing more.
+                self.rails.on_death = self.running.cancel
+            await self.running
 
+        self.requests.append(request)
         return request
+
+    async def finish_turn(self, goal: str, **script: Any) -> ChatRequest:
+        """Reconnect as the client does after its gateway died, until the turn is at rest.
+
+        The client sends the goal again only while it has seen no checkpoint. After that it reconnects with nothing, and
+        an entry that is rejected then found the turn at rest already.
+        """
+        for _ in range(5):
+            request = await self.request(
+                "running", "" if self.rails.stored() else goal, **script
+            )
+            if request.last_error is None or isinstance(
+                request.last_error, InvalidRequestException
+            ):
+                return request
+        raise AssertionError(f"The turn did not come to rest: {request.last_error!r}")
+
+    def times_read(self, text: str) -> list[int]:
+        """For each model call of the session, how many times it read `text`."""
+        return [
+            sum(message.count(text) for message in conversation)
+            for request in self.requests
+            for conversation in request.conversations()
+        ]

@@ -9,6 +9,7 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     WorkflowStatusEventEnum,
     add_compression_param,
     compress_checkpoint,
+    decode_gitlab_checkpoint_payload,
     uncompress_checkpoint,
 )
 
@@ -68,6 +69,16 @@ def test_uncompress_checkpoint_without_object_hook_keeps_dicts():
 
     assert message["type"] == "AIMessage"
     assert message["content"] == "hi"
+
+
+def test_decode_gitlab_checkpoint_payload_without_object_hook_keeps_dicts():
+    compressed = compress_checkpoint({"channel_values": {"m": AIMessage(content="hi")}})
+
+    checkpoint = decode_gitlab_checkpoint_payload(
+        {"compressedCheckpoint": compressed}, object_hook=None
+    )
+
+    assert checkpoint["channel_values"]["m"]["type"] == "AIMessage"
 
 
 def test_billable_status_event_to_workflow_status_covers_billable_statuses():

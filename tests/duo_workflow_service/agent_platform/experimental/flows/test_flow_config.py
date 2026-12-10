@@ -1038,6 +1038,13 @@ class TestToolKeys:
             {"name": "b", "type": "AgentComponent", key: entries},
         )
 
+    def test_an_agent_with_neither_key_counts_as_toolset(self):
+        with pytest.raises(ValidationError, match="\"toolset\" in \\['b'\\]"):
+            self._make_config(
+                {"name": "a", "type": "AgentComponent", "tools": []},
+                {"name": "b", "type": "AgentComponent"},
+            )
+
     def test_a_component_with_neither_key_does_not_count(self):
         self._make_config(
             {"name": "a", "type": "AgentComponent", "tools": []},

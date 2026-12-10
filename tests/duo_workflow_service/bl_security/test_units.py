@@ -535,10 +535,24 @@ class TestResolveScanEffort:
         for name, row in bl_units.SCAN_EFFORT_TIERS.items():
             assert bl_units.resolve_scan_effort(f"  {name.upper()} ", 8, 150) == row
 
-    def test_standard_tier_is_the_default_budget(self):
+    def test_tiers_ship_their_rows(self):
+        assert bl_units.SCAN_EFFORT_TIERS == {
+            "low": (8, 24, 1, 1),
+            "standard": (8, 62, 4, 4),
+            "high": (8, 150, 2, 1),
+        }
+
+    def test_high_tier_is_the_default_budget(self):
         # Raising the default pool is a cost decision, not a side effect of
         # naming the default tier.
-        assert bl_units.SCAN_EFFORT_TIERS["standard"][1] == bl_units.DEFAULT_MAX_UNITS
+        assert bl_units.SCAN_EFFORT_TIERS["high"][1] == bl_units.DEFAULT_MAX_UNITS
+
+    def test_low_tier_is_the_neutral_context_setting(self):
+        # Low spends nothing on context depth: the same dials as an omitted tier.
+        assert (
+            bl_units.SCAN_EFFORT_TIERS["low"][2:]
+            == bl_units.resolve_scan_effort(None, 8, 150)[2:]
+        )
 
     def test_tiers_are_monotone_in_both_knobs(self):
         low, standard, high = (
@@ -1360,3 +1374,81 @@ class TestContextDials:
     )
     def test_a_dial_at_one_is_identical_to_unset(self, dial):
         assert self._select(**{dial: 1}) == self._select()
+
+
+class TestGroupsHash:
+    @staticmethod
+    def _hash(*groups):
+        return bl_units.groups_hash([{"files": list(g)} for g in groups])
+
+    def test_order_of_files_and_of_groups_does_not_matter(self):
+        assert self._hash(["a", "b"], ["c"]) == self._hash(["c"], ["b", "a"])
+
+    def test_a_different_group_set_differs(self):
+        assert self._hash(["a"], ["b"]) != self._hash(["a"], ["c"])
+
+    def test_group_boundaries_matter(self):
+        assert self._hash(["ab"], ["c"]) != self._hash(["a"], ["bc"])
+
+    def test_duplicate_groups_are_kept(self):
+        assert self._hash(["a"], ["a"]) != self._hash(["a"])
+
+
+class TestDiscoveryFingerprint:
+    @pytest.mark.parametrize("units", ["not json", None, 5, {}, ""])
+    def test_an_unreadable_discovery_output_gives_no_line(self, units):
+        assert bl_units.discovery_fingerprint(units, "high", None) == ""
+
+    def test_only_dict_groups_are_counted(self):
+        line = bl_units.discovery_fingerprint([1, None, {"files": ["a"]}], None, None)
+
+        assert ", 1 file groups discovered, " in line
+
+    @pytest.mark.parametrize(
+        ("answer", "added"),
+        [
+            ({"globs": [f"d{i}/*.rb" for i in range(1000)]}, 0),
+            ({"globs": [3], "anchor_patterns": ["*", "ok/x"]}, 1),
+            (None, 0),
+        ],
+    )
+    def test_counting_tuner_additions_emits_no_discovery_log_events(
+        self, answer, added
+    ):
+        with structlog.testing.capture_logs() as logs:
+            line = bl_units.discovery_fingerprint([], None, answer)
+
+        assert f", {added} tuner-accepted globs/anchors, " in line
+        assert not [e for e in logs if e["event"].startswith("bl_discover")]
+
+    @pytest.mark.parametrize(
+        ("statuses", "suffix"),
+        [
+            (["ran", "skipped"], ", content filter skipped"),
+            (["ran", "ran"], ", content filter ran"),
+            ([None, "ran"], ", content filter ran"),
+            ([None, "other"], ""),
+            ([["skipped"]], ""),
+            ([{"skipped": True}], ""),
+            ([["skipped"], {"ran": 1}, "ran"], ", content filter ran"),
+        ],
+    )
+    def test_the_content_filter_status_is_read_from_the_units(self, statuses, suffix):
+        units = [
+            {"files": [str(i)], "content_filter": s} for i, s in enumerate(statuses)
+        ]
+        units = [{k: v for k, v in u.items() if v is not None} for u in units]
+        plain = [{"files": u["files"]} for u in units]
+
+        line = bl_units.discovery_fingerprint(units, None, None)
+
+        assert line.endswith(f"groups hash {bl_units.groups_hash(plain)}{suffix}")
+
+    @pytest.mark.parametrize(
+        ("effort", "tier"),
+        [(None, "default"), ("  HIGH ", "high"), ("turbo", "default")],
+    )
+    def test_the_effort_tier_is_normalised(self, effort, tier):
+        line = bl_units.discovery_fingerprint([], effort, None)
+
+        assert line.startswith(f"Discovery: effort {tier}, ")

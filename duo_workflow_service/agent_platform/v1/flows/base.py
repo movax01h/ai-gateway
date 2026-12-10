@@ -1,8 +1,8 @@
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Dict, NoReturn, Optional, Sequence, cast, override
+from typing import Any, Callable, Dict, NoReturn, Optional, Sequence, cast, override
 from uuid import uuid4
 
 import jsonschema
@@ -23,11 +23,19 @@ from duo_workflow_service.agent_platform.core.inbox import (
     InvalidInput,
     Reply,
     RunInbox,
+    TaskId,
     answers_to,
     has_steps_left,
     waiting_questions,
 )
-from duo_workflow_service.agent_platform.core.inbox.message import InboxItem
+from duo_workflow_service.agent_platform.core.inbox.message import (
+    InboundMessage,
+    InboxItem,
+    Message,
+    User,
+    UserDirective,
+    inbound_message,
+)
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -36,12 +44,7 @@ from duo_workflow_service.agent_platform.v1.catalog import (
     CatalogItemSource,
     default_prompts,
 )
-from duo_workflow_service.agent_platform.v1.catalog.errors import (
-    CatalogAgentsUnavailableError,
-    CatalogItemsError,
-    CatalogItemsFetchError,
-)
-from duo_workflow_service.agent_platform.v1.catalog.fetch import fetch_catalog_agents
+from duo_workflow_service.agent_platform.v1.catalog.loader import load_catalog_items
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
     FlowGraphBuilder,
@@ -55,7 +58,13 @@ from duo_workflow_service.agent_platform.v1.flows.prompt_format import (
     opts_into_chat_engine,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowState
-from duo_workflow_service.agent_platform.v1.state.base import FlowEvent, FlowEventType
+from duo_workflow_service.agent_platform.v1.state.base import (
+    FlowEvent,
+    FlowEventType,
+    FlowStateKeys,
+)
+from duo_workflow_service.audit_events.context import get_audit_collector
+from duo_workflow_service.audit_events.event_types import UserInputReceivedEvent
 from duo_workflow_service.checkpointer.content_retention import ERROR_NOTICE_ID_PREFIX
 from duo_workflow_service.checkpointer.gitlab_workflow import (
     TOP_LEVEL_CHECKPOINT_NS,
@@ -65,6 +74,7 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     AT_REST_STATUSES,
     WorkflowStatusEventEnum,
 )
+from duo_workflow_service.client_capabilities import is_client_capable
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.agent_user_environment import _AGENT_SKILLS_ID
 from duo_workflow_service.entities.state import (
@@ -81,6 +91,10 @@ from duo_workflow_service.errors.typing import (
     InvalidRequestException,
 )
 from duo_workflow_service.gitlab.gitlab_service_context import GitLabServiceContext
+from duo_workflow_service.gitlab.mailbox import (
+    MAILBOX_CAPABILITY,
+    queued_mailbox_messages,
+)
 from duo_workflow_service.interceptors.route import support_self_hosted_billing
 from duo_workflow_service.tracking.errors import log_workflow_failure
 from duo_workflow_service.workflows.abstract_workflow import (
@@ -96,7 +110,7 @@ from lib.internal_events.context import (
 )
 from lib.version import resolve_version
 
-__all__ = ["Flow", "persist_error_to_ui_chat_log"]
+__all__ = ["Flow", "MailboxRows", "persist_error_to_ui_chat_log"]
 
 _ENVELOPE_DEFAULT_VERSION = "1.0.0"
 _ENVELOPE_DEFAULT_CONSTRAINT = "^1.0.0"
@@ -112,6 +126,20 @@ _EXECUTOR_CONTEXT = [
 class UserDecision(StrEnum):
     APPROVE = "approval"
     REJECT = "rejection"
+
+
+# The IDs of the rows a task claimed, by task ID.
+RowsClaimedBy = Callable[[str], Sequence[str]]
+
+
+@dataclass(frozen=True)
+class MailboxRows:
+    """The session's queued mailbox messages, for a run that takes its messages from them."""
+
+    # Oldest first, each with its row's ID as the message ID.
+    messages: Sequence[InboundMessage]
+    # Tells the run's saver which rows each task claimed.
+    report_consumed: Callable[[RowsClaimedBy], None]
 
 
 async def persist_error_to_ui_chat_log(
@@ -358,7 +386,7 @@ class Flow(AbstractWorkflow):
             ),
         }
 
-        return FlowState(
+        state = FlowState(
             status=WorkflowStatusEnum.NOT_STARTED,
             conversation_history={},
             ui_chat_log=[initial_ui_chat_log],
@@ -383,6 +411,10 @@ class Flow(AbstractWorkflow):
             },
             agent_context_limits={},
         )
+        if (saved := self._catalog_items.saved_state) is not None:
+            state[FlowStateKeys.AI_CATALOG] = saved
+
+        return state
 
     def _delivers_through_inbox(self) -> bool:
         """Whether this flow's runs get a run inbox to take their input from.
@@ -408,6 +440,9 @@ class Flow(AbstractWorkflow):
         graph gets no resume value: the resume only wakes the paused gates, which claim their answers. Any other run
         gets no inbox and takes its input as it did before.
 
+        A run that takes its messages from the session's mailbox also gets the queued rows, on a resume beside the
+        answers, so a run that died before saving a message finds it again.
+
         A reply can arrive for a run that stopped before its gates paused, so no question is recorded yet. That reply
         is refused, and a reconnect, which carries no reply, retries the run to its pauses. The reply is answered when
         it's sent again.
@@ -426,7 +461,9 @@ class Flow(AbstractWorkflow):
                 status_event=status_event,
                 checkpoint_tuple=checkpoint_tuple,
             )
-            return self._with_inbox(invocation)
+            return self._with_inbox(
+                invocation, rows=await self._mailbox_rows(compiled_graph)
+            )
 
         answers = await self._answers_to_the_reply(compiled_graph, graph_config, goal)
         discarded = getattr(self, "_discarded_ui_chat_log", None) or []
@@ -436,22 +473,84 @@ class Flow(AbstractWorkflow):
                 Command(update=state_update) if state_update else None, graph_config
             ),
             answers,
+            rows=await self._mailbox_rows(compiled_graph),
         )
 
+    async def _mailbox_rows(self, compiled_graph: Any) -> Optional[MailboxRows]:
+        """The session's queued mailbox messages when this run takes its messages from them, else ``None``.
+
+        It does when it delivers through an inbox, GitLab declares the mailbox, and the saver can report a row as
+        consumed. A saver that can't (offline mode) would leave the rows queued for every run to deliver again. A list
+        that fails, or a row that can't be delivered, raises ``InvalidRequestException``: no run starts, and the rows
+        stay queued.
+        """
+        report_consumed = getattr(
+            getattr(compiled_graph, "checkpointer", None), "report_consumed_rows", None
+        )
+        if not (
+            self._delivers_through_inbox()
+            and is_client_capable(MAILBOX_CAPABILITY)
+            and callable(report_consumed)
+        ):
+            return None
+
+        listed = await queued_mailbox_messages(self._http_client, self._workflow_id)
+        messages: list[InboundMessage] = []
+        for row in listed:
+            message = inbound_message(
+                id=row.id,
+                content=[{"type": "text", "text": row.text}],
+                sender=User(),
+            )
+            if isinstance(message, InvalidInput):
+                # Every entry lists this row again and stops here, until GitLab removes it.
+                self.log.error(
+                    "A queued mailbox message can't be delivered",
+                    workflow_id=self._workflow_id,
+                    correlation_id=row.id,
+                    reason=message.reason,
+                )
+                raise InvalidRequestException(
+                    f"A message that waits for this session can't be delivered: {message.reason}"
+                )
+            messages.append(message)
+
+        # Only once all of them are known to be deliverable.
+        if collector := get_audit_collector():
+            for row in listed:
+                collector.capture(
+                    UserInputReceivedEvent(
+                        workflow_id=self._workflow_id,
+                        input_type="mailbox_message",
+                        content=row.text,
+                        content_length=len(row.text),
+                    )
+                )
+        return MailboxRows(messages, report_consumed)
+
     def _with_inbox(
-        self, invocation: GraphInvocation, messages: Sequence[InboxItem] = ()
+        self,
+        invocation: GraphInvocation,
+        messages: Sequence[InboxItem] = (),
+        *,
+        rows: Optional[MailboxRows] = None,
     ) -> GraphInvocation:
         """Hand `invocation` the run's inbox, for a run that delivers through one.
 
         Every invocation a flow resolves goes through here, whichever class decided what the run streams from, so input
-        enters the inbox in one place.
+        enters the inbox in one place: the session's mailbox rows, or what the request brought, and never both,
+        because the same message would be rendered twice.
 
         Args:
             invocation: What the run streams from.
-            messages: What the request brought for this run, in the order it arrived.
+            messages: What the request brought for this run, in the order it arrived. Beside rows, only items that
+                aren't the turn's message: an answer, or an internal directive.
+            rows: The session's queued mailbox messages, from `_mailbox_rows`, for a run that takes its messages
+                from them.
 
         Raises:
-            ValueError: When `messages` are given to a run with no inbox, which would drop them.
+            ValueError: When `messages` are given to a run with no inbox, which would drop them, or when a run that
+                takes mailbox rows also gets the request's message.
         """
         if not self._delivers_through_inbox():
             if messages:
@@ -461,8 +560,23 @@ class Flow(AbstractWorkflow):
             return invocation
 
         inbox = RunInbox()
+        if rows is None:
+            for message in messages:
+                inbox.put(message)
+            return replace(invocation, context=inbox)
+
+        # The rows take the place of the request's message only. An answer or an internal directive, such as a
+        # recovery's ``Recovery``, goes beside them.
+        if any(isinstance(message, (Message, UserDirective)) for message in messages):
+            raise ValueError(
+                "A run that takes mailbox rows can't take a message from the request too."
+            )
+        for row in rows.messages:
+            inbox.put(row, row=True)
         for message in messages:
             inbox.put(message)
+        # The saver was made before the inbox, so it gets the claims, by task ID, only now.
+        rows.report_consumed(lambda task_id: inbox.rows_claimed_by(TaskId(task_id)))
 
         return replace(invocation, context=inbox)
 
@@ -641,7 +755,17 @@ class Flow(AbstractWorkflow):
         context_update = self._resume_context_update(
             discarded_ui_chat_log=discarded_ui_chat_log,
         )
-        return {"context": context_update} if context_update else {}
+        return ({"context": context_update} if context_update else {}) | (
+            self._catalog_items_update()
+        )
+
+    def _catalog_items_update(self) -> dict[str, Any]:
+        """Return the state update that saves the session's catalog items, or an empty one.
+
+        Every entry saves them, so a branch forked from a checkpoint without them keeps them too.
+        """
+        saved = self._catalog_items.saved_state
+        return {} if saved is None else {FlowStateKeys.AI_CATALOG: saved}
 
     def _resume_command(
         self,
@@ -846,24 +970,15 @@ class Flow(AbstractWorkflow):
 
     @override
     async def _prepare_compile(self) -> None:
-        """Fetch the AI Catalog agents the flow references, when it references any.
-
-        The fetch is a RunHTTPRequest action on the run's stream, which Workhorse serves with the run's token. GitLab
-        resolves the agents from the saved flow's dependency rows and checks each one for the current user. A flow
-        without an ``ai-catalog`` entry makes no request.
-
-        Runs on every turn. A pinned version cannot change, but it can be unpublished or become unreadable between
-        turns, and a resume must see that.
-        """
-        if not self._references_ai_catalog():
-            return
-
-        try:
-            fetched = await fetch_catalog_agents(self._http_client, self._workflow_id)
-        except (CatalogItemsFetchError, CatalogItemsError) as exc:
-            raise CatalogAgentsUnavailableError.from_error(exc) from exc
-        self._catalog_items = self._catalog_items.with_ai_catalog_agents(
-            fetched.agents, fetched.skipped_reason
+        """Load the catalog items the flow binds, on every turn, before the graph is built from them."""
+        self._catalog_items = await load_catalog_items(
+            self._catalog_items,
+            outbox=self._outbox,
+            http_client=self._http_client,
+            workflow_id=self._workflow_id,
+            include=self._config.include or [],
+            registry_flow=self._registry_flow_id() is not None,
+            latest_checkpoint=self._workflow_config.get("latest_checkpoint"),
         )
 
     def _references_ai_catalog(self) -> bool:

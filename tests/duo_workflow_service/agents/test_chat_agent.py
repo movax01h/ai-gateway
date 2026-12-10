@@ -15,6 +15,7 @@ from langchain_core.messages import (
 from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.types import Overwrite
 
+from ai_gateway.models.v2.web_search_support import WEB_SEARCH_MAX_PER_REQUEST
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
 )
@@ -75,6 +76,7 @@ from lib.feature_flags import current_feature_flag_context
 from lib.feature_flags.context import FeatureFlag
 from lib.internal_events import InternalEventAdditionalProperties
 from lib.internal_events.event_enum import EventEnum
+from tests.duo_workflow_service.tools.test_web_search import _response
 from tests.duo_workflow_service.ui_chat_log_contract import (
     assert_client_valid_tool_info,
 )
@@ -1485,28 +1487,8 @@ async def test_policy_ask_requests_approval_with_the_policy_message(
     assert approval_card["message_type"] == MessageTypeEnum.REQUEST
     assert approval_card["tool_info"]["name"] == "run_command"
     mock_toolset.tool_call_policy_verdict.assert_awaited_once_with(
-        "run_command", {"command": "npm publish"}
+        "run_command", {"command": "npm publish"}, "call_publish"
     )
-
-
-@pytest.mark.asyncio
-async def test_policy_ask_is_a_deny_in_a_session_that_cannot_prompt(
-    input, mock_toolset
-):
-    mock_toolset.resolve_approval_source = AsyncMock(return_value=None)
-    mock_toolset.tool_call_policy_verdict = AsyncMock(
-        return_value=ToolCallVerdict("ask", "Publishing needs a yes")
-    )
-    chat_agent = _publishing_chat_agent(mock_toolset, allow_agent_to_request_user=False)
-
-    with patch(
-        "duo_workflow_service.agents.chat_agent.log_applied_verdict"
-    ) as log_verdict:
-        result = await chat_agent.run(input)
-
-    log_verdict.assert_called_once_with("run_command", "call_publish", "ask", "deny")
-    assert result["status"] == WorkflowStatusEnum.EXECUTION
-    assert "tool_call_approval_requested" not in result
 
 
 @pytest.mark.asyncio
@@ -1576,41 +1558,29 @@ async def test_failed_policy_verdict_does_not_request_approval(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("allow_agent_to_request_user", "policy_verdict", "recorded"),
-    [
-        (True, ALLOW, ALLOW),
-        (
-            True,
-            ToolCallVerdict("deny", "Publishing is blocked"),
-            ToolCallVerdict("deny", "Publishing is blocked"),
-        ),
-        (
-            False,
-            ToolCallVerdict("ask", "Publishing needs a yes"),
-            ToolCallVerdict("deny", "Publishing needs a yes"),
-        ),
-    ],
-    ids=["allow", "deny", "ask_in_a_session_that_cannot_prompt"],
+    "policy_verdict",
+    [ALLOW, ToolCallVerdict("deny", "Publishing is blocked")],
+    ids=["allow", "deny"],
 )
 async def test_policy_verdict_is_recorded_for_the_check_before_the_tool_runs(
-    input, mock_toolset, allow_agent_to_request_user, policy_verdict, recorded
+    input, mock_toolset, policy_verdict
 ):
     mock_toolset.tool_call_policy_verdict = AsyncMock(return_value=policy_verdict)
-    chat_agent = _publishing_chat_agent(
-        mock_toolset, allow_agent_to_request_user=allow_agent_to_request_user
-    )
+    chat_agent = _publishing_chat_agent(mock_toolset)
 
     with patch(
         "duo_workflow_service.agents.chat_agent.record_tool_call_policy_verdict"
     ) as record_verdict:
         await chat_agent.run({**input, "preapproved_tools": ["run_command"]})
 
-    record_verdict.assert_called_once_with("call_publish", "run_command", recorded)
+    record_verdict.assert_called_once_with(
+        "call_publish", "run_command", policy_verdict
+    )
 
 
 @pytest.mark.asyncio
 async def test_policy_denials_are_kept_for_the_approval_resume(input, mock_toolset):
-    async def verdict(tool_name, _tool_args):
+    async def verdict(tool_name, _tool_args, _tool_call_id):
         if tool_name == "run_command":
             return ToolCallVerdict("deny", "Publishing is blocked")
         return ALLOW
@@ -2937,6 +2907,32 @@ class TestOperationType:
                 ],
                 None,
             ),
+            (
+                [
+                    HumanMessage(content="Latest Rails?"),
+                    *_response("a", *["web_search"] * WEB_SEARCH_MAX_PER_REQUEST),
+                    *_response("b", "web_search"),
+                ],
+                "web_search_agentcore",
+            ),
+            (
+                [
+                    HumanMessage(content="Latest Rails?"),
+                    *_response("a", *["web_search"] * WEB_SEARCH_MAX_PER_REQUEST),
+                    *_response("b", "web_search"),
+                    *_response("c", "web_search"),
+                ],
+                None,
+            ),
+            (
+                [
+                    HumanMessage(content="Latest Rails?"),
+                    *_response("a", *["web_search"] * (WEB_SEARCH_MAX_PER_REQUEST - 1)),
+                    *_response("b", "web_search", "web_search"),
+                ],
+                "web_search_agentcore",
+            ),
+            ([ToolMessage(content="results", tool_call_id="1")], None),
             ([HumanMessage(content="Hi")], None),
             ([], None),
         ],
@@ -2946,6 +2942,10 @@ class TestOperationType:
             "after_search_mixed_with_other_tool",
             "after_other_tool",
             "new_user_message_after_search",
+            "after_first_fully_skipped_response",
+            "after_repeated_fully_skipped_response",
+            "after_some_searches_skipped",
+            "tool_result_without_ai_message",
             "no_tool_results",
             "empty_history",
         ],

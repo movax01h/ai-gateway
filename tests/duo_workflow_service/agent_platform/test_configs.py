@@ -5,16 +5,18 @@ import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast, get_args
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
 from ai_gateway.prompts.registry import LocalPromptRegistry
-from duo_workflow_service.agent_platform.constants import CHAT_PARTIAL_ENVIRONMENT
 from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     FlowConfig as ExperimentalFlowConfig,
+)
+from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
+    config_from_data as experimental_config_from_data,
 )
 from duo_workflow_service.agent_platform.utils.validation import (
     ExtraInputVariablesError,
@@ -28,26 +30,29 @@ from duo_workflow_service.agent_platform.v1.catalog import (
 )
 from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     MCP_AUTO_INJECT_ENVIRONMENTS,
+    BaseFlowConfig,
     FlowConfig,
     FlowConfigMetadata,
     config_from_data,
 )
-from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
-    _edges,
-    declared_edges,
+from duo_workflow_service.agent_platform.v1.flows.tools_config import (
+    parse_component_tools,
 )
 from duo_workflow_service.agent_platform.v1.flows.validation import (
     DryRunFlowValidator,
     _make_validation_tools_registry,
 )
-from duo_workflow_service.components.tools_registry import ToolsRegistry
-from duo_workflow_service.workflows.registry import load_config_file
+from duo_workflow_service.components.tools_registry import ToolSelector, ToolsRegistry
+from duo_workflow_service.workflows.registry import (
+    flow_factory,
+    get_flow_schema,
+    load_config_file,
+)
 from lib.feature_roots import default_features_dir
 from lib.internal_events.client import InternalEventsClient
 
 # Legacy root plus moved features' config/ dirs, so a moved flow keeps validation.
 # Reuse the loader's own root derivation so this sweep cannot silently diverge.
-_GRAPH_BUILDER = "duo_workflow_service.agent_platform.v1.flows.graph_builder"
 _FEATURES_DIR = default_features_dir()
 V1_CONFIGS = sorted(FlowConfig.DIRECTORY_PATH.glob("**/*.yml")) + sorted(
     _FEATURES_DIR.glob("*/*/config/*.yml")
@@ -55,12 +60,12 @@ V1_CONFIGS = sorted(FlowConfig.DIRECTORY_PATH.glob("**/*.yml")) + sorted(
 
 
 def _config_id(config_path: Path) -> str:
-    flow = (
-        config_path.parent.parent.name
-        if config_path.parent.name == "config"
-        else config_path.parent.name
-    )
-    return f"{flow}/{config_path.stem}"
+    flow_dir = config_path.parent
+    if flow_dir.name == "experimental":
+        flow_dir = flow_dir.parent
+    if flow_dir.name == "config":
+        flow_dir = flow_dir.parent
+    return f"{flow_dir.name}/{config_path.stem}"
 
 
 # Configs that accept catalog items. Derived from the configs themselves so a
@@ -71,18 +76,11 @@ V1_CATALOG_ITEM_CONFIGS = [
     if (yaml.safe_load(path.read_text()) or {}).get("include")
 ]
 
-# Configs that the flow builder builds. A chat-partial flow is built by the chat engine at run time, and a dry run of
-# the flow builder can't build the ones that use `template`.
-V1_FLOW_BUILDER_CONFIGS = [
-    path
-    for path in V1_CONFIGS
-    if (yaml.safe_load(path.read_text()) or {}).get("environment")
-    != CHAT_PARTIAL_ENVIRONMENT
-]
-
 TOOL_NAME_PATTERN = re.compile(r"[a-z0-9_]+")
 
-EXPERIMENTAL_CONFIGS = sorted(ExperimentalFlowConfig.DIRECTORY_PATH.glob("**/*.yml"))
+EXPERIMENTAL_CONFIGS = sorted(
+    ExperimentalFlowConfig.DIRECTORY_PATH.glob("**/*.yml")
+) + sorted(_FEATURES_DIR.glob("*/*/config/experimental/*.yml"))
 ALL_CONFIGS = V1_CONFIGS + EXPERIMENTAL_CONFIGS
 
 # The implicit terminal component. ``Flow._build_components`` seeds the component dict
@@ -116,11 +114,7 @@ def _qualified_config_id(config_path: Path) -> str:
     ``experimental`` ship a ``fix_pipeline/1.0.0``, so the shorter id is ambiguous for any
     sweep spanning both generations.
     """
-    generation = (
-        "experimental"
-        if config_path.is_relative_to(ExperimentalFlowConfig.DIRECTORY_PATH)
-        else "v1"
-    )
+    generation = "experimental" if config_path in EXPERIMENTAL_CONFIGS else "v1"
     return f"{generation}/{_config_id(config_path)}"
 
 
@@ -235,7 +229,7 @@ def _iter_entry_names(entries: Any) -> Iterator[str]:
             yield entry
 
 
-def _iter_declared_tool_names(config: FlowConfig) -> Iterator[tuple[str, str]]:
+def _iter_declared_tool_names(config: BaseFlowConfig) -> Iterator[tuple[str, str]]:
     """Yield ``(component_name, tool_name)`` for every tool a config names.
 
     Reads ``FlowConfig.components`` rather than raw YAML, so a change to how a config is parsed is
@@ -248,7 +242,8 @@ def _iter_declared_tool_names(config: FlowConfig) -> Iterator[tuple[str, str]]:
     * ``pre_approved_tools`` — same entry forms (``filter_pre_approvals_by_policy``);
     * ``tool_name`` — the scalar tool of a ``DeterministicStepComponent``.
 
-    Collecting only ``toolset`` would leave the other two paths unchecked.
+    Collecting only ``toolset`` would leave the other two paths unchecked. ``tools:`` selectors are
+    walked by :func:`_iter_selectors`.
     """
     for component in config.components:
         component_name = component.get("name") or "<unnamed>"
@@ -262,8 +257,17 @@ def _iter_declared_tool_names(config: FlowConfig) -> Iterator[tuple[str, str]]:
             yield component_name, tool_name
 
 
+def _iter_selectors(config: BaseFlowConfig) -> Iterator[tuple[str, ToolSelector]]:
+    """Yield ``(component_name, selector)`` for every ``tools:`` selector a config declares."""
+    for component in config.components:
+        for selector in parse_component_tools(component) or []:
+            yield component.get("name") or "<unnamed>", selector
+
+
 def _declared_tool_names(config: FlowConfig) -> list[str]:
-    return [name for _, name in _iter_declared_tool_names(config)]
+    return [name for _, name in _iter_declared_tool_names(config)] + [
+        name for _, selector in _iter_selectors(config) for name in selector.names
+    ]
 
 
 def _declared_toolset_names(config: FlowConfig) -> list[str]:
@@ -305,7 +309,7 @@ def _make_config(components: list[dict], environment: str = "ambient") -> FlowCo
 
 
 def _unresolved_tool_names(
-    config: FlowConfig, tools_registry: ToolsRegistry
+    config: BaseFlowConfig, tools_registry: ToolsRegistry
 ) -> list[tuple[str, str]]:
     """Return ``(component_name, tool_name)`` for each named tool that resolves to nothing.
 
@@ -314,15 +318,32 @@ def _unresolved_tool_names(
     statically built registry.
 
     Everything else is a tool that exists nowhere.
-    """
-    allows_mcp_tools = config.environment in MCP_AUTO_INJECT_ENVIRONMENTS
 
-    return [
+    A ``tools:`` selector is resolved as the flow resolves it, through ``ToolsRegistry.select_tools``. Under ``server:
+    gitlab`` only a native tool that the flow can't get is flagged. A name that the registry doesn't know as a native
+    tool can be a GitLab MCP tool, and MCP tools are never in a statically built registry. So a typo in such a name is
+    caught at runtime, where DWS logs a selector name that matches no enabled tool, and in the E2E run on GDK, not
+    here. ``orbit`` and ``slack`` names match MCP tools only, in every environment, so they are never flagged.
+    """
+    allows_mcp_tools = config.should_auto_inject_mcp_tools()
+
+    unresolved = [
         (component_name, tool_name)
         for component_name, tool_name in _iter_declared_tool_names(config)
         if tools_registry.get(tool_name) is None
         and not (allows_mcp_tools and _is_runtime_injected(tool_name))
     ]
+    for component_name, selector in _iter_selectors(config):
+        if selector.server != "gitlab":
+            continue
+        selected = tools_registry.select_tools([selector])
+        unresolved += [
+            (component_name, name)
+            for name in selector.names
+            if name not in selected
+            and tools_registry._unavailable_reason(name) != "unknown"
+        ]
+    return unresolved
 
 
 def _registry_flow_id(config_path: Path) -> str:
@@ -507,31 +528,6 @@ class TestValidateFlowConfigs:
 
     @pytest.mark.parametrize(
         "config_path",
-        V1_FLOW_BUILDER_CONFIGS,
-        ids=_config_id,
-    )
-    def test_v1_config_edges_from_the_built_routers_match_the_config(
-        self, config_path: Path
-    ):
-        """The loop check reads the built routers, so they must declare the edges the config wrote.
-
-        ``declared_edges`` reads the raw router entries. If the two disagree for a shipped flow, the
-        ``RECURSION_LIMIT`` floor could drop without an error.
-        """
-        config = _load_flow_config(config_path)
-
-        with patch(f"{_GRAPH_BUILDER}._edges", wraps=_edges) as spy:
-            DryRunFlowValidator(
-                config=config,
-                prompt_registry=_make_local_prompt_registry(),
-                internal_event_client=Mock(spec=InternalEventsClient),
-            ).validate()
-
-        (built_routers,) = spy.call_args.args
-        assert _edges(built_routers) == declared_edges(config.routers)
-
-    @pytest.mark.parametrize(
-        "config_path",
         V1_CONFIGS,
         ids=_config_id,
     )
@@ -559,10 +555,37 @@ class TestValidateFlowConfigs:
         that flow is kept, so an unresolved name means "no such tool anywhere", never "this tool
         was not granted to this flow".
         """
-        unresolved = _unresolved_tool_names(
+        self._assert_tool_names_are_defined(
+            _config_id(config_path),
             _load_flow_config(config_path),
             tools_registry_for_flow(_registry_flow_id(config_path)),
         )
+
+    @pytest.mark.parametrize(
+        "config_path",
+        EXPERIMENTAL_CONFIGS,
+        ids=_config_id,
+    )
+    def test_experimental_config_tool_names_are_defined_in_the_registry(
+        self,
+        config_path: Path,
+        tools_registry_for_flow: Callable[[str], ToolsRegistry],
+    ):
+        """The ``experimental`` configs follow the same rule as the ``v1`` configs above."""
+        flow_id = _config_id(config_path).split("/")[0]
+        config = experimental_config_from_data(yaml.safe_load(config_path.read_text()))
+
+        self._assert_tool_names_are_defined(
+            f"experimental/{flow_id}/{config_path.stem}",
+            config,
+            tools_registry_for_flow(flow_id),
+        )
+
+    @staticmethod
+    def _assert_tool_names_are_defined(
+        config_id: str, config: BaseFlowConfig, tools_registry: ToolsRegistry
+    ):
+        unresolved = _unresolved_tool_names(config, tools_registry)
 
         offenders = ", ".join(
             f"{tool_name!r} (component {component_name!r})"
@@ -570,13 +593,15 @@ class TestValidateFlowConfigs:
         )
 
         assert not unresolved, (
-            f"{_config_id(config_path)} names tools that are not defined in the registry: "
+            f"{config_id} names tools that are not defined in the registry: "
             f"{offenders}. "
             f"Each is silently dropped at flow-build time, so the component runs without it. "
             f"Fix the spelling to match the tool's registered `name`. If instead this is an "
             f"MCP tool registered at runtime, add its prefix to MCP_TOOL_NAME_PREFIXES — and "
-            f"note that only flows whose environment is one of "
-            f"{sorted(MCP_AUTO_INJECT_ENVIRONMENTS)} may use one."
+            f"note that only a flow whose environment gets MCP tools "
+            f"(`should_auto_inject_mcp_tools()`) may use one. A `server: gitlab` selector "
+            f"name here is a native tool that this flow can't get, such as one limited to "
+            f"another flow."
         )
 
     @staticmethod
@@ -691,6 +716,64 @@ class TestRuntimeInjectedToolExemption:
         assert _is_runtime_injected(tool_name) is expected
 
 
+class TestToolSelectorNames:
+    """Selector names are checked as ``select_tools`` resolves them, in every environment.
+
+    No shipped ``v1`` config uses ``tools:`` yet, so these synthetic configs pin the rule.
+    """
+
+    @staticmethod
+    def _config(environment: str, server: str, tool_name: str) -> FlowConfig:
+        return _make_config(
+            [
+                {
+                    "name": "a_component",
+                    "tools": [{"server": server, "name": [tool_name]}],
+                }
+            ],
+            environment=environment,
+        )
+
+    @pytest.mark.parametrize("environment", sorted(FLOW_ENVIRONMENTS))
+    @pytest.mark.parametrize(
+        ("server", "tool_name", "unresolved"),
+        [
+            pytest.param("gitlab", "read_file", [], id="native_tool"),
+            # The registry fixture has no flow id, so it drops the tools limited to one flow.
+            pytest.param(
+                "gitlab",
+                "gitlab_support_kb_search",
+                [("a_component", "gitlab_support_kb_search")],
+                id="native_tool_the_flow_cannot_get",
+            ),
+            pytest.param("gitlab", "save_work_item", [], id="gitlab_mcp_tool"),
+            # The registry doesn't know the name, so it can be a GitLab MCP tool.
+            pytest.param("gitlab", "read_fil", [], id="typo_is_left_to_runtime"),
+            pytest.param("orbit", "list_commands", [], id="orbit"),
+            pytest.param("slack", "slack_read_thread", [], id="slack"),
+            # orbit and slack names match MCP tools only, even when a native tool has the same name.
+            pytest.param("orbit", "read_file", [], id="orbit_name_of_a_native_tool"),
+            pytest.param(
+                "slack",
+                "gitlab_support_kb_search",
+                [],
+                id="slack_name_of_a_native_tool_the_flow_cannot_get",
+            ),
+        ],
+    )
+    def test_unresolved_selector_names(
+        self,
+        tools_registry: ToolsRegistry,
+        environment: str,
+        server: str,
+        tool_name: str,
+        unresolved: list[tuple[str, str]],
+    ):
+        config = self._config(environment, server, tool_name)
+
+        assert _unresolved_tool_names(config, tools_registry) == unresolved
+
+
 class TestExperimentalFlowConfigGraphs:
     """Structural checks for the ``experimental`` configs, which nothing else covers.
 
@@ -714,10 +797,20 @@ class TestExperimentalFlowConfigGraphs:
     a user triggers it.
     """
 
+    @pytest.mark.parametrize("config_path", EXPERIMENTAL_CONFIGS, ids=_config_id)
+    def test_flow_factory_accepts_the_config(self, config_path: Path):
+        """Run the checks the registry runs when it loads the flow: the prompt security scan and the prompt format."""
+        flow_id, version = _config_id(config_path).split("/")
+
+        flow_factory(
+            get_flow_schema("experimental").flow_cls,
+            load_config_file("experimental", config_path, flow_id, version),
+        )
+
     @pytest.mark.parametrize(
         "config_path",
         EXPERIMENTAL_CONFIGS,
-        ids=lambda p: f"{p.parent.name}/{p.stem}",
+        ids=_config_id,
     )
     def test_entry_point_names_a_declared_component(self, config_path: Path):
         config = yaml.safe_load(config_path.read_text()) or {}
@@ -725,7 +818,7 @@ class TestExperimentalFlowConfigGraphs:
         declared = _component_names(config)
 
         assert entry_point in declared, (
-            f"{config_path.parent.name}/{config_path.stem} has entry_point "
+            f"{_config_id(config_path)} has entry_point "
             f"{entry_point!r}, which is not a declared component. Declared: "
             f"{sorted(declared)}."
         )
@@ -733,7 +826,7 @@ class TestExperimentalFlowConfigGraphs:
     @pytest.mark.parametrize(
         "config_path",
         EXPERIMENTAL_CONFIGS,
-        ids=lambda p: f"{p.parent.name}/{p.stem}",
+        ids=_config_id,
     )
     def test_routers_reference_declared_components(self, config_path: Path):
         config = yaml.safe_load(config_path.read_text()) or {}
@@ -751,7 +844,7 @@ class TestExperimentalFlowConfigGraphs:
             )
 
         assert not dangling, (
-            f"{config_path.parent.name}/{config_path.stem} has routers referencing "
+            f"{_config_id(config_path)} has routers referencing "
             f"unknown components: {dangling}. Valid targets: {sorted(reachable)}."
         )
 
@@ -1000,97 +1093,6 @@ class TestGitSetupAgainstRunnerConfig:
         assert OAUTH_TOKEN not in (repo / ".git" / "config").read_text()
 
 
-def _component(config: FlowConfig, name: str) -> dict:
-    return next(
-        component for component in config.components if component["name"] == name
-    )
-
-
-class TestFixPipelineConfigVersions:
-    @pytest.mark.parametrize("version", ["1.0.0", "1.0.1", "1.0.2"])
-    def test_existing_versions_keep_original_bootstrap(self, version: str):
-        config = FlowConfig.from_yaml_config("fix_pipeline", version)
-        context_component = _component(config, "fix_pipeline_context")
-
-        assert config.flow.entry_point == "fetch_failing_bridge_jobs"
-        assert all(
-            component["name"] != "fetch_failing_jobs" for component in config.components
-        )
-        assert context_component["prompt_version"] == "^1.0.0"
-        assert all(
-            input_["as"] != "failing_jobs" for input_ in context_component["inputs"]
-        )
-
-    @pytest.mark.parametrize("version", ["1.0.3", "1.0.4"])
-    def test_patch_version_uses_deterministic_failing_jobs_bootstrap(
-        self, version: str
-    ):
-        config = FlowConfig.from_yaml_config("fix_pipeline", version)
-        context_component = _component(config, "fix_pipeline_context")
-
-        assert config.flow.entry_point == "fetch_failing_jobs"
-        assert _component(config, "fetch_failing_jobs")["tool_name"] == (
-            "get_pipeline_failing_jobs"
-        )
-        assert {
-            "from": "context:fetch_failing_jobs.tool_responses",
-            "as": "failing_jobs",
-        } in context_component["inputs"]
-        assert {
-            "from": "fetch_failing_jobs",
-            "to": "fetch_failing_bridge_jobs",
-        } in config.routers
-
-    @pytest.mark.parametrize(
-        ("version", "expected_prompt_version"),
-        [("1.0.3", "2.0.0"), ("1.0.4", "2.0.1")],
-    )
-    def test_flow_versions_pin_context_prompt_exactly(
-        self, version: str, expected_prompt_version: str
-    ):
-        """Each flow version must resolve to one prompt version.
-
-        A caret range would let a newer prompt leak into an older flow, so per-version LLM call counts could no longer
-        be attributed to the flow version that produced them.
-        """
-        context_component = _component(
-            FlowConfig.from_yaml_config("fix_pipeline", version),
-            "fix_pipeline_context",
-        )
-
-        assert context_component["prompt_version"] == expected_prompt_version
-
-    @pytest.mark.parametrize(
-        ("prompt", "expected_categories_version"),
-        [
-            ("fix_pipeline_context/system/2.0.1.jinja", "1.0.1"),
-            ("fix_pipeline_context/system/2.0.0.jinja", "1.0.0"),
-            ("fix_pipeline_context/system/1.0.0.jinja", "1.0.0"),
-            ("fix_pipeline_experiment/system/1.0.0.jinja", "1.0.1"),
-        ],
-    )
-    def test_failure_categories_partial_is_versioned_per_prompt(
-        self, prompt: str, expected_categories_version: str
-    ):
-        """The partial is shared, so a new revision must be cut rather than edited in place."""
-        include = f"fix_pipeline_failure_categories/{expected_categories_version}.jinja"
-
-        assert include in (Path("ai_gateway/prompts/definitions") / prompt).read_text()
-
-    @pytest.mark.parametrize(
-        ("prompt_version", "has_failing_jobs"),
-        [("^1.0.0", False), ("2.0.0", True), ("2.0.1", True)],
-    )
-    def test_prompt_versions_have_expected_contract(
-        self, prompt_version: str, has_failing_jobs: bool
-    ):
-        variables = _make_local_prompt_registry().get_required_variables(
-            "fix_pipeline_context", prompt_version=prompt_version
-        )
-
-        assert ("failing_jobs" in variables) is has_failing_jobs
-
-
 class TestDeclaredToolNames:
     """Direct coverage for ``_declared_tool_names``.
 
@@ -1150,6 +1152,18 @@ class TestDeclaredToolNames:
                 ],
                 ["read_file", "todo_write", "grep"],
                 id="all_three_key_paths",
+            ),
+            pytest.param(
+                [
+                    {
+                        "tools": [
+                            {"server": "gitlab", "name": ["read_file"]},
+                            {"server": "orbit", "name": ["list_commands"]},
+                        ]
+                    }
+                ],
+                ["read_file", "list_commands"],
+                id="tools_selector_names",
             ),
         ],
     )
@@ -1211,67 +1225,3 @@ class TestDeclaredToolNames:
 
         assert names == ["read_file"]
         assert all(TOOL_NAME_PATTERN.fullmatch(name) for name in names)
-
-
-class TestFixPipelineConfig:
-    @staticmethod
-    def _config() -> FlowConfig:
-        return FlowConfig.from_yaml_config("fix_pipeline", "1.0.2")
-
-    def test_merge_request_author_id_is_optional(self):
-        config = self._config()
-        schema = config.input_json_schemas_by_category()["merge_request"]
-
-        assert schema["properties"]["author_id"] == {
-            "type": "string",
-            "description": "ID of the Merge Request author",
-        }
-        assert "author_id" not in schema["required"]
-
-    def test_create_new_mr_receives_merge_request_author_id(self):
-        config = self._config()
-        component = next(
-            component
-            for component in config.components
-            if component["name"] == "fix_pipeline_create_new_mr"
-        )
-
-        assert {
-            "from": "context:inputs.merge_request.author_id",
-            "as": "merge_request_author_id",
-            "optional": True,
-        } in component["inputs"]
-
-    def test_changed_prompts_use_exact_versions(self):
-        config = self._config()
-        components = {component["name"]: component for component in config.components}
-
-        assert components["fix_pipeline_create_new_mr"]["prompt_version"] == "1.0.2"
-        assert components["fix_pipeline_new_mr_comment"]["prompt_version"] == "1.0.2"
-
-    def test_new_mr_comment_reuses_existing_context_without_user_lookup(self):
-        config = self._config()
-        component = next(
-            component
-            for component in config.components
-            if component["name"] == "fix_pipeline_new_mr_comment"
-        )
-
-        assert component["toolset"] == ["create_merge_request_note"]
-        assert {
-            "from": "context:inputs.merge_request.url",
-            "as": "merge_request_url",
-            "optional": True,
-        } in component["inputs"]
-        assert not any(
-            component_input["as"] == "session_owner_id"
-            for component_input in component["inputs"]
-        )
-
-    @pytest.mark.parametrize("version", ["1.0.0", "1.0.1"])
-    def test_historical_flows_pin_changed_prompts(self, version: str):
-        config = FlowConfig.from_yaml_config("fix_pipeline", version)
-        components = {component["name"]: component for component in config.components}
-
-        assert components["fix_pipeline_create_new_mr"]["prompt_version"] == "1.0.0"
-        assert components["fix_pipeline_new_mr_comment"]["prompt_version"] == "1.0.0"

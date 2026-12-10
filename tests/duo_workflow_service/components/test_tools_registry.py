@@ -6,7 +6,7 @@ from typing import ClassVar, Optional, Type
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain.tools import BaseTool, ToolException
+from langchain.tools import BaseTool
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
@@ -55,6 +55,7 @@ from duo_workflow_service.components.tools_registry import (
     discover_feature_tools,
     pre_approved_tool_names,
 )
+from duo_workflow_service.entities.attachments import SessionFiles
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient, GitLabHttpResponse
@@ -94,7 +95,6 @@ from duo_workflow_service.tools.vulnerabilities.get_vulnerability_details import
     ResolveVulnerabilityTargetBranch,
 )
 from duo_workflow_service.tools.wiki import GetWikiPage
-from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from lib.feature_roots import default_features_dir
 from lib.language_server import LanguageServerVersion
 
@@ -199,6 +199,7 @@ _outbox = MagicMock(spec=Outbox)
                 "get_repository_files",
                 "list_epic_notes",
                 "get_session_context",
+                "view_attachment",
                 "list_vulnerabilities",
                 "get_security_scan_coverage",
                 "list_security_scan_profiles",
@@ -288,6 +289,7 @@ _outbox = MagicMock(spec=Outbox)
                 "get_repository_files",
                 "list_epic_notes",
                 "get_session_context",
+                "view_attachment",
                 "list_vulnerabilities",
                 "get_security_scan_coverage",
                 "list_security_scan_profiles",
@@ -317,6 +319,7 @@ _outbox = MagicMock(spec=Outbox)
                 "resolve_vulnerability_target_branch",
                 "update_work_item",
                 "workplan_publish_tracks",
+                "workplan_readiness_verdict",
                 "revert_to_detected_vulnerability",
                 "create_vulnerability_issue",
                 "get_work_item",
@@ -639,6 +642,7 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "get_repository_files": tools.GetRepositoryFiles(metadata=expected_metadata),
         "list_epic_notes": tools.ListEpicNotes(metadata=expected_metadata),
         "get_session_context": tools.GetSessionContext(metadata=expected_metadata),
+        "view_attachment": tools.ViewAttachment(metadata=expected_metadata),
         "list_vulnerabilities": tools.ListVulnerabilities(metadata=expected_metadata),
         "get_security_scan_coverage": tools.GetSecurityScanCoverage(
             metadata=expected_metadata
@@ -685,6 +689,9 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         ),
         "update_work_item": tools.UpdateWorkItem(metadata=expected_metadata),
         "workplan_publish_tracks": tools.WorkplanPublishTracks(
+            metadata=expected_metadata
+        ),
+        "workplan_readiness_verdict": tools.WorkplanReadinessVerdict(
             metadata=expected_metadata
         ),
         "revert_to_detected_vulnerability": tools.RevertToDetectedVulnerability(
@@ -884,6 +891,29 @@ async def test_registry_plumbs_features(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("session_files", [SessionFiles(), None])
+async def test_registry_hands_the_tools_the_session_files(
+    gl_http_client, project_mock, session_files
+):
+    """The tools get the workflow's own object, which it fills only after the registry is built."""
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["read_only_gitlab"],
+            "gitlab_host": "gitlab.example.com",
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+        session_files=session_files,
+    )
+
+    assert (
+        registry.get("view_attachment").metadata.get("session_files") is session_files
+    )
+
+
+@pytest.mark.asyncio
 async def test_registry_toolset_with_tool_options(gl_http_client, project_mock):
     """Test that tool_options are passed through to toolset and tools are cloned."""
     workflow_config = {
@@ -907,11 +937,13 @@ async def test_registry_toolset_with_tool_options(gl_http_client, project_mock):
     # Verify tool_options are available in toolset
     assert toolset._tool_options == tool_options
 
-    # Verify tool has _tool_options attribute set
+    # The toolset applies the options for its callers; the tool does not carry them.
     note_tool = toolset._all_tools.get("create_merge_request_note")
     assert note_tool is not None
-    assert hasattr(note_tool, "_tool_options")
-    assert note_tool._tool_options == tool_options
+    assert not hasattr(note_tool, "_tool_options")
+    assert toolset.resolve_tool_args(
+        "create_merge_request_note", {"internal": False}
+    ) == {"internal": True}
 
     # Verify the tool in the toolset is a clone, not the same instance from the registry
     original_tool = registry.get("create_merge_request_note")
@@ -919,17 +951,8 @@ async def test_registry_toolset_with_tool_options(gl_http_client, project_mock):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "pinned, error",
-    [
-        pytest.param(100, None, id="pinned-100"),
-        # Tool options bypass the input schema, so the tool checks the range itself.
-        pytest.param(500, "Invalid per_page 500", id="pinned-above-max"),
-        pytest.param(0, "Invalid per_page 0", id="pinned-zero"),
-    ],
-)
 async def test_blob_search_page_size_tool_option_overrides_the_model(
-    gl_http_client, project_mock, pinned, error
+    gl_http_client, project_mock
 ):
     """A flow that pins `per_page` for blob search wins over the model's value."""
     registry = await ToolsRegistry.configure(
@@ -942,26 +965,45 @@ async def test_blob_search_page_size_tool_option_overrides_the_model(
         outbox=_outbox,
         project=project_mock,
     )
-    toolset = registry.toolset(
-        ["gitlab_blob_search"],
-        tool_options={"gitlab_blob_search": {"per_page": pinned}},
-    )
+    tool_options = {"gitlab_blob_search": {"per_page": 100}}
+
+    toolset = registry.toolset(["gitlab_blob_search"], tool_options=tool_options)
     gl_http_client.aget.return_value = GitLabHttpResponse(
         status_code=200,
         body=[{"path": f"src/f{i}.py", "data": "x"} for i in range(20)],
         headers={},
     )
     tool = toolset["gitlab_blob_search"]
+    model_args = {"id": "1", "search": "authorize", "per_page": 20}
 
-    if error:
-        with pytest.raises(ToolException, match=error):
-            await tool._arun(id="1", search="authorize", per_page=20)
-        return
-
-    result = json.loads(await tool._arun(id="1", search="authorize", per_page=20))
+    result = json.loads(
+        await tool._arun(**toolset.resolve_tool_args(tool.name, model_args))
+    )
 
     assert gl_http_client.aget.call_args.kwargs["params"]["per_page"] == 100
     assert result["incomplete"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [0, 500])
+async def test_blob_search_page_size_tool_option_out_of_range_fails_at_load(
+    gl_http_client, project_mock, pinned
+):
+    """An out-of-range pinned `per_page` is rejected when the toolset is built."""
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["read_only_gitlab"],
+            "gitlab_host": "gitlab.example.com",
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+    )
+    tool_options = {"gitlab_blob_search": {"per_page": pinned}}
+
+    with pytest.raises(ValueError, match="Tool option 'per_page'"):
+        registry.toolset(["gitlab_blob_search"], tool_options=tool_options)
 
 
 @pytest.mark.asyncio
@@ -995,10 +1037,12 @@ async def test_registry_toolset_with_tool_options_no_cross_contamination(
     internal_tool = toolset_internal._all_tools["create_merge_request_note"]
     public_tool = toolset_public._all_tools["create_merge_request_note"]
 
-    assert internal_tool._tool_options == {
-        "create_merge_request_note": {"internal": True}
-    }
-    assert public_tool._tool_options == {}
+    assert toolset_internal.resolve_tool_args(
+        "create_merge_request_note", {"internal": False}
+    ) == {"internal": True}
+    assert toolset_public.resolve_tool_args(
+        "create_merge_request_note", {"internal": False}
+    ) == {"internal": False}
 
     # Verify they are different instances
     assert internal_tool is not public_tool
@@ -1328,6 +1372,7 @@ def test_toolset_method(
             tool_options={},
             approval_policy=registry,
             denied_tools=set(),
+            project=tool_metadata["project"],
         )
         assert toolset == mock_toolset
 
@@ -2502,9 +2547,7 @@ class TestWebSearchRegistration:
                 return_value=True,
             ),
         ):
-            token = current_feature_flag_context.set({FeatureFlag.DAP_WEB_SEARCH.value})
             yield
-            current_feature_flag_context.reset(token)
 
     def test_offered_pre_approved_when_the_session_opted_in(self, tool_metadata):
         registry = ToolsRegistry(
@@ -4149,6 +4192,7 @@ _EXPECTED_CEILING_EXEMPT = [
     "resolve_vulnerability_target_branch",
     "run_glql_query",
     "start_flow",
+    "view_attachment",
 ]
 
 
@@ -4740,3 +4784,32 @@ async def test_configure_passes_web_search_denylist_to_tool_metadata(
 
     metadata = registry._enabled_tools["run_git_command"].metadata
     assert metadata["web_search_blocked_domains"] == ["evil.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_config", "can_ask_user"),
+    [
+        ({"allow_agent_to_request_user": True}, True),
+        ({"allow_agent_to_request_user": False}, False),
+        ({}, False),
+    ],
+    ids=["session_can_ask", "session_cannot_ask", "not_set"],
+)
+async def test_configure_tells_tools_whether_the_session_can_ask_the_user(
+    gl_http_client, project_mock, workflow_config, can_ask_user
+):
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["use_git"],
+            "gitlab_host": "gitlab.example.com",
+            **workflow_config,
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+    )
+
+    metadata = registry._enabled_tools["run_git_command"].metadata
+    assert metadata["can_ask_user"] is can_ask_user

@@ -30,11 +30,12 @@ class ToolApprovalBackendName(StrEnum):
 
     # A single call to a decision model through the OpenAI Decisions API.
     OPENAI_DECISIONS = "openai_decisions"
-    # A read-only reviewer agent on a generic LLM.
+    # A single call to a generic LLM with the review prompt, answering through its response schema.
     LLM = "llm"
 
 
-# A ``deny`` reason goes back to the calling agent, and an LLM reviewer may have read untrusted files to write it.
+# A ``deny`` reason goes back to the calling agent, and an LLM reviewer writes it from the call and the session, which
+# can hold untrusted text.
 MAX_REASON_CHARS = 1_000
 
 
@@ -87,21 +88,18 @@ class ToolApprovalRequest:
 
     Args:
         tool_name: The pending call's tool.
-        tool_args_json: The pending call's arguments as pretty-printed JSON, with each string value and the whole
-            bounded.
+        tool_args_json: The pending call's arguments as pretty-printed JSON, in full.
         calling_agent: The component that made the call.
         goal: The session's first request, bounded. For a subagent, the parent agent's delegation prompt. ``None`` when
             the flow has none.
-        display_message: How the call is shown to the human, when the tool renders one, bounded.
+        display_message: How the call is shown to the human, when the tool renders one, bounded. It's rendered from
+            the arguments, so ``tool_args_json`` holds the full call.
         user_messages: The latest ``HumanMessage`` texts in the agent's history, oldest first, each bounded. See above
             for who writes them.
         recent_actions: The agent's latest tool calls before the pending one, as ``name {args}``, oldest first, each
             bounded. Calls batched with the pending one are included.
-        truncated: Whether the pending call's arguments were cut, per value or as a whole, so a backend saw only part
-            of them. ``ToolApprovalClassifier`` turns an ``allow`` on such a call into ``ask``.
-        flow_context: The calling flow's ``context``, without the calling agent's own entry. A backend that runs a
-            flow component reads its inputs from it, such as the project and the workspace rules. Never render it
-            whole.
+        flow_context: The calling flow's ``context``, without the calling agent's own entry. A backend reads its
+            prompt inputs from it, such as the project and today's date. Never render it whole.
     """
 
     tool_name: str
@@ -111,5 +109,4 @@ class ToolApprovalRequest:
     display_message: Optional[str] = None
     user_messages: tuple[str, ...] = field(default_factory=tuple)
     recent_actions: tuple[str, ...] = field(default_factory=tuple)
-    truncated: bool = False
     flow_context: Mapping[str, Any] = field(default_factory=dict, repr=False)

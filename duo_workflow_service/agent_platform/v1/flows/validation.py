@@ -54,7 +54,6 @@ from duo_workflow_service.components.tools_registry import (
 from duo_workflow_service.executor.outbox import Outbox
 from lib.context import client_capabilities, gitlab_version
 from lib.events import GLReportingEventContext
-from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from lib.internal_events.client import InternalEventsClient
 
 __all__ = ["VALIDATION_FLOW_TYPE", "VALIDATION_USER", "DryRunFlowValidator"]
@@ -81,6 +80,7 @@ class _StubPrompt:
     """Stands in for a bound prompt during a dry-run compile; never invoked."""
 
     binds_web_search = False
+    message_tpl = None
 
 
 class _StubPromptRegistry(BasePromptRegistry):
@@ -132,7 +132,7 @@ class _StubPromptRegistry(BasePromptRegistry):
 
         ``AgentComponent.attach()`` passes the return value directly to
         ``AgentNode(prompt=...)`` which stores it as ``self._prompt``, and reads only
-        ``binds_web_search`` from it.  The prompt is otherwise accessed inside
+        ``binds_web_search`` and ``message_tpl`` from it.  The prompt is otherwise accessed inside
         ``AgentNode.run()``, which is async graph execution.  Execution is
         unconditionally blocked by ``DryRunFlowValidator._compile_and_run_graph()``.
         """
@@ -198,7 +198,6 @@ def _make_validation_tools_registry(
     # session must opt in to (web search).
     version_token = gitlab_version.set(str(MIN_CAPABILITIES_VERSION))
     caps_token = client_capabilities.set(all_capabilities)
-    flags_token = current_feature_flag_context.set({FeatureFlag.DAP_WEB_SEARCH.value})
     try:
         all_privileges = list(_AGENT_PRIVILEGES.keys())
         return _ValidationToolsRegistry(
@@ -215,7 +214,6 @@ def _make_validation_tools_registry(
     finally:
         gitlab_version.reset(version_token)
         client_capabilities.reset(caps_token)
-        current_feature_flag_context.reset(flags_token)
 
 
 class DryRunFlowValidator(Flow):

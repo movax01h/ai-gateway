@@ -107,7 +107,7 @@ def test_container(
                     model_metadata = create_model_metadata(
                         {
                             "provider": "gitlab",
-                            "identifier": "claude_sonnet_4_5_20250929",
+                            "identifier": "claude_sonnet_4_5_20250929_bedrock",
                         }
                     )
             else:
@@ -182,7 +182,7 @@ def test_container(
         ("1.0.0", None, False),
         (
             "1.0.0",
-            {"provider": "gitlab", "identifier": "claude_sonnet_4_5_20250929"},
+            {"provider": "gitlab", "identifier": "claude_sonnet_4_5_20250929_bedrock"},
             False,
         ),
     ],

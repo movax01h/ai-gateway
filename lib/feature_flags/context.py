@@ -11,7 +11,6 @@ class FeatureFlag(StrEnum):
     USE_GENERIC_GITLAB_API_TOOLS = "use_generic_gitlab_api_tools"
     AI_PROMPT_SCANNING = "ai_prompt_scanning"
     AI_AGENT_TOOL_CALL_POLICIES = "ai_agent_tool_call_policies"
-    DAP_WEB_SEARCH = "dap_web_search"
     # Gates the experimental `for_each` fan-out, which runs a component's body
     # once per item of a list, see
     # duo_workflow_service/agent_platform/experimental/components/for_each. Not
@@ -61,6 +60,11 @@ class FeatureFlag(StrEnum):
     # https://gitlab.com/gitlab-org/gitlab/-/blob/master/ee/config/feature_flags/beta/duo_workflow_target_tool_governance.yml
     # Epic: https://gitlab.com/groups/gitlab-org/-/work_items/24114
     DUO_WORKFLOW_TARGET_TOOL_GOVERNANCE = "duo_workflow_target_tool_governance"
+    # Stops _get_discussion_id_from_note_rest (duo_workflow_service/tools/duo_base_tool.py) from paging
+    # through discussions once the note is found. Definition:
+    # https://gitlab.com/gitlab-org/gitlab/-/blob/master/ee/config/feature_flags/gitlab_com_derisk/dap_discussion_lookup_early_stop.yml
+    # Rollout: https://gitlab.com/gitlab-org/gitlab/-/work_items/645357
+    DAP_DISCUSSION_LOOKUP_EARLY_STOP = "dap_discussion_lookup_early_stop"
 
 
 def is_feature_enabled(feature_name: FeatureFlag | str) -> bool:

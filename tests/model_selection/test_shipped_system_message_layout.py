@@ -9,7 +9,10 @@ import pytest
 
 from ai_gateway.model_metadata import create_model_metadata
 from ai_gateway.model_selection import ModelSelectionConfig
-from ai_gateway.prompts.caching import merges_system_messages
+from ai_gateway.prompts.caching import (
+    caches_conversation_history,
+    merges_system_messages,
+)
 
 
 @pytest.fixture(name="shipped_config", scope="module")
@@ -33,6 +36,27 @@ def test_every_claude_entry_uses_cache_breakpoints(shipped_config):
     assert not missing, (
         f"Set `uses_cache_breakpoints: true` on these Claude entries: {missing}"
     )
+
+
+def test_no_entry_sets_its_own_cache_control_injection_points(shipped_config):
+    """Cache points belong in ai_gateway/prompts/caching.py, with tests: a model's `prompt_params` override the prompt's
+    own, so a value here would also override prompts that turn caching off."""
+    overriding = [
+        identifier
+        for identifier, definition in shipped_config.get_llm_definitions().items()
+        if definition.prompt_params.cache_control_injection_points is not None
+    ]
+
+    assert not overriding, (
+        f"Remove `prompt_params.cache_control_injection_points` from {overriding} and handle the model in "
+        "ai_gateway/prompts/caching.py instead"
+    )
+
+
+def test_amazon_ergo_caches_only_the_system_prefix(shipped_config):
+    definition = shipped_config.get_llm_definitions()["amazon_ergo_1_0_bedrock"]
+
+    assert caches_conversation_history(definition) is False
 
 
 def test_only_claude_entries_use_cache_breakpoints(shipped_config):

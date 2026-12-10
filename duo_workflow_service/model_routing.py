@@ -10,18 +10,22 @@ default.
 import asyncio
 import json
 import time
+from collections.abc import Awaitable
 from enum import StrEnum
 from typing import Optional
 
 import structlog
 from gitlab_cloud_connector import CloudConnectorUser
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.prompts.base import BasePromptRegistry
+from ai_gateway.structured_logging import can_log_request_data
 from duo_workflow_service.gitlab.gitlab_api import Project, extract_id_from_global_id
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient
+from duo_workflow_service.tracking.source_type import trackable_source_type
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
+from lib.context import extract_finish_reason
 from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
@@ -35,10 +39,47 @@ from lib.internal_events.event_enum import EventEnum
 log = structlog.stdlib.get_logger("model_routing")
 
 CLASSIFIER_PROMPT_ID = "classify_goal_tier"
-# Long requests take Claude Haiku 5.5 up to 4 s with thinking.
-CLASSIFIER_TIMEOUT_S = 5.0
+# Haiku 5.5 thinks before answering: p90 2.9 s, slowest 4.9 s.
+CLASSIFIER_TIMEOUT_S = 8.0
 CLASSIFIER_MAX_CHARS = 6000
 RESOURCE_PATHS = {"work_item": "issues", "merge_request": "merge_requests"}
+# Cancelled classifier calls that are still unwinding. The set keeps them from being garbage collected.
+_cancelling_calls: set[asyncio.Future] = set()
+
+
+def _forget_cancelled_call(call: asyncio.Future) -> None:
+    _cancelling_calls.discard(call)
+    # Reading the outcome keeps asyncio from logging "exception was never retrieved".
+    if not call.cancelled() and (error := call.exception()) is not None:
+        log.warning(
+            "Cancelled classifier call failed while unwinding", error=str(error)
+        )
+
+
+def _cancel_without_waiting(call: asyncio.Future) -> None:
+    call.cancel()
+    _cancelling_calls.add(call)
+    call.add_done_callback(_forget_cancelled_call)
+
+
+async def _invoke_within[T](awaitable: Awaitable[T], timeout: float) -> T:
+    """Await `awaitable`, raising `asyncio.TimeoutError` after `timeout` seconds.
+
+    Unlike `asyncio.wait_for`, a timeout doesn't wait for the cancelled call to finish unwinding, so a slow cancel
+    can't hold up the session.
+    """
+    call = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({call}, timeout=timeout)
+    except asyncio.CancelledError:
+        # The caller was cancelled: track the call the same way, so a failure while it unwinds is retrieved.
+        _cancel_without_waiting(call)
+        raise
+    if done:
+        return call.result()
+
+    _cancel_without_waiting(call)
+    raise asyncio.TimeoutError
 
 
 class RoutingOutcome(StrEnum):
@@ -57,7 +98,7 @@ class RoutingDecision(BaseModel):
     """The routing decision made for one workflow whose task the classifier assigned to a tag.
 
     Returned by `route_default_model` and emitted by `track_routing_decision`. Requests that take a bypass path
-    (flag off, pinned model, an `unsure` answer, a timeout or an error) have no decision.
+    (flag off, pinned model, an answer that is not a tag, a timeout or an error) have no decision.
 
     Attributes:
         feature_setting: The feature setting whose `models_for_tags` policy was used.
@@ -71,6 +112,8 @@ class RoutingDecision(BaseModel):
             back.
         classifier_identifier: The model that classified the task and picked `tag` (the `classifier` tag's model, or
             the `small` tag's when there is none).
+        trigger_event: The event that started a flow-triggered session, such as `mention` or `assign`. None when no
+            event started it.
     """
 
     feature_setting: str
@@ -79,6 +122,19 @@ class RoutingDecision(BaseModel):
     outcome: RoutingOutcome
     gitlab_identifier: str
     classifier_identifier: str
+    trigger_event: Optional[str] = None
+
+
+class TriggerContext(BaseModel):
+    """The `agent_platform_trigger_context` envelope that Rails sends when an event starts the session.
+
+    Attributes:
+        event_type: The event that started the session, such as `mention` or `assign`.
+        triggering_conversation: The discussion that ends with the mention, or None when Rails sends none.
+    """
+
+    event_type: Optional[str] = None
+    triggering_conversation: Optional[str] = None
 
 
 async def route_default_model(
@@ -97,19 +153,25 @@ async def route_default_model(
         return None
     try:
         resource = await resource_task_text(http_client, project, additional_context)
-        trigger = envelope_fields(additional_context, "agent_platform_trigger_context")
-        if trigger.get("event_type") != "mention":
+        trigger = trigger_context(additional_context)
+        # Rails sends the event name, so the same check as source_type keeps free text out of telemetry.
+        trigger_event = trackable_source_type(trigger.event_type if trigger else None)
+        if trigger is None or trigger.event_type != "mention":
             # Capped like a mention, so the keyword hint reads what the classifier reads.
             return await route_default_model_by_classifier(
-                (resource or goal)[:CLASSIFIER_MAX_CHARS], user, prompt_registry
+                (resource or goal)[:CLASSIFIER_MAX_CHARS],
+                user,
+                prompt_registry,
+                trigger_event=trigger_event,
             )
 
-        conversation = trigger.get("triggering_conversation") or goal
+        conversation = trigger.triggering_conversation or goal
         return await route_default_model_by_classifier(
             conversation[-CLASSIFIER_MAX_CHARS:],
             user,
             prompt_registry,
             context=resource,
+            trigger_event=trigger_event,
         )
     except Exception as e:
         log.warning("Model routing failed; keeping the default", error=str(e))
@@ -124,6 +186,34 @@ def envelope_fields(
         (c for c in additional_context or [] if c.category == category), None
     )
     return json.loads(envelope.content) if envelope and envelope.content else {}
+
+
+def trigger_context(
+    additional_context: Optional[list[AdditionalContext]],
+) -> Optional[TriggerContext]:
+    """Parsed trigger context when an event started the session, otherwise None.
+
+    Only a mention changes what is classified, so another trigger, or content that doesn't parse, routes by the issue or
+    merge request instead of skipping routing.
+    """
+    envelope = next(
+        (
+            c
+            for c in additional_context or []
+            if c.category == "agent_platform_trigger_context"
+        ),
+        None,
+    )
+    if not (envelope and envelope.content):
+        return None
+    try:
+        trigger = TriggerContext.model_validate_json(envelope.content)
+    except ValidationError as e:
+        # Invalid JSON is a ValidationError too. Input is tolerated, not enforced, so log only the error type:
+        # the content can hold user text.
+        log.debug("Ignoring malformed trigger context", error_type=type(e).__name__)
+        return None
+    return trigger
 
 
 async def resource_task_text(
@@ -166,11 +256,12 @@ async def route_default_model_by_classifier(
     user: CloudConnectorUser,
     prompt_registry: BasePromptRegistry,
     context: str = "",
+    trigger_event: Optional[str] = None,
 ) -> Optional[RoutingDecision]:
     """Ask the classifier (or small) tag's model for a tag.
 
-    The classifier reads `context` after the task, and keyword hints come from the task alone. Unsure, a timeout
-    or an error keeps the default.
+    The classifier reads `context` after the task, and keyword hints come from the task alone. A timeout, an error
+    or an answer that is not a tag keeps the default.
     """
     metadata_by_tag = current_model_metadata_with_size_context.get()
     if metadata_by_tag is None or not metadata_by_tag.feature_setting:
@@ -193,6 +284,7 @@ async def route_default_model_by_classifier(
         f"{task}\n\nFor context only, it was left on:\n{context}" if context else task
     )
     started, answer = time.monotonic(), "error"
+    reasoning, stop_reason = "", None
     try:
         prompt = prompt_registry.get_on_behalf(
             user,
@@ -201,7 +293,7 @@ async def route_default_model_by_classifier(
             model_metadata=classifier_model,
             internal_event_extra={"is_routing_call": True},
         )
-        message = await asyncio.wait_for(
+        message = await _invoke_within(
             prompt.ainvoke(
                 {
                     "goal": text[:CLASSIFIER_MAX_CHARS],
@@ -211,8 +303,13 @@ async def route_default_model_by_classifier(
             ),
             CLASSIFIER_TIMEOUT_S,
         )
-        words = message.text().lower().split()
+        text_answer = message.text()
+        words = text_answer.lower().split()
         answer = words[0].strip(".:*") if words else ""
+        # What follows the tier is the classifier's explanation, which restates the user's task.
+        reasoning = text_answer.strip().partition("\n")[2].strip()
+        finish_reason = extract_finish_reason(message.response_metadata or {})
+        stop_reason = finish_reason.value if finish_reason else None
     except asyncio.TimeoutError:
         answer = "timeout"
 
@@ -233,6 +330,9 @@ async def route_default_model_by_classifier(
         latency_ms=round((time.monotonic() - started) * 1000),
         from_model=metadata_by_tag.default.llm_definition.gitlab_identifier,
         to_model=routed.llm_definition.gitlab_identifier if routed else None,
+        stop_reason=stop_reason,
+        # The reasoning quotes the task, so it is logged only where request data may be logged.
+        **({"reasoning": reasoning} if can_log_request_data() else {}),
     )
     # The answer is model output, so only a tag declared in the policy may reach the event.
     policy = config.get_resolved_unit_primitive_config_map().get(feature_setting)
@@ -254,6 +354,7 @@ async def route_default_model_by_classifier(
         outcome=outcome,
         gitlab_identifier=served.llm_definition.gitlab_identifier,
         classifier_identifier=classifier_model.llm_definition.gitlab_identifier,
+        trigger_event=trigger_event,
     )
 
 
@@ -261,14 +362,20 @@ def track_routing_decision(
     decision: RoutingDecision,
     workflow_id: str,
     internal_event_client: InternalEventsClient,
+    *,
+    source_type: Optional[str],
 ) -> None:
     """Emit one log line and one internal event for a routing decision.
 
     `workflow_id` goes in the AI context and is the join key to the billing
     event, which records the model that actually served the workflow under `metadata.workflow_id`.
+    `source_type` is the workflow's `source_type` in GitLab, such as `flow_trigger` or `duo_cli_run`: where the
+    session was started. It is None when GitLab sent none or a value that is not an enum name.
     """
     try:
-        _track_routing_decision(decision, workflow_id, internal_event_client)
+        _track_routing_decision(
+            decision, workflow_id, internal_event_client, source_type=source_type
+        )
     except Exception:
         # Telemetry is best-effort; a failure must not block the workflow from starting.
         log.warning("Model routing telemetry failed", exc_info=True)
@@ -278,8 +385,11 @@ def _track_routing_decision(
     decision: RoutingDecision,
     workflow_id: str,
     internal_event_client: InternalEventsClient,
+    *,
+    source_type: Optional[str],
 ) -> None:
-    fields = decision.model_dump(mode="json")
+    source_type = trackable_source_type(source_type)
+    fields = {**decision.model_dump(mode="json"), "source": source_type}
 
     if decision.outcome == RoutingOutcome.FALLBACK_DEFAULT:
         log.warning(
@@ -296,6 +406,7 @@ def _track_routing_decision(
             label=decision.tag,
             property=decision.outcome.value,
             value=extract_id_from_global_id(workflow_id),
+            source=source_type,
             **decision.model_dump(mode="json", exclude={"tag", "outcome"}),
         ),
         category=__name__,

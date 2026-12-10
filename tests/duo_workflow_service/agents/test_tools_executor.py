@@ -41,6 +41,7 @@ from duo_workflow_service.entities.state import (
 from duo_workflow_service.errors.typing import TierAccessDeniedException
 from duo_workflow_service.executor.action import ToolExceptionWithResponse
 from duo_workflow_service.executor.outbox import Outbox
+from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.policies.target_tool_governance import (
     TargetToolGovernanceUnavailable,
     ToolCallDeniedByTargetRules,
@@ -61,12 +62,22 @@ from duo_workflow_service.tools.start_flow import (
     _MISSING_PROJECT_MESSAGE,
     StartFlowError,
 )
-from duo_workflow_service.tools.toolset import ToolType
-from lib.context import client_capabilities, current_tool_call_id
+from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, ToolType
+from duo_workflow_service.tools.web_search import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
+    AgentCoreWebSearch,
+)
+from lib.context import (
+    client_capabilities,
+    current_tool_call_id,
+    current_tool_call_name,
+)
 from lib.context.tool_executions import init_tool_executions, tool_executions
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventAdditionalProperties
 from lib.internal_events.event_enum import EventEnum, EventLabelEnum
+from tests.duo_workflow_service.tools.test_web_search import _response
 from tests.duo_workflow_service.ui_chat_log_contract import (
     assert_client_valid_tool_info,
 )
@@ -281,6 +292,9 @@ async def test_run(
 ):
     # Create mock toolset
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
 
     client_capabilities.set({"feature_a", "shell_command"})
 
@@ -1053,6 +1067,10 @@ async def test_run_error_handling(
 
     mock_toolset = MagicMock(spec=Toolset)
 
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
+
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=tool)
 
@@ -1247,6 +1265,9 @@ async def test_run_tool_exception_messages(
 ):
     tool = mock_tool(side_effect=tool_side_effect)
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=tool)
 
@@ -1288,6 +1309,9 @@ async def test_run_error_max_tokens(
     flow_type: GLReportingEventContext,
 ):
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     client_capabilities.set({"feature_a", "shell_command"})
 
     mock_toolset.__contains__ = MagicMock(return_value=True)
@@ -1805,6 +1829,85 @@ async def test_skipped_tool_calls_get_the_given_notice(
     assert card["tool_info"]["error"]["message"] == SKIPPED_TOOL_CALL_CARD_TEXT
 
 
+class TestWebSearchLimit:
+    @pytest.fixture(name="all_tools")
+    def all_tools_fixture(self) -> dict[str, ToolType]:
+        web_search = MagicMock(AgentCoreWebSearch)
+        web_search.name = "web_search"
+        web_search.args_schema = None
+        web_search.ainvoke.return_value = ToolMessage(
+            content="results", name="web_search", tool_call_id="fake-call-1"
+        )
+        return {"web_search": web_search, "a": mock_tool(name="a", content="tool a")}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("earlier", "current", "max_tool_calls", "expected_skipped", "expected_cards"),
+        [
+            (
+                [],
+                ["web_search"] * 6 + ["a"],
+                None,
+                1,
+                [None] * 5 + [SEARCH_LIMIT_REACHED_CARD_TEXT, None],
+            ),
+            (
+                _response("r1", *["web_search"] * 3),
+                ["web_search"] * 4 + ["a"],
+                3,
+                1,
+                [None] * 2
+                + [SEARCH_LIMIT_REACHED_CARD_TEXT]
+                + [SKIPPED_TOOL_CALL_CARD_TEXT] * 2,
+            ),
+        ],
+        ids=["over_limit_other_tool_still_runs", "tool_call_limit_applies_first"],
+    )
+    async def test_searches_past_the_request_limit_are_skipped(
+        self,
+        workflow_state,
+        tools_executor,
+        all_tools,
+        earlier,
+        current,
+        max_tool_calls,
+        expected_skipped,
+        expected_cards,
+    ):
+        workflow_state["conversation_history"]["planner"] = [
+            *earlier,
+            *_response("now", *current)[:1],
+        ]
+
+        responses = await tools_executor.run(
+            workflow_state, max_tool_calls=max_tool_calls
+        )
+
+        allowed = current[:max_tool_calls]
+        assert (
+            all_tools["web_search"].ainvoke.await_count
+            == allowed.count("web_search") - expected_skipped
+        )
+        assert all_tools["a"].ainvoke.await_count == allowed.count("a")
+        skipped = [
+            r
+            for r in responses
+            if isinstance(r, dict)
+            and r["conversation_history"]["planner"][0].content
+            == SEARCH_LIMIT_REACHED_NOTICE
+        ]
+        assert len(skipped) == expected_skipped
+        cards = [
+            (
+                card["tool_info"]["error"]["message"]
+                if card["status"] == ToolStatus.FAILURE
+                else None
+            )
+            for card in responses[-1].update["ui_chat_log"]
+        ]
+        assert cards == expected_cards
+
+
 @pytest.mark.asyncio
 async def test_run_with_missing_plan_key(tools_executor):
     state_without_plan = {
@@ -1976,6 +2079,9 @@ async def test_security_exception_creates_failure_ui_chat_log(
 
     tool = mock_tool(name="test_tool", content="tool response")
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=tool)
     mock_toolset.get = MagicMock(return_value=tool)
@@ -2053,6 +2159,9 @@ async def test_invalid_tool_call_handling(
 
     # Create ToolsExecutor
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     tools_executor = ToolsExecutor(
         tools_agent_name="planner",
         toolset=mock_toolset,
@@ -2138,6 +2247,9 @@ async def test_invalid_tool_call_with_valid_tool_calls(
 
     # Create mock toolset
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=tool)
 
@@ -2204,6 +2316,10 @@ async def test_tool_info_args_enriched_with_project_name(
     tool = mock_tool(name="get_issue", content="issue details")
 
     mock_toolset = MagicMock(spec=Toolset)
+
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=tool)
 
@@ -2311,6 +2427,10 @@ async def test_tool_executions_tracked_on_success(
     init_tool_executions()
 
     mock_toolset = MagicMock(spec=Toolset)
+
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=mock_tool())
 
@@ -2350,6 +2470,9 @@ async def test_tool_executions_not_tracked_on_failure(
 
     tool = mock_tool(side_effect=TypeError("Wrong arguments"))
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=tool)
 
@@ -2389,6 +2512,10 @@ async def test_tool_executions_skipped_when_not_initialized(
     tool_executions.set(None)
 
     mock_toolset = MagicMock(spec=Toolset)
+
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=mock_tool())
 
@@ -2431,6 +2558,7 @@ def test_tool_version_returns_str_when_tool_in_toolset():
     tool = mock_tool(name="test_tool")
     tool.tool_version = Version("2.3.4")
     toolset = MagicMock(spec=Toolset)
+    toolset.resolve_tool_args = MagicMock(side_effect=lambda _name, args: dict(args))
     toolset.__contains__ = MagicMock(return_value=True)
     toolset.__getitem__ = MagicMock(return_value=tool)
 
@@ -2439,6 +2567,7 @@ def test_tool_version_returns_str_when_tool_in_toolset():
 
 def test_tool_version_none_when_tool_absent():
     toolset = MagicMock(spec=Toolset)
+    toolset.resolve_tool_args = MagicMock(side_effect=lambda _name, args: dict(args))
     toolset.__contains__ = MagicMock(return_value=False)
 
     assert _executor_with_toolset(toolset)._tool_version("missing") is None
@@ -2449,6 +2578,7 @@ def test_tool_version_none_when_tool_has_no_version():
     tool = mock_tool(name="test_tool")
     tool.tool_version = None
     toolset = MagicMock(spec=Toolset)
+    toolset.resolve_tool_args = MagicMock(side_effect=lambda _name, args: dict(args))
     toolset.__contains__ = MagicMock(return_value=True)
     toolset.__getitem__ = MagicMock(return_value=tool)
 
@@ -2462,6 +2592,7 @@ def test_create_tool_ui_chat_log_threads_tool_version():
     tool = mock_tool(name="test_tool")
     tool.tool_version = Version("2.3.4")
     toolset = MagicMock(spec=Toolset)
+    toolset.resolve_tool_args = MagicMock(side_effect=lambda _name, args: dict(args))
     toolset.__contains__ = MagicMock(return_value=True)
     toolset.__getitem__ = MagicMock(return_value=tool)
 
@@ -2475,6 +2606,7 @@ def test_create_tool_ui_chat_log_threads_tool_version():
 @pytest.mark.usefixtures("mock_datetime")
 def test_create_tool_ui_chat_log_omits_version_when_tool_absent():
     toolset = MagicMock(spec=Toolset)
+    toolset.resolve_tool_args = MagicMock(side_effect=lambda _name, args: dict(args))
     toolset.__contains__ = MagicMock(return_value=False)
 
     log = _executor_with_toolset(toolset)._create_tool_ui_chat_log(
@@ -2760,6 +2892,9 @@ async def test_a_target_rules_denial_is_tracked_as_a_block_not_an_exception(
         )
     )
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=tool)
     tools_executor = ToolsExecutor(
@@ -2808,6 +2943,9 @@ async def test_a_failed_target_rules_check_is_reported_as_an_exception(
     )
     tool = mock_tool(side_effect=error)
     mock_toolset = MagicMock(spec=Toolset)
+    mock_toolset.resolve_tool_args = MagicMock(
+        side_effect=lambda _name, args: dict(args)
+    )
     mock_toolset.__contains__ = MagicMock(return_value=True)
     mock_toolset.__getitem__ = MagicMock(return_value=tool)
     tools_executor = ToolsExecutor(
@@ -2836,7 +2974,7 @@ async def test_run_runs_each_tool_as_the_current_tool_call(
     current_calls = []
 
     async def record_current_call(tool_call):
-        current_calls.append(current_tool_call_id.get())
+        current_calls.append((current_tool_call_id.get(), current_tool_call_name.get()))
         return ToolMessage(
             content="done", name="test_tool", tool_call_id=tool_call["id"]
         )
@@ -2864,5 +3002,60 @@ async def test_run_runs_each_tool_as_the_current_tool_call(
 
     await tools_executor.run(workflow_state)
 
-    assert current_calls == ["call-1", "call-2"]
+    assert current_calls == [("call-1", "test_tool"), ("call-2", "test_tool")]
     assert current_tool_call_id.get() is None
+    assert current_tool_call_name.get() is None
+
+
+class _ProjectEchoTool(BaseTool):
+    name: str = "project_echo"
+    description: str = "Echoes the project it was given."
+
+    def _run(self, project_id: str, internal: bool = False) -> str:
+        return f"project={project_id} internal={internal}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_datetime")
+async def test_run_applies_flow_tool_options_before_invoking_the_tool(
+    workflow_state,
+    internal_event_client: Mock,
+    flow_type: GLReportingEventContext,
+):
+    tool = _ProjectEchoTool()
+    toolset = Toolset(
+        pre_approved={tool.name},
+        all_tools={tool.name: tool},
+        tool_options={
+            tool.name: {"project_id": WORKFLOW_PROJECT_ID_OPTION, "internal": True}
+        },
+        project=cast(Project, {"id": 6}),
+    )
+    tools_executor = ToolsExecutor(
+        tools_agent_name="planner",
+        toolset=toolset,
+        workflow_id="123",
+        workflow_type=flow_type,
+        internal_event_client=internal_event_client,
+    )
+    workflow_state["conversation_history"]["planner"] = [
+        AIMessage(
+            content=[{"type": "text", "text": "test"}],
+            tool_calls=[
+                {
+                    "id": "1",
+                    "name": tool.name,
+                    "args": {"project_id": "999", "internal": False},
+                }
+            ],
+            response_metadata={"stop_reason": "tool_call"},
+            id="ai-msg-tool-options-test",
+        ),
+    ]
+
+    result = await tools_executor.run(workflow_state)
+
+    assert (
+        cast(dict, result[0])["conversation_history"]["planner"][0].content
+        == "project=6 internal=True"
+    )

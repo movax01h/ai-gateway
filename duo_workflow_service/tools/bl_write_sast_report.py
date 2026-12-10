@@ -18,6 +18,11 @@ from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from contract import contract_pb2
+from duo_workflow_service.bl_security.code_flow import (
+    clear_flow_state,
+    code_flows_detail,
+    verify_flow,
+)
 from duo_workflow_service.bl_security.cwe_guidance import SOLUTIONS, owasp_identifiers
 from duo_workflow_service.bl_security.executor_output import (
     EXIT_CODE_HEADER,
@@ -34,15 +39,21 @@ from duo_workflow_service.bl_security.findings import (
     coerce_to_list,
     findings_input,
     json_or_none,
+    parse_flow,
 )
 from duo_workflow_service.bl_security.model_text import model_impact, model_title
 from duo_workflow_service.bl_security.target_files import resolve_target_files
+from duo_workflow_service.bl_security.units import (
+    SCAN_EFFORT_TIERS,
+    discovery_fingerprint,
+)
 from duo_workflow_service.executor.action import _execute_action, _read_file_fully
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
 from duo_workflow_service.security.secret_redaction import redact_secrets
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.filesystem import validate_duo_context_exclusions
+from lib.context import get_model_metadata
 
 __all__ = ["BlWriteSastReport"]
 
@@ -58,6 +69,14 @@ _ANALYZER_VERSION = "0.1.0"
 
 # The first schema version that defines `scan.partial_scan`.
 _REPORT_SCHEMA_VERSION = "15.2.2"
+
+#: The `details` row that names the model and effort a finding came from. It sits on the finding
+#: because the customer compares runs across models; it is a fact about the finding's source, not
+#: pipeline state, so it belongs in the report where the anchor and triage state do not.
+_MODEL_DETAIL_NAME = "Model"
+
+#: The scan-level message that names the same model, so a reader can find it without a finding.
+_MODEL_MESSAGE_PREFIX = "Model: "
 
 _SEVERITY_MAP = {
     "critical": "Critical",
@@ -535,6 +554,18 @@ def _find_excerpt_line(content: str, excerpt: str, hint: int = 0) -> int:
     return 0
 
 
+def _scanned_excerpt(text: str, excerpt: str, line: int) -> str:
+    """The scanned file's own lines at ``line``, as many as ``excerpt`` has, aligned on the quote line found there."""
+    quote, lines = excerpt.strip().splitlines(), text.splitlines()
+    if not quote or not 1 <= line <= len(lines):
+        return ""
+    at = WHITESPACE_RUN.sub(" ", lines[line - 1].strip().lower())
+    keys = [WHITESPACE_RUN.sub(" ", q.strip().lower()) for q in quote]
+    hits = [i for i, q in enumerate(keys) if q in at and not _is_structural_line(q)]
+    start = max(line - 1 - (hits[0] if hits else 0), 0)
+    return "\n".join(lines[start : start + len(quote)])
+
+
 # --------------------------------------------------------------------------- #
 # ANCHOR VERIFICATION
 #
@@ -791,6 +822,49 @@ _COVERAGE_UNAVAILABLE = (
 )
 
 
+def _model_name() -> str:
+    """The model this run's prompts used, or "" when the run carried no model metadata.
+
+    The flow sets no per-step model, so every review prompt resolves the request's default, and this
+    reads that same default (`get_model_metadata`, after routing). A step that started naming its own
+    model would need this to follow it. ``None`` means no metadata reached the service and the prompt
+    registry used a default of its own: the writer cannot name that model, so it says nothing.
+    """
+    metadata = get_model_metadata()
+    if metadata is None:
+        return ""
+    # A blank friendly name falls back to the name models.yml gives the model.
+    friendly_name = (metadata.friendly_name or "").strip()
+    return friendly_name or metadata.llm_definition.name.strip()
+
+
+def _model_detail(model: str, scan_effort: Optional[str]) -> str:
+    """The `Model` value: ``Claude Sonnet 5.5 (low scan effort)``, or the bare name when no effort is known.
+
+    The effort is the scan setting that capped the review, checked against `SCAN_EFFORT_TIERS`, the
+    table the flow's caps come from, so an unrecognised value is left out rather than echoed back to
+    a customer.
+    """
+    if not model:
+        return ""
+    effort = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
+    if effort in SCAN_EFFORT_TIERS:
+        return f"{model} ({effort} scan effort)"
+    return model
+
+
+def _add_model_row(vuln: dict, model: str) -> None:
+    """Add the `Model` row to ``vuln``.
+
+    Never from the finding's own `details`: that dict is model output, and a value that is not a typed row
+    makes the whole report schema-invalid. `_build_report` creates `vuln` without `details`, so this sets
+    it; a stage that adds another row later must merge into this one.
+    """
+    vuln["details"] = {
+        _MODEL_DETAIL_NAME: {"type": "text", "name": _MODEL_DETAIL_NAME, "value": model}
+    }
+
+
 def _coverage_record(raw: Any) -> Optional[dict]:
     """One stage's coverage record, tolerant of a JSON-string context value."""
     if isinstance(raw, str):
@@ -801,6 +875,98 @@ def _coverage_record(raw: Any) -> Optional[dict]:
     return raw if isinstance(raw, dict) else None
 
 
+def _stage_name(label: Optional[str], *, capitalize: bool = False) -> str:
+    """How a coverage sentence refers to the stage: its label when set, else "this stage"."""
+    if label:
+        return f"The {label}" if capitalize else f"the {label}"
+    return "This stage" if capitalize else "this stage"
+
+
+#: The two passes that fan out over discovered file groups. They cap the same units, so a bound cap
+#: on either is one scan-limit fact.
+_FILE_GROUP_NOUN = "file groups"
+
+#: What raising the level looks like from each level. The top one already reviews the most.
+_EFFORT_ADVICE = {
+    "low": "Set BL_SCAN_EFFORT to standard or high to review more.",
+    "standard": "Set BL_SCAN_EFFORT to high to review more.",
+}
+
+#: Where a reader sees what each effort level reviews.
+_SCAN_EFFORT_DOCS = "https://docs.gitlab.com/user/application_security/business_logic_scanning/#configure-a-scan"
+
+
+def _truncation_sentence(
+    noun: str, emitted: int, dispatched: int, scan_effort: Optional[str] = None
+) -> str:
+    """The warning for a cap that bound.
+
+    A file-group cap names `BL_SCAN_EFFORT` and where its levels are described, so the reader can act on
+    it, and points at the next level up unless the scan already ran at the highest. Any other stage keeps
+    the plain sentence: a cap over findings is not wired to an effort level, and quoting one would
+    describe the wrong units.
+    """
+    sentence = (
+        f"The scan limit was reached: {dispatched} of {emitted} {noun} were "
+        f"sent for review; {emitted - dispatched} were never reviewed."
+    )
+    if noun != _FILE_GROUP_NOUN:
+        return sentence
+    effort = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
+    if effort in SCAN_EFFORT_TIERS:
+        ran, advice = (
+            f" This scan ran at the {effort} effort level.",
+            _EFFORT_ADVICE.get(effort, ""),
+        )
+    elif effort:
+        ran, advice = (
+            f' BL_SCAN_EFFORT was set to "{effort}", which is not a level, so this scan used the default cap.',
+            "",
+        )
+    else:
+        ran, advice = "", "Set BL_SCAN_EFFORT higher to review more."
+    tail = " ".join(part for part in (ran.strip(), advice) if part)
+    return (
+        f"{sentence} BL_SCAN_EFFORT (low, standard, high) sets how many file groups "
+        f"a scan reviews. {tail} Coverage per effort level is described in the docs: "
+        f"{_SCAN_EFFORT_DOCS}"
+    )
+
+
+def _file_group_cap_bound(
+    coverage: Optional[List[Any]], scan_effort: Optional[str]
+) -> bool:
+    """Whether a file-group cap bound at a declared effort, so its warning names the level.
+
+    Read from the same facts `_truncation_sentence` uses, never from its wording: a cap that bound
+    on a file-group stage, at an effort level the table declares.
+    """
+    effort = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
+    if effort not in SCAN_EFFORT_TIERS:
+        return False
+    for raw in coverage or []:
+        record = _coverage_record(raw)
+        if not record or record.get("unit_noun") != _FILE_GROUP_NOUN:
+            continue
+        emitted, dispatched = record.get("emitted"), record.get("dispatched")
+        # A stage turned off dispatched nothing and its warning says so, without the level.
+        if (
+            isinstance(emitted, int)
+            and isinstance(dispatched, int)
+            and dispatched > 0
+            and emitted > dispatched
+        ):
+            return True
+    return False
+
+
+def _model_line(
+    model: str, scan_effort: Optional[str], *, states_the_level: bool
+) -> str:
+    """The `scan.messages` value: the model alone when another line names the level, else model and level."""
+    return model if states_the_level else _model_detail(model, scan_effort)
+
+
 def _coverage_sentences(
     *,
     noun: str,
@@ -809,26 +975,33 @@ def _coverage_sentences(
     completed: int,
     errored: int,
     unread: int = 0,
+    stage_label: Optional[str] = None,
+    scan_effort: Optional[str] = None,
 ) -> dict:
     """Human-readable coverage sentences for the stage: `summary`, and `truncation`/`loss` when they apply.
 
-    `truncation` fires only when the pre-cap `emitted` exceeded what was
-    dispatched -- a cap that BOUND is a choice worth disclosing. `loss` fires
-    when units were discarded unread, which is a defect, and is kept separate
-    so the two never read alike.
+    `truncation` fires when fewer units were dispatched than the pre-cap
+    `emitted`. A cap that BOUND is a choice worth disclosing. A cap of 0
+    (`dispatched == 0`) is a tier turning the stage off, and gets its own
+    sentence. `loss` fires when units were discarded unread, which is a defect,
+    and is kept separate so the two never read alike. A `stage_label` names the stage in the `summary` and
+    stage-off sentences; without one they say "this stage".
     """
     out: dict = {
         "summary": (
             f"Reviewed {completed - unread} of {dispatched} {noun}."
             if dispatched
-            else f"No {noun} were dispatched for this stage."
+            else f"No {noun} were dispatched for {_stage_name(stage_label)}."
         )
     }
-    if emitted is not None and emitted > dispatched:
+    if emitted and dispatched == 0:
+        # A cap of 0 is how a tier turns a stage off, not a budget that bound.
         out["truncation"] = (
-            f"The scan limit was reached: {dispatched} of {emitted} {noun} were "
-            f"sent for review; {emitted - dispatched} were never reviewed."
+            f"{_stage_name(stage_label, capitalize=True)} does not run at this scan "
+            f"effort level: none of the {emitted} {noun} were sent for review."
         )
+    elif emitted is not None and emitted > dispatched:
+        out["truncation"] = _truncation_sentence(noun, emitted, dispatched, scan_effort)
     lost = errored + unread
     if lost:
         parts = []
@@ -843,15 +1016,20 @@ def _coverage_sentences(
     return out
 
 
-def _coverage_messages(stages: List[Any]) -> List[dict]:
+def _coverage_messages(
+    stages: List[Any], scan_effort: Optional[str] = None
+) -> List[dict]:
     """``scan.messages`` entries disclosing what each stage actually covered.
 
     One ``info`` entry per stage saying how much of what it was given it
-    reviewed, a ``warn`` entry whenever that stage's cap actually bound, and a
-    ``warn`` entry whenever that stage's results are missing units whose
-    findings it could not read.
+    reviewed, a ``warn`` entry whenever that stage's cap bound or turned the
+    stage off, and a ``warn`` entry whenever that stage's results are missing
+    units whose findings it could not read. A scan-limit sentence identical to one
+    already written is dropped: the two file-group passes cap the same units, and
+    that is one fact.
     """
     messages: List[dict] = []
+    seen_warnings: set[str] = set()
     for raw in stages:
         record = _coverage_record(raw)
         if record is None or not isinstance(record.get("dispatched"), int):
@@ -871,14 +1049,25 @@ def _coverage_messages(stages: List[Any]) -> List[dict]:
             completed=record.get("completed") or 0,
             errored=record.get("errored") or 0,
             unread=record.get("unread") or 0,
+            stage_label=record.get("stage_label") or None,
+            scan_effort=scan_effort,
         )
         messages.append({"level": "info", "value": sentences["summary"]})
         # A cap that bound is a CHOICE; findings the pipeline produced and then
         # threw away because it could not read them is a DEFECT, and a report
         # must not let the two read alike by omitting the second.
-        for key in ("truncation", "loss"):
-            if key in sentences:
-                messages.append({"level": "warn", "value": sentences[key]})
+        # The review pass and the sibling pass cap the same file groups, so their
+        # identical warnings are one fact, reported once. The noun is in the sentence.
+        truncation = sentences.get("truncation")
+        if truncation and truncation not in seen_warnings:
+            messages.append({"level": "warn", "value": truncation})
+            seen_warnings.add(truncation)
+        if "loss" in sentences:
+            messages.append({"level": "warn", "value": sentences["loss"]})
+        # Optional info sentence after the summary: free text for humans, not a parse target.
+        detail = str(record.get("detail") or "").strip()
+        if detail:
+            messages.append({"level": "info", "value": detail})
     return messages or [{"level": "warn", "value": _COVERAGE_UNAVAILABLE}]
 
 
@@ -917,6 +1106,22 @@ class BlWriteSastReportInput(BaseModel):
         default=None,
         description="Coverage record of the triage fan-out over findings "
         "(context:<map>.coverage), disclosed in the report's scan.messages.",
+    )
+    discovery_units: Optional[Any] = Field(
+        default=None,
+        description="The discovery stage's file groups (context:<discover>.tool_responses), "
+        "fingerprinted in the report's scan.messages.",
+    )
+    scan_effort: Optional[str] = Field(
+        default=None,
+        description="The scan effort tier (low|standard|high) "
+        "(context:inputs.agent_platform_bl_security_context.scan_effort). Names "
+        "the effort on the `Model` row of every finding and in scan.messages, and "
+        "feeds the discovery fingerprint.",
+    )
+    tuner_answer: Optional[Any] = Field(
+        default=None,
+        description="The tuner's answer (context:tuner.final_answer), for the discovery fingerprint.",
     )
     known_findings: Optional[Any] = Field(
         default=None,
@@ -1022,6 +1227,21 @@ class _AnchorVerifier:
             _log.info("bl_anchor finding skipped", err=str(loop_err))
             return self.record(f, _ANCHOR_UNVERIFIED, _ANCHOR_RAISED)
 
+    def cached_if_allowed(self, path: str) -> Optional[str]:
+        return self.cache.get(path) if self.allowed(path) else None
+
+    async def verify_flows(self, findings: List[Finding]) -> None:
+        """Locate each step of every finding's ``flow``, through the same excerpt search as the anchor."""
+        for f in findings:
+            try:
+                for step in parse_flow(f.raw.get("flow")):
+                    if self.allowed(step.file):
+                        await self.read(step.file)
+                verify_flow(f.raw, self.cached_if_allowed, _find_excerpt_line)
+            except Exception as flow_err:
+                _log.info("bl_flow finding skipped", err=str(flow_err))
+                clear_flow_state(f.raw)
+
 
 class BlWriteSastReport(DuoBaseTool):
     name: str = "bl_write_sast_report"
@@ -1061,7 +1281,7 @@ class BlWriteSastReport(DuoBaseTool):
             be audited.
         * anything else (no quote, unreadable file, quote absent from the file) -> ``unverified``. The finding is
             KEPT with its claimed line - a sound security claim must survive a bad coordinate - but its description
-            says the line could not be matched.
+            says the line could not be matched, and its quote is left out of the report.
 
         Reads each unique file ONCE and IN FULL, via ``_read_file_fully`` -- a bare ``runReadFile`` would hand this
         check the first page only and it would relocate quotes onto lookalikes in that prefix. Best-effort: it MUST
@@ -1073,6 +1293,7 @@ class BlWriteSastReport(DuoBaseTool):
         verifier = verifier or _AnchorVerifier(self)
         for i, f in enumerate(findings):
             findings[i] = await verifier.check(f)
+        await verifier.verify_flows(findings)
         return verifier.counts
 
     async def _repair_path(self, file: str, listed: dict) -> str:
@@ -1109,14 +1330,27 @@ class BlWriteSastReport(DuoBaseTool):
         partial: bool = False,
         sources: Optional[dict] = None,
         reviewed_files: Optional[List[str]] = None,
+        discovery: str = "",
+        scan_effort: Optional[str] = None,
+        model: str = "",
     ) -> dict:
         """Build the report; `partial` sets `scan.partial_scan` to `{"mode": "differential"}`.
 
         Only a `target_files` scan is partial, as with diff-based GitLab Advanced SAST. Any scan with a known
         reviewed set lists it in `scan.reviewed_files` (GitLab honors it for BLSA only); `[]` means nothing was
-        reviewed and the field is omitted when the set is unknown.
+        reviewed and the field is omitted when the set is unknown. `model` is the `Model` value written on
+        every finding, with the effort from `scan_effort`. The `scan.messages` line names the model alone when
+        the discovery line or a bound file-group warning already states the level: the same fact is reported
+        once.
         """
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        model_row = _model_detail(model, scan_effort)
+        model_line = _model_line(
+            model,
+            scan_effort,
+            states_the_level=bool(discovery)
+            or _file_group_cap_bound(coverage, scan_effort),
+        )
         identity = {
             "id": _ANALYZER_ID,
             "name": _ANALYZER_NAME,
@@ -1166,6 +1400,12 @@ class BlWriteSastReport(DuoBaseTool):
                 # Never before the CWE: identifiers[0] is the primary identifier,
                 # and GitLab's vulnerability identity and tracking depend on it.
                 identifiers.extend(owasp_identifiers(cwe))
+            # Only code from the scanned files goes in the report: the file's own
+            # lines at the located anchor, never the model's quote, which may mix
+            # in code it read elsewhere. The ID and tracking above keep the quote.
+            src = (sources or {}).get(file) or ""
+            unverified = _anchor_status_of(f) == _ANCHOR_UNVERIFIED
+            excerpt = "" if unverified else _scanned_excerpt(src, f.excerpt, line)
             vuln = {
                 "id": vid,
                 "name": fallback_title(cwe, file),
@@ -1173,7 +1413,7 @@ class BlWriteSastReport(DuoBaseTool):
                     cwe=cwe,
                     file=file,
                     line=line,
-                    excerpt=f.excerpt,
+                    excerpt=excerpt,
                     body=body,
                     impact=model_impact(f.raw.get("impact")),
                 ),
@@ -1185,17 +1425,18 @@ class BlWriteSastReport(DuoBaseTool):
             solution = SOLUTIONS.get(cwe)
             if solution:
                 vuln["solution"] = solution
-            # The schema's own home for "an unsanitized excerpt of the affected
-            # source code" - the quote the check above was made against. Without
-            # it the verdict is unauditable downstream: a reader cannot re-derive
-            # `verified` from the report alone.
-            if f.excerpt:
-                vuln["raw_source_code_extract"] = f.excerpt
+            # The schema's home for "an unsanitized excerpt of the affected source
+            # code": the scanned file's own lines at the located anchor. Omitted
+            # when the finding is unverified or no lines are found there.
+            if excerpt:
+                vuln["raw_source_code_extract"] = excerpt
             # The model's own title, when it gave a usable one: it is written
             # for the customer. Otherwise the fixed title above stays.
             title = model_title(f.raw.get("title"))
             if title:
                 vuln["name"] = title
+            if model:
+                _add_model_row(vuln, model_row)
             # Only a scope_offset signature: GitLab matches on the highest-priority
             # algorithm present, and that ranks above hash and location.
             if signature:
@@ -1203,6 +1444,15 @@ class BlWriteSastReport(DuoBaseTool):
                 item = {"file": file, "start_line": line, "end_line": line}
                 item["signatures"] = [sig]
                 vuln["tracking"] = {"type": "source", "items": [item]}
+            # Every distinct located path to this finding's sink.
+            flows = code_flows_detail(f.raw)
+            if flows:
+                # Beside the Model row, never instead of it: `details` is a map of rows.
+                details = vuln.get("details")
+                vuln["details"] = {
+                    **(details if isinstance(details, dict) else {}),
+                    "code_flows": flows,
+                }
             _add_line_note(f, vuln)
             # Whether `location.start_line` was LOCATED or merely CLAIMED, and
             # WHICH triage clause let this finding survive, go to the log, not
@@ -1227,7 +1477,13 @@ class BlWriteSastReport(DuoBaseTool):
             # whether a cap discarded findings (see SCAN COVERAGE DISCLOSURE),
             # then how much of what it DID report is anchored at a located line
             # rather than a claimed one (see ANCHOR VERIFICATION).
-            "messages": _coverage_messages(coverage or [])
+            "messages": _coverage_messages(coverage or [], scan_effort)
+            + ([{"level": "info", "value": discovery}] if discovery else [])
+            + (
+                [{"level": "info", "value": f"{_MODEL_MESSAGE_PREFIX}{model_line}"}]
+                if model_line
+                else []
+            )
             + [_anchor_message(findings)],
         }
         if partial:
@@ -1249,6 +1505,9 @@ class BlWriteSastReport(DuoBaseTool):
         target_files: Optional[Any] = None,
         reviewed_units: Optional[Any] = None,
         known_findings: Optional[Any] = None,
+        discovery_units: Optional[Any] = None,
+        scan_effort: Optional[str] = None,
+        tuner_answer: Optional[Any] = None,
     ) -> str:
         known = _usable_known(known_findings)
         # Only the writer's own pinning may set these; the model's copies are not trusted.
@@ -1259,6 +1518,8 @@ class BlWriteSastReport(DuoBaseTool):
             if isinstance(f, dict)
         ]
         sources: dict = {}
+        for f in parsed:
+            clear_flow_state(f.raw)
         try:
             # Built inside the guard: its policy compiles the project's rules.
             verifier = _AnchorVerifier(self)
@@ -1312,12 +1573,29 @@ class BlWriteSastReport(DuoBaseTool):
                     for f in u.get("files") or []
                 }
             )
+        discovery = (
+            # A scoped scan skips discovery's tuner additions.
+            discovery_fingerprint(
+                discovery_units, scan_effort, None if partial else tuner_answer
+            )
+            if discovery_units is not None
+            else ""
+        )
+        if not discovery:
+            # No line is written; without this a missing or unreadable input looks like nothing to report.
+            _log.warning(
+                "bl_write_sast_report discovery line skipped",
+                reason="missing" if discovery_units is None else "unreadable",
+            )
         report = self._build_report(
             parsed,
             coverage,
             partial=partial,
             sources=sources,
             reviewed_files=reviewed,
+            discovery=discovery,
+            scan_effort=scan_effort,
+            model=_model_name(),
         )
         contents = json.dumps(report, ensure_ascii=False, indent=2)
 

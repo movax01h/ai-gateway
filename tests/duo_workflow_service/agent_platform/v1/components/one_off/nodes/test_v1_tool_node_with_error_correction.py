@@ -3,11 +3,12 @@
 # pylint: disable=file-naming-for-tests,import-outside-toplevel
 
 import json
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from pydantic import ValidationError
+from langchain_core.tools import BaseTool
+from pydantic import ValidationError, create_model
 
 from duo_workflow_service.agent_platform.utils.exceptions import (
     ToolBlockedByAdministratorError,
@@ -31,7 +32,15 @@ from duo_workflow_service.agent_platform.v1.components.one_off.ui_log import (
 from duo_workflow_service.agent_platform.v1.state import FlowStateKeys, IOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.security.prompt_security import SecurityException
+from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
+from duo_workflow_service.tools.web_search import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
+    AgentCoreWebSearch,
+)
+from lib.context import current_tool_call_id, current_tool_call_name
 from lib.internal_events.event_enum import EventEnum
+from tests.duo_workflow_service.tools.test_web_search import _response
 
 V1_MODULE = (
     "duo_workflow_service.agent_platform.v1"
@@ -271,6 +280,28 @@ class TestToolNodeWithErrorCorrectionRun:
             ui_history_one_off.log.success.call_args.kwargs["message_id"]
             == mock_tool_call["id"]
         )
+
+    @pytest.mark.asyncio
+    async def test_run_runs_the_tool_as_the_current_tool_call(
+        self,
+        tool_node_with_error_correction,
+        flow_state_with_tool_calls_one_off,
+        mock_tool,
+        mock_tool_call,
+    ):
+        current_calls = []
+
+        async def record_current_call(_tool_call):
+            current_calls.append(
+                (current_tool_call_id.get(), current_tool_call_name.get())
+            )
+            return "Tool execution result"
+
+        mock_tool.ainvoke = AsyncMock(side_effect=record_current_call)
+
+        await tool_node_with_error_correction.run(flow_state_with_tool_calls_one_off)
+
+        assert current_calls == [(mock_tool_call["id"], mock_tool.name)]
 
     @pytest.mark.asyncio
     async def test_run_unwraps_tool_message_result(
@@ -1120,3 +1151,146 @@ class TestToolNodeWithErrorCorrectionMergeRequestCreated:
         assert reported.property == "4242"
         assert reported.value == flow_id
         assert reported.extra["merge_request_iid"] == 7
+
+
+class TestToolNodeWithErrorCorrectionToolOptions:
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures(
+        "mock_tool_monitoring", "mock_prompt_security", "mock_logger"
+    )
+    async def test_flow_tool_options_reach_the_tool_instead_of_the_model_args(
+        self,
+        component_name,
+        mock_tool,
+        flow_id,
+        flow_type,
+        ui_history_one_off,
+        mock_internal_event_client,
+        tool_calls_key,
+        tool_responses_key,
+        execution_result_key,
+        conversation_history_key,
+    ):
+        mock_tool.name = "test_tool"
+        mock_tool.get_input_schema.return_value = create_model(
+            "ToolInput", project_id=(str, ...), ref=(str, "main")
+        )
+        toolset = Toolset(
+            pre_approved={"test_tool"},
+            all_tools={"test_tool": mock_tool},
+            tool_options={"test_tool": {"project_id": WORKFLOW_PROJECT_ID_OPTION}},
+            project={"id": 6},
+        )
+        node = ToolNodeWithErrorCorrection(
+            name="test_tool_node",
+            component_name=component_name,
+            toolset=toolset,
+            ui_history=ui_history_one_off,
+            max_correction_attempts=3,
+            tool_calls_key=tool_calls_key,
+            tool_responses_key=tool_responses_key,
+            execution_result_key=execution_result_key,
+            conversation_history_key=conversation_history_key,
+            tracker=ToolEventTracker(
+                flow_id=flow_id,
+                flow_type=flow_type,
+                internal_event_client=mock_internal_event_client,
+            ),
+        )
+        tool_call = {"name": "test_tool", "args": {"project_id": "999"}, "id": "c1"}
+        state = {
+            "status": "execution",
+            FlowStateKeys.CONVERSATION_HISTORY: {
+                component_name: [AIMessage(content="", tool_calls=[tool_call])]
+            },
+            "ui_chat_log": [],
+            "context": {},
+        }
+
+        await node.run(state)
+
+        mock_tool.ainvoke.assert_called_once_with(
+            {**tool_call, "args": {"project_id": "6"}, "type": "tool_call"}
+        )
+
+
+class TestToolNodeWithErrorCorrectionWebSearchLimit:
+    @pytest.fixture(name="web_search")
+    def web_search_fixture(self):
+        tool = MagicMock(AgentCoreWebSearch)
+        tool.name = "web_search"
+        tool.ainvoke = AsyncMock(return_value="results")
+        return tool
+
+    @pytest.fixture(name="other_tool")
+    def other_tool_fixture(self):
+        tool = Mock(spec=BaseTool)
+        tool.name = "a"
+        tool.ainvoke = AsyncMock(return_value="tool a")
+        return tool
+
+    @pytest.fixture(name="mock_toolset")
+    def mock_toolset_fixture(self, web_search, other_tool):
+        return Toolset(
+            pre_approved=set(),
+            all_tools={"web_search": web_search, "a": other_tool},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("earlier", "current", "expected_skipped"),
+        [
+            ([], ["web_search"] * 6 + ["a"], [5]),
+            (
+                [*_response("r1", *["web_search"] * 5), HumanMessage("Try again")],
+                ["web_search", "a"],
+                [],
+            ),
+        ],
+        ids=["over_limit_other_tool_still_runs", "limit_resets_after_feedback"],
+    )
+    async def test_searches_past_the_request_limit_are_skipped(
+        self,
+        tool_node_with_error_correction,
+        component_name,
+        ui_history_one_off,
+        web_search,
+        other_tool,
+        earlier,
+        current,
+        expected_skipped,
+    ):
+        response = _response("now", *current)[0]
+        state = {
+            "status": "execution",
+            FlowStateKeys.CONVERSATION_HISTORY: {component_name: [*earlier, response]},
+            "ui_chat_log": [],
+            "context": {},
+        }
+
+        result = await tool_node_with_error_correction.run(state)
+
+        tool_messages = result[FlowStateKeys.CONVERSATION_HISTORY][component_name][
+            len(earlier) + 1 : -1
+        ]
+        assert [
+            index
+            for index, message in enumerate(tool_messages)
+            if message.content == SEARCH_LIMIT_REACHED_NOTICE
+        ] == expected_skipped
+        assert (
+            SUCCESS_SENTINEL
+            in result[FlowStateKeys.CONVERSATION_HISTORY][component_name][-1].content
+        )
+        assert web_search.ainvoke.await_count == current.count("web_search") - len(
+            expected_skipped
+        )
+        assert other_tool.ainvoke.await_count == current.count("a")
+        skip_cards = [
+            call
+            for call in ui_history_one_off.log.error.call_args_list
+            if call.kwargs.get("message") == SEARCH_LIMIT_REACHED_CARD_TEXT
+        ]
+        assert [call.kwargs["message_id"] for call in skip_cards] == [
+            response.tool_calls[index]["id"] for index in expected_skipped
+        ]

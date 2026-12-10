@@ -17,7 +17,7 @@ from typing import (
 
 import structlog
 import yaml
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, PrivateAttr, model_validator
 
 from ai_gateway.prompts.config.base import InMemoryPromptConfig
 from ai_gateway.response_schemas.config import InlineResponseSchemaConfig
@@ -29,6 +29,9 @@ from duo_workflow_service.agent_platform.v1.components import (
 )
 from duo_workflow_service.agent_platform.v1.components.prompt_reference import (
     prompt_reference_of,
+)
+from duo_workflow_service.agent_platform.v1.flows.tools_config import (
+    parse_component_tools,
 )
 from lib.feature_roots import default_features_dir
 from lib.version import resolve_version
@@ -221,6 +224,36 @@ class BaseFlowConfig(BaseModel):
         """
         self._config_id = flow_id
         self._config_version = version
+
+    @model_validator(mode="after")
+    def _reject_invalid_tools_entries(self) -> Self:
+        """Reject a ``tools:`` entry that is not a valid selector, so the flow fails when the request arrives."""
+        for comp in self.components:
+            parse_component_tools(comp)
+        return self
+
+    @model_validator(mode="after")
+    def _reject_mixed_tool_keys(self) -> Self:
+        """Reject a flow whose components use both ``tools:`` and ``toolset:``.
+
+        An ``AgentComponent`` with neither key counts as ``toolset:`` in every environment: ``v1`` treats it as
+        ``toolset: []``, and ``experimental`` can't build it without a toolset. Only the components the author wrote
+        count, because ``include`` adds its subagents when the graph is built.
+        """
+        tools = [comp.get("name") for comp in self.components if "tools" in comp]
+        toolset = [
+            comp.get("name")
+            for comp in self.components
+            if "toolset" in comp
+            or (comp.get("type") == "AgentComponent" and "tools" not in comp)
+        ]
+        if tools and toolset:
+            raise ValueError(
+                'A flow can use "tools" or "toolset" in its components, not both: '
+                f'"tools" in {tools}, "toolset" in {toolset}. '
+                'An AgentComponent with neither key counts as "toolset".'
+            )
+        return self
 
     @property
     def config_id(self) -> Optional[str]:

@@ -1,9 +1,10 @@
 name: "Slack Assistant"
 description: |
   API-only agent for Duo in Slack. Answers questions, searches and reads
-  GitLab data, and creates issues and comments. Delegates coding requests
-  to a specialist agent instead of handling them itself. Runs without a
-  repository, shell, or local files.
+  GitLab data, creates and updates work items and merge requests, adds
+  comments and resolves threads. Delegates coding requests to a specialist
+  agent instead of handling them itself. Runs without a repository, shell,
+  or local files.
 product_group: agent_foundations
 version: "experimental"
 environment: chat
@@ -43,13 +44,14 @@ components:
         name:
           - "gitlab_api_get"
           - "gitlab_graphql"
-          - "create_work_item"
-          - "create_work_item_note"
-          - "create_merge_request_note"
-          - "update_work_item"
-          - "update_merge_request"
           - "todo_write"
           - "start_flow"
+          - "web_search"
+          # These have no native tool, so DWS skips them when Rails sends no GitLab MCP server.
+          - "save_work_item"
+          - "save_note"
+          - "save_merge_request"
+          - "get_mcp_server_version"
     ui_log_events:
       - "on_agent_reasoning"
       - "on_tool_execution_success"

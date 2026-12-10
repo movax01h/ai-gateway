@@ -13,6 +13,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
 )
 from duo_workflow_service.entities import MessageTypeEnum, ToolInfo, ToolStatus
 from duo_workflow_service.entities.server_tool_blocks import BLOCKED_WEBSITE_MESSAGE
+from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 
 
 class TestUILogWriterAgentTools:
@@ -75,6 +76,42 @@ class TestUILogWriterAgentTools:
         assert args.record["tool_info"] == ToolInfo(
             name=mock_tool.name, args=tool_call_args, tool_response=tool_response
         )
+
+    def test_log_success_adds_display_sources(self, ui_log_writer, mock_callback):
+        links = [{"title": "GitLab Docs", "url": "https://docs.gitlab.com/"}]
+        tool = Mock(spec=DuoBaseTool)
+        tool.name = "web_search"
+        tool.display_sources.return_value = links
+
+        ui_log_writer.success(
+            tool=tool,
+            tool_call_args={"query": "gitlab"},
+            event=UILogEventsAgent.ON_TOOL_EXECUTION_SUCCESS,
+            message="Searched the web for: gitlab",
+            tool_response="search output",
+        )
+
+        args = mock_callback.call_args[0][0]
+        assert args.record["tool_info"]["sources"] == links
+        tool.display_sources.assert_called_once_with("search output")
+
+    def test_log_success_omits_empty_display_sources(
+        self, ui_log_writer, mock_callback
+    ):
+        tool = Mock(spec=DuoBaseTool)
+        tool.name = "web_search"
+        tool.display_sources.return_value = []
+
+        ui_log_writer.success(
+            tool=tool,
+            tool_call_args={"query": "gitlab"},
+            event=UILogEventsAgent.ON_TOOL_EXECUTION_SUCCESS,
+            message="Searched the web for: gitlab",
+            tool_response="search output",
+        )
+
+        args = mock_callback.call_args[0][0]
+        assert "sources" not in args.record["tool_info"]
 
     def test_log_success_with_message(self, ui_log_writer, mock_tool, mock_callback):
         """Test the success method with a custom message."""

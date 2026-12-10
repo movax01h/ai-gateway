@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, SecretStr
 
 EMBEDDING_MODEL_NAME = "embedding"
 
@@ -9,11 +9,11 @@ class EmbeddingsRequest(BaseModel):
         identifier: str
         name: str | None = None
         endpoint: str | None = None
-        api_key: str | None = None
+        api_key: SecretStr | None = None
 
     model_metadata: ModelMetadata
     contents: list[str]
-    dimensions: int | None = None
+    dimensions: int | None = Field(default=None, gt=0)
     litellm_drop_params: bool | None = None
 
 

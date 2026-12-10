@@ -166,8 +166,11 @@ class GraphQLTipRails(InMemoryRails):
         return config
 
 
-def gitlab_savers(rails: Optional[InMemoryRails] = None) -> SaverFactory:
-    """A fresh `GitLabWorkflow` per request, all on one in-memory GitLab."""
+def gitlab_savers(
+    rails: Optional[InMemoryRails] = None,
+    on_session_stopped: Optional[Callable[[], None]] = None,
+) -> SaverFactory:
+    """A fresh `GitLabWorkflow` per request, all on one in-memory GitLab, each told `on_session_stopped`."""
     served_by = rails or InMemoryRails()
 
     def saver() -> BaseCheckpointSaver:
@@ -176,6 +179,7 @@ def gitlab_savers(rails: Optional[InMemoryRails] = None) -> SaverFactory:
             workflow_id="1",
             workflow_type=MagicMock(),
             workflow_config=cast(WorkflowConfig, served_by.workflow_config()),
+            on_session_stopped=on_session_stopped,
             internal_event_client=MagicMock(),
             billing_event_service=MagicMock(),
         )

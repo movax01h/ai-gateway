@@ -106,6 +106,7 @@ from ai_gateway.prompts.bind_tools_cache import BindToolsCacheProtocol
 from ai_gateway.prompts.caching import (
     CACHE_CONTROL_INJECTION_POINTS_KEY,
     CacheControlInjectionPointsConverter,
+    caches_conversation_history,
     default_cache_control_injection_points,
     filter_cache_control_injection_points,
     merges_system_messages,
@@ -1165,16 +1166,21 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             **(model_metadata.to_params() if model_metadata else {}),
         }
 
+        llm_definition = model_metadata.llm_definition if model_metadata else None
+
         if (
             CACHE_CONTROL_INJECTION_POINTS_KEY not in model_kwargs
             and has_prompt
             and should_inject_default_cache_control(model_class_provider, model_kwargs)
         ):
             model_kwargs[CACHE_CONTROL_INJECTION_POINTS_KEY] = (
-                default_cache_control_injection_points(system_prefix_index)
+                default_cache_control_injection_points(
+                    system_prefix_index,
+                    cache_history=caches_conversation_history(llm_definition),
+                )
             )
 
-        filter_cache_control_injection_points(model_kwargs)
+        filter_cache_control_injection_points(model_kwargs, llm_definition)
 
         return model_kwargs
 

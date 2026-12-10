@@ -10,6 +10,7 @@ from ai_gateway.prompts import BasePromptRegistry
 from ai_gateway.response_schemas.base import BaseResponseSchemaRegistry
 from duo_workflow_service.agent_platform.constants import (
     END_NODE_STEPS,
+    RECURSION_LIMIT,
 )
 from duo_workflow_service.agent_platform.v1.catalog import CatalogItems
 from duo_workflow_service.agent_platform.v1.chat_engine.graph_builder import (
@@ -25,6 +26,7 @@ from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     FlowConfig,
     PartialFlowConfig,
 )
+from duo_workflow_service.agent_platform.v1.routers.router import Router
 from duo_workflow_service.agent_platform.v1.state import FlowState
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.state import WorkflowStatusEnum
@@ -139,7 +141,7 @@ def test_declared_routers_attach_exactly_as_declared(builder):
     with (
         _node_components(),
         patch(f"{_PARENT_MODULE}.StateGraph"),
-        patch(f"{_PARENT_MODULE}.Router") as router_class,
+        patch(f"{_PARENT_MODULE}.Router", wraps=Router) as router_class,
     ):
         builder.build(config)
 
@@ -176,11 +178,7 @@ def test_declared_routers_attach_exactly_as_declared(builder):
     ],
 )
 def test_a_graph_where_every_reachable_component_can_end_is_built(builder, config):
-    with (
-        _node_components(),
-        patch(f"{_PARENT_MODULE}.StateGraph"),
-        patch(f"{_PARENT_MODULE}.Router"),
-    ):
+    with _node_components(), patch(f"{_PARENT_MODULE}.StateGraph"):
         builder.build(config)
 
 
@@ -238,7 +236,7 @@ def test_a_component_that_cannot_reach_end_is_rejected_before_any_router_attache
     with (
         _node_components(),
         patch(f"{_PARENT_MODULE}.StateGraph"),
-        patch(f"{_PARENT_MODULE}.Router") as router_class,
+        patch.object(Router, "attach") as attach,
     ):
         with pytest.raises(
             ValueError,
@@ -246,15 +244,19 @@ def test_a_component_that_cannot_reach_end_is_rejected_before_any_router_attache
         ):
             builder.build(config)
 
-    router_class.assert_not_called()
+    attach.assert_not_called()
 
 
-def test_the_router_pass_needs_an_entry_point(builder):
-    """``build`` refuses this first; the walk needs a start, so the pass refuses it too."""
-    config = _config(flow={})
+def test_a_chat_loop_that_can_end_keeps_the_flat_limit(builder):
+    """The loop check runs in ``build``, so the chat builder keeps the floor like any other."""
+    config = _components(
+        "agent", routers=[_conditional("agent", {"retry": "agent", "done": "end"})]
+    )
 
-    with pytest.raises(ValueError, match="entry_point is not defined"):
-        builder._build_routers(config, {}, Mock(spec=StateGraph))
+    with _node_components():
+        builder.build(config)
+
+    assert builder.derived_recursion_limit() == RECURSION_LIMIT
 
 
 @pytest.mark.asyncio
@@ -289,7 +291,7 @@ async def test_a_completed_chat_partial_config_builds_and_ends_its_turn(builder)
     with _node_components():
         graph = builder.build(authored.to_config())
 
-    # The chat builder overrides `_build_routers`, so check that it still counts the nodes.
+    # The chat builder checks the edges before the routers attach, so check that it still counts the nodes.
     assert builder.derived_recursion_limit() == 1 + END_NODE_STEPS
 
     result = await graph.compile().ainvoke(

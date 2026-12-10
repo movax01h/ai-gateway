@@ -1,12 +1,15 @@
+import asyncio
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_core.tools import ToolException
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
+from structlog.testing import capture_logs
 
 from ai_gateway.prompts.config.base import InMemoryPromptConfig
 from ai_gateway.prompts.config.template import Template
@@ -32,15 +35,33 @@ from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     PartialFlowConfig,
 )
 from duo_workflow_service.agent_platform.v1.state import FlowStateKeys
+from duo_workflow_service.audit_events.context import audit_collector_context
+from duo_workflow_service.audit_events.event_types import (
+    SessionEndedEvent,
+    UserInputReceivedEvent,
+)
+from duo_workflow_service.checkpointer.gitlab_workflow import GitLabWorkflow
 from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     WorkflowStatusEventEnum,
 )
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.state import MessageTypeEnum, WorkflowStatusEnum
+from duo_workflow_service.errors.typing import (
+    InvalidRequestException,
+)
+from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
+from duo_workflow_service.gitlab.mailbox import MAILBOX_CAPABILITY, MailboxListError
 from duo_workflow_service.workflows.abstract_workflow import GraphInvocation
+from duo_workflow_service.workflows.type_definitions import (
+    AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+    AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+)
+from lib.context import client_capabilities, gitlab_version
 from lib.events import GLReportingEventContext
 from tests.duo_workflow_service.agent_platform.v1.chat_engine.chat_session import (
+    ChatRequest,
     ChatSession,
+    Killed,
     tool_after_each_user_message,
     tool_then_done,
 )
@@ -53,6 +74,12 @@ from tests.duo_workflow_service.agent_platform.v1.chat_engine.template_chat impo
 from tests.duo_workflow_service.checkpointer.in_memory_rails import (
     GraphQLTipRails,
     InMemoryRails,
+)
+from tests.duo_workflow_service.checkpointer.mailbox_rails import (
+    DIE_AFTER,
+    DIE_BEFORE,
+    GraphQLTipMailboxRails,
+    MailboxRails,
 )
 
 _SESSION = "chat-session-1"
@@ -180,6 +207,8 @@ def enter_fixture(mock_checkpointer, mock_state_graph):
     hands the graph nothing: ``run`` records why in ``last_error`` and returns.
     """
     component = MagicMock(spec=BaseComponent)
+    component.name = "chat_agent"
+    component.inputs = []  # A real router revalidates the components it joins.
     component.__entry_hook__.return_value = "chat_agent#agent"
     component.max_iterations.return_value = 1
     component.graph_steps.side_effect = lambda added_nodes: added_nodes
@@ -211,7 +240,6 @@ def enter_fixture(mock_checkpointer, mock_state_graph):
             "duo_workflow_service.agent_platform.v1.flows.graph_builder.load_component_class",
             return_value=MagicMock(return_value=component),
         ),
-        patch("duo_workflow_service.agent_platform.v1.flows.graph_builder.Router"),
         patch(
             "duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure",
             AsyncMock(return_value=tools_registry),
@@ -289,6 +317,40 @@ def test_chat_flow_wires_allow_agent_to_request_user_into_the_builder(
     assert (
         mock_builder_class.call_args.kwargs["allow_agent_to_request_user"] is expected
     )
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+@pytest.mark.parametrize(
+    "entry", ["_first_message_state", "_message_input", "_recovery_input"]
+)
+@pytest.mark.parametrize(
+    "bound",
+    [
+        None,
+        {
+            "workspace_agents": [
+                {"name": "tester", "description": "Runs tests.", "prompt": "Run tests."}
+            ]
+        },
+    ],
+    ids=["nothing bound", "bound"],
+)
+def test_every_entry_saves_the_catalog_items_it_bound(user, entry, bound):
+    """A branch forked from a checkpoint without the agents keeps them.
+
+    A failed pull binds nothing, so nothing is saved and the next turn pulls again.
+    """
+    flow = _chat_flow(user)
+    if bound is not None:
+        flow._catalog_items = flow._catalog_items.with_workspace_agents(
+            bound["workspace_agents"]
+        )
+
+    built = getattr(flow, entry)("next", ["next"])
+    update = built.update if isinstance(built, Command) else built
+
+    assert ("ai_catalog" in update) is (bound is not None)
+    assert update.get("ai_catalog") == bound
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
@@ -782,6 +844,23 @@ class TestAMessageIsDeliveredOnce:
         assert model.calls == []
 
     @pytest.mark.asyncio
+    async def test_a_blank_message_is_rejected_before_its_context_is_read(
+        self, flow, compiled, model
+    ):
+        """A context that can't be read fails the session, so the message is checked first."""
+        with (
+            patch.object(
+                flow,
+                "_process_additional_context",
+                side_effect=ValueError("a bad envelope"),
+            ),
+            pytest.raises(EntryRejectedException, match="isn't blank"),
+        ):
+            await _turn(flow, compiled, WorkflowStatusEventEnum.START, "   ")
+
+        assert model.calls == []
+
+    @pytest.mark.asyncio
     async def test_a_blank_follow_up_is_rejected_instead_of_starting_a_turn(
         self, flow, compiled, model
     ):
@@ -866,3 +945,877 @@ def test_chat_flow_wires_the_web_search_denylist_into_the_builder(
         flow._graph_builder(Mock(spec=ToolsRegistry))
 
     assert mock_builder_class.call_args.kwargs["web_search_blocked_domains"] == expected
+
+
+_FIRST = "MARKER-first-message"
+_SECOND = "MARKER-second-message"
+# The saves of a turn: 1 the input, 2 the step before the agent, 3 the first one that holds the message. A turn of
+# one step has two more, and a turn of the agent, a tool and the agent again has five more.
+_CARRYING_SAVE = 3
+_SAVES_IN_A_TURN_OF_ONE_STEP = 5
+_SAVES_IN_A_TOOL_TURN = 8
+
+
+@pytest.fixture(name="mailbox")
+def mailbox_fixture():
+    """GitLab declares the mailbox for the session."""
+    capabilities = client_capabilities.set({MAILBOX_CAPABILITY})
+    version = gitlab_version.set("19.7.0")
+    yield
+    client_capabilities.reset(capabilities)
+    gitlab_version.reset(version)
+
+
+@pytest.fixture(name="rails")
+def rails_fixture() -> MailboxRails:
+    return MailboxRails()
+
+
+@pytest.fixture(
+    name="rails_on_either_tip",
+    params=[MailboxRails, GraphQLTipMailboxRails],
+    ids=["tip read over REST", "tip from the workflow config"],
+)
+def rails_on_either_tip_fixture(request: pytest.FixtureRequest) -> MailboxRails:
+    """For the runs that read the tip again: a reconnect, and the error entry of a failed run."""
+    return request.param()
+
+
+# The two kills of the sweep that leave GitLab with the first turn's input checkpoint and nothing else.
+_ONLY_THE_INPUT_CHECKPOINT_IS_STORED = {(1, DIE_AFTER), (2, DIE_BEFORE)}
+
+
+def _delivered_once(
+    session: ChatSession, rails: MailboxRails, text: str, message_id: str
+) -> None:
+    """No model call read the message twice, the newest checkpoint holds it once, and GitLab consumed it with a
+    checkpoint that holds it."""
+    assert max(session.times_read(text)) == 1, session.times_read(text)
+    assert rails.renders(text) == 1
+    assert rails.status_of(message_id) == "consumed"
+    assert rails.violations == []
+    assert rails.lost_messages() == []
+
+
+def _save_bodies(rails: MailboxRails) -> list[dict[str, Any]]:
+    return [
+        body
+        for method, path, body in rails.requests
+        if method == "POST" and path.split("?")[0].endswith("/checkpoints")
+    ]
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container", "mailbox")
+class TestAMailboxMessageIsDeliveredOnce:
+    """With the mailbox, a run takes its messages from the queued rows, and the save of the first checkpoint that holds
+    a message consumes its row."""
+
+    @pytest.mark.asyncio
+    async def test_a_queued_message_is_delivered_and_consumed_with_its_checkpoint(
+        self, rails
+    ):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails)
+
+        request = await session.request("created", _FIRST)
+
+        assert request.last_error is None
+        assert request.conversations() == [[_FIRST]]
+        assert request.user_entries() == [_FIRST]
+        assert rails.list_calls() == 1
+        assert len(rails.saves) == _SAVES_IN_A_TURN_OF_ONE_STEP
+        assert [
+            number
+            for number, save in enumerate(rails.saves, start=1)
+            if save.consumed_message_ids == (message,)
+        ] == [_CARRYING_SAVE]
+        assert rails.status_events == ["start", "require_input"]
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    async def test_the_goal_only_says_that_the_entry_brings_a_message(self, rails):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails)
+
+        request = await session.request("created", "another text")
+
+        # The model and the transcript get the queued message. The goal stays what the flow's prompt reads as the
+        # goal.
+        assert request.conversations() == [[_FIRST]]
+        assert request.user_entries() == [_FIRST]
+        assert rails.stored()[-1]["checkpoint"]["channel_values"]["context"][
+            "goal"
+        ] == ("another text")
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    async def test_two_queued_messages_are_delivered_in_order_and_consumed_together(
+        self, rails
+    ):
+        first, second = rails.queue(_FIRST), rails.queue(_SECOND)
+        session = ChatSession(rails)
+
+        request = await session.request("created", _SECOND)
+
+        [[rendered]] = request.conversations()
+        assert rendered.index(_FIRST) < rendered.index(_SECOND)
+        assert request.user_entries() == [_FIRST, _SECOND]
+        assert rails.consumed_message_ids_sent() == [(200, (first, second))]
+        _delivered_once(session, rails, _FIRST, first)
+        _delivered_once(session, rails, _SECOND, second)
+
+    @pytest.mark.asyncio
+    async def test_a_goal_that_is_one_of_the_queued_messages_logs_no_mismatch(
+        self, rails
+    ):
+        rails.queue(_FIRST)
+        rails.queue(_SECOND)
+
+        with capture_logs() as logs:
+            await ChatSession(rails).request("created", _SECOND)
+
+        assert not [log for log in logs if "The request's goal" in log["event"]]
+
+    @pytest.mark.asyncio
+    async def test_a_goal_that_is_none_of_the_queued_messages_is_logged(self, rails):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails)
+
+        with capture_logs() as logs:
+            request = await session.request("created", "another text")
+
+        assert request.user_entries() == [_FIRST]
+        [logged] = [
+            log
+            for log in logs
+            if log["event"]
+            == "The request's goal is none of the queued mailbox messages"
+        ]
+        assert logged["queued_messages"] == 1
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    async def test_a_follow_up_with_a_blank_goal_delivers_its_queued_message(
+        self, rails
+    ):
+        rails.queue(_FIRST)
+        session = ChatSession(rails)
+        await session.request("created", _FIRST)
+        follow_up = rails.queue(_SECOND)
+
+        # The rows are the turn's messages, so a goal the turn never delivers isn't checked.
+        request = await session.request("input_required", "   ")
+
+        assert request.last_error is None
+        assert request.user_entries() == [_FIRST, _SECOND]
+        _delivered_once(session, rails, _SECOND, follow_up)
+
+    @pytest.mark.asyncio
+    async def test_in_a_turn_of_several_steps_the_message_is_named_once(self, rails):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails, tools=True)
+
+        request = await session.request("created", _FIRST, respond=tool_then_done)
+
+        assert len(request.conversations()) == 2
+        assert len(rails.saves) == _SAVES_IN_A_TOOL_TURN
+        assert [
+            number
+            for number, save in enumerate(rails.saves, start=1)
+            if save.consumed_message_ids
+        ] == [_CARRYING_SAVE]
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    async def test_a_follow_up_turn_takes_its_own_message(self, rails):
+        first = rails.queue(_FIRST)
+        session = ChatSession(rails)
+        await session.request("created", _FIRST)
+        second = rails.queue(_SECOND)
+
+        request = await session.request("input_required", _SECOND)
+
+        assert request.conversations() == [[_FIRST, "answer", _SECOND]]
+        assert request.user_entries() == [_FIRST, _SECOND]
+        assert rails.consumed_message_ids_sent() == [(200, (first,)), (200, (second,))]
+        assert rails.list_calls() == 2
+        _delivered_once(session, rails, _FIRST, first)
+        _delivered_once(session, rails, _SECOND, second)
+
+    @pytest.mark.asyncio
+    async def test_each_delivered_message_is_audited_as_user_input(self, rails):
+        rails.queue(_FIRST)
+        rails.queue(_SECOND)
+        collector = Mock()
+        token = audit_collector_context.set(collector)
+        try:
+            await ChatSession(rails).request("created", _SECOND)
+        finally:
+            audit_collector_context.reset(token)
+
+        assert [
+            (event.input_type, event.content, event.content_length)
+            for event in (call.args[0] for call in collector.capture.call_args_list)
+            if isinstance(event, UserInputReceivedEvent)
+        ] == [
+            ("mailbox_message", _FIRST, len(_FIRST)),
+            ("mailbox_message", _SECOND, len(_SECOND)),
+        ]
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container", "mailbox")
+class TestAGatewayThatDiesLeavesTheMessageQueued:
+    """A message stays queued until GitLab stored a checkpoint that holds it, so the next request finds it again."""
+
+    @pytest.fixture(name="rails")
+    def rails_fixture(self, rails_on_either_tip: MailboxRails) -> MailboxRails:
+        return rails_on_either_tip
+
+    @pytest.mark.asyncio
+    async def test_killed_in_its_first_model_call_the_reconnect_gets_the_message_again(
+        self, rails
+    ):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails)
+
+        killed = await session.request("created", _FIRST, kill_on_call=1)
+
+        assert isinstance(killed.last_error, Killed)
+        assert rails.status_of(message) == "queued"
+        assert rails.consumed_message_ids_sent() == []
+
+        # The client reconnects with no message.
+        retry = await session.request("running")
+
+        assert retry.last_error is None
+        assert retry.conversations() == [[_FIRST]]
+        assert retry.user_entries() == [_FIRST]
+        assert rails.consumed_message_ids_sent() == [(200, (message,))]
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    async def test_killed_after_the_save_that_consumed_the_message_the_reconnect_gets_nothing_again(
+        self, rails
+    ):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails, tools=True)
+
+        killed = await session.request(
+            "created", _FIRST, respond=tool_then_done, kill_on_call=2
+        )
+        assert isinstance(killed.last_error, Killed)
+        assert rails.status_of(message) == "consumed"
+
+        retry = await session.request("running", respond=tool_then_done)
+
+        assert retry.last_error is None
+        assert rails.list_calls() == 2
+        assert rails.consumed_message_ids_sent() == [(200, (message,))]
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "save,moment",
+        [
+            (save, moment)
+            for save in range(1, _SAVES_IN_A_TOOL_TURN + 1)
+            for moment in (DIE_BEFORE, DIE_AFTER)
+            if (save, moment) not in _ONLY_THE_INPUT_CHECKPOINT_IS_STORED
+        ],
+    )
+    async def test_killed_at_any_save_of_a_turn_the_message_is_read_once(
+        self, rails, save, moment
+    ):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails, tools=True)
+
+        await session.request(
+            "created", _FIRST, respond=tool_then_done, faults={save: moment}
+        )
+        assert rails.dead
+
+        await session.finish_turn(_FIRST, respond=tool_then_done)
+
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    async def test_killed_with_only_the_input_checkpoint_stored_the_message_stays_queued(
+        self, rails
+    ):
+        """A session whose only checkpoint is the first turn's input checkpoint takes no reconnect today, with or
+        without the mailbox: one with no message fails, and one with the message is rejected as a turn in progress.
+        So this only says what the mailbox owes here: the message is not consumed and not lost."""
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails, tools=True)
+
+        save, moment = sorted(_ONLY_THE_INPUT_CHECKPOINT_IS_STORED)[0]
+        await session.request(
+            "created", _FIRST, respond=tool_then_done, faults={save: moment}
+        )
+
+        assert [stored["metadata"]["source"] for stored in rails.stored()] == ["input"]
+        assert rails.status_of(message) == "queued"
+        assert rails.consumed_message_ids_sent() == []
+        assert rails.violations == []
+
+
+def _hands_back(
+    rails: MailboxRails, message_id: str, then: Optional[Callable[[], None]] = None
+) -> Callable[[int], None]:
+    """Hand the message back while the first model call runs, as a stop of the session does, and run `then` while the
+    second one runs."""
+
+    def before_call(number: int) -> None:
+        if number == 1:
+            rails.hand_back(message_id)
+        if number == 2 and then is not None:
+            then()
+
+    return before_call
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container", "mailbox")
+class TestARunThatFailsOnTheMailbox:
+    """A failed run stores its error entry with a state update, which names no message, on top of what the run saved."""
+
+    @pytest.fixture(name="rails")
+    def rails_fixture(self, rails_on_either_tip: MailboxRails) -> MailboxRails:
+        return rails_on_either_tip
+
+    @pytest.mark.asyncio
+    async def test_before_the_message_is_in_a_checkpoint_the_retry_delivers_it(
+        self, rails
+    ):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails)
+
+        failed = await session.request("created", _FIRST, fail_on_call=1)
+
+        assert isinstance(failed.last_error, RuntimeError)
+        assert rails.stored()[-1]["metadata"]["source"] == "update"
+        assert rails.consumed_message_ids_sent() == []
+        assert rails.status_of(message) == "queued"
+        assert rails.violations == []
+
+        retry = await session.request("failed")
+
+        assert retry.last_error is None
+        assert retry.conversations() == [[_FIRST]]
+        assert retry.user_entries() == [_FIRST]
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "turns_before", [0, 1], ids=["in the first turn", "in a later turn"]
+    )
+    async def test_after_the_message_is_in_a_checkpoint_the_retry_goes_on_with_it(
+        self, rails, turns_before
+    ):
+        session = ChatSession(rails, tools=True)
+        history: list[str] = []
+        for _ in range(turns_before):
+            rails.queue("an earlier message")
+            await session.request(
+                "created", "an earlier message", respond=tool_then_done
+            )
+            history = ["an earlier message", "", "ran ls", "done"]
+        message = rails.queue(_FIRST)
+
+        # The agent asks for a tool, GitLab consumes the message with that step's save, and the next call fails.
+        failed = await session.request(
+            "input_required" if turns_before else "created",
+            _FIRST,
+            respond=tool_after_each_user_message,
+            fail_on_call=2,
+        )
+
+        assert isinstance(failed.last_error, RuntimeError)
+        assert rails.status_of(message) == "consumed"
+        assert rails.stored()[-1]["metadata"]["source"] == "update"
+        # The error entry is on top of the run's checkpoints, so the newest checkpoint still holds the message.
+        assert rails.lost_messages() == []
+
+        retry = await session.request("failed", respond=tool_after_each_user_message)
+
+        assert retry.last_error is None
+        assert retry.conversations() == [[*history, _FIRST, "", "ran ls"]]
+        _delivered_once(session, rails, _FIRST, message)
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container", "mailbox")
+class TestAMessageThatGitLabHandedBack:
+    """A stop of the session hands its queued messages back.
+
+    GitLab then refuses the save that names one, and the run ends as a stop does.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_run_ends_as_stopped_and_stores_nothing_more(self, rails):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails, tools=True)
+        collector = Mock()
+        token = audit_collector_context.set(collector)
+        try:
+            with patch.object(GitLabWorkflow, "_track_billing_event") as billed:
+                refused = await session.request(
+                    "created",
+                    _FIRST,
+                    respond=tool_then_done,
+                    before_call=_hands_back(rails, message),
+                )
+        finally:
+            audit_collector_context.reset(token)
+
+        assert str(refused.last_error) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+        # GitLab was asked once and refused. No later checkpoint, and no error entry, was sent or stored.
+        assert [save.status_code for save in rails.saves] == [200, 200, 409]
+        assert [stored["metadata"]["step"] for stored in rails.stored()] == [-1, 0]
+        assert rails.renders(_FIRST) == 0
+        assert rails.status_of(message) == "returned"
+        # No `drop`. The stop path sends `stop`, which GitLab answers as "already stopped".
+        assert rails.status_events == ["start", "stop"]
+        # The run ended before the model was called again, and the client was told the session stopped.
+        assert len(refused.conversations()) == 1
+        assert refused.client_events[-1] == {
+            "status": WorkflowStatusEnum.CANCELLED,
+            "ui_chat_log": [],
+        }
+        [ended] = [
+            call.args[0]
+            for call in collector.capture.call_args_list
+            if isinstance(call.args[0], SessionEndedEvent)
+        ]
+        assert ended.status == "stopped"
+        billed.assert_called_once_with()
+
+    async def _a_refusal_that_arrives_in_the_second_model_call(
+        self, rails: MailboxRails, during_the_call: Callable[[ChatSession], None]
+    ) -> ChatRequest:
+        """The save that names the message waits, and GitLab refuses it while the second model call runs."""
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails, tools=True)
+        release = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def refuse_and_go_on() -> None:
+            loop.call_soon_threadsafe(release.set)
+            # The model call is still running when the refusal arrives.
+            assert rails.refused.wait(timeout=5)
+            during_the_call(session)
+
+        return await session.request(
+            "created",
+            _FIRST,
+            respond=tool_then_done,
+            fail_on_call=2,
+            holds={_CARRYING_SAVE: release},
+            before_call=_hands_back(rails, message, then=refuse_and_go_on),
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_error_after_the_refusal_does_not_mark_the_session_failed(
+        self, rails
+    ):
+        refused = await self._a_refusal_that_arrives_in_the_second_model_call(
+            rails, during_the_call=lambda _session: None
+        )
+
+        # The refusal stopped the run before the failing model call could end it.
+        assert str(refused.last_error) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+        assert rails.status_events == ["start", "stop"]
+        assert [stored["metadata"]["source"] for stored in rails.stored()] == [
+            "input",
+            "loop",
+        ]
+        assert refused.client_events[-1]["status"] == WorkflowStatusEnum.CANCELLED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stop",
+        [AIO_CANCEL_STOP_WORKFLOW_REQUEST, AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST],
+        ids=["a stop request", "an infrastructure stop"],
+    )
+    async def test_a_stop_that_arrives_after_the_refusal_finds_the_run_already_stopped(
+        self, rails, stop
+    ):
+        loop = asyncio.get_running_loop()
+
+        def stop_the_run(session: ChatSession) -> None:
+            running = session.running
+            assert running is not None
+
+            async def cancel() -> None:
+                running.cancel(stop)
+
+            # Returns once the loop has cancelled the run, while the model call still runs.
+            asyncio.run_coroutine_threadsafe(cancel(), loop).result(timeout=5)
+
+        stopped = await self._a_refusal_that_arrives_in_the_second_model_call(
+            rails, during_the_call=stop_the_run
+        )
+
+        # The refusal already stopped the run as the user's stop, which a later stop of either kind doesn't change.
+        assert isinstance(stopped.last_error, asyncio.CancelledError)
+        assert str(stopped.last_error) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+        assert rails.status_events == ["start", "stop"]
+        assert [stored["metadata"]["source"] for stored in rails.stored()] == [
+            "input",
+            "loop",
+        ]
+        assert stopped.client_events[-1]["status"] == WorkflowStatusEnum.CANCELLED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "turns_before", [0, 1], ids=["in the first turn", "in a later turn"]
+    )
+    async def test_the_next_message_never_shows_the_model_the_message_that_was_handed_back(
+        self, rails, turns_before
+    ):
+        session = ChatSession(rails)
+        history: list[str] = []
+        for _ in range(turns_before):
+            rails.queue(_FIRST)
+            await session.request("created", _FIRST)
+            history = [_FIRST, "answer"]
+        handed_back = rails.queue(_SECOND)
+        refused = await session.request(
+            "input_required" if turns_before else "created",
+            _SECOND,
+            before_call=_hands_back(rails, handed_back),
+        )
+        assert str(refused.last_error) == AIO_CANCEL_STOP_WORKFLOW_REQUEST
+
+        # The stop left the session `stopped`, and the user sends the next message.
+        third = rails.queue("MARKER-third-message")
+        request = await session.request("stopped", "MARKER-third-message")
+
+        assert request.last_error is None
+        assert request.conversations() == [[*history, "MARKER-third-message"]]
+        # The session rolls forward from where the stop left it, so the transcript keeps the stopped message's USER
+        # entry. What the user sees for the returned row is ai-assist#2998.
+        assert request.user_entries() == [
+            *history[:1],
+            _SECOND,
+            "MARKER-third-message",
+        ]
+        assert rails.renders(_SECOND) == 0
+        assert rails.status_of(handed_back) == "returned"
+        assert rails.status_of(third) == "consumed"
+        assert rails.violations == []
+        assert rails.lost_messages() == []
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container", "mailbox")
+class TestAnEntryWithNoMessageToDeliver:
+    """The entry is rejected, no run starts, and the session is not marked failed."""
+
+    @staticmethod
+    def _nothing_ran(request: ChatRequest, rails: MailboxRails) -> None:
+        assert request.model.calls == []
+        assert rails.stored() == []
+        assert "drop" not in rails.status_events
+
+    @pytest.mark.asyncio
+    async def test_a_message_with_no_queued_row_is_rejected(self, rails):
+        request = await ChatSession(rails).request("created", _FIRST)
+
+        assert "No message is waiting for this session" in _rejection(request.flow)
+        assert rails.list_calls() == 1
+        self._nothing_ran(request, rails)
+
+    @pytest.mark.asyncio
+    async def test_a_follow_up_whose_message_was_consumed_already_is_rejected(
+        self, rails
+    ):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails)
+        await session.request("created", _FIRST)
+        saves = len(rails.saves)
+
+        # The same message again, such as from a job that is run again after its turn.
+        request = await session.request("input_required", _FIRST)
+
+        assert "No message is waiting for this session" in _rejection(request.flow)
+        assert request.model.calls == []
+        assert len(rails.saves) == saves
+        assert "drop" not in rails.status_events
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    async def test_a_blank_queued_message_rejects_the_entry_and_nothing_is_audited(
+        self, rails
+    ):
+        deliverable = rails.queue(_FIRST)
+        blank = rails.queue("   ")
+        collector = Mock()
+        token = audit_collector_context.set(collector)
+        try:
+            with capture_logs() as logs:
+                request = await ChatSession(rails).request("created", _FIRST)
+        finally:
+            audit_collector_context.reset(token)
+
+        assert isinstance(request.last_error, InvalidRequestException)
+        assert "can't be delivered" in str(request.last_error)
+        # The row blocks every entry until GitLab removes it, so the log names it, without its text.
+        [logged] = [
+            log
+            for log in logs
+            if log["event"] == "A queued mailbox message can't be delivered"
+        ]
+        assert logged["correlation_id"] == blank
+        assert "   " not in logged.values()
+        assert rails.status_of(deliverable) == "queued"
+        assert not any(
+            isinstance(call.args[0], UserInputReceivedEvent)
+            for call in collector.capture.call_args_list
+        )
+        self._nothing_ran(request, rails)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer",
+        [GitLabHttpResponse(status_code=500, body={"message": "boom"}), None],
+        # The answers GitLab can give are in `test_mailbox.py`.
+        ids=["500", "the call raises"],
+    )
+    async def test_a_list_of_the_queued_messages_that_fails_starts_no_run(
+        self, rails, answer, monkeypatch
+    ):
+        message = rails.queue(_FIRST)
+        if answer is None:
+            get = rails.aget
+
+            async def raises_for_the_list(path: str, **kwargs: Any) -> Any:
+                if path.endswith("/events"):
+                    raise ToolException("The executor did not answer.")
+                return await get(path, **kwargs)
+
+            monkeypatch.setattr(rails, "aget", raises_for_the_list)
+        else:
+            rails.list_answer = answer
+
+        request = await ChatSession(rails).request("created", _FIRST)
+
+        assert isinstance(request.last_error, MailboxListError)
+        assert str(request.last_error) == (
+            "The session's messages could not be read from GitLab. Try again."
+        )
+        assert rails.status_of(message) == "queued"
+        self._nothing_ran(request, rails)
+
+    @pytest.mark.asyncio
+    async def test_a_list_longer_than_one_save_can_name_is_cut_and_the_rest_stay_queued(
+        self, rails
+    ):
+        messages = [rails.queue(f"MARKER-{number:03d}") for number in range(120)]
+        # A GitLab that answers with more than the page the run asks for.
+        rails.list_answer = GitLabHttpResponse(status_code=200, body=rails.queued())
+
+        request = await ChatSession(rails).request("created", "MARKER-000")
+
+        assert request.last_error is None
+        assert rails.consumed_message_ids_sent() == [(200, tuple(messages[:100]))]
+        assert [rails.status_of(message) for message in messages[100:]] == [
+            "queued"
+        ] * 20
+        assert rails.violations == []
+        assert rails.lost_messages() == []
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+class TestWithoutTheMailboxNothingChanges:
+    """A session for which GitLab doesn't declare the mailbox takes the request's message, as before."""
+
+    @pytest.fixture(name="never_listed_or_named")
+    def never_listed_or_named_fixture(self, rails):
+        """A queued message that such a session must leave alone, and the checks that it did."""
+        leftover = rails.queue("a queued message")
+        with patch.object(GitLabWorkflow, "report_consumed_rows") as told_of_rows:
+            yield
+        assert rails.list_calls() == 0
+        assert not any("consumed_message_ids" in body for body in _save_bodies(rails))
+        assert rails.status_of(leftover) == "queued"
+        told_of_rows.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("never_listed_or_named")
+    @pytest.mark.parametrize(
+        "capabilities",
+        [set(), {"idle_status_event"}],
+        ids=["no capability", "another capability"],
+    )
+    async def test_a_turn_and_its_follow_up_deliver_the_goal(self, rails, capabilities):
+        token = client_capabilities.set(capabilities)
+        version = gitlab_version.set("19.7.0")
+        try:
+            session = ChatSession(rails)
+            first = await session.request("created", _FIRST)
+            second = await session.request("input_required", _SECOND)
+        finally:
+            client_capabilities.reset(token)
+            gitlab_version.reset(version)
+
+        assert (first.last_error, second.last_error) == (None, None)
+        assert first.conversations() == [[_FIRST]]
+        assert second.conversations() == [[_FIRST, "answer", _SECOND]]
+        assert second.user_entries() == [_FIRST, _SECOND]
+        assert len(_save_bodies(rails)) == 2 * _SAVES_IN_A_TURN_OF_ONE_STEP
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("never_listed_or_named")
+    async def test_a_turn_of_several_steps_a_failed_run_and_its_retry(self, rails):
+        session = ChatSession(rails, tools=True)
+
+        failed = await session.request(
+            "created", _FIRST, respond=tool_then_done, fail_on_call=2
+        )
+        retry = await session.request("failed", respond=tool_then_done)
+
+        assert isinstance(failed.last_error, RuntimeError)
+        assert retry.last_error is None
+        assert retry.conversations() == [[_FIRST, "", "ran ls"]]
+        assert retry.user_entries() == [_FIRST]
+        assert rails.status_events == ["start", "drop", "retry", "require_input"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("mailbox")
+    async def test_a_saver_that_cannot_report_rows_takes_the_goal(self):
+        """Offline mode runs on LangGraph's memory saver, which would leave every row queued."""
+        model = RecordingModel(responses=[AIMessage(content="answer")])
+        flow = template_chat_flow(model, _SESSION)
+        flow._http_client = AsyncMock()
+        compiled = chat_graph(flow).compile(checkpointer=MemorySaver())
+
+        graph_input, _ = await _turn(
+            flow, compiled, WorkflowStatusEventEnum.START, "hello"
+        )
+
+        assert model.conversation() == ["hello"]
+        assert [entry["content"] for entry in graph_input["ui_chat_log"]] == ["hello"]
+        flow._http_client.aget.assert_not_called()
+
+
+_GATE_QUESTION = Question(in_reply_to="question-1", asker="chat_agent")
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container", "mailbox")
+class TestEachKindOfEntryOnTheMailbox:
+    """Every entry lists the queued messages once, and only an entry that brings a message needs one."""
+
+    @staticmethod
+    def _flow(user, rails: MailboxRails, **kwargs: Any) -> ChatFlow:
+        flow = _chat_flow(user, **kwargs)
+        flow._http_client = cast(Any, rails)
+        # Tool governance is not what these entries are about.
+        flow._merge_governance_policies = AsyncMock()
+        return flow
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "queued", [[], [_FIRST]], ids=["no queued message", "a queued message"]
+    )
+    async def test_a_decision_answers_the_gate_and_the_inbox_takes_what_is_queued(
+        self, user, enter, mock_checkpointer, queued
+    ):
+        rails = MailboxRails()
+        for text in queued:
+            rails.queue(text)
+        graph = _stand_in_graph(
+            "chat_agent#tool_approval_fetch", waiting=[_GATE_QUESTION]
+        )
+
+        invocation = await enter(
+            self._flow(user, rails, approval=_APPROVED),
+            graph,
+            WorkflowStatusEventEnum.RESUME,
+            goal="",
+        )
+
+        # The answer goes beside the rows: they take the place of the request's message only.
+        assert invocation.graph_input is None
+        (answer,) = invocation.context.claim(
+            TaskId("the-gate"), Claimant(in_reply_to=_GATE_QUESTION.in_reply_to)
+        )
+        assert answer.decision is not None and answer.decision.choice == "approve"
+        assert rails.list_calls() == 1
+        assert _delivered(invocation) == queued
+        # The entry told the run's saver where to ask which rows a task claimed.
+        mock_checkpointer.report_consumed_rows.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_typed_reply_to_a_gate_needs_no_queued_message(self, user, enter):
+        rails = MailboxRails()
+        flow = self._flow(user, rails)
+        graph = _stand_in_graph(
+            "chat_agent#tool_approval_fetch", waiting=[_GATE_QUESTION]
+        )
+
+        invocation = await enter(
+            flow, graph, WorkflowStatusEventEnum.RESUME, goal="use a branch"
+        )
+
+        # The reply answers the wait, so it is an answer for the gate and no message for the inbox.
+        assert flow.last_error is None
+        (answer,) = invocation.context.claim(
+            TaskId("the-gate"), Claimant(in_reply_to=_GATE_QUESTION.in_reply_to)
+        )
+        assert answer.text == "use a branch"
+        assert _delivered(invocation) == []
+
+    @pytest.mark.asyncio
+    async def test_a_reconnect_replays_the_turn_and_takes_the_queued_message(
+        self, user, enter, workflow_config
+    ):
+        workflow_config["first_checkpoint"] = {"checkpoint": "{}"}
+        rails = MailboxRails()
+        rails.queue(_FIRST)
+        graph = _stand_in_graph("chat_agent#tool_approval_fetch")
+
+        invocation = await enter(
+            self._flow(user, rails), graph, WorkflowStatusEventEnum.RETRY, goal=""
+        )
+
+        assert invocation.graph_input is None
+        assert _delivered(invocation) == [_FIRST]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_event,approval",
+        [
+            (WorkflowStatusEventEnum.RESUME, _APPROVED),
+            (WorkflowStatusEventEnum.RETRY, None),
+        ],
+        ids=["a decision", "a reconnect"],
+    )
+    async def test_a_list_that_fails_starts_no_run_on_an_entry_without_a_message(
+        self, user, enter, workflow_config, status_event, approval
+    ):
+        workflow_config["first_checkpoint"] = {"checkpoint": "{}"}
+        rails = MailboxRails()
+        rails.queue(_FIRST)
+        rails.list_answer = GitLabHttpResponse(
+            status_code=500, body={"message": "boom"}
+        )
+        flow = self._flow(user, rails, approval=approval)
+        graph = _stand_in_graph(
+            "chat_agent#tool_approval_fetch", waiting=[_GATE_QUESTION]
+        )
+
+        assert await enter(flow, graph, status_event, goal="") is None
+
+        assert isinstance(flow.last_error, MailboxListError)
+
+    @pytest.mark.asyncio
+    async def test_an_entry_that_the_table_rejects_makes_no_list_call(
+        self, user, enter
+    ):
+        rails = MailboxRails()
+        rails.queue(_FIRST)
+        flow = self._flow(user, rails)
+        graph = _stand_in_graph("chat_agent#tool_approval_fetch")
+
+        assert await enter(flow, graph, WorkflowStatusEventEnum.RETRY, "next") is None
+
+        assert "Retry it before sending a new message" in _rejection(flow)
+        assert rails.list_calls() == 0

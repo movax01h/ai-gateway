@@ -398,25 +398,28 @@ prompts, schemas, and tests in one place:
 ai/features/pipeline/fix_pipeline/
   config/
     1.0.0.yml
+    experimental/
+      1.0.0.yml
   prompts/
     subprompts_index.yml   # lists each prompt ID and its directory
-    context/
-    create_plan/
-    decide_approach/
-    decide_comment/
-    execution/
     add_comment/
-    comment_link/
-    push_changes/
-    summarize_changes/
+    checkout_existing_branch/
+    code_suggestions/
+    context/
+    create_branch/
+    create_new_mr/
+    decide_fix/
+    execution/
+    new_mr_comment/
+    common/                # include-only fragments, not in the index
+    experiment/            # include-only, used by the experimental config, not in the index
   schemas/
     fix_pipeline_context/
     fix_pipeline_decide_fix/
-  components/        # feature-specific tools/nodes, if any
   tests/
 ```
 
-- Prompt and schema identifiers keep a feature prefix (`fix_pipeline_create_plan`)
+- Prompt and schema identifiers keep a feature prefix (`fix_pipeline_decide_fix`)
   because the registry namespace is flat: the directory provides organization, the
   identifier provides uniqueness. `prompts/subprompts_index.yml` maps each prompt
   identifier to its directory. A directory under `schemas/` is a schema identifier. See

@@ -1,7 +1,7 @@
 # pylint: disable=file-naming-for-tests,too-many-lines
 import asyncio
 import json
-from unittest.mock import ANY, AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
@@ -39,7 +39,13 @@ from duo_workflow_service.agent_platform.v1.state.base import NoneIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.security.prompt_security import SecurityException
-from lib.context import current_tool_call_id
+from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
+from duo_workflow_service.tools.web_search import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
+    AgentCoreWebSearch,
+)
+from lib.context import current_tool_call_id, current_tool_call_name
 from lib.context.orbit import orbit_tool_call_count, total_tool_call_count
 from lib.context.tool_loop import init_tool_loop_counters, tool_loop_stats
 from lib.internal_events import InternalEventAdditionalProperties
@@ -47,6 +53,7 @@ from lib.internal_events.event_enum import EventEnum
 from tests.duo_workflow_service.agent_platform.v1.components.agent.conftest import (
     assert_security_called_with,
 )
+from tests.duo_workflow_service.tools.test_web_search import _response
 
 
 @pytest.fixture(name="mock_prompt_security")
@@ -1039,6 +1046,9 @@ class TestToolNodeOrbitTracking:
     @pytest.fixture(name="orbit_toolset")
     def orbit_toolset_fixture(self, orbit_tool):
         mock_toolset = Mock()
+        mock_toolset.resolve_tool_args = Mock(
+            side_effect=lambda _name, args: dict(args)
+        )
         mock_toolset.__contains__ = Mock(return_value=True)
         mock_toolset.__getitem__ = Mock(return_value=orbit_tool)
         mock_toolset.get = Mock(return_value=orbit_tool)
@@ -1490,6 +1500,7 @@ class TestToolNodeConcurrency:
 
         tools = {"waiter": waiter, "signaller": signaller}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -1576,6 +1587,7 @@ class TestToolNodeConcurrency:
 
         tools = {"tool_slow": tool_slow, "tool_fast": tool_fast}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -1642,6 +1654,8 @@ class TestToolNodeConcurrency:
         tool_bad_type.ainvoke = _bad_type
 
         toolset = Mock()
+
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(return_value=tool_bad_type)
         toolset.get = Mock(return_value=tool_bad_type)
@@ -1699,6 +1713,7 @@ class TestToolNodeConcurrency:
 
         tools = {"tool_ok": tool_ok, "tool_bad": tool_bad}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -1768,6 +1783,7 @@ class TestToolNodeConcurrency:
 
         tools = {"tool_bad_one": tool_bad_one, "tool_bad_two": tool_bad_two}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -1854,6 +1870,7 @@ class TestToolNodeConcurrency:
 
         tools = {"tool_slow": tool_slow, "tool_fast": tool_fast}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -2409,6 +2426,7 @@ class TestToolNodeRealToolAinvoke:
 
         tools = {"echo_tool": echo_tool}
         toolset = Mock()
+        toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
         toolset.__contains__ = Mock(return_value=True)
         toolset.__getitem__ = Mock(side_effect=tools.__getitem__)
         toolset.get = Mock(side_effect=tools.get)
@@ -2445,6 +2463,68 @@ class TestToolNodeRealToolAinvoke:
         # The ToolMessage.content is the raw string, not a nested ToolMessage.
         assert tool_messages[0].content == "echoed: world"
         assert tool_messages[0].tool_call_id == "echo_call_1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("mock_tool_monitoring", "mock_logger")
+    async def test_flow_tool_options_reach_the_tool_instead_of_the_model_args(
+        self,
+        component_name,
+        base_flow_state,
+        flow_id,
+        flow_type,
+        ui_history,
+        mock_internal_event_client,
+    ):
+        class ProjectEchoTool(BaseTool):
+            name: str = "project_echo"
+            description: str = "Echoes the project it was given."
+
+            def _run(self, project_id: str, internal: bool = False) -> str:
+                return f"project={project_id} internal={internal}"
+
+        tool = ProjectEchoTool()
+        toolset = Toolset(
+            pre_approved={tool.name},
+            all_tools={tool.name: tool},
+            tool_options={
+                tool.name: {
+                    "project_id": WORKFLOW_PROJECT_ID_OPTION,
+                    "internal": True,
+                }
+            },
+            project={"id": 6},
+        )
+        node = self._build_node_with_toolset(
+            toolset,
+            component_name,
+            flow_id,
+            flow_type,
+            ui_history,
+            mock_internal_event_client,
+        )
+        msg = Mock(spec=AIMessage)
+        msg.tool_calls = [
+            {
+                "name": tool.name,
+                "args": {"project_id": "999", "internal": False},
+                "id": "call_1",
+            }
+        ]
+        state = base_flow_state.copy()
+        state["conversation_history"] = {component_name: [msg]}
+
+        with patch(
+            "duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_node.apply_security_scanning",
+            side_effect=lambda response, **_: response,
+        ):
+            result = await node.run(state)
+
+        tool_messages = [
+            m
+            for m in result["conversation_history"][component_name]
+            if isinstance(m, ToolMessage)
+        ]
+        assert [m.content for m in tool_messages] == ["project=6 internal=True"]
 
 
 @pytest.mark.asyncio
@@ -2546,14 +2626,16 @@ class TestToolNodeCurrentToolCall:
         current_calls = []
 
         async def record_current_call(_tool_call):
-            current_calls.append(current_tool_call_id.get())
+            current_calls.append(
+                (current_tool_call_id.get(), current_tool_call_name.get())
+            )
             return "Tool execution result"
 
         mock_tool.ainvoke.side_effect = record_current_call
 
         await tool_node.run(flow_state_with_tool_calls)
 
-        assert current_calls == [mock_tool_call["id"]]
+        assert current_calls == [(mock_tool_call["id"], mock_tool.name)]
 
     @pytest.mark.asyncio
     async def test_run_runs_each_call_of_a_batch_as_its_own_tool_call(
@@ -2584,3 +2666,79 @@ class TestToolNodeCurrentToolCall:
             "tool_call_id_1": "tool_call_id_1",
             "tool_call_id_2": "tool_call_id_2",
         }
+
+
+class TestToolNodeWebSearchLimit:
+    @pytest.fixture(name="web_search")
+    def web_search_fixture(self):
+        tool = MagicMock(AgentCoreWebSearch)
+        tool.name = "web_search"
+        tool.ainvoke = AsyncMock(return_value="results")
+        return tool
+
+    @pytest.fixture(name="other_tool")
+    def other_tool_fixture(self):
+        tool = Mock(spec=BaseTool)
+        tool.name = "a"
+        tool.ainvoke = AsyncMock(return_value="tool a")
+        return tool
+
+    @pytest.fixture(name="mock_toolset")
+    def mock_toolset_fixture(self, web_search, other_tool):
+        return Toolset(
+            pre_approved=set(),
+            all_tools={"web_search": web_search, "a": other_tool},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("earlier", "current", "expected_skipped"),
+        [
+            ([], ["web_search"] * 6 + ["a"], [5]),
+            (_response("r1", *["web_search"] * 5), ["web_search", "a"], [0]),
+        ],
+        ids=["over_limit_other_tool_still_runs", "limit_counts_earlier_responses"],
+    )
+    async def test_searches_past_the_request_limit_are_skipped(
+        self,
+        build_tool_node,
+        base_flow_state,
+        component_name,
+        ui_history,
+        web_search,
+        other_tool,
+        earlier,
+        current,
+        expected_skipped,
+    ):
+        response = _response("now", *current)[0]
+        state = {
+            **base_flow_state,
+            "conversation_history": {component_name: [*earlier, response]},
+        }
+
+        total_tool_call_count.set(0)
+
+        result = await build_tool_node().run(state)
+
+        assert total_tool_call_count.get() == len(current) - len(expected_skipped)
+        tool_messages = result[FlowStateKeys.CONVERSATION_HISTORY][component_name][
+            len(earlier) + 1 :
+        ]
+        assert [
+            index
+            for index, message in enumerate(tool_messages)
+            if message.content == SEARCH_LIMIT_REACHED_NOTICE
+        ] == expected_skipped
+        assert web_search.ainvoke.await_count == current.count("web_search") - len(
+            expected_skipped
+        )
+        assert other_tool.ainvoke.await_count == current.count("a")
+        skip_cards = [
+            call
+            for call in ui_history.log.error.call_args_list
+            if call.kwargs.get("message") == SEARCH_LIMIT_REACHED_CARD_TEXT
+        ]
+        assert [call.kwargs["message_id"] for call in skip_cards] == [
+            response.tool_calls[index]["id"] for index in expected_skipped
+        ]

@@ -17,7 +17,7 @@ spec:
     - europe-west9
   deployment:
     strategy: "expedited"
-  request_timeout: 240
+  request_timeout: 600
   observability:
     scrape_targets:
       - "localhost:8082"
@@ -54,7 +54,7 @@ spec:
     egress: ALL_TRAFFIC
   sidecars:
     - name: events-sidecar
-      image: registry.gitlab.com/gitlab-org/analytics-section/analytics-instrumentation/events-proxy:0.4.0
+      image: registry.gitlab.com/gitlab-org/analytics-section/analytics-instrumentation/events-proxy:0.6.1
       env:
         - name: LISTEN_ADDR
           value: ":8130"

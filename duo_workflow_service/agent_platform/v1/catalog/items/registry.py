@@ -1,12 +1,13 @@
 """The catalog items one run binds, one field per kind.
 
-Workspace agents arrive in the start request. AI Catalog agents are fetched from GitLab before the graph is built.
+Workspace agents arrive in the start request or in the session's pull. AI Catalog agents are fetched from GitLab before
+the graph is built.
 """
 
-from typing import Any, ClassVar, Mapping, Optional, Self
+from typing import Any, ClassVar, Mapping, Optional, Self, Sequence
 
 import structlog
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, model_validator
 from pydantic_core import ErrorDetails
 
 from duo_workflow_service.agent_platform.v1.catalog.errors import CatalogItemsError
@@ -16,6 +17,7 @@ from duo_workflow_service.agent_platform.v1.catalog.items.ai_catalog_agent impor
 from duo_workflow_service.agent_platform.v1.catalog.items.workspace_agent import (
     WorkspaceAgent,
 )
+from duo_workflow_service.agent_platform.v1.state.base import AiCatalogState
 
 __all__ = ["CatalogItems"]
 
@@ -45,6 +47,9 @@ class CatalogItems(BaseModel):
     # dependency rows and enforces the per-flow limit, so the set arrives already checked.
     ai_catalog_agents: list[AiCatalogAgent] = Field(default_factory=list)
     ai_catalog_skipped_reason: Optional[str] = None
+
+    # The items the session pulled or saved, as its flow state keeps them.
+    _saved_state: Optional[AiCatalogState] = PrivateAttr(default=None)
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> Self:
@@ -90,6 +95,33 @@ class CatalogItems(BaseModel):
                 "ai_catalog_skipped_reason": skipped_reason,
             }
         )
+
+    def with_workspace_agents(self, payload: Sequence[Any]) -> Self:
+        """Return a copy with the session's workspace agents in place of its own, validated as a start request's are.
+
+        Only agents a session pulled or saved come in this way, so the copy keeps ``payload`` for the session to save.
+
+        Args:
+            payload: The agents in the shape a start request sends them.
+
+        Returns:
+            New items with the same AI Catalog agents.
+
+        Raises:
+            CatalogItemsError: If the agents are not valid.
+        """
+        agents = self.from_payload({"workspace_agents": payload}).workspace_agents
+        items = self.model_copy(update={"workspace_agents": agents})
+        items._saved_state = {
+            **(self._saved_state or {}),
+            "workspace_agents": list(payload),
+        }
+        return items
+
+    @property
+    def saved_state(self) -> Optional[AiCatalogState]:
+        """The items the session saves in its flow state, or ``None`` when it binds the start request's."""
+        return self._saved_state
 
     @model_validator(mode="after")
     def validate_unique_workspace_agent_names(self) -> Self:

@@ -1,10 +1,18 @@
 """Test suite for DelegationNode."""
 
+from typing import Optional
 from unittest.mock import Mock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.runtime import Runtime
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Component,
+    Message,
+    RunInbox,
+    TextPart,
+)
 from duo_workflow_service.agent_platform.experimental.components.supervisor.delegate_task import (
     DelegateTask,
 )
@@ -16,6 +24,7 @@ from duo_workflow_service.agent_platform.v1.components.supervisor.nodes.delegati
 from duo_workflow_service.agent_platform.v1.components.supervisor.ui_log import (
     UILogEventsSupervisor,
 )
+from duo_workflow_service.entities.state import WorkflowStatusEnum
 from lib.internal_events.event_enum import EventEnum
 
 _VALID_ARGS = {"subagent_name": "developer", "prompt": "A"}
@@ -55,6 +64,7 @@ class TestDelegationNodeNewSession:
             supervisor_history_key=supervisor_history_runtime_key,
             subsession_history_key_factory=subsession_history_key_factory,
             subsession_goal_key_factory=subsession_goal_key_factory,
+            delivers_as_message=lambda _: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )
@@ -185,6 +195,7 @@ class TestDelegationNodeResumeSession:
             supervisor_history_key=supervisor_history_runtime_key,
             subsession_history_key_factory=subsession_history_key_factory,
             subsession_goal_key_factory=subsession_goal_key_factory,
+            delivers_as_message=lambda _: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )
@@ -405,6 +416,222 @@ class TestDelegationNodeResumeSession:
         assert "No conversation history found for subsession 1" in history[-1].content
 
 
+class TestDelegationNodeDeliversADelegation:
+    """In a run with an inbox, a subagent that renders messages gets its delegation there, and nothing is stored."""
+
+    @pytest.fixture(name="delegation_node")
+    def delegation_node_fixture(
+        self,
+        supervisor_name,
+        max_delegations,
+        delegate_task_cls,
+        delegation_count_key,
+        active_subsession_key,
+        active_subagent_name_key,
+        max_subsession_id_key,
+        supervisor_history_runtime_key,
+        subsession_history_key_factory,
+        subsession_goal_key_factory,
+        ui_history,
+        delegation_tracker,
+    ):
+        def build(delivers_as_message: bool = True) -> DelegationNode:
+            return DelegationNode(
+                name=f"{supervisor_name}#delegation",
+                max_delegations=max_delegations,
+                delegate_task_cls=delegate_task_cls,
+                delegation_count_key=delegation_count_key,
+                active_subsession_key=active_subsession_key,
+                active_subagent_name_key=active_subagent_name_key,
+                max_subsession_id_key=max_subsession_id_key,
+                supervisor_history_key=supervisor_history_runtime_key,
+                subsession_history_key_factory=subsession_history_key_factory,
+                subsession_goal_key_factory=subsession_goal_key_factory,
+                delivers_as_message=lambda _: delivers_as_message,
+                ui_history=ui_history,
+                tracker=delegation_tracker,
+            )
+
+        return build
+
+    @pytest.fixture(name="resumed_state")
+    def resumed_state_fixture(
+        self, base_flow_state, supervisor_name, developer_name, delegate_tool_call_id
+    ):
+        """A state whose supervisor delegates to subsession 1 again."""
+
+        def state(
+            prompt: str = "Fix the bug in the implementation",
+            history: Optional[list] = None,
+            goal: Optional[str] = None,
+        ):
+            resume = AIMessage(
+                content="",
+                tool_calls=[
+                    _delegate_call(
+                        {
+                            "subagent_name": developer_name,
+                            "subsession_id": 1,
+                            "prompt": prompt,
+                        },
+                        delegate_tool_call_id,
+                    )
+                ],
+            )
+            subsession = f"{supervisor_name}__{developer_name}__1"
+            context: dict = {supervisor_name: {"max_subsession_id": 1}}
+            if goal is not None:
+                context[subsession] = {"goal": goal}
+
+            return {
+                **base_flow_state,
+                "context": context,
+                "conversation_history": {
+                    supervisor_name: [resume],
+                    **(
+                        {subsession: history}
+                        if history is not None
+                        else {subsession: [HumanMessage(content="Original task")]}
+                    ),
+                },
+            }
+
+        return state
+
+    @staticmethod
+    def _runtime(inbox: RunInbox) -> Runtime[RunInbox]:
+        return Runtime[RunInbox](context=inbox)
+
+    @pytest.mark.asyncio
+    async def test_a_new_subsession_gets_its_delegation_in_the_inbox(
+        self,
+        delegation_node,
+        supervisor_flow_state,
+        supervisor_name,
+        developer_name,
+        ai_message_with_delegate,
+        delegate_tool_call_id,
+    ):
+        state = supervisor_flow_state
+        state["conversation_history"][supervisor_name] = [ai_message_with_delegate]
+        inbox = RunInbox()
+
+        result = await delegation_node().run(state, self._runtime(inbox))
+
+        assert inbox.peek() == (
+            Message(
+                id=delegate_tool_call_id,
+                content=(TextPart(type="text", text="Implement the feature"),),
+                sender=Component(name=supervisor_name),
+                recipient=developer_name,
+            ),
+        )
+        # Only the goal is stored, for whatever reads it.
+        assert result[FlowStateKeys.CONTEXT][
+            f"{supervisor_name}__{developer_name}__1"
+        ] == {"goal": "Implement the feature"}
+
+    @pytest.mark.asyncio
+    async def test_a_resumed_subsession_gets_its_delegation_in_the_inbox_and_nothing_appended(
+        self, delegation_node, resumed_state, supervisor_name, developer_name
+    ):
+        inbox = RunInbox()
+
+        result = await delegation_node().run(resumed_state(), self._runtime(inbox))
+
+        assert [message.text for message in inbox.peek()] == [
+            "Fix the bug in the implementation"
+        ]
+        assert f"{supervisor_name}__{developer_name}__1" not in result.get(
+            FlowStateKeys.CONVERSATION_HISTORY, {}
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_subsession_whose_first_delegation_ended_before_a_render_can_be_resumed(
+        self, delegation_node, resumed_state
+    ):
+        # It has its goal and no history yet: a recovery ended the delegation before its agent rendered anything.
+        inbox = RunInbox()
+
+        await delegation_node().run(
+            resumed_state(history=[], goal="Original task"), self._runtime(inbox)
+        )
+
+        assert [message.text for message in inbox.peek()] == [
+            "Fix the bug in the implementation"
+        ]
+
+    @pytest.mark.parametrize("case", ["renders_no_messages", "no_inbox"])
+    @pytest.mark.asyncio
+    async def test_a_subsession_with_no_history_is_refused_as_before_when_nothing_is_delivered(
+        self, delegation_node, resumed_state, supervisor_name, case
+    ):
+        # Only a delegation delivered as a message can end before a render and leave a goal with no history.
+        runtime = None if case == "no_inbox" else self._runtime(RunInbox())
+
+        result = await delegation_node(
+            delivers_as_message=case != "renders_no_messages"
+        ).run(resumed_state(history=[], goal="Original task"), runtime)
+
+        refusal = result[FlowStateKeys.CONVERSATION_HISTORY][supervisor_name][-1]
+        assert "No conversation history found for subsession 1" in refusal.content
+
+    @pytest.mark.parametrize(
+        "resumed", [False, True], ids=["new_subsession", "resumed_subsession"]
+    )
+    @pytest.mark.asyncio
+    async def test_a_recovering_run_delivers_nothing(
+        self,
+        delegation_node,
+        supervisor_flow_state,
+        resumed_state,
+        supervisor_name,
+        developer_name,
+        ai_message_with_delegate,
+        resumed,
+    ):
+        """The subagent steps aside while a turn is recovered, so a delegation put in the inbox then would stay there
+        and be claimed with the next one."""
+        if resumed:
+            state = resumed_state()
+        else:
+            state = supervisor_flow_state
+            state["conversation_history"][supervisor_name] = [ai_message_with_delegate]
+        state["status"] = WorkflowStatusEnum.RECOVERY
+        subsession = f"{supervisor_name}__{developer_name}__1"
+        before = state["conversation_history"].get(subsession)
+        inbox = RunInbox()
+
+        result = await delegation_node().run(state, self._runtime(inbox))
+
+        assert inbox.peek() == ()
+        # Nothing is appended in its place either: the subagent won't read it.
+        assert (
+            result.get(FlowStateKeys.CONVERSATION_HISTORY, {}).get(subsession, before)
+            == before
+        )
+
+    @pytest.mark.parametrize(
+        "case", ["blank_prompt", "renders_no_messages", "no_inbox"]
+    )
+    @pytest.mark.asyncio
+    async def test_a_delegation_that_isnt_delivered_as_a_message_is_appended_as_before(
+        self, delegation_node, resumed_state, supervisor_name, developer_name, case
+    ):
+        prompt = "  " if case == "blank_prompt" else "Fix the bug"
+        inbox = RunInbox()
+        runtime = None if case == "no_inbox" else self._runtime(inbox)
+
+        result = await delegation_node(
+            delivers_as_message=case != "renders_no_messages"
+        ).run(resumed_state(prompt=prompt), runtime)
+
+        assert inbox.peek() == ()
+        assert result[FlowStateKeys.CONVERSATION_HISTORY][
+            f"{supervisor_name}__{developer_name}__1"
+        ] == [HumanMessage(content="Original task"), HumanMessage(content=prompt)]
+
+
 class TestDelegationNodeErrorHandling:
     """Tests for DelegationNode error handling."""
 
@@ -435,6 +662,7 @@ class TestDelegationNodeErrorHandling:
             supervisor_history_key=supervisor_history_runtime_key,
             subsession_history_key_factory=subsession_history_key_factory,
             subsession_goal_key_factory=subsession_goal_key_factory,
+            delivers_as_message=lambda _: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )
@@ -468,6 +696,7 @@ class TestDelegationNodeErrorHandling:
             supervisor_history_key=supervisor_history_runtime_key,
             subsession_history_key_factory=subsession_history_key_factory,
             subsession_goal_key_factory=subsession_goal_key_factory,
+            delivers_as_message=lambda _: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )
@@ -522,6 +751,7 @@ class TestDelegationNodeErrorHandling:
             supervisor_history_key=supervisor_history_runtime_key,
             subsession_history_key_factory=subsession_history_key_factory,
             subsession_goal_key_factory=subsession_goal_key_factory,
+            delivers_as_message=lambda _: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )
@@ -759,6 +989,7 @@ class TestDelegationNodeUILog:
             supervisor_history_key=supervisor_history_runtime_key,
             subsession_history_key_factory=subsession_history_key_factory,
             subsession_goal_key_factory=subsession_goal_key_factory,
+            delivers_as_message=lambda _: False,
             ui_history=ui_history,
             tracker=tracker,
         )
@@ -1025,6 +1256,7 @@ class TestDelegationNodeInternalEvents:
             supervisor_history_key=supervisor_history_runtime_key,
             subsession_history_key_factory=subsession_history_key_factory,
             subsession_goal_key_factory=subsession_goal_key_factory,
+            delivers_as_message=lambda _: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )
@@ -1128,6 +1360,7 @@ class TestDelegationNodeInternalEvents:
             supervisor_history_key=supervisor_history_runtime_key,
             subsession_history_key_factory=subsession_history_key_factory,
             subsession_goal_key_factory=subsession_goal_key_factory,
+            delivers_as_message=lambda _: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )

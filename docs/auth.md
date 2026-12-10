@@ -196,7 +196,6 @@ Infra team members. For additional help, contact the `#g_ai-core-infra` channel.
 |---|---|---|
 | AI Gateway | [Open staging Vault](https://vault.gitlab.net/ui/vault/secrets-engines/runway/kv/list/env/staging/service/ai-gateway/) | [Open production Vault](https://vault.gitlab.net/ui/vault/secrets-engines/runway/kv/list/env/production/service/ai-gateway/) |
 | AI Gateway Custom | [Open staging Vault](https://vault.gitlab.net/ui/vault/secrets-engines/runway/kv/list/env/staging/service/ai-gateway-custom/) | [Open production Vault](https://vault.gitlab.net/ui/vault/secrets-engines/runway/kv/list/env/production/service/ai-gateway-custom/) |
-| AI Gateway Panda | [Open staging Vault](https://vault.gitlab.net/ui/vault/secrets-engines/runway/kv/list/env/staging/service/ai-gateway-panda/) | [Open production Vault](https://vault.gitlab.net/ui/vault/secrets-engines/runway/kv/list/env/production/service/ai-gateway-panda/) |
 | Duo Workflow Service | [Open staging Vault](https://vault.gitlab.net/ui/vault/secrets-engines/runway/kv/list/env/staging/service/duo-workflow-svc/) | [Open production Vault](https://vault.gitlab.net/ui/vault/secrets-engines/runway/kv/list/env/production/service/duo-workflow-svc/) |
 
 GLGO is deployed through Runway as well, but its Vault path is not listed here because

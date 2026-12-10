@@ -1467,11 +1467,15 @@ def _chat_partial_config(config_cls, version, **component):
     )
 
 
+@pytest.mark.parametrize(
+    ("config_cls", "version"),
+    [(ExperimentalPartialFlowConfig, "experimental"), (PartialFlowConfig, "v1")],
+)
 class TestChatPartialToolsKey:
-    def test_selectors_travel_to_the_chat_workflow(self):
+    def test_selectors_travel_to_the_chat_workflow(self, config_cls, version):
         config = _chat_partial_config(
-            ExperimentalPartialFlowConfig,
-            "experimental",
+            config_cls,
+            version,
             tools=[
                 {"server": "orbit", "name": ["list_commands"]},
                 {"server": "gitlab", "name": ["read_file", "get_merge_request"]},
@@ -1489,19 +1493,17 @@ class TestChatPartialToolsKey:
         ]
         assert "tools_override" not in factory.keywords
 
-    def test_an_empty_list_still_turns_the_automatic_tools_off(self):
-        config = _chat_partial_config(
-            ExperimentalPartialFlowConfig, "experimental", tools=[]
-        )
+    def test_an_empty_list_still_turns_the_automatic_tools_off(
+        self, config_cls, version
+    ):
+        config = _chat_partial_config(config_cls, version, tools=[])
 
         factory = flow_factory(chat.Workflow, config)
 
         assert factory.keywords["tool_selectors_override"] == []
 
-    def test_toolset_keeps_the_automatic_tools(self):
-        config = _chat_partial_config(
-            ExperimentalPartialFlowConfig, "experimental", toolset=["read_file"]
-        )
+    def test_toolset_keeps_the_automatic_tools(self, config_cls, version):
+        config = _chat_partial_config(config_cls, version, toolset=["read_file"])
 
         factory = flow_factory(chat.Workflow, config)
 
@@ -1512,30 +1514,18 @@ class TestChatPartialToolsKey:
         "entry",
         ["read_file", {"get_pipeline_failing_jobs": {"exclude_allow_failure": True}}],
     )
-    def test_an_entry_that_is_not_a_selector_is_a_config_error(self, entry):
+    def test_an_entry_that_is_not_a_selector_is_a_config_error(
+        self, config_cls, version, entry
+    ):
         with pytest.raises(ValueError, match="must be a selector"):
             flow_factory(
                 chat.Workflow,
-                _chat_partial_config(
-                    ExperimentalPartialFlowConfig, "experimental", tools=[entry]
-                ),
+                _chat_partial_config(config_cls, version, tools=[entry]),
             )
 
-    def test_both_keys_are_a_config_error(self):
+    def test_both_keys_are_a_config_error(self, config_cls, version):
         with pytest.raises(ValueError, match='"tools" or "toolset"'):
             flow_factory(
                 chat.Workflow,
-                _chat_partial_config(
-                    ExperimentalPartialFlowConfig, "experimental", tools=[], toolset=[]
-                ),
+                _chat_partial_config(config_cls, version, tools=[], toolset=[]),
             )
-
-    def test_a_v1_config_ignores_the_tools_key(self):
-        config = _chat_partial_config(
-            PartialFlowConfig, "v1", tools=["read_file"], toolset=["grep"]
-        )
-
-        factory = flow_factory(chat.Workflow, config)
-
-        assert factory.keywords["tools_override"] == ["grep"]
-        assert "tool_selectors_override" not in factory.keywords

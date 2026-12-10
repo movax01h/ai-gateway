@@ -66,9 +66,9 @@ from tests.duo_workflow_service.tools.constants import (
     SUSPICIOUS_PATHS,
 )
 
-# Captured at import time, before the autouse conftest fixture patches
-# DuoBaseTool._arun to skip _apply_tool_options. The integration test needs the
-# genuine _arun so flow tool_options are actually injected into _execute.
+# Captured at import time, before the autouse conftest fixture replaces
+# DuoBaseTool._arun. The integration test runs the genuine _arun on the args
+# Toolset.resolve_tool_args returns, as the production tool callers do.
 _REAL_DUO_ARUN = DuoBaseTool._arun
 
 
@@ -1824,21 +1824,26 @@ class TestWriteFile:
     async def test_write_file_allowed_directories_from_tool_options(self, mock_project):
         """allowed_directories supplied via flow tool_options reaches _execute.
 
-        The tools-test conftest patches _arun to skip _apply_tool_options, so the option is applied explicitly here to
-        mirror the real _arun path.
+        Toolset.resolve_tool_args applies the option, as the production tool callers do before running the tool.
         """
+        from duo_workflow_service.tools.toolset import Toolset
+
         mock_outbox = MagicMock()
         mock_outbox.put_action_and_wait_for_response = AsyncMock(
             return_value=create_mock_client_event_with_response("done")
         )
         tool = WriteFile(description="Write file content")
         tool.metadata = {"outbox": mock_outbox, "project": mock_project}
-        tool._tool_options = {
-            "create_file_with_contents": {"allowed_directories": ["src"]}
-        }
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options={tool.name: {"allowed_directories": ["src"]}},
+        )
 
-        kwargs = tool._apply_tool_options({"file_path": "other/file.py"})
-        response = await tool._execute(contents="contents", **kwargs)
+        kwargs = toolset.resolve_tool_args(
+            tool.name, {"file_path": "other/file.py", "contents": "contents"}
+        )
+        response = await tool._execute(**kwargs)
 
         assert "Access denied" in response
         mock_outbox.put_action_and_wait_for_response.assert_not_called()
@@ -1873,15 +1878,15 @@ class TestWriteFileAllowedDirectoriesIntegration:
     uses the production ``FlowGraphBuilder._parse_toolset`` to split the YAML into
     tool names and tool_options (rather than re-implementing that logic), so a
     change to the real parser is caught here. It then builds a real Toolset (which
-    validates and applies tool_options onto the tool instance) and invokes the
-    genuine DuoBaseTool._arun so _apply_tool_options actually runs. The tools-test
-    conftest patches _arun per test, so the real implementation is captured at
-    import time (``_REAL_DUO_ARUN``).
+    validates the tool_options), applies them with Toolset.resolve_tool_args as the
+    production tool callers do, and invokes the genuine DuoBaseTool._arun. The
+    tools-test conftest patches _arun per test, so the real implementation is
+    captured at import time (``_REAL_DUO_ARUN``).
     """
 
     @staticmethod
     def _build_tool_from_yaml(yaml_snippet: str, mock_project):
-        """Parse a flow toolset YAML via the real parser and return the wired WriteFile."""
+        """Parse a flow toolset YAML via the real parser and return the Toolset and WriteFile."""
         from types import SimpleNamespace
         from typing import cast
 
@@ -1902,7 +1907,7 @@ class TestWriteFileAllowedDirectoriesIntegration:
         tool.metadata = {"outbox": mock_outbox, "project": mock_project}
 
         # Stand-in registry: _parse_toolset calls self._tools_registry.toolset(...),
-        # which here builds a real Toolset so the tool_options are genuinely applied.
+        # which here builds a real Toolset so the tool_options are genuinely validated.
         def _build_toolset(tool_names, tool_options=None):
             return Toolset(
                 pre_approved=set(),
@@ -1918,7 +1923,7 @@ class TestWriteFileAllowedDirectoriesIntegration:
         # to the YAML-splitting logic is caught here (cast keeps mypy happy).
         builder = cast(FlowGraphBuilder, SimpleNamespace(_tools_registry=registry))
         toolset = FlowGraphBuilder._parse_toolset(builder, toolset_config, flow_config)
-        return toolset["create_file_with_contents"], mock_outbox
+        return toolset, toolset["create_file_with_contents"], mock_outbox
 
     @pytest.mark.asyncio
     async def test_yaml_allowed_directories_enforced_end_to_end(self, mock_project):
@@ -1927,20 +1932,25 @@ class TestWriteFileAllowedDirectoriesIntegration:
             "  - create_file_with_contents:\n"
             '      allowed_directories: ["src", "docs"]\n'
         )
-        tool, mock_outbox = self._build_tool_from_yaml(yaml_snippet, mock_project)
+        toolset, tool, mock_outbox = self._build_tool_from_yaml(
+            yaml_snippet, mock_project
+        )
 
-        # Use the genuine _arun captured at import time (conftest patches the
-        # class attribute per test) so _apply_tool_options injects
-        # allowed_directories from the flow config.
-        real_arun = _REAL_DUO_ARUN
+        async def run(file_path):
+            # Resolve the model's args the way the tool callers do, then run the
+            # genuine _arun captured at import time (conftest patches it per test).
+            args = toolset.resolve_tool_args(
+                tool.name, {"file_path": file_path, "contents": "contents"}
+            )
+            return await _REAL_DUO_ARUN(tool, **args)
 
         # Inside the allowlist -> written.
-        allowed = await real_arun(tool, "src/app/main.py", "contents")
+        allowed = await run("src/app/main.py")
         assert allowed == "written"
 
         # Outside the allowlist -> denied, action never sent, allowlist not leaked.
         mock_outbox.put_action_and_wait_for_response.reset_mock()
-        denied = await real_arun(tool, "scripts/deploy.sh", "contents")
+        denied = await run("scripts/deploy.sh")
         assert "Access denied" in denied
         assert "docs" not in denied
         mock_outbox.put_action_and_wait_for_response.assert_not_called()

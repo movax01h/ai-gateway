@@ -3,8 +3,8 @@
 # before it recovers the design-time component name.
 NODE_ROLE_SEPARATOR = "#"
 
-# Tags every run inside an auto mode tool approval review, and the runs it makes, such as the reviewer agent's nodes,
-# model calls and reads. Callback handlers use it to tell a review's runs apart from the calling agent's own.
+# Tags every run inside an auto mode tool approval review, and the runs it makes, such as its model calls. Callback
+# handlers use it to tell a review's runs apart from the calling agent's own.
 TOOL_APPROVAL_REVIEW_TAG = "tool_approval_review"
 
 # Number of steps LangGraph is allowed to execute in a single workflow run before raising
@@ -45,6 +45,10 @@ METADATA_ONLY_FLOWS: frozenset[str] = frozenset({"bl_security"})
 # LangGraph's default asynchronous saves, where a refused save surfaces only when
 # the graph exits.
 SYNC_CHECKPOINT_FLOWS: frozenset[str] = frozenset({"bl_security"})
+
+# Registry flows whose streams end resumably at DUO_WORKFLOW_STREAM_LIMIT_S. A resume
+# re-runs the tool batch in progress, so only flows whose tools are safe to re-run belong here.
+RESUMABLE_STREAM_FLOWS: frozenset[str] = frozenset({"bl_security"})
 
 # Registry flows, by id and concrete version, that review the tool calls auto mode
 # promotes with the tool-approval classifier while `duo_auto_mode_classifier` is on.

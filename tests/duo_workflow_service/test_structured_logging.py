@@ -2,6 +2,7 @@ import io
 import json
 import logging
 import os
+import sys
 from typing import Dict
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from lib.context.request_metadata import gitlab_instance_id, gitlab_realm
                 "json_format": False,
                 "to_file": None,
                 "environment": "development",
+                "no_color": "",
             },
         ),
         (
@@ -37,6 +39,7 @@ from lib.context.request_metadata import gitlab_instance_id, gitlab_realm
                 "json_format": True,
                 "to_file": None,
                 "environment": "production",
+                "no_color": "",
             },
         ),
         (
@@ -51,6 +54,7 @@ from lib.context.request_metadata import gitlab_instance_id, gitlab_realm
                 "json_format": False,
                 "to_file": "/ops/debug.log",
                 "environment": "production",
+                "no_color": "",
             },
         ),
     ],
@@ -60,6 +64,75 @@ def test_logging_config(env_vars: Dict, expected_config: Dict):
     with patch.dict(os.environ, env_vars, clear=True):
         config = LoggingConfig()
         assert config.model_dump() == expected_config
+
+
+class _FakeStream(io.StringIO):
+    def __init__(self, is_tty: bool):
+        super().__init__()
+        self._is_tty = is_tty
+
+    def isatty(self) -> bool:
+        return self._is_tty
+
+
+@pytest.mark.parametrize(
+    "env_vars, is_tty, expected_colors",
+    [
+        ({}, True, True),
+        ({}, False, False),
+        ({"NO_COLOR": "1"}, True, False),
+        ({"NO_COLOR": "1"}, False, False),
+        ({"NO_COLOR": ""}, True, True),
+        ({"NO_COLOR": ""}, False, False),
+    ],
+)
+def test_console_renderer_colors(
+    env_vars: Dict, is_tty: bool, expected_colors: bool, monkeypatch
+):
+    # pylint: disable=direct-environment-variable-reference
+    monkeypatch.setattr(sys, "stderr", _FakeStream(is_tty))
+    root_logger = logging.getLogger()
+    original_handlers = root_logger.handlers[:]
+    env = {"DUO_WORKFLOW_LOGGING__JSON_FORMAT": "false", **env_vars}
+
+    try:
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch(
+                "duo_workflow_service.structured_logging.structlog.dev.ConsoleRenderer"
+            ) as renderer,
+        ):
+            setup_logging(cache_logger_on_first_use=False)
+    finally:
+        root_logger.handlers = original_handlers
+
+    renderer.assert_called_once_with(colors=expected_colors)
+
+
+@pytest.mark.parametrize("use_valid_path", [True, False])
+def test_setup_logging_to_file(use_valid_path: bool, tmp_path):
+    # pylint: disable=direct-environment-variable-reference
+    log_file = (
+        tmp_path / "dws.log" if use_valid_path else tmp_path / "missing" / "x.log"
+    )
+    root_logger = logging.getLogger()
+    original_handlers = root_logger.handlers[:]
+    env = {"DUO_WORKFLOW_LOGGING__TO_FILE": str(log_file)}
+
+    try:
+        with patch.dict(os.environ, env, clear=True):
+            setup_logging(cache_logger_on_first_use=False)
+        handler = root_logger.handlers[0]
+        assert isinstance(handler, logging.FileHandler) is use_valid_path
+        if use_valid_path:
+            handler.close()
+    finally:
+        root_logger.handlers = original_handlers
+
+
+@pytest.mark.parametrize("no_color", ["", "1"])
+def test_colors_enabled_without_stream(no_color: str):
+    assert LoggingConfig(NO_COLOR=no_color).colors_enabled(None) is False
 
 
 @pytest.fixture(name="json_logging_setup")

@@ -3,7 +3,7 @@ import json
 import re
 import textwrap
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import structlog
 from dependency_injector.wiring import Provide, inject
@@ -38,10 +38,13 @@ from duo_workflow_service.policies.target_tool_governance import (
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.tools import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
     DuoBaseTool,
     RunCommand,
     Toolset,
     format_tool_display_message,
+    searches_over_limit,
 )
 from duo_workflow_service.tools.planner import PlannerTool
 from duo_workflow_service.tracking.errors import log_exception
@@ -139,7 +142,9 @@ class ToolsExecutor:
 
         project = state.get("project")
 
-        for tool_call in tool_calls[:max_tool_calls]:
+        for tool_call in self._skip_searches_over_limit(
+            state, tool_calls[:max_tool_calls], project, responses, ui_chat_logs
+        ):
             tool_name = tool_call["name"]
 
             if tool_name not in self._toolset:
@@ -352,20 +357,56 @@ class ToolsExecutor:
         message = notice or SKIPPED_TOOL_CALL_TEMPLATE.format(
             max_tool_calls=max_tool_calls
         )
-        responses = []
-        for tool_call in tool_calls[max_tool_calls:]:
-            self._add_tool_ui_chat_log(
-                tool_call=tool_call,
-                status=ToolStatus.FAILURE,
-                ui_chat_logs=ui_chat_logs,
-                error_message="Skipped",
-                project_name=resolve_project_name_for_tool(project, tool_call),
-                tool_error=build_tool_error(
-                    SKIPPED_TOOL_CALL_CARD_TEXT, tool_call["name"]
-                ),
-            )
-            responses.append(self._process_response(tool_call, message))
-        return responses
+        return [
+            self._skip_tool_call(tool_call, message, project, ui_chat_logs)
+            for tool_call in tool_calls[max_tool_calls:]
+        ]
+
+    def _skip_tool_call(
+        self,
+        tool_call: ToolCall,
+        message: str,
+        project: Optional[Project],
+        ui_chat_logs: List[UiChatLog],
+        card_text: str = SKIPPED_TOOL_CALL_CARD_TEXT,
+    ) -> Command | dict[str, Any]:
+        self._add_tool_ui_chat_log(
+            tool_call=tool_call,
+            status=ToolStatus.FAILURE,
+            ui_chat_logs=ui_chat_logs,
+            error_message="Skipped",
+            project_name=resolve_project_name_for_tool(project, tool_call),
+            tool_error=build_tool_error(card_text, tool_call["name"]),
+        )
+        return self._process_response(tool_call, message)
+
+    def _skip_searches_over_limit(
+        self,
+        state: DuoWorkflowStateType,
+        tool_calls: list[ToolCall],
+        project: Optional[Project],
+        responses: list[Command | dict[str, Any]],
+        ui_chat_logs: List[UiChatLog],
+    ) -> Iterator[ToolCall]:
+        """Yield the calls to run, answering web searches past the request limit in their place."""
+        over_limit = searches_over_limit(
+            state["conversation_history"][self._tools_agent_name],
+            tool_calls,
+            self._toolset,
+        )
+        for index, tool_call in enumerate(tool_calls):
+            if index in over_limit:
+                responses.append(
+                    self._skip_tool_call(
+                        tool_call,
+                        SEARCH_LIMIT_REACHED_NOTICE,
+                        project,
+                        ui_chat_logs,
+                        SEARCH_LIMIT_REACHED_CARD_TEXT,
+                    )
+                )
+            else:
+                yield tool_call
 
     def _process_response(self, tool_call, response) -> Command | dict[str, Any]:
         if isinstance(response, Command):
@@ -447,7 +488,7 @@ class ToolsExecutor:
                 duo_workflow_metrics.time_tool_call(
                     tool_name=tool_name, flow_type=self._workflow_type.value
                 ),
-                running_tool_call(tool_call.get("id")),
+                running_tool_call(tool_call.get("id"), tool_name),
             ):
                 if finish_reason == "length":
                     raise IncompleteToolCallDueToMaxTokens(
@@ -455,6 +496,12 @@ class ToolsExecutor:
                         " Try a simpler request or using a different tool."
                     )
 
+                tool_call = {
+                    **tool_call,
+                    "args": self._toolset.resolve_tool_args(
+                        tool_name, tool_call["args"]
+                    ),
+                }
                 tool_response = await tool.ainvoke(tool_call)
 
             self._track_internal_event(

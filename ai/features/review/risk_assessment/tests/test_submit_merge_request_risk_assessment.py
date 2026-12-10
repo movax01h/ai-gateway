@@ -13,12 +13,13 @@ from ai.features.review.risk_assessment.components.submit_merge_request_risk_ass
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 
-DIFF_SHA = "b83d6e391c22777fca1ed3012fce84f633d7fed0"
+SHA1_DIFF_SHA = "b83d6e391c22777fca1ed3012fce84f633d7fed0"
+SHA256_DIFF_SHA = "b" * 64
 
 INPUT_DATA = {
     "project_id": 13,
     "merge_request_iid": 9,
-    "diff_sha": DIFF_SHA,
+    "diff_sha": SHA1_DIFF_SHA,
     "areas": [
         {"name": "db", "level": "high", "reason": "db/migrate/x.rb drops a column."},
         {"name": "docs", "level": "low", "reason": "doc/user/index.md: wording only."},
@@ -46,15 +47,17 @@ def tool_fixture(gitlab_client):
     )
 
 
+@pytest.mark.parametrize("diff_sha", [SHA1_DIFF_SHA, SHA256_DIFF_SHA])
 @pytest.mark.asyncio
-async def test_posts_the_assessment_unchanged(tool, gitlab_client):
-    response = json.loads(await tool.arun(INPUT_DATA))
+async def test_posts_the_assessment_unchanged(tool, gitlab_client, diff_sha):
+    input_data = {**INPUT_DATA, "diff_sha": diff_sha}
+    response = json.loads(await tool.arun(input_data))
 
     assert response == {"status": "success", "project_id": 13, "merge_request_iid": 9}
     gitlab_client.apost.assert_awaited_once()
     kwargs = gitlab_client.apost.call_args.kwargs
     assert kwargs["path"] == RESULTS_PATH
-    assert json.loads(kwargs["body"]) == {**INPUT_DATA, "workflow_id": 4242}
+    assert json.loads(kwargs["body"]) == {**input_data, "workflow_id": 4242}
 
 
 @pytest.mark.asyncio

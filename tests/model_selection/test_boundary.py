@@ -702,13 +702,14 @@ class TestDefaultPick:
     def test_a_model_outside_the_pool_is_never_a_restricted_one(self, config, boundary):
         restricted = [
             ModelRestriction(
-                identifier="claude_sonnet_4_5_20250929", feature_settings=["some_flow"]
+                identifier="claude_sonnet_4_5_20250929_bedrock",
+                feature_settings=["some_flow"],
             )
         ]
         with patch.object(config, "get_model_restrictions", return_value=restricted):
             served = config.get_model_for_feature("code_completions")
 
-        assert served.gitlab_identifier != "claude_sonnet_4_5_20250929"
+        assert served.gitlab_identifier != "claude_sonnet_4_5_20250929_bedrock"
 
     @pytest.mark.parametrize(
         "boundary",

@@ -33,7 +33,10 @@ def test_the_description_is_structured_and_keeps_the_model_text(bl_writer):
         "body": "Any user can read any basket. The id is not scoped.",
         "anchor_status": bl._ANCHOR_VERIFIED,
     }
-    (v,) = _build_report(bl_writer, [finding])["vulnerabilities"]
+    source = "\n\n\nfind(id)\n"
+    (v,) = _build_report(bl_writer, [finding], sources={"a.ts": source})[
+        "vulnerabilities"
+    ]
 
     assert v["description"] == (
         f"**What**\n\n{IMPACTS['639']}\n\n"

@@ -52,6 +52,7 @@ from ai_gateway.model_selection import (
 from ai_gateway.prompts import BasePromptRegistry
 from ai_gateway.response_schemas.registry import schema_index
 from contract import contract_pb2, contract_pb2_grpc
+from duo_workflow_service.agent_platform.constants import RESUMABLE_STREAM_FLOWS
 from duo_workflow_service.agent_platform.utils.exceptions import (
     FlowConfigLimitExceededError,
     FlowValidationError,
@@ -88,6 +89,7 @@ from duo_workflow_service.flow_request import (
     normalize_flow_request,
 )
 from duo_workflow_service.gitlab.gitlab_api import extract_id_from_global_id
+from duo_workflow_service.gitlab.mailbox import MailboxListError
 from duo_workflow_service.interceptors.authentication_interceptor import (
     AuthenticationInterceptor,
     oidc_gitlab_url,
@@ -139,6 +141,7 @@ from duo_workflow_service.status_updater.gitlab_status_updater import (
     BadStatusEvent,
     CreatedWorkflowHasCheckpoints,
     ForbiddenStatusEvent,
+    SessionAlreadyStopped,
 )
 from duo_workflow_service.structured_logging import set_workflow_id, setup_logging
 from duo_workflow_service.tools.duo_base_tool import (
@@ -151,12 +154,14 @@ from duo_workflow_service.tracking.sentry_error_tracking import (
     setup_async_error_tracking,
     setup_error_tracking,
 )
+from duo_workflow_service.tracking.source_type import trackable_source_type
 from duo_workflow_service.workflows.abstract_workflow import AbstractWorkflow
 from duo_workflow_service.workflows.registry import ResolvedFlow, resolve_flow
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     DWS_SERVER_SHUTDOWN_STOP_REASON,
+    DWS_STREAM_LIMIT_STOP_REASON,
     INFRA_STOP_REASONS,
     MAX_MESSAGE_SIZE,
     OUTGOING_MESSAGE_TOO_LARGE,
@@ -279,9 +284,6 @@ def _propagated_extra_claims(claims: Any) -> dict[str, Any]:
 MAX_METADATA_SIZE = 24 * 1024
 
 WORKFLOW_TASK_NAME_PREFIX = "workflow:"
-# Self-hosted billing events carry a source set by customer-run components, so only
-# values shaped like Rails source_type enum names are kept.
-SELF_HOSTED_SOURCE_TYPE_PATTERN = re.compile(r"[a-z0-9_]{1,64}")
 DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_S = 3.0
 # Cloud Run sends SIGKILL 10s after SIGTERM; drain plus the gRPC grace period must finish before that.
 DEFAULT_SHUTDOWN_KILL_DEADLINE_S = 10.0
@@ -1259,6 +1261,31 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                     # The cancellation requested above has been honoured.
                     log.info("Workflow task cancelled", reason=str(ex))
 
+        # Ends the stream resumably before the platform's request timeout would end it for good.
+        stream_limit = _stream_limit_seconds_for(flow_request)
+        stream_limit_timer = None
+        if stream_limit > 0:
+
+            def end_stream_at_limit() -> None:
+                # A stop already under way (e.g. the user's) keeps its own outcome,
+                # and a finished graph only has teardown left, which a stop would fail.
+                if (
+                    workflow.graph_ended
+                    or monitoring_context.workflow_stop_reason
+                    or workflow_task.cancelling()
+                    or workflow_task.done()
+                ):
+                    return
+                log.info(
+                    "Workflow stream reached its time limit",
+                    stream_limit_s=stream_limit,
+                )
+                _cancel_as_infra_stop(workflow_task, DWS_STREAM_LIMIT_STOP_REASON)
+
+            stream_limit_timer = asyncio.get_running_loop().call_later(
+                stream_limit, end_stream_at_limit
+            )
+
         try:
             async for action in self.send_events(workflow, workflow_task):
                 yield action
@@ -1274,6 +1301,12 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 # nothing went wrong, so the RPC ends cleanly.
                 context.set_code(grpc.StatusCode.OK)
                 context.set_details("workflow already finished")
+            elif isinstance(workflow.last_error, SessionAlreadyStopped):
+                # Rails stopped the session, e.g. a newer session superseded it, and
+                # rejected this run's status event. The session ended the way Rails
+                # wants, so the RPC ends cleanly, like a user stop.
+                context.set_code(grpc.StatusCode.OK)
+                context.set_details("workflow already stopped")
             elif AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST in str(workflow.last_error):
                 # Infrastructure-initiated stop. UNAVAILABLE is the code Workhorse
                 # treats as "the session is resumable": for its own pod drain or run
@@ -1328,6 +1361,11 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 # details: it varies per request and can carry conversation content.
                 context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
                 context.set_details(CreatedWorkflowHasCheckpoints.DETAILS)
+            elif isinstance(workflow.last_error, MailboxListError):
+                # GitLab could not list the session's messages: a fault on its side, not bad input. Not UNAVAILABLE,
+                # which has Workhorse tell the client to reconnect, and the reconnect would list again at once.
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(str(workflow.last_error))
             elif workflow.last_error and isinstance(
                 workflow.last_error, InvalidRequestException
             ):
@@ -1426,6 +1464,8 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
             context.set_details(f"Something went wrong: {type(err).__name__}: {err}")
             await abort_workflow(workflow_task, err)
         finally:
+            if stream_limit_timer:
+                stream_limit_timer.cancel()
             await workflow.cleanup(workflow_id)
             receive_events_task.cancel()
             monitoring_context.workflow_last_gitlab_status = workflow.last_gitlab_status
@@ -1890,11 +1930,7 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         billed_once_features: set[str] = set()
 
         async for client_event in request_iterator:
-            source = (
-                client_event.sourceType
-                if SELF_HOSTED_SOURCE_TYPE_PATTERN.fullmatch(client_event.sourceType)
-                else None
-            )
+            source = trackable_source_type(client_event.sourceType)
 
             log.info(
                 "Received self-hosted client event",
@@ -2115,6 +2151,40 @@ def _running_workflow_tasks() -> list[asyncio.Task]:
     ]
 
 
+def _stream_limit_seconds_for(flow_request: FlowRequest) -> float:
+    """Seconds after which a workflow stream ends resumably; 0 disables the limit.
+
+    Only registry flows in RESUMABLE_STREAM_FLOWS get the limit.
+    """
+    if (
+        isinstance(flow_request, RegistryFlowRequest)
+        and flow_request.config_id in RESUMABLE_STREAM_FLOWS
+    ):
+        return _configured_stream_limit_s()
+    return 0.0
+
+
+@functools.cache
+def _configured_stream_limit_s() -> float:
+    """DUO_WORKFLOW_STREAM_LIMIT_S, read once; unset, 0 or outside 60-3599 disables the limit."""
+    limit = _float_env("DUO_WORKFLOW_STREAM_LIMIT_S", 0.0)
+    if limit and not 60 <= limit < 3600:
+        log.warning("Invalid DUO_WORKFLOW_STREAM_LIMIT_S, limit disabled", value=limit)
+        return 0.0
+    return limit
+
+
+def _cancel_as_infra_stop(task: asyncio.Task, stop_reason: str) -> None:
+    """Cancel a workflow task so its RPC returns UNAVAILABLE and the client resumes the session."""
+    if task.done():
+        return
+    # The task's context shares the MonitoringContext object with its RPC handler, which reads the stop reason.
+    monitoring_context = task.get_context().get(current_monitoring_context)
+    if monitoring_context:
+        monitoring_context.workflow_stop_reason = stop_reason
+    task.cancel(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST)
+
+
 async def drain_workflow_tasks(timeout: float) -> None:
     """Cancel every in-flight workflow task so each RPC ends through the resumable infra-stop path.
 
@@ -2131,11 +2201,7 @@ async def drain_workflow_tasks(timeout: float) -> None:
 
     log.info("Draining in-flight workflows before shutdown", workflow_count=len(tasks))
     for task in tasks:
-        # The task's context shares the MonitoringContext object with its RPC handler, which reads the stop reason.
-        monitoring_context = task.get_context().get(current_monitoring_context)
-        if monitoring_context:
-            monitoring_context.workflow_stop_reason = DWS_SERVER_SHUTDOWN_STOP_REASON
-        task.cancel(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST)
+        _cancel_as_infra_stop(task, DWS_SERVER_SHUTDOWN_STOP_REASON)
 
     _, pending = await asyncio.wait(tasks, timeout=timeout)
     if pending:

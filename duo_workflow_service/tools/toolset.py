@@ -1,4 +1,5 @@
 import collections.abc
+import re
 import types
 from typing import (
     Any,
@@ -16,14 +17,20 @@ from typing import (
 import structlog
 from langchain.tools import BaseTool
 from langchain_core.messages import ToolCall
+from langchain_core.tools import ToolException
 from pydantic import BaseModel, ValidationError
 
 from duo_workflow_service.entities.state import ApprovalSource
+from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.policies.tool_call_policy import ALLOW, ToolCallVerdict
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from lib.context import record_approval_source
 
 log = structlog.stdlib.get_logger(__name__)
+
+# Tool option value that resolves to the workflow's project id, so a flow can
+# pin a tool to the project it was started on.
+WORKFLOW_PROJECT_ID_OPTION = "context:project_id"
 
 _SEQUENCE_TYPES = (list, tuple, set, frozenset, collections.abc.Sequence)
 
@@ -51,6 +58,9 @@ _SKIP_SOURCES = frozenset(
         ApprovalSource.SESSION_APPROVAL.value,
     }
 )
+# A value shaped like a context reference. Only the known one is accepted, so a
+# typo fails at load; any other text, such as "context: notes", stays literal.
+_CONTEXT_REFERENCE = re.compile(r"\s*context:[\w.\-]+\s*")
 
 ToolType = Union[BaseTool, Type[BaseModel]]
 
@@ -84,6 +94,7 @@ class Toolset(collections.abc.Mapping):
     _tool_options: dict[str, dict[str, Any]]
     _approval_policy: Optional[ApprovalPolicy]
     _denied_tools: set[str]
+    _project: Optional[Project]
 
     def __init__(
         self,
@@ -94,6 +105,7 @@ class Toolset(collections.abc.Mapping):
         denied_tools: Optional[set[str]] = None,
         promoted: Optional[set[str]] = None,
         promotable: Optional[set[str]] = None,
+        project: Optional[Project] = None,
     ):
         """Initialize a Toolset with pre-approved tools and all available tools.
 
@@ -111,6 +123,7 @@ class Toolset(collections.abc.Mapping):
                 pre-approved this turn.
             promotable: Optional names in the session's signed promote list, whether or
                 not this turn is in auto mode.
+            project: The workflow's project, which ``context:project_id`` options resolve to.
         """
         self._all_tools = all_tools
         self._pre_approved = pre_approved
@@ -119,20 +132,12 @@ class Toolset(collections.abc.Mapping):
         self._tool_options = tool_options or {}
         self._approval_policy = approval_policy
         self._denied_tools = set(denied_tools or set())
+        self._project = project
 
-        # Validate and apply tool options to each tool instance.
-        # Tools with options should already be cloned by ToolsRegistry.toolset()
-        # so this mutation is safe and won't affect other Toolsets.
         for tool_name, options in self._tool_options.items():
             tool = self._all_tools.get(tool_name)
-            if tool is None:
-                continue
             if isinstance(tool, BaseTool):
                 self._validate_tool_options(tool_name, tool, options)
-
-        for tool in self._all_tools.values():
-            if isinstance(tool, BaseTool):
-                setattr(tool, "_tool_options", self._tool_options)
 
         self._executable_tools: dict[str, BaseTool] = {
             tool.name: tool
@@ -242,6 +247,64 @@ class Toolset(collections.abc.Mapping):
         """Return the number of executable tools."""
         return len(self._executable_tools)
 
+    def resolve_tool_args(
+        self, tool_name: str, args: dict[str, Any], *, log_event: bool = True
+    ) -> dict[str, Any]:
+        """Return ``args`` with the flow's tool options for ``tool_name`` applied.
+
+        Executors call this before running a tool, so options override model-supplied
+        values. ``args`` is not mutated.
+
+        Args:
+            tool_name: The name of the tool.
+            args: The arguments the model supplied.
+            log_event: Whether to log a refused or overridden project ID. The policy verdict passes
+                ``False``, so the run that follows logs each of them once.
+
+        Raises:
+            ToolException: If an option pins the workflow's project and there is none.
+        """
+        resolved = dict(args)
+        for key, value in self._tool_options.get(tool_name, {}).items():
+            if value == WORKFLOW_PROJECT_ID_OPTION:
+                value = self._workflow_project_id(
+                    tool_name, key, args.get(key), log_event
+                )
+            resolved[key] = value
+        return resolved
+
+    def _workflow_project_id(
+        self, tool_name: str, key: str, model_value: Any, log_event: bool
+    ) -> str:
+        project_id = self._project.get("id") if self._project else None
+        if project_id is None:
+            if log_event:
+                log.warning(
+                    "Tool call refused: tool is pinned to the workflow project",
+                    tool_name=tool_name,
+                    control_name=WORKFLOW_PROJECT_ID_OPTION,
+                    reason="no_workflow_project",
+                )
+            raise ToolException(
+                f"{tool_name} is limited to the workflow's project, "
+                "and this workflow has no project."
+            )
+        if (
+            log_event
+            and model_value is not None
+            and str(model_value) != str(project_id)
+        ):
+            log.info(
+                "Tool argument overridden by flow tool option",
+                tool_name=tool_name,
+                control_name=WORKFLOW_PROJECT_ID_OPTION,
+                reason="model_value_overridden",
+                option=key,
+                model_value=str(model_value),
+                pinned_value=str(project_id),
+            )
+        return str(project_id)
+
     def approved(self, tool_name: str) -> bool:
         """Check if a tool is pre-approved for use.
 
@@ -324,14 +387,25 @@ class Toolset(collections.abc.Mapping):
         return ApprovalSource.SESSION_APPROVAL
 
     async def tool_call_policy_verdict(
-        self, tool_name: str, tool_args: dict[str, Any]
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        tool_call_id: str | None = None,
     ) -> ToolCallVerdict:
         tool = self._executable_tools.get(tool_name)
 
         if not isinstance(tool, DuoBaseTool):
             return ALLOW
 
-        return await tool.tool_call_policy_verdict(tool_args)
+        # The run resolves the args again and logs a refused or overridden project ID, so resolve them here without
+        # logging. A pin with no workflow project raises: the check before the tool runs refuses the call, so the
+        # verdict allows it.
+        try:
+            resolved = self.resolve_tool_args(tool_name, tool_args, log_event=False)
+        except ToolException:
+            return ALLOW
+
+        return await tool.tool_call_policy_verdict(resolved, tool_call_id)
 
     @staticmethod
     def _validate_tool_options(
@@ -348,6 +422,7 @@ class Toolset(collections.abc.Mapping):
         Raises:
             ValueError: If an option key is not a valid parameter for the tool, its value does not match the field's
                 declared type, or an option value contains nested structures.
+                The ``context:project_id`` reference is exempt from the type check.
         """
         schema_cls = cast(Type[BaseModel], tool.get_input_schema())
         model_fields = schema_cls.model_fields
@@ -359,19 +434,45 @@ class Toolset(collections.abc.Mapping):
                 )
         Toolset._validate_tool_option_values(tool_name, options)
         for key, value in options.items():
-            # tool_options are injected into _execute without pydantic coercion, so a string given for a sequence
-            # field is iterated character by character at runtime rather than rejected. Catch that one footgun here
-            # (a str/bytes where the field expects a list/tuple/set) so it fails loud at toolset build. This is
-            # deliberately narrow: other type mismatches (e.g. an int for an Optional[str] field) already reach
-            # _execute uncoerced today, so rejecting them would break backward compatibility for stable v1 flows.
-            if isinstance(value, (str, bytes)) and _field_expects_sequence(
-                model_fields[key].annotation
+            annotation = model_fields[key].annotation
+            # Every option is checked once at load, rather than failing on every tool call. It is validated alone
+            # through the tool's own input schema (field validators, Field limits and before-validators included)
+            # in lax mode, matching the validation the tool gets when it runs, so values it would coerce, such as
+            # "123" for an int or "[1, 2]" for a list of ids, still pass. A flow sets only some of the fields, so
+            # only the errors on this option count: errors on the fields it leaves out (required ones, for
+            # instance) and cross-field validator errors (empty `loc`) are not this option's. The project id
+            # reference is skipped: it only becomes the project id at run time.
+            is_project_id_reference = value == WORKFLOW_PROJECT_ID_OPTION
+            validation_error: Optional[ValidationError] = None
+            option_errors: list[str] = []
+            if not is_project_id_reference:
+                try:
+                    schema_cls.model_validate({key: value})
+                except ValidationError as error:
+                    option_errors = [
+                        f"{'.'.join(str(part) for part in e['loc'])}: {e['msg']}"
+                        for e in error.errors()
+                        if e["loc"][:1] == (key,)
+                    ]
+                    if option_errors:
+                        validation_error = error
+            # Options go through the tool's input validation before it runs, so a string given for a sequence field
+            # is rejected either way. This check (a str/bytes where the field expects a list/tuple/set) only gives
+            # that one footgun a clearer, more helpful message. It applies only where the schema check fails (or is
+            # skipped), so a string the schema parses, such as "[1, 2]", is not refused.
+            if (validation_error is not None or is_project_id_reference) and (
+                isinstance(value, (str, bytes)) and _field_expects_sequence(annotation)
             ):
                 raise ValueError(
                     f"Tool option '{key}' for tool '{tool_name}' expects a list, but got a "
                     f"string: {value!r}. A string would be iterated character by character; "
                     "wrap it in a list."
-                )
+                ) from validation_error
+            if validation_error is not None:
+                raise ValueError(
+                    f"Tool option '{key}' for tool '{tool_name}' expects {annotation}, "
+                    f"but got {value!r}: {'; '.join(option_errors)}"
+                ) from validation_error
 
     @staticmethod
     def _validate_tool_option_values(tool_name: str, options: dict[str, Any]) -> None:
@@ -388,6 +489,16 @@ class Toolset(collections.abc.Mapping):
             ValueError: If an option value contains nested structures.
         """
         for key, value in options.items():
+            if (
+                isinstance(value, str)
+                and _CONTEXT_REFERENCE.fullmatch(value)
+                and value != WORKFLOW_PROJECT_ID_OPTION
+            ):
+                raise ValueError(
+                    f"Tool option '{key}' for tool '{tool_name}' has unknown value "
+                    f"'{value}'. The only supported context value is "
+                    f"'{WORKFLOW_PROJECT_ID_OPTION}'."
+                )
             if isinstance(value, dict):
                 if any(isinstance(v, (dict, list)) for v in value.values()):
                     raise ValueError(

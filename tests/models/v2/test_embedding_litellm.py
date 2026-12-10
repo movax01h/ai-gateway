@@ -123,6 +123,7 @@ class TestEmbeddingLiteLLMAsyncInvoke:
         assert call_kwargs["model"] == "test-embedding-model"
         assert call_kwargs["custom_llm_provider"] == "openai"
         assert "dimensions" not in call_kwargs
+        assert "drop_params" not in call_kwargs
 
     @pytest.mark.asyncio
     async def test_async_invoke_with_cache_creation_details(
@@ -286,8 +287,9 @@ class TestEmbeddingLiteLLMAsyncInvoke:
         assert call_kwargs["custom_llm_provider"] == "openai"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("drop_params", [True, False])
     async def test_async_invoke_with_drop_params(
-        self, mock_litellm_aembedding, mock_litellm_aembedding_response
+        self, drop_params, mock_litellm_aembedding, mock_litellm_aembedding_response
     ):
         model = EmbeddingLiteLLM(
             model="test-embedding-model", custom_llm_provider="openai"
@@ -297,7 +299,7 @@ class TestEmbeddingLiteLLMAsyncInvoke:
             input={
                 "contents": ["test text 1", "test text 2"],
                 "dimensions": 768,
-                "drop_params": True,
+                "drop_params": drop_params,
             }
         )
 
@@ -309,7 +311,7 @@ class TestEmbeddingLiteLLMAsyncInvoke:
         assert call_kwargs["dimensions"] == 768
         assert call_kwargs["model"] == "test-embedding-model"
         assert call_kwargs["custom_llm_provider"] == "openai"
-        assert call_kwargs["drop_params"] is True
+        assert call_kwargs["drop_params"] is drop_params
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

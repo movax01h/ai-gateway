@@ -87,6 +87,7 @@ def mock_tool_fixture():
 def mock_toolset_fixture(mock_tool):
     """Fixture for mock toolset."""
     mock_toolset = Mock(spec=Toolset)
+    mock_toolset.resolve_tool_args = Mock(side_effect=lambda _name, args: dict(args))
     mock_toolset.__contains__ = Mock(return_value=True)
     mock_toolset.__getitem__ = Mock(return_value=mock_tool)
     mock_toolset.__len__ = Mock(return_value=1)

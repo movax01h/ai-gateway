@@ -341,7 +341,9 @@ def extract_default_branch_from_project_repository(workflow: dict) -> Optional[s
     ).get("repository", "")
 
     if repository_str and isinstance(repository_str, str):
-        return repository_str.split("/-/tree/", 1)[1]
+        _, separator, branch = repository_str.partition("/-/tree/")
+        if separator and branch:
+            return branch
 
     return None
 
