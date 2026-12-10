@@ -2127,28 +2127,39 @@ class TestGitLabModelProvider:
         (
             "gitlab_identifier",
             "provider",
+            "family",
             "params",
         ),
         [
             (
                 "codestral_2508_vertex",
                 "Gemini Enterprise Agent Platform",
+                ["test-family"],
                 {"temperature": 0.0, "max_tokens": 4096},
             ),
             (
                 "codestral_2501_fireworks",
                 "Fireworks",
+                ["test-family"],
                 {"temperature": 0.0, "max_tokens": 4096, "model": "codestral-2501"},
             ),
             (
                 "claude_sonnet_4_5_20250929",
                 "Anthropic",
+                ["test-family"],
                 {"temperature": 0.0, "max_tokens": 4096},
             ),
-            ("claude_sonnet_5_5", "Anthropic", {"max_tokens": 4096}),
+            ("claude_sonnet_5_5", "Anthropic", ["test-family"], {"max_tokens": 4096}),
+            (
+                "claude_sonnet_5_5_bedrock",
+                "Bedrock",
+                ["claude"],
+                {"max_tokens": 4096},
+            ),
             (
                 "claude_sonnet_5_5_vertex",
                 "Gemini Enterprise Agent Platform",
+                ["test-family"],
                 {"max_tokens": 4096},
             ),
         ],
@@ -2158,6 +2169,7 @@ class TestGitLabModelProvider:
         mock_client,
         gitlab_identifier: str,
         provider: str,
+        family: list[str],
         params: dict,
     ):
         """Test that gitlab_identifier is preserved for different model types."""
@@ -2167,7 +2179,7 @@ class TestGitLabModelProvider:
             gitlab_identifier=gitlab_identifier,
             max_context_tokens=200000,
             description="A model description",
-            family=["test-family"],
+            family=family,
             provider=provider,
             params=ChatLiteLLMParams(**params),
         )

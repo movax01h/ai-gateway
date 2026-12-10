@@ -1199,7 +1199,7 @@ class TestFeatureAllowlist:
 BOUNDARY_SONNET = "claude_sonnet_5_5"
 
 
-BOUNDARY_SONNET_VERTEX = "claude_sonnet_5_5_vertex"
+BOUNDARY_SONNET_BEDROCK = "claude_sonnet_5_5_bedrock"
 
 
 BOUNDARY_VERTEX = "Gemini Enterprise Agent Platform"
@@ -1234,8 +1234,10 @@ def _boundary_claim(*levels: dict[str, Any], **switches: bool) -> dict[str, Any]
     }
 
 
-def _boundary_named(identifier: Optional[str] = None) -> dict[str, Any]:
-    metadata = {"provider": "gitlab", "feature_setting": "code_completions"}
+def _boundary_named(
+    identifier: Optional[str] = None, feature_setting: str = "code_completions"
+) -> dict[str, Any]:
+    metadata = {"provider": "gitlab", "feature_setting": feature_setting}
     if identifier:
         metadata["identifier"] = identifier
     return metadata
@@ -1455,7 +1457,7 @@ class TestModelBoundary:
             )
 
             assert response.status_code == 200
-            assert response.json() == {"name": BOUNDARY_SONNET_VERTEX}
+            assert response.json() == {"name": BOUNDARY_SONNET_BEDROCK}
 
         @pytest.mark.parametrize(
             "feature_allowlist_mode", ["fallback", "enforce"], indirect=True
@@ -1539,10 +1541,15 @@ class TestModelBoundary:
             ],
         )
         def test_a_reroute_never_takes_a_variant_the_feature_cannot_serve(self, client):
-            # Only claude_sonnet_5_5_bedrock is left, and code_completions can't serve it: the allowlist would swap in
-            # the feature's default (fallback) or refuse with its own body (enforce).
+            # Only claude_sonnet_5_5_bedrock is left, and review_merge_request_dap can't serve it: the allowlist would
+            # swap in the feature's default (fallback) or refuse with its own body (enforce).
             response = client.post(
-                "/served", json={"model_metadata": _boundary_named(BOUNDARY_SONNET)}
+                "/served",
+                json={
+                    "model_metadata": _boundary_named(
+                        BOUNDARY_SONNET, feature_setting="review_merge_request_dap"
+                    )
+                },
             )
 
             assert _boundary_refusal_body(response) == {

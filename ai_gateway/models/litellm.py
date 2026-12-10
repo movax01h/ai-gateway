@@ -71,6 +71,7 @@ class KindGitLabModel(StrEnum):
     CLAUDE_4_5_SONNET = "claude_sonnet_4_5_20250929"
     CLAUDE_4_5_SONNET_VERTEX = "claude_sonnet_4_5_20250929_vertex"
     CLAUDE_5_5_SONNET = "claude_sonnet_5_5"
+    CLAUDE_5_5_SONNET_BEDROCK = "claude_sonnet_5_5_bedrock"
     CLAUDE_5_5_SONNET_VERTEX = "claude_sonnet_5_5_vertex"
     GITLAB_DEFAULT_MODEL = ""
 
