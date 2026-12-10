@@ -6,16 +6,24 @@ import pytest
 from litellm.exceptions import APIConnectionError, InternalServerError
 
 from ai_gateway.config import ConfigBedrockGuardrail, get_config
+from ai_gateway.model_selection.models import (
+    ChatLiteLLMParams,
+    CompletionLiteLLMParams,
+    CompletionType,
+)
 from ai_gateway.models import KindLiteLlmModel, LiteLlmChatModel
 from ai_gateway.models.base import KindModelProvider, ModelMetadata
 from ai_gateway.models.base_chat import Message, Role
 from ai_gateway.models.base_text import TextGenModelChunk, TextGenModelOutput
 from ai_gateway.models.guardrails import BEDROCK_GUARDRAIL_PROVIDERS
 from ai_gateway.models.litellm import (
+    DEFAULT_TOKEN_LIMIT,
+    STUBBED_API_KEY,
     LiteLlmAPIConnectionError,
     LiteLlmInternalServerError,
     LiteLlmTextGenModel,
     ModelCompletionType,
+    _get_fireworks_config,
     _init_litellm_model_metadata,
 )
 from ai_gateway.models.vertex_text import KindVertexTextModel
@@ -251,6 +259,47 @@ class TestLiteLlmChatModel:
             model="some-cool-model",
             custom_llm_provider="provider",
         )
+
+    @pytest.mark.asyncio
+    async def test_generate_wraps_string_prompt_as_user_message(
+        self, lite_llm_chat_model, mock_litellm_acompletion
+    ):
+        """A plain string prompt must be sent as a single user message."""
+        await lite_llm_chat_model.generate("hello")
+
+        assert mock_litellm_acompletion.call_args.kwargs["messages"] == [
+            {"role": "user", "content": "hello"}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_generate_fireworks_disables_prompt_caching(
+        self, mock_litellm_acompletion
+    ):
+        """Fireworks chat requests must use the Fireworks client and disable prompt caching."""
+        fireworks_client = Mock()
+        with patch(
+            "ai_gateway.models.litellm._get_fireworks_config",
+            return_value=("https://fireworks.endpoint", "some-identifier"),
+        ):
+            model = LiteLlmChatModel.from_model_name(
+                name="codestral-2501",
+                provider=KindModelProvider.FIREWORKS,
+                provider_keys={"fireworks_provider_api_key": "k"},
+                async_fireworks_client=fireworks_client,
+            )
+
+        await model.generate([Message(content="hello", role=Role.USER)])
+
+        kwargs = mock_litellm_acompletion.call_args.kwargs
+        assert kwargs["client"] is fireworks_client
+        assert kwargs["prompt_cache_max_len"] == 0
+
+    def test_from_model_name_raises_when_model_unknown(self):
+        """An unknown chat model name must fail with a clear error."""
+        with pytest.raises(
+            ValueError, match="no model found by the name 'does-not-exist'"
+        ):
+            LiteLlmChatModel.from_model_name(name="does-not-exist")
 
     def test_specifications_defaults_to_empty(self, lite_llm_chat_model):
         # A model without an entry in MODEL_SPECIFICATIONS exposes an empty
@@ -524,6 +573,75 @@ class TestLiteLlmTextGenModel:
         )
 
         assert model.specifications == {}
+
+    def test_input_token_limit_defaults_for_non_litellm_model(self):
+        """Models outside KindLiteLlmModel (such as Vertex) fall back to the default token limit."""
+        model = LiteLlmTextGenModel(
+            using_cache=False,
+            model_name=KindVertexTextModel.CODESTRAL_2501,
+            provider=KindModelProvider.VERTEX_AI,
+        )
+
+        assert model.input_token_limit == DEFAULT_TOKEN_LIMIT
+
+    @staticmethod
+    def _build_fireworks_text_model(fireworks_client, using_cache=False):
+        with patch(
+            "ai_gateway.models.litellm._get_fireworks_config",
+            return_value=("https://fireworks.endpoint", "some-identifier"),
+        ):
+            return LiteLlmTextGenModel.from_model_name(
+                name="codestral-2501",
+                provider=KindModelProvider.FIREWORKS,
+                provider_keys={"fireworks_provider_api_key": "k"},
+                async_fireworks_client=fireworks_client,
+                using_cache=using_cache,
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "logprobs",
+        [None, Mock(token_logprobs=None), Mock(token_logprobs=[])],
+        ids=["no_logprobs", "none", "empty"],
+    )
+    async def test_generate_fireworks_without_logprobs_uses_default_score(
+        self, mock_litellm_acompletion, logprobs
+    ):
+        """Fireworks completions without token logprobs must keep the default high score."""
+        mock_litellm_acompletion.return_value.choices[0].logprobs = logprobs
+        model = self._build_fireworks_text_model(Mock())
+
+        output = await model.generate(prefix="def hello():")
+
+        assert isinstance(output, TextGenModelOutput)
+        assert output.score == 10**5
+
+    @pytest.mark.asyncio
+    async def test_generate_fireworks_with_cache_keeps_prompt_caching(
+        self, mock_litellm_acompletion
+    ):
+        """Fireworks text requests with caching enabled must not disable prompt caching."""
+        fireworks_client = Mock()
+        model = self._build_fireworks_text_model(fireworks_client, using_cache=True)
+
+        await model.generate(prefix="def hello():")
+
+        kwargs = mock_litellm_acompletion.call_args.kwargs
+        assert "prompt_cache_max_len" not in kwargs
+        assert kwargs["logprobs"] == 1
+        assert kwargs["client"] is fireworks_client
+
+    @pytest.mark.parametrize(
+        "provider",
+        [KindModelProvider.LITELLM, KindModelProvider.VERTEX_AI],
+        ids=["litellm", "vertex_ai"],
+    )
+    def test_from_model_name_raises_when_model_unknown(self, provider):
+        """An unknown text model name must fail with a clear error."""
+        with pytest.raises(ValueError, match="no model found by the name"):
+            LiteLlmTextGenModel.from_model_name(
+                name="does-not-exist", provider=provider
+            )
 
     def test_from_model_name_raises_when_provider_is_none(self):
         with pytest.raises(ValueError, match="Provider is required"):
@@ -1318,6 +1436,49 @@ class TestLiteLlmTextGenModel:
 def test_init_litellm_model_metadata_raises_when_provider_is_none():
     with pytest.raises(ValueError, match="Provider is required"):
         _init_litellm_model_metadata(metadata=None, provider=None)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        ChatLiteLLMParams(model="codestral-2501", identifier="accounts/fw/models/x"),
+        CompletionLiteLLMParams(
+            model="codestral-2501",
+            identifier="accounts/fw/models/x",
+            completion_type=CompletionType.TEXT,
+        ),
+    ],
+    ids=["chat", "completion"],
+)
+def test_get_fireworks_config_returns_base_url_and_identifier(params):
+    """The Fireworks config lookup must return the base URL and the identifier of the matching model."""
+    with patch("ai_gateway.models.litellm.ModelSelectionConfig") as mock_config:
+        mock_config.instance.return_value.get_resolved_llm_definitions.return_value = {
+            "other_type": Mock(
+                params=Mock(model="codestral-2501", identifier="wrong/type")
+            ),
+            "other_model": Mock(
+                params=ChatLiteLLMParams(model="mistral", identifier="wrong/model")
+            ),
+            "no_identifier": Mock(params=ChatLiteLLMParams(model="codestral-2501")),
+            "x": Mock(params=params),
+        }
+
+        assert _get_fireworks_config("codestral-2501", "https://fw.base") == (
+            "https://fw.base",
+            "accounts/fw/models/x",
+        )
+
+
+def test_init_litellm_model_metadata_without_metadata_uses_defaults():
+    """Without metadata, the stubbed API key and the provider engine must be used."""
+    metadata = _init_litellm_model_metadata(
+        None, KindLiteLlmModel.MISTRAL, KindModelProvider.LITELLM
+    )
+
+    assert metadata.name == "custom_openai/mistral"
+    assert metadata.api_key == STUBBED_API_KEY
+    assert metadata.engine == "litellm"
 
 
 class TestBedrockGuardrailConfig:
