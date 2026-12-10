@@ -86,6 +86,15 @@ class DeterministicStepNode:
 
         except Exception as e:
             status = TOOL_EXECUTION_STATUS_FAILED
+            self._logger.error(
+                "Deterministic step tool execution failed",
+                step=self.name,
+                tool_name=self._tool_name,
+                error_type=type(e).__name__,
+                # Read by `is_expected_error` to keep expected `ToolException`s out of Sentry.
+                exception_class=type(e).__name__,
+                exc_info=True,
+            )
             if isinstance(e, TypeError):
                 err_format = self._tracker.handle_type_error_response(
                     tool=self._validated_tool, error=e
