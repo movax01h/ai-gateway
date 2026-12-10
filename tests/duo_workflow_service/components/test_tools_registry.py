@@ -1236,7 +1236,10 @@ async def test_configure_forwards_on_approval_needed_to_toolsets(
     gl_http_client, project_mock, kwargs, expected
 ):
     """An explicit ``on_approval_needed`` wins over the config's ``allow_agent_to_request_user``, which only picks ASK
-    or HALT when it is unset."""
+    or HALT when it is unset.
+
+    Tools tell Rails they can ask the user only when the resolved value is ASK.
+    """
     kwargs = dict(kwargs)
     can_ask = kwargs.pop("can_ask", False)
     registry = await ToolsRegistry.configure(
@@ -1254,6 +1257,9 @@ async def test_configure_forwards_on_approval_needed_to_toolsets(
     )
 
     assert registry.toolset(["read_file"]).on_approval_needed is expected
+    assert registry.get("read_file").metadata["can_ask_user"] is (
+        expected is OnApprovalNeeded.ASK
+    )
 
 
 @pytest.mark.asyncio
