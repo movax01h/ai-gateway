@@ -427,12 +427,7 @@ def flow_factory(
         "component_inputs_config": agent_component.get("inputs"),
     }
 
-    # The v1 registry has no tools: key yet.
-    selectors = (
-        parse_component_tools(agent_component)
-        if isinstance(config, ExperimentalFlowConfig)
-        else None
-    )
+    selectors = parse_component_tools(agent_component)
     if selectors is None:
         args["tools_override"] = agent_component.get("toolset", [])
     else:

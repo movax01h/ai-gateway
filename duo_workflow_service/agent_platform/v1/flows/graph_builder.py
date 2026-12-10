@@ -35,6 +35,9 @@ from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     FlowConfig,
     load_component_class,
 )
+from duo_workflow_service.agent_platform.v1.flows.tools_config import (
+    parse_component_tools,
+)
 from duo_workflow_service.agent_platform.v1.routers import Router
 from duo_workflow_service.agent_platform.v1.state import FlowState
 from duo_workflow_service.components.tools_registry import ToolsRegistry
@@ -234,7 +237,14 @@ class FlowGraphBuilder:
                 comp_params["pre_approved_tools"], self._tools_registry
             )
 
-        if "toolset" in comp_params:
+        selectors = parse_component_tools(comp_params)
+        if selectors is not None:
+            del comp_params["tools"]
+            # Unlike toolset:, tools: adds no MCP tools on its own, in every environment.
+            comp_params["toolset"] = self._tools_registry.toolset(
+                self._tools_registry.select_tools(selectors)
+            )
+        elif "toolset" in comp_params:
             comp_params["toolset"] = self._parse_toolset(
                 comp_params["toolset"], flow_config
             )
