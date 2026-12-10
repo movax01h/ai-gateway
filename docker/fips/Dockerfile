@@ -22,7 +22,8 @@ ENV POETRY_VERSION=${POETRY_VERSION} \
     POETRY_CONFIG_DIR=/home/aigateway/app/.config/pypoetry \
     POETRY_DATA_DIR=/home/aigateway/app/.local/share/pypoetry \
     POETRY_CACHE_DIR=/home/aigateway/app/.cache/pypoetry \
-    ENABLE_DUO_WORKFLOW_SERVICE=true
+    ENABLE_DUO_WORKFLOW_SERVICE=true \
+    DUO_WORKFLOW_LOGGING__JSON_FORMAT=true
 
 RUN useradd --create-home --user-group aigateway \
     && install --owner aigateway --group aigateway -d /home/aigateway/app
