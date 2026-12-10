@@ -1,5 +1,6 @@
 """Test suite for v1 SupervisorAgentComponent."""
 
+import inspect
 from unittest.mock import Mock
 
 import pytest
@@ -9,6 +10,9 @@ from pydantic import ValidationError
 
 from duo_workflow_service.agent_platform.constants import DEFAULT_ASSUMED_DELEGATIONS
 from duo_workflow_service.agent_platform.core.inbox import Address, Claimant
+from duo_workflow_service.agent_platform.experimental.components.agent.component import (
+    AgentComponent as ExperimentalAgentComponent,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.component import (
     AgentComponentBase,
     MaxCyclesConfig,
@@ -534,6 +538,81 @@ class TestSupervisorExecutionFlow:
         assert resolved_key.subkeys[1] == developer_name
         assert resolved_key.subkeys[2] == "1"
         assert resolved_key.subkeys[3] == "cycle_count"
+
+    def test_the_subagent_writes_its_outcome_where_the_return_node_reads_it(
+        self,
+        all_node_mocks,  # pylint: disable=unused-argument  # activates the node mocks
+        mock_subagent_return_node_cls,
+        mock_router,
+        mock_sub_agents,
+        base_flow_state,
+        supervisor_name,
+        developer_name,
+        make_supervisor,
+    ):
+        """The outcome key the subagent writes through and the one ``SubagentReturnNode`` reads resolve to one path."""
+        _compile(make_supervisor(), mock_router)
+        written = mock_sub_agents[developer_name].bind_to_supervisor.call_args.kwargs[
+            "outcome_key"
+        ]
+        read = mock_subagent_return_node_cls.call_args.kwargs["outcome_key"]
+        state = {
+            **base_flow_state,
+            "context": {
+                supervisor_name: {
+                    "active_subsession": 1,
+                    "active_subagent_name": developer_name,
+                }
+            },
+        }
+
+        assert written.to_iokey(state) == read.to_iokey(state)
+        assert written.to_iokey(state).subkeys == [
+            supervisor_name,
+            developer_name,
+            "1",
+            "outcome",
+        ]
+
+    @pytest.mark.parametrize("renders_messages", [True, False])
+    def test_the_delegation_node_asks_whether_a_subagent_renders_messages(
+        self,
+        all_node_mocks,  # pylint: disable=unused-argument  # activates the node mocks
+        mock_delegation_node_cls,
+        mock_router,
+        mock_sub_agents,
+        developer_name,
+        make_supervisor,
+        renders_messages,
+    ):
+        """It's asked when the node delegates and not here, because a prompt has no blocks to ask about until then."""
+        mock_sub_agents[developer_name].renders_messages = Mock(
+            return_value=renders_messages
+        )
+
+        _compile(make_supervisor(), mock_router)
+
+        delivers_as_message = mock_delegation_node_cls.call_args.kwargs[
+            "delivers_as_message"
+        ]
+        assert delivers_as_message(developer_name) is renders_messages
+
+    def test_the_experimental_agent_takes_every_key_the_supervisor_binds_with(
+        self,
+        all_node_mocks,  # pylint: disable=unused-argument  # activates the node mocks
+        mock_router,
+        mock_sub_agents,
+        developer_name,
+        make_supervisor,
+    ):
+        """An experimental flow pairs this supervisor with its own agent component, whose ``bind_to_supervisor`` has to
+        take whatever is passed here."""
+        _compile(make_supervisor(), mock_router)
+        bound_with = mock_sub_agents[developer_name].bind_to_supervisor.call_args.kwargs
+
+        inspect.signature(ExperimentalAgentComponent.bind_to_supervisor).bind(
+            Mock(), **bound_with
+        )
 
     def test_subagent_router_routes_back_to_subagent_return(
         self,

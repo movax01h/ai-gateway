@@ -2080,6 +2080,67 @@ class TestAgentComponentClaimant:
         assert mock_agent_node_cls.return_value.is_subagent is bound
         assert mock_final_response_node_cls.return_value.is_subagent is bound
 
+    @pytest.mark.parametrize(
+        "renders_messages", [True, False], ids=["message_block", "no_message_block"]
+    )
+    def test_only_a_subagent_that_renders_messages_keeps_an_outcome(
+        self,
+        make_agent_component,
+        mock_agent_node_cls,
+        mock_tool_node_cls,  # pylint: disable=unused-argument  # activates the node mock
+        mock_final_response_node_cls,
+        mock_router,
+        renders_messages,
+    ):
+        """A prompt with no `message` block never starts a delegation from its outcome, so its nodes write none."""
+        component = make_agent_component(description="A test subagent.")
+        outcome_key = RuntimeIOKey(alias="outcome", factory=Mock())
+        component.bind_to_supervisor(
+            conversation_history_key=RuntimeIOKey(
+                alias="conversation_history", factory=Mock()
+            ),
+            output_key=RuntimeIOKey(alias="final_answer", factory=Mock()),
+            goal_key=RuntimeIOKey(alias="goal", factory=Mock()),
+            tool_approval_decision_key=RuntimeIOKey(
+                alias="tool_approval_decision", factory=Mock()
+            ),
+            cycle_count_key=RuntimeIOKey(alias="cycle_count", factory=Mock()),
+            outcome_key=outcome_key,
+        )
+        prompt = Mock(message_tpl=Mock() if renders_messages else None)
+
+        with patch.object(type(component), "_build_prompt", return_value=prompt):
+            component.attach(StateGraph(FlowState), mock_router)
+
+        expected = outcome_key if renders_messages else None
+        assert mock_agent_node_cls.return_value.outcome_key is expected
+        assert mock_final_response_node_cls.return_value.outcome_key is expected
+
+    def test_an_undelivered_delegation_goes_to_the_final_response(
+        self, make_agent_component, component_name
+    ):
+        """The agent wrote nothing to its history, so the usual route would find no message to read."""
+        component = make_agent_component(description="A test subagent.")
+        outcome = IOKey(target="context", subkeys=["outcome"], optional=True)
+        component.bind_to_supervisor(
+            conversation_history_key=RuntimeIOKey(
+                alias="conversation_history", factory=Mock()
+            ),
+            output_key=RuntimeIOKey(alias="final_answer", factory=Mock()),
+            goal_key=RuntimeIOKey(alias="goal", factory=Mock()),
+            tool_approval_decision_key=RuntimeIOKey(
+                alias="tool_approval_decision", factory=Mock()
+            ),
+            cycle_count_key=RuntimeIOKey(alias="cycle_count", factory=Mock()),
+            outcome_key=RuntimeIOKey(alias="outcome", factory=lambda _: outcome),
+        )
+
+        route = component._agent_node_router(  # pylint: disable=protected-access
+            {"context": {"outcome": "undelivered"}, "conversation_history": {}}
+        )
+
+        assert route == f"{component_name}#final_response"
+
 
 class TestAgentComponentBindToSupervisor:
     """Test suite for AgentComponent.bind_to_supervisor functionality."""

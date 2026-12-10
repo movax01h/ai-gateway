@@ -4,6 +4,9 @@ from typing import Any, Optional
 import structlog
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
+from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
+    SubagentOutcome,
+)
 from duo_workflow_service.agent_platform.v1.components.supervisor.delegate_task import (
     DelegateTask,
 )
@@ -21,6 +24,9 @@ from duo_workflow_service.entities import build_tool_info
 from duo_workflow_service.tracking.subagent_delegation import SubagentDelegationTracker
 
 log = structlog.stdlib.get_logger("subagent_return_node")
+
+# Shown to the user in place of what the supervisor's model is told about a delegation that never reached its subagent.
+_UNDELIVERED_UI_MESSAGE = "The task didn't reach the subagent."
 
 
 class DelegationStatus(StrEnum):
@@ -64,6 +70,9 @@ class SubagentReturnNode:
         flow_type: Flow type, used as the internal event category.
         internal_event_client: Client the ``duo_workflow_subagent_returned``
             event is emitted through.
+        outcome_key: ``RuntimeIOKey`` that resolves how the active subagent's
+            delegation ended. ``None`` for a supervisor that keeps no outcome,
+            so the node reads the result from ``final_answer`` alone.
     """
 
     MESSAGE_SUB_TYPE = "delegation_returns"
@@ -80,8 +89,10 @@ class SubagentReturnNode:
         session_id: Optional[str] = None,
         ui_history: UIHistory,
         tracker: SubagentDelegationTracker,
+        outcome_key: Optional[RuntimeIOKey] = None,
     ):
         self.name = name
+        self._outcome_key = outcome_key
         self._delegate_task_cls = delegate_task_cls
         self._active_subsession_key = active_subsession_key
         self._active_subagent_name_key = active_subagent_name_key
@@ -90,6 +101,16 @@ class SubagentReturnNode:
         self._session_id = session_id
         self._ui_history = ui_history
         self._tracker = tracker
+
+    def _is_undelivered(self, state: FlowState) -> bool:
+        """Whether the subagent handed back a delegation whose task never reached it.
+
+        A session that never wrote an outcome reads as today: by its ``final_answer`` alone.
+        """
+        if self._outcome_key is None:
+            return False
+        outcome = self._outcome_key.to_iokey(state).value_from_state(state)
+        return outcome == SubagentOutcome.UNDELIVERED
 
     async def run(self, state: FlowState) -> dict:
         """Inject subagent result into supervisor conversation history."""
@@ -129,7 +150,24 @@ class SubagentReturnNode:
         delegate_call_id = self._find_delegate_call_id(supervisor_history)
 
         # Determine status based on whether we got a result
-        if final_answer is not None:
+        if self._is_undelivered(state):
+            status = DelegationStatus.ERROR
+            result_content = (
+                f"Subagent '{active_subagent_name}' subsession {active_session} never received its task, "
+                f"so it did nothing. Delegate the task again."
+            )
+            # The user reads what happened. Only the supervisor's model is told what to do about it.
+            self._ui_history.log.error(
+                _UNDELIVERED_UI_MESSAGE,
+                event=UILogEventsSupervisor.ON_DELEGATION_RETURNS,
+                message_sub_type=self.MESSAGE_SUB_TYPE,
+                tool_info=build_tool_info(
+                    delegate_tool_title, delegate_args, _UNDELIVERED_UI_MESSAGE
+                ),
+                message_id=delegate_call_id,
+                subsession_id=self._session_id,
+            )
+        elif final_answer is not None:
             status = DelegationStatus.COMPLETED
             result_content = final_answer
             tool_response = str(result_content)

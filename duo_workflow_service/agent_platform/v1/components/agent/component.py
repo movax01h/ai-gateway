@@ -61,6 +61,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery imp
     InterruptedCallSettler,
     is_recovering,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
+    SubagentOutcome,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
     MAX_TOOL_APPROVAL_REVIEWER_CYCLES,
     READ_ONLY_REVIEWER_TOOLS,
@@ -1096,6 +1099,10 @@ class AgentComponent(AgentComponentBase):
     _session_id_key: BaseIOKey = PrivateAttr()
     _tool_approval_decision_key: RuntimeIOKey = PrivateAttr()
     _is_bound_to_supervisor: bool = PrivateAttr(default=False)
+    # Where this component writes how a delegation ended, next to its final answer. Set by bind_to_supervisor.
+    _outcome_key: Optional[RuntimeIOKey] = PrivateAttr(default=None)
+    # The prompt the component's agent runs with, known once the component is attached.
+    _attached_prompt: Optional[Prompt] = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def initialize_key_factories(self) -> Self:
@@ -1133,6 +1140,7 @@ class AgentComponent(AgentComponentBase):
         session_id_key: BaseIOKey = DEFAULT_SESSION_ID_KEY,
         tool_approval_decision_key: RuntimeIOKey,
         cycle_count_key: RuntimeIOKey,
+        outcome_key: Optional[RuntimeIOKey] = None,
     ) -> None:
         """Bind this agent to a supervisor.
 
@@ -1164,6 +1172,12 @@ class AgentComponent(AgentComponentBase):
                 cycle count key at runtime. The cycle count key is stored under a
                 subsession-scoped key, preventing race conditions when the same
                 subagent runs in multiple subsessions in parallel.
+            outcome_key: ``RuntimeIOKey`` that resolves where this component
+                writes how the active subsession's delegation ended, next to
+                its final answer. Its agent reads it to tell that a delegation
+                starts. With nothing to claim then, it reads a new
+                subsession's task from its goal and fails any other delegation
+                as undelivered. ``None`` for a supervisor that reads none.
 
         Raises:
             ValueError: If description is not set when binding to supervisor.
@@ -1177,6 +1191,7 @@ class AgentComponent(AgentComponentBase):
         self._session_id_key = session_id_key
         self._tool_approval_decision_key = tool_approval_decision_key
         self._cycle_count_key = cycle_count_key
+        self._outcome_key = outcome_key
         self._is_bound_to_supervisor = True
 
         # Ensure subagent does not read shared `context:goal` directly
@@ -1186,6 +1201,18 @@ class AgentComponent(AgentComponentBase):
             if inp.template_variable_name != goal_key.template_variable_name
         ]
         self.inputs.append(goal_key)
+
+    def renders_messages(self) -> bool:
+        """Whether this component's agent renders messages through its prompt's ``message`` block.
+
+        A supervisor asks when it delegates, to send the delegation as a message to a subagent that renders one. It's
+        read then and not when the component is attached, because a dry-run compile attaches a prompt that is never
+        invoked and has no blocks to ask about.
+        """
+        return (
+            self._attached_prompt is not None
+            and self._attached_prompt.message_tpl is not None
+        )
 
     def compile_as_subagent(
         self, address: Callable[[FlowState], Address]
@@ -1374,12 +1401,28 @@ class AgentComponent(AgentComponentBase):
         graph.set_entry_point(self.__entry_hook__())
         return graph.compile(checkpointer=checkpointer)
 
-    def _agent_node_router(self, state: FlowState) -> str:
-        # The agent of a subagent left the message that recovers the turn for its supervisor, so the history ends in a
-        # turn nobody answered. The end of its run is where a subagent hands control back (see `FinalResponseNode`).
+    def _subagent_hand_back_route(self, state: FlowState) -> Optional[str]:
+        """Where a subagent's agent goes to hand control back before its model answered, or ``None`` to route as usual.
+
+        The agent of a subagent left the message that recovers the turn for its supervisor, so the history ends in a
+        turn nobody answered. A delegation whose task never reached the agent ends there too, so the supervisor learns
+        of it and can delegate again: the agent wrote nothing to its history, which may still be empty. The end of its
+        run is where a subagent hands control back (see `FinalResponseNode`).
+        """
         if (
             redirect := self._recovery_route(state, "final_response", subagent=True)
         ) is not None:
+            return redirect
+        if (
+            self._outcome_key is not None
+            and self._outcome_key.to_iokey(state).value_from_state(state)
+            == SubagentOutcome.UNDELIVERED
+        ):
+            return f"{self.name}{NODE_ROLE_SEPARATOR}final_response"
+        return None
+
+    def _agent_node_router(self, state: FlowState) -> str:
+        if (redirect := self._subagent_hand_back_route(state)) is not None:
             return redirect
 
         history_iokey = self._conversation_history_key.to_iokey(state)
@@ -1483,6 +1526,7 @@ class AgentComponent(AgentComponentBase):
         tool_choice: Literal["any", "auto"] = "auto"
 
         prompt = self._build_prompt(tools=tools, tool_choice=tool_choice)
+        self._attached_prompt = prompt
         # Past max_cycles only the schema tool stays bound, so the agent can't keep exploring.
         # Not tracked: it stands in for `prompt`, which already recorded the request.
         wrap_up_prompt: Optional[WrapUpPrompt] = None
@@ -1569,8 +1613,13 @@ class AgentComponent(AgentComponentBase):
             tracker=tracker,
         )
 
+        # Only a prompt with a `message` block starts a delegation from its outcome, so any other writes none.
+        outcome_key = self._outcome_key if self.renders_messages() else None
         node_agent.claimant = self._claimant
+        node_agent.outcome_key = outcome_key
+        node_agent.goal_key = self._goal_input_key()
         node_agent.is_subagent = self._is_subagent()
+        node_final_response.outcome_key = outcome_key
         node_final_response.is_subagent = self._is_subagent()
         graph.add_node(self.__entry_hook__(), node_agent.run)
         graph.add_node(node_tools.name, node_tools.run)

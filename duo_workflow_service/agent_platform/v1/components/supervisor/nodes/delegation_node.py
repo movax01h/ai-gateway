@@ -2,8 +2,21 @@ from typing import Any, Callable, NamedTuple, Optional, Self
 
 import structlog
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langgraph.runtime import Runtime
 from pydantic import ValidationError
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Address,
+    Component,
+    Message,
+    RunInbox,
+    TextPart,
+    uses_inbox,
+)
+from duo_workflow_service.agent_platform.node_naming import component_name_from_node
+from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
+    is_recovering,
+)
 from duo_workflow_service.agent_platform.v1.components.supervisor.delegate_task import (
     DelegateTask,
 )
@@ -160,6 +173,11 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
     - For new subsessions: writes the delegation prompt to the subsession-scoped goal IOKey;
         conversation history starts empty (subagent reads goal via inputs)
     - For resumed subsessions: appends a HumanMessage to the existing conversation history
+    - In a run with an inbox, for a subagent whose prompt renders messages: puts the delegation in the
+        run's inbox as a message for the subagent's agent to claim, and appends nothing to a resumed
+        subsession's history. Nothing about the message is stored: a subagent that finds nothing to
+        claim when its delegation starts reads a new subsession's task from its goal, and hands any
+        other back as an undelivered delegation, to be made again.
     - Sets the active subsession context
     - Tracks delegation count for safety limits
     - Emits a ``delegation`` UI log entry for each successful delegation
@@ -197,6 +215,10 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
         # in this case
         subsession_history_key_factory: SubsessionHistoryKeyFactory,
         subsession_goal_key_factory: Callable[[str, int], IOKey],
+        # Whether a subagent takes its delegation as a message, which only a
+        # prompt with a `message` block renders. Asked when a delegation is
+        # processed, once every subagent is attached.
+        delivers_as_message: Callable[[str], bool],
         ui_history: UIHistory,
         tracker: SubagentDelegationTracker,
     ):
@@ -210,10 +232,15 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
         self._supervisor_history_key = supervisor_history_key
         self._subsession_history_key_factory = subsession_history_key_factory
         self._subsession_goal_key_factory = subsession_goal_key_factory
+        self._delivers_as_message = delivers_as_message
         self._ui_history = ui_history
         self._tracker = tracker
 
-    async def run(self, state: FlowState) -> dict[str, Any]:
+    async def run(
+        self,
+        state: FlowState,
+        runtime: Optional[Runtime[Optional[RunInbox]]] = None,
+    ) -> dict[str, Any]:
         """Process a delegate_task tool call from the supervisor."""
         supervisor_history_key = self._supervisor_history_key.to_iokey(state)
         supervisor_history = supervisor_history_key.value_from_state(state) or []
@@ -243,9 +270,12 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
 
             if delegation.subsession_id is None:
                 subsession_result = self._start_new_subsession(
+                    state=state,
                     max_subsession_id=max_subsession_id,
                     subagent_name=subagent_name,
                     prompt=delegation.prompt,
+                    call_id=call_id,
+                    runtime=runtime,
                 )
             else:
                 subsession_result = self._resume_subsession(
@@ -255,6 +285,7 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
                     max_subsession_id=max_subsession_id,
                     prompt=delegation.prompt,
                     call_id=call_id,
+                    runtime=runtime,
                 )
 
         except DelegationError as e:
@@ -438,9 +469,12 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
     def _start_new_subsession(
         self,
         *,
+        state: FlowState,
         max_subsession_id: int,
         subagent_name: str,
         prompt: str,
+        call_id: str,
+        runtime: Optional[Runtime[Optional[RunInbox]]],
     ) -> SubsessionResult:
         """Start a new subsession with an empty conversation history.
 
@@ -452,7 +486,8 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
 
         Returns a ``SubsessionResult`` with ``subsession_id == new_max_id``
         (both equal ``max_subsession_id + 1``) and ``state_updates`` containing
-        only the subsession-scoped goal IOKey write.  The conversation history
+        only the subsession-scoped goal IOKey write. A subagent that renders
+        messages also gets the delegation in the run's inbox.  The conversation history
         for the new subsession is implicitly empty (no key exists in state yet),
         so no explicit empty-list write is needed.
 
@@ -462,11 +497,57 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
         """
         subsession_id = max_subsession_id + 1
         goal_iokey = self._subsession_goal_key_factory(subagent_name, subsession_id)
+        self._deliver(
+            state=state,
+            runtime=runtime,
+            subagent_name=subagent_name,
+            call_id=call_id,
+            prompt=prompt,
+        )
         return SubsessionResult(
             subsession_id=subsession_id,
             new_max_id=subsession_id,
             state_updates=goal_iokey.to_nested_dict(prompt),
         )
+
+    def _deliver(
+        self,
+        *,
+        state: FlowState,
+        runtime: Optional[Runtime[Optional[RunInbox]]],
+        subagent_name: str,
+        call_id: str,
+        prompt: str,
+    ) -> bool:
+        """Say whether a delegation goes to its subagent as a message, and put it in the run's inbox when it does.
+
+        Only a run with an inbox delivers one, and only to a subagent whose prompt renders messages. The message's ID
+        is the ``delegate_task`` call's. A blank prompt isn't delivered, because a message needs a part and a text part
+        can't be blank.
+
+        A run that is recovering a turn puts nothing. The subagent steps aside there without claiming, so the message
+        would stay in the inbox and the agent would claim it with the next delegation.
+
+        Nothing about it is stored. A run that stops before the subagent renders it loses it, and the subagent tells:
+        its delegation starts with nothing to claim. It reads a new subsession's task from its goal, and hands any
+        other delegation back as undelivered.
+        """
+        if not uses_inbox(runtime):
+            return False
+        if not self._delivers_as_message(subagent_name) or not prompt.strip():
+            return False
+        if is_recovering(state):
+            return True
+
+        runtime.context.put(
+            Message(
+                id=call_id,
+                content=(TextPart(type="text", text=prompt),),
+                sender=Component(name=component_name_from_node(self.name) or self.name),
+                recipient=str(Address.of(subagent_name)),
+            )
+        )
+        return True
 
     def _resume_subsession(
         self,
@@ -477,11 +558,15 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
         max_subsession_id: int,
         prompt: str,
         call_id: str,
+        runtime: Optional[Runtime[Optional[RunInbox]]],
     ) -> SubsessionResult:
         """Resume an existing subsession, appending the new prompt as a HumanMessage.
 
+        A subagent that renders messages gets the prompt in the run's inbox instead, and nothing is appended: the
+        subagent's agent renders it into the history.
+
         Returns a ``SubsessionResult`` with ``new_max_id`` unchanged and
-        ``state_updates`` containing the updated conversation history.
+        ``state_updates`` containing the updated conversation history, or nothing for a delivered message.
         Raises ``DelegationError`` for recoverable failures (invalid ID, missing history).
         """
         if subsession_id < 1 or subsession_id > max_subsession_id:
@@ -500,7 +585,18 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
             subsession_history_iokey.value_from_state(state) or []
         )
 
-        if not existing_history:
+        # A subsession whose first delegation ended before its agent rendered it has a goal and no history yet. Only a
+        # delegation that went as a message ends that way.
+        ended_before_a_render = (
+            uses_inbox(runtime)
+            and self._delivers_as_message(subagent_name)
+            and bool(
+                self._subsession_goal_key_factory(
+                    subagent_name, subsession_id
+                ).value_from_state(state)
+            )
+        )
+        if not existing_history and not ended_before_a_render:
             raise DelegationError(
                 f"No conversation history found for subsession {subsession_id} "
                 f"(subagent_name: {subagent_name}). The subsession may belong to "
@@ -508,6 +604,19 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
                 call_ids=[call_id],
                 reason=DelegationRejectionReason.INVALID_SUBSESSION,
                 ui_message=_DELEGATION_FAILED_UI_MESSAGE,
+            )
+
+        if self._deliver(
+            state=state,
+            runtime=runtime,
+            subagent_name=subagent_name,
+            call_id=call_id,
+            prompt=prompt,
+        ):
+            return SubsessionResult(
+                subsession_id=subsession_id,
+                new_max_id=max_subsession_id,
+                state_updates={},
             )
 
         return SubsessionResult(

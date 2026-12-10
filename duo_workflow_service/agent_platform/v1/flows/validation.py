@@ -80,6 +80,7 @@ class _StubPrompt:
     """Stands in for a bound prompt during a dry-run compile; never invoked."""
 
     binds_web_search = False
+    message_tpl = None
 
 
 class _StubPromptRegistry(BasePromptRegistry):
@@ -131,7 +132,7 @@ class _StubPromptRegistry(BasePromptRegistry):
 
         ``AgentComponent.attach()`` passes the return value directly to
         ``AgentNode(prompt=...)`` which stores it as ``self._prompt``, and reads only
-        ``binds_web_search`` from it.  The prompt is otherwise accessed inside
+        ``binds_web_search`` and ``message_tpl`` from it.  The prompt is otherwise accessed inside
         ``AgentNode.run()``, which is async graph execution.  Execution is
         unconditionally blocked by ``DryRunFlowValidator._compile_and_run_graph()``.
         """
