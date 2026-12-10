@@ -32,7 +32,10 @@ from duo_workflow_service.agent_platform.v1.components.human_input import (
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.agent_platform.v1.flows.graph_builder import FlowGraphBuilder
 from duo_workflow_service.agent_platform.v1.routers.router import Router
-from duo_workflow_service.components.tools_registry import ToolsRegistry
+from duo_workflow_service.components.tools_registry import (
+    ToolSelector,
+    ToolsRegistry,
+)
 from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag
 from lib.internal_events.client import InternalEventsClient
@@ -708,6 +711,68 @@ class TestFlowGraphBuilder:
         mock_tools_registry.toolset.assert_called_once_with(
             expected_names, tool_options={}
         )
+
+    @pytest.mark.parametrize("environment", ["chat", "chat-partial", "ambient"])
+    def test_tools_key_adds_no_automatic_mcp_tools(
+        self, builder, mock_tools_registry, environment
+    ):
+        mock_tools_registry.select_tools.return_value = ["read_file", "list_commands"]
+
+        params = builder._prepare_component_params(
+            {
+                "name": "agent",
+                "type": "AgentComponent",
+                "tools": [
+                    {"server": "gitlab", "name": ["read_file"]},
+                    {"server": "orbit", "name": ["list_commands"]},
+                ],
+            },
+            _config(environment=environment),
+        )
+
+        mock_tools_registry.mcp_tool_names.assert_not_called()
+        mock_tools_registry.select_tools.assert_called_once_with(
+            [
+                ToolSelector("gitlab", ["read_file"]),
+                ToolSelector("orbit", ["list_commands"]),
+            ]
+        )
+        mock_tools_registry.toolset.assert_called_once_with(
+            ["read_file", "list_commands"]
+        )
+        assert params["toolset"] is mock_tools_registry.toolset.return_value
+        assert "tools" not in params
+
+    def test_empty_tools_list_means_no_tools_in_a_chat_flow(
+        self, builder, mock_tools_registry
+    ):
+        mock_tools_registry.select_tools.return_value = []
+
+        builder._prepare_component_params(
+            {"name": "agent", "type": "AgentComponent", "tools": []},
+            _config(environment="chat"),
+        )
+
+        mock_tools_registry.mcp_tool_names.assert_not_called()
+        mock_tools_registry.toolset.assert_called_once_with([])
+
+    def test_tools_key_replaces_the_tool_name_fallback_on_a_step(
+        self, builder, mock_tools_registry
+    ):
+        # The step's own validator then fails the build when the selectors miss tool_name.
+        mock_tools_registry.select_tools.return_value = []
+
+        builder._prepare_component_params(
+            {
+                "name": "step",
+                "type": "DeterministicStepComponent",
+                "tool_name": "read_file",
+                "tools": [{"server": "gitlab", "name": ["list_dir"]}],
+            },
+            _config(environment="ambient"),
+        )
+
+        mock_tools_registry.toolset.assert_called_once_with([])
 
     @pytest.mark.usefixtures("mock_graph")
     def test_a_component_whose_subagents_are_not_built_yet_is_deferred(self, builder):

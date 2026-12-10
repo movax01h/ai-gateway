@@ -15,6 +15,9 @@ from ai_gateway.prompts.registry import LocalPromptRegistry
 from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     FlowConfig as ExperimentalFlowConfig,
 )
+from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
+    config_from_data as experimental_config_from_data,
+)
 from duo_workflow_service.agent_platform.utils.validation import (
     ExtraInputVariablesError,
     FlowValidator,
@@ -27,15 +30,19 @@ from duo_workflow_service.agent_platform.v1.catalog import (
 )
 from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     MCP_AUTO_INJECT_ENVIRONMENTS,
+    BaseFlowConfig,
     FlowConfig,
     FlowConfigMetadata,
     config_from_data,
+)
+from duo_workflow_service.agent_platform.v1.flows.tools_config import (
+    parse_component_tools,
 )
 from duo_workflow_service.agent_platform.v1.flows.validation import (
     DryRunFlowValidator,
     _make_validation_tools_registry,
 )
-from duo_workflow_service.components.tools_registry import ToolsRegistry
+from duo_workflow_service.components.tools_registry import ToolSelector, ToolsRegistry
 from duo_workflow_service.workflows.registry import (
     flow_factory,
     get_flow_schema,
@@ -222,7 +229,7 @@ def _iter_entry_names(entries: Any) -> Iterator[str]:
             yield entry
 
 
-def _iter_declared_tool_names(config: FlowConfig) -> Iterator[tuple[str, str]]:
+def _iter_declared_tool_names(config: BaseFlowConfig) -> Iterator[tuple[str, str]]:
     """Yield ``(component_name, tool_name)`` for every tool a config names.
 
     Reads ``FlowConfig.components`` rather than raw YAML, so a change to how a config is parsed is
@@ -235,7 +242,8 @@ def _iter_declared_tool_names(config: FlowConfig) -> Iterator[tuple[str, str]]:
     * ``pre_approved_tools`` — same entry forms (``filter_pre_approvals_by_policy``);
     * ``tool_name`` — the scalar tool of a ``DeterministicStepComponent``.
 
-    Collecting only ``toolset`` would leave the other two paths unchecked.
+    Collecting only ``toolset`` would leave the other two paths unchecked. ``tools:`` selectors are
+    walked by :func:`_iter_selectors`.
     """
     for component in config.components:
         component_name = component.get("name") or "<unnamed>"
@@ -249,8 +257,17 @@ def _iter_declared_tool_names(config: FlowConfig) -> Iterator[tuple[str, str]]:
             yield component_name, tool_name
 
 
+def _iter_selectors(config: BaseFlowConfig) -> Iterator[tuple[str, ToolSelector]]:
+    """Yield ``(component_name, selector)`` for every ``tools:`` selector a config declares."""
+    for component in config.components:
+        for selector in parse_component_tools(component) or []:
+            yield component.get("name") or "<unnamed>", selector
+
+
 def _declared_tool_names(config: FlowConfig) -> list[str]:
-    return [name for _, name in _iter_declared_tool_names(config)]
+    return [name for _, name in _iter_declared_tool_names(config)] + [
+        name for _, selector in _iter_selectors(config) for name in selector.names
+    ]
 
 
 def _declared_toolset_names(config: FlowConfig) -> list[str]:
@@ -292,7 +309,7 @@ def _make_config(components: list[dict], environment: str = "ambient") -> FlowCo
 
 
 def _unresolved_tool_names(
-    config: FlowConfig, tools_registry: ToolsRegistry
+    config: BaseFlowConfig, tools_registry: ToolsRegistry
 ) -> list[tuple[str, str]]:
     """Return ``(component_name, tool_name)`` for each named tool that resolves to nothing.
 
@@ -301,15 +318,32 @@ def _unresolved_tool_names(
     statically built registry.
 
     Everything else is a tool that exists nowhere.
-    """
-    allows_mcp_tools = config.environment in MCP_AUTO_INJECT_ENVIRONMENTS
 
-    return [
+    A ``tools:`` selector is resolved as the flow resolves it, through ``ToolsRegistry.select_tools``. Under ``server:
+    gitlab`` only a native tool that the flow can't get is flagged. A name that the registry doesn't know as a native
+    tool can be a GitLab MCP tool, and MCP tools are never in a statically built registry. So a typo in such a name is
+    caught at runtime, where DWS logs a selector name that matches no enabled tool, and in the E2E run on GDK, not
+    here. ``orbit`` and ``slack`` names match MCP tools only, in every environment, so they are never flagged.
+    """
+    allows_mcp_tools = config.should_auto_inject_mcp_tools()
+
+    unresolved = [
         (component_name, tool_name)
         for component_name, tool_name in _iter_declared_tool_names(config)
         if tools_registry.get(tool_name) is None
         and not (allows_mcp_tools and _is_runtime_injected(tool_name))
     ]
+    for component_name, selector in _iter_selectors(config):
+        if selector.server != "gitlab":
+            continue
+        selected = tools_registry.select_tools([selector])
+        unresolved += [
+            (component_name, name)
+            for name in selector.names
+            if name not in selected
+            and tools_registry._unavailable_reason(name) != "unknown"
+        ]
+    return unresolved
 
 
 def _registry_flow_id(config_path: Path) -> str:
@@ -521,10 +555,37 @@ class TestValidateFlowConfigs:
         that flow is kept, so an unresolved name means "no such tool anywhere", never "this tool
         was not granted to this flow".
         """
-        unresolved = _unresolved_tool_names(
+        self._assert_tool_names_are_defined(
+            _config_id(config_path),
             _load_flow_config(config_path),
             tools_registry_for_flow(_registry_flow_id(config_path)),
         )
+
+    @pytest.mark.parametrize(
+        "config_path",
+        EXPERIMENTAL_CONFIGS,
+        ids=_config_id,
+    )
+    def test_experimental_config_tool_names_are_defined_in_the_registry(
+        self,
+        config_path: Path,
+        tools_registry_for_flow: Callable[[str], ToolsRegistry],
+    ):
+        """The ``experimental`` configs follow the same rule as the ``v1`` configs above."""
+        flow_id = _config_id(config_path).split("/")[0]
+        config = experimental_config_from_data(yaml.safe_load(config_path.read_text()))
+
+        self._assert_tool_names_are_defined(
+            f"experimental/{flow_id}/{config_path.stem}",
+            config,
+            tools_registry_for_flow(flow_id),
+        )
+
+    @staticmethod
+    def _assert_tool_names_are_defined(
+        config_id: str, config: BaseFlowConfig, tools_registry: ToolsRegistry
+    ):
+        unresolved = _unresolved_tool_names(config, tools_registry)
 
         offenders = ", ".join(
             f"{tool_name!r} (component {component_name!r})"
@@ -532,13 +593,15 @@ class TestValidateFlowConfigs:
         )
 
         assert not unresolved, (
-            f"{_config_id(config_path)} names tools that are not defined in the registry: "
+            f"{config_id} names tools that are not defined in the registry: "
             f"{offenders}. "
             f"Each is silently dropped at flow-build time, so the component runs without it. "
             f"Fix the spelling to match the tool's registered `name`. If instead this is an "
             f"MCP tool registered at runtime, add its prefix to MCP_TOOL_NAME_PREFIXES — and "
-            f"note that only flows whose environment is one of "
-            f"{sorted(MCP_AUTO_INJECT_ENVIRONMENTS)} may use one."
+            f"note that only a flow whose environment gets MCP tools "
+            f"(`should_auto_inject_mcp_tools()`) may use one. A `server: gitlab` selector "
+            f"name here is a native tool that this flow can't get, such as one limited to "
+            f"another flow."
         )
 
     @staticmethod
@@ -651,6 +714,64 @@ class TestRuntimeInjectedToolExemption:
     )
     def test_is_runtime_injected(self, tool_name: str, expected: bool):
         assert _is_runtime_injected(tool_name) is expected
+
+
+class TestToolSelectorNames:
+    """Selector names are checked as ``select_tools`` resolves them, in every environment.
+
+    No shipped ``v1`` config uses ``tools:`` yet, so these synthetic configs pin the rule.
+    """
+
+    @staticmethod
+    def _config(environment: str, server: str, tool_name: str) -> FlowConfig:
+        return _make_config(
+            [
+                {
+                    "name": "a_component",
+                    "tools": [{"server": server, "name": [tool_name]}],
+                }
+            ],
+            environment=environment,
+        )
+
+    @pytest.mark.parametrize("environment", sorted(FLOW_ENVIRONMENTS))
+    @pytest.mark.parametrize(
+        ("server", "tool_name", "unresolved"),
+        [
+            pytest.param("gitlab", "read_file", [], id="native_tool"),
+            # The registry fixture has no flow id, so it drops the tools limited to one flow.
+            pytest.param(
+                "gitlab",
+                "gitlab_support_kb_search",
+                [("a_component", "gitlab_support_kb_search")],
+                id="native_tool_the_flow_cannot_get",
+            ),
+            pytest.param("gitlab", "save_work_item", [], id="gitlab_mcp_tool"),
+            # The registry doesn't know the name, so it can be a GitLab MCP tool.
+            pytest.param("gitlab", "read_fil", [], id="typo_is_left_to_runtime"),
+            pytest.param("orbit", "list_commands", [], id="orbit"),
+            pytest.param("slack", "slack_read_thread", [], id="slack"),
+            # orbit and slack names match MCP tools only, even when a native tool has the same name.
+            pytest.param("orbit", "read_file", [], id="orbit_name_of_a_native_tool"),
+            pytest.param(
+                "slack",
+                "gitlab_support_kb_search",
+                [],
+                id="slack_name_of_a_native_tool_the_flow_cannot_get",
+            ),
+        ],
+    )
+    def test_unresolved_selector_names(
+        self,
+        tools_registry: ToolsRegistry,
+        environment: str,
+        server: str,
+        tool_name: str,
+        unresolved: list[tuple[str, str]],
+    ):
+        config = self._config(environment, server, tool_name)
+
+        assert _unresolved_tool_names(config, tools_registry) == unresolved
 
 
 class TestExperimentalFlowConfigGraphs:
@@ -1031,6 +1152,18 @@ class TestDeclaredToolNames:
                 ],
                 ["read_file", "todo_write", "grep"],
                 id="all_three_key_paths",
+            ),
+            pytest.param(
+                [
+                    {
+                        "tools": [
+                            {"server": "gitlab", "name": ["read_file"]},
+                            {"server": "orbit", "name": ["list_commands"]},
+                        ]
+                    }
+                ],
+                ["read_file", "list_commands"],
+                id="tools_selector_names",
             ),
         ],
     )

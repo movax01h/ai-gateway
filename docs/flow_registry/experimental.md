@@ -590,7 +590,9 @@ the `orbit` and `slack` tools don't depend on it.
 
 - A component has `tools:` or `toolset:`, not both. A flow can't use `tools:` in one component and `toolset:` in
   another.
-- A `DeterministicStepComponent` with `tool_name:` has neither key, so it doesn't count.
+- An `AgentComponent` with neither key counts as `toolset:`. So in a flow that uses `tools:`, every
+  `AgentComponent` needs `tools:`, and `tools: []` gives one no tools.
+- A `DeterministicStepComponent` with only `tool_name:` doesn't count.
 - A component with `toolset:` gets the connected MCP tools, but only in `chat`, `chat-partial`, and `ide` flows. In an
   `ambient` flow it gets none.
 
