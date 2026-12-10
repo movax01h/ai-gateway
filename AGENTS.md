@@ -463,6 +463,9 @@ def test_upper_b():
     assert "b".upper() == "B"
 ```
 
+- Enable feature flags in tests with the root `enable_feature_flags` fixture, not a bare
+  `current_feature_flag_context.set(...)` or a custom fixture with manual token reset; the autouse
+  `reset_feature_flag_context` fixture already isolates tests (see `docs/feature_flags.md`).
 - Name fixtures with `@pytest.fixture(name="...")` so call sites reference them as plain values,
   keeping the defining function's name free to describe its implementation.
 
