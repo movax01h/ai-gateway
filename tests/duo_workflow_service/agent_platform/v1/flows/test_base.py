@@ -33,6 +33,11 @@ from duo_workflow_service.agent_platform.core.inbox import (
     answer_or_pause,
     waiting_questions,
 )
+from duo_workflow_service.agent_platform.core.inbox.message import (
+    InvalidInput,
+    User,
+    inbound_message,
+)
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -53,6 +58,7 @@ from duo_workflow_service.agent_platform.v1.flows.base import (
     _ENVELOPE_DEFAULT_VERSION,
     _QUESTION_NOT_RECORDED,
     Flow,
+    MailboxRows,
     UserDecision,
 )
 from duo_workflow_service.agent_platform.v1.flows.flow_config import (
@@ -84,6 +90,7 @@ from duo_workflow_service.errors.typing import (
 )
 from duo_workflow_service.gitlab.gitlab_api import Namespace
 from duo_workflow_service.gitlab.gitlab_instance_info_service import GitLabInstanceInfo
+from duo_workflow_service.gitlab.mailbox import MAILBOX_CAPABILITY
 from duo_workflow_service.interceptors.route.usage_billing import (
     PromptRegistrySelfHostedBillingSupport,
 )
@@ -93,6 +100,7 @@ from duo_workflow_service.workflows.abstract_workflow import (
     TraceableException,
 )
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
+from lib.context import client_capabilities, gitlab_version
 from lib.events import GLReportingEventContext
 from lib.internal_events.context import (
     merge_request_url_context,
@@ -3566,3 +3574,38 @@ class TestTheRunGetsAnInbox:
         invocation = await self._invocation(prompts)
 
         assert invocation.context is None
+
+    @pytest.mark.asyncio
+    async def test_a_run_on_the_old_format_never_lists_the_mailbox(self):
+        # GitLab declares the mailbox for the session, and the flow has no inbox to take a row.
+        capabilities = client_capabilities.set({MAILBOX_CAPABILITY})
+        version = gitlab_version.set("19.7.0")
+        try:
+            with patch(
+                "duo_workflow_service.agent_platform.v1.flows.base.queued_mailbox_messages"
+            ) as list_call:
+                invocation = await self._invocation(_OLD_FORMAT_PROMPTS)
+        finally:
+            client_capabilities.reset(capabilities)
+            gitlab_version.reset(version)
+
+        assert invocation.context is None
+        list_call.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_run_takes_the_mailbox_rows_or_the_requests_message_and_never_both(
+        self,
+    ):
+        flow = _flow_with_prompts(_TEMPLATE_PROMPTS)
+        message = inbound_message(
+            id="turn-1", content=[{"type": "text", "text": "hello"}], sender=User()
+        )
+        assert not isinstance(message, InvalidInput)
+        rows = MailboxRows(messages=[message], report_consumed=Mock())
+
+        with pytest.raises(ValueError, match="can't take a message from the request"):
+            flow._with_inbox(
+                GraphInvocation(graph_input={}, graph_config={}), [message], rows=rows
+            )
+
+        rows.report_consumed.assert_not_called()

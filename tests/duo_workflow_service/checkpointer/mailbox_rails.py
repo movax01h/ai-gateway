@@ -1,8 +1,8 @@
 """An in-memory GitLab that keeps a session's mailbox messages and consumes them with a checkpoint save.
 
-It adds to `InMemoryRails` what GitLab does with `consumed_message_ids`: it stores the checkpoint and consumes the
-messages the save names as one step, or refuses both. It also checks every save it accepts, so a test that reads
-`violations` knows that no message was consumed without its checkpoint:
+It adds to `InMemoryRails` the list of the queued messages, and what GitLab does with `consumed_message_ids`: it
+stores the checkpoint and consumes the messages the save names as one step, or refuses both. It also checks every
+save it accepts, so a test that reads `violations` knows that no message was consumed without its checkpoint:
 
 - Never early: a save names a message only when its checkpoint holds the message.
 - Never late: a stored checkpoint that holds a message leaves no row of it queued.
@@ -14,8 +14,10 @@ checkpoint of the lineage whose save consumed it.
 import asyncio
 import json
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
@@ -26,9 +28,12 @@ from tests.duo_workflow_service.checkpointer.in_memory_rails import (
 )
 
 __all__ = [
+    "DIE_AFTER",
+    "DIE_BEFORE",
     "FAIL",
     "LOSE_REPLY",
     "SEND_TWICE",
+    "Dead",
     "GraphQLTipMailboxRails",
     "MailboxRails",
     "Save",
@@ -41,6 +46,10 @@ FAIL = "fail"
 LOSE_REPLY = "lose reply"
 # GitLab stores the save, the answer is lost, and the HTTP client sends the same save again.
 SEND_TWICE = "send twice"
+# The gateway dies before the save reaches GitLab.
+DIE_BEFORE = "die before"
+# The gateway dies after GitLab stored the save, before the answer arrives.
+DIE_AFTER = "die after"
 
 # GitLab refuses a save that names more messages, or an ID in another form.
 _MAX_CONSUMED_MESSAGES = 100
@@ -51,6 +60,10 @@ _UUID = re.compile(
 _HISTORY = "conversation_history"
 # What GitLab's event entity exposes.
 _LISTED_FIELDS = ("id", "correlation_id", "event_type", "event_status", "message")
+
+
+class Dead(Exception):
+    """The gateway is gone: nothing it sends arrives, and nothing comes back."""
 
 
 @dataclass(frozen=True)
@@ -78,7 +91,14 @@ class MailboxRails(InMemoryRails):
         self.faults: dict[int, str] = {}
         # The nth checkpoint save of the current request waits for its event before GitLab handles it.
         self.holds: dict[int, asyncio.Event] = {}
+        # What the list of the queued messages answers in place of the messages.
+        self.list_answer: Optional[GitLabHttpResponse] = None
+        # Whether the gateway of the current request died. Called when it dies at a save, to end what it runs.
+        self.dead = False
+        self.on_death: Optional[Callable[[], Any]] = None
         self._saves_in_request = 0
+        # Set when GitLab refuses a save with 409, for a test whose model call runs in a thread.
+        self.refused = threading.Event()
 
     def queue(self, message: str) -> str:
         """Add a queued mailbox message, as GitLab does when the user sends one, and return its ID."""
@@ -115,9 +135,11 @@ class MailboxRails(InMemoryRails):
         faults: Optional[dict[int, str]] = None,
         holds: Optional[dict[int, asyncio.Event]] = None,
     ) -> None:
-        """A new request to the gateway: its saves are counted from 1 again."""
+        """A new request to a gateway that is alive: its saves are counted from 1 again."""
         self.faults = dict(faults or {})
         self.holds = dict(holds or {})
+        self.dead = False
+        self.on_death = None
         self._saves_in_request = 0
 
     def consumed_message_ids_sent(self) -> list[tuple[int, tuple[str, ...]]]:
@@ -136,6 +158,12 @@ class MailboxRails(InMemoryRails):
                 return 0
             checkpoint = stored[-1]["checkpoint"]
         return _history(checkpoint).count(text)
+
+    def list_calls(self) -> int:
+        """How many times the gateway listed the queued messages."""
+        return sum(
+            1 for method, path, _ in self.requests if method == "GET" and _lists(path)
+        )
 
     def lost_messages(self) -> list[str]:
         """The consumed messages that the newest checkpoint of their lineage doesn't hold."""
@@ -156,12 +184,17 @@ class MailboxRails(InMemoryRails):
     async def aget(
         self, path: str, object_hook: Optional[Callable] = None, **kwargs: Any
     ) -> GitLabHttpResponse:
-        self.requests.append(("GET", path, kwargs.get("params")))
+        self._alive()
+        params = kwargs.get("params") or {}
+        self.requests.append(("GET", path, params))
+        if _lists(path):
+            return self._list_queued(params)
         return await super().aget(path, object_hook=object_hook, **kwargs)
 
     async def apost(
         self, path: str, body: Optional[str] = None, **kwargs: Any
     ) -> GitLabHttpResponse:
+        self._alive()
         payload = json.loads(body or "{}")
         self.requests.append(("POST", path, payload))
         if path.endswith("/checkpoint_writes_batch"):
@@ -171,8 +204,34 @@ class MailboxRails(InMemoryRails):
     async def apatch(
         self, path: str, body: Optional[str] = None, **kwargs: Any
     ) -> GitLabHttpResponse:
+        self._alive()
         self.requests.append(("PATCH", path, json.loads(body or "{}")))
         return await super().apatch(path, body, **kwargs)
+
+    def _alive(self) -> None:
+        if self.dead:
+            raise Dead("The gateway died.")
+
+    def _die(self) -> None:
+        self.dead = True
+        if self.on_death is not None:
+            self.on_death()
+        raise Dead("The gateway died.")
+
+    def _list_queued(self, params: dict[str, Any]) -> GitLabHttpResponse:
+        if self.list_answer is not None:
+            return self.list_answer
+        if params.get("event_type") != "mailbox_message":
+            # The list without the filter never has a mailbox message in it.
+            return GitLabHttpResponse(status_code=200, body=[])
+        # GitLab serves at most 100 for each page.
+        per_page = min(int(params.get("per_page", 20)), 100)
+        queued = self.queued()
+        return GitLabHttpResponse(
+            status_code=200,
+            body=queued[:per_page],
+            headers={"X-Next-Page": "2" if len(queued) > per_page else ""},
+        )
 
     def _row(self, message_id: str) -> dict[str, Any]:
         return next(row for row in self._mailbox if row["correlation_id"] == message_id)
@@ -184,12 +243,17 @@ class MailboxRails(InMemoryRails):
         nth = self._saves_in_request
         if (hold := self.holds.get(nth)) is not None:
             await hold.wait()
+            self._alive()
         fault = self.faults.get(nth)
+        if fault == DIE_BEFORE:
+            self._die()
         if fault == FAIL:
             self._record(500, payload)
             return GitLabHttpResponse(status_code=500, body={"message": "Failed."})
 
         response = await self._store_and_consume(path, body, payload)
+        if fault == DIE_AFTER:
+            self._die()
         if fault == SEND_TWICE and response.is_success():
             return await self._store_and_consume(path, body, payload)
         if fault == LOSE_REPLY and response.is_success():
@@ -212,6 +276,7 @@ class MailboxRails(InMemoryRails):
             row["event_status"] not in ("queued", "consumed") for row in rows
         ):
             self._record(409, payload)
+            self.refused.set()
             return GitLabHttpResponse(
                 status_code=409,
                 body={
@@ -262,6 +327,10 @@ class MailboxRails(InMemoryRails):
 
 class GraphQLTipMailboxRails(MailboxRails, GraphQLTipRails):
     """`MailboxRails` that hands each request the tip as GraphQL's `latestCheckpoint` does."""
+
+
+def _lists(path: str) -> bool:
+    return urlparse(path).path.endswith("/events")
 
 
 def _well_formed(named: Any) -> bool:
