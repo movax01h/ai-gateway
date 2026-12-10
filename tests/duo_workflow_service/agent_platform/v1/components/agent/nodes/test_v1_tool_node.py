@@ -1,7 +1,7 @@
 # pylint: disable=file-naming-for-tests,too-many-lines
 import asyncio
 import json
-from unittest.mock import ANY, AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
@@ -40,6 +40,11 @@ from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
+from duo_workflow_service.tools.web_search import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+    SEARCH_LIMIT_REACHED_NOTICE,
+    AgentCoreWebSearch,
+)
 from lib.context import current_tool_call_id, current_tool_call_name
 from lib.context.orbit import orbit_tool_call_count, total_tool_call_count
 from lib.context.tool_loop import init_tool_loop_counters, tool_loop_stats
@@ -48,6 +53,7 @@ from lib.internal_events.event_enum import EventEnum
 from tests.duo_workflow_service.agent_platform.v1.components.agent.conftest import (
     assert_security_called_with,
 )
+from tests.duo_workflow_service.tools.test_web_search import _response
 
 
 @pytest.fixture(name="mock_prompt_security")
@@ -2660,3 +2666,79 @@ class TestToolNodeCurrentToolCall:
             "tool_call_id_1": "tool_call_id_1",
             "tool_call_id_2": "tool_call_id_2",
         }
+
+
+class TestToolNodeWebSearchLimit:
+    @pytest.fixture(name="web_search")
+    def web_search_fixture(self):
+        tool = MagicMock(AgentCoreWebSearch)
+        tool.name = "web_search"
+        tool.ainvoke = AsyncMock(return_value="results")
+        return tool
+
+    @pytest.fixture(name="other_tool")
+    def other_tool_fixture(self):
+        tool = Mock(spec=BaseTool)
+        tool.name = "a"
+        tool.ainvoke = AsyncMock(return_value="tool a")
+        return tool
+
+    @pytest.fixture(name="mock_toolset")
+    def mock_toolset_fixture(self, web_search, other_tool):
+        return Toolset(
+            pre_approved=set(),
+            all_tools={"web_search": web_search, "a": other_tool},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("earlier", "current", "expected_skipped"),
+        [
+            ([], ["web_search"] * 6 + ["a"], [5]),
+            (_response("r1", *["web_search"] * 5), ["web_search", "a"], [0]),
+        ],
+        ids=["over_limit_other_tool_still_runs", "limit_counts_earlier_responses"],
+    )
+    async def test_searches_past_the_request_limit_are_skipped(
+        self,
+        build_tool_node,
+        base_flow_state,
+        component_name,
+        ui_history,
+        web_search,
+        other_tool,
+        earlier,
+        current,
+        expected_skipped,
+    ):
+        response = _response("now", *current)[0]
+        state = {
+            **base_flow_state,
+            "conversation_history": {component_name: [*earlier, response]},
+        }
+
+        total_tool_call_count.set(0)
+
+        result = await build_tool_node().run(state)
+
+        assert total_tool_call_count.get() == len(current) - len(expected_skipped)
+        tool_messages = result[FlowStateKeys.CONVERSATION_HISTORY][component_name][
+            len(earlier) + 1 :
+        ]
+        assert [
+            index
+            for index, message in enumerate(tool_messages)
+            if message.content == SEARCH_LIMIT_REACHED_NOTICE
+        ] == expected_skipped
+        assert web_search.ainvoke.await_count == current.count("web_search") - len(
+            expected_skipped
+        )
+        assert other_tool.ainvoke.await_count == current.count("a")
+        skip_cards = [
+            call
+            for call in ui_history.log.error.call_args_list
+            if call.kwargs.get("message") == SEARCH_LIMIT_REACHED_CARD_TEXT
+        ]
+        assert [call.kwargs["message_id"] for call in skip_cards] == [
+            response.tool_calls[index]["id"] for index in expected_skipped
+        ]

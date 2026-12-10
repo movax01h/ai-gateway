@@ -66,7 +66,8 @@ LLM calls with these `operation_type` values are not billed:
 
 - `compaction_auto`: automatic context compaction.
 - `web_search_agentcore`: the call that passes AgentCore web search results back to the model.
-  Native web search needs no such call.
+  Native web search needs no such call. Past the per-request limit, the call after the first
+  response whose searches were all skipped is still not billed, but calls after repeats are.
 
 On SaaS and self-managed, CustomersDot skips them through `NON_BILLABLE_OPERATION_TYPES`. On
 self-hosted, the DWS sends no billing signal for them. See

@@ -15,6 +15,7 @@ from langchain_core.messages import (
 from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.types import Overwrite
 
+from ai_gateway.models.v2.web_search_support import WEB_SEARCH_MAX_PER_REQUEST
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
 )
@@ -75,6 +76,7 @@ from lib.feature_flags import current_feature_flag_context
 from lib.feature_flags.context import FeatureFlag
 from lib.internal_events import InternalEventAdditionalProperties
 from lib.internal_events.event_enum import EventEnum
+from tests.duo_workflow_service.tools.test_web_search import _response
 from tests.duo_workflow_service.ui_chat_log_contract import (
     assert_client_valid_tool_info,
 )
@@ -2905,6 +2907,32 @@ class TestOperationType:
                 ],
                 None,
             ),
+            (
+                [
+                    HumanMessage(content="Latest Rails?"),
+                    *_response("a", *["web_search"] * WEB_SEARCH_MAX_PER_REQUEST),
+                    *_response("b", "web_search"),
+                ],
+                "web_search_agentcore",
+            ),
+            (
+                [
+                    HumanMessage(content="Latest Rails?"),
+                    *_response("a", *["web_search"] * WEB_SEARCH_MAX_PER_REQUEST),
+                    *_response("b", "web_search"),
+                    *_response("c", "web_search"),
+                ],
+                None,
+            ),
+            (
+                [
+                    HumanMessage(content="Latest Rails?"),
+                    *_response("a", *["web_search"] * (WEB_SEARCH_MAX_PER_REQUEST - 1)),
+                    *_response("b", "web_search", "web_search"),
+                ],
+                "web_search_agentcore",
+            ),
+            ([ToolMessage(content="results", tool_call_id="1")], None),
             ([HumanMessage(content="Hi")], None),
             ([], None),
         ],
@@ -2914,6 +2942,10 @@ class TestOperationType:
             "after_search_mixed_with_other_tool",
             "after_other_tool",
             "new_user_message_after_search",
+            "after_first_fully_skipped_response",
+            "after_repeated_fully_skipped_response",
+            "after_some_searches_skipped",
+            "tool_result_without_ai_message",
             "no_tool_results",
             "empty_history",
         ],

@@ -23,11 +23,15 @@ log = structlog.stdlib.get_logger("web_search_support")
 
 __all__ = [
     "NATIVE_WEB_SEARCH_PROVIDERS",
+    "WEB_SEARCH_MAX_PER_REQUEST",
     "WEB_SEARCH_TOOL_NAME",
     "bind_web_search",
     "blocked_sites_note",
     "supports_native_web_search",
 ]
+
+WEB_SEARCH_MAX_PER_REQUEST = 5
+"""Cap on web searches per request, on every route; past it the model answers from what it found."""
 
 WEB_SEARCH_TOOL_NAME = "web_search"
 """The tool a caller lists to offer web search, whichever route the model then takes."""
