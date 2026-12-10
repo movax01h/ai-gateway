@@ -29,6 +29,10 @@ components:
       - from: "context:inputs.agent_platform_standard_context.primary_branch"
         as: "primary_branch"
         optional: true
+      # The Duo CLI sends its mode with every turn. The `message` block states it, and agent privileges enforce it.
+      - from: "context:inputs.plan_context.plan_enabled"
+        as: "plan_enabled"
+        optional: true
     toolset:
       - "read_file"
       - "find_files"
@@ -81,6 +85,12 @@ flow:
           type: string
           description: Name of the service account that runs the flow
           optional: true
+    - category: plan_context
+      version_constraint: "^1.0.0"
+      input_schema:
+        plan_enabled:
+          type: boolean
+          description: When true, the session is in read-only plan mode
 prompts:
   - name: "developer_agent_prompt"
     prompt_id: "developer_agent_prompt"
@@ -102,4 +112,11 @@ prompts:
           # Per session, below the cache breakpoint.
           - text: |
               {% include 'developer/common/session_context/1.0.0.jinja' %}
-      # No `message`: each claimed batch renders as the user sent it, `{{ inbound_messages.text }}`.
+      message: |
+        {%- if plan_enabled is not none -%}
+        <context>
+        Plan mode is {{ "on: this session is read-only" if plan_enabled else "off" }}.
+        </context>
+
+        {% endif -%}
+        {{ inbound_messages.text }}

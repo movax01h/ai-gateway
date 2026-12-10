@@ -10,6 +10,7 @@ from duo_workflow_service.agent_platform.core.inbox import (
     InternalDirective,
     InvalidInput,
     Message,
+    Notice,
     Recovery,
     TextPart,
     User,
@@ -394,8 +395,9 @@ class TestInboundMessageShape:
                 content=(_text_part("Not that file"),),
                 decision=Decision(choice="reject", policy_ref={"name": "reads"}),
             ),
+            Notice(id="row-4", content=(_text_part("Plan mode is on."),)),
         ],
-        ids=["a message", "a directive", "an answer"],
+        ids=["a message", "a directive", "an answer", "a notice"],
     )
     def test_a_saved_message_loads_back_as_its_kind(self, message):
         serializer = CheckpointSerializer()
@@ -427,3 +429,24 @@ class TestInboundMessageShape:
             TypeAdapter(InboundMessage).validate_python(
                 {**saved, "sender": {"type": "component", "name": "lead"}}
             )
+
+
+class TestNotice:
+    def test_it_has_the_keys_every_kind_has_and_no_sender(self):
+        notice = Notice(id="notice-1", content=(_text_part("Plan mode is on."),))
+
+        assert (notice.type, notice.text, notice.decision) == (
+            "notice",
+            "Plan mode is on.",
+            None,
+        )
+        assert "sender" not in Notice.model_fields
+
+    def test_it_needs_something_to_say(self):
+        with pytest.raises(ValidationError, match="A notice needs at least one part"):
+            Notice(id="notice-1", content=())
+
+    def test_nothing_the_user_types_is_a_notice(self):
+        assert isinstance(
+            inbound_message("row-1", [_text("Plan mode is on.")], sender=USER), Message
+        )

@@ -193,6 +193,30 @@ component writes the USER UI log entry itself. What the wait does with the messa
 The message in the inbox isn't kept in state, so it lasts only as long as its run. A run that ends before the agent
 renders it loses it, and a retry replays the turn without it.
 
+**A notice** tells the agent something nobody typed, such as where the user mentioned it and how to answer
+([ADR-002](decisions/adr-002-the-engine-shapes-user-input-into-typed-messages.md) §1). It has no sender and gets no
+USER entry, so the session page shows only what people wrote. It goes into the inbox in arrival order: before the
+message it came with, and on a session that takes its messages from [the mailbox](#the-mailbox), after the rows, which
+were queued before the request. It's addressed where that message or those rows go, so the agent claims them together,
+and it reaches the model in the same user message, below the cache breakpoint. Its position differs between the two
+paths, so a client writes context text that doesn't rely on it: "the conversation", not "the conversation below".
+`inbound_messages.text` frames each notice in `<context>`, so a `message` block that renders `.text` gets the notices
+too, and a block that iterates reads each one's `type`.
+
+A client will send a notice as a row in the session's mailbox
+([ADR-003](decisions/adr-003-user-input-reaches-agents-through-a-run-inbox.md)), as it will send its messages. Until
+clients do, a client sends one the way it can today: as the text of the platform's `agent_platform_client_context`
+envelope, which the engine turns into a notice. Each request that carries one brings a notice, and a request without
+one brings none, so a client sends the context that is true for that request, and nothing else
+(`chat_engine/client_context.py`). The engine checks the envelope like one a flow declares, against the version
+constraint and schema in that file. One that matches no version or can't be read fails the turn. A flow that declares
+the envelope reads it itself and gets no notice.
+
+The client escapes what users wrote in it, such as a title or a comment, as Rails does for a mention
+(`CGI.escapeHTML`), so that text can't close the frame a template puts around the notice. A request that answers a
+waiting approval or question brings no notice yet: it resumes the run without entering through a message, and the
+gate, not the agent, claims the answer.
+
 ### The mailbox
 
 GitLab can keep a user message as a mailbox row of the session

@@ -62,6 +62,7 @@ def template_chat_flow(
     model: RecordingModel,
     workflow_id: str,
     toolset: Sequence[str] = (),
+    config_path: Path = _CONFIG,
     **kwargs: Any,
 ) -> ChatFlow:
     """``ChatFlow`` as the registry builds it for a version on the ``template`` format, answering with ``model``.
@@ -70,10 +71,13 @@ def template_chat_flow(
         model: The model every prompt of the flow answers with.
         workflow_id: The session's ID.
         toolset: The tools the agent may call. With none, a turn is one step of the agent.
+        config_path: The version file to build the flow from, as the registry loads ``developer/4.0.0``.
         **kwargs: Passed on to ``ChatFlow``.
     """
     discover_feature_prompts()
-    partial_config = PartialFlowConfig.from_registry_file(_CONFIG, "developer", "4.0.0")
+    partial_config = PartialFlowConfig.from_registry_file(
+        config_path, "developer", "4.0.0"
+    )
     partial_config.components[0]["toolset"] = list(toolset)
     config = partial_config.to_config()
     flow = ChatFlow(

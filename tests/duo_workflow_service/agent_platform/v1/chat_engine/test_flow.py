@@ -1,5 +1,7 @@
 import asyncio
+import json
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, Sequence, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -48,6 +50,7 @@ from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.state import MessageTypeEnum, WorkflowStatusEnum
 from duo_workflow_service.errors.typing import (
     InvalidRequestException,
+    NotifiableAgentException,
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.gitlab.mailbox import MAILBOX_CAPABILITY, MailboxListError
@@ -55,6 +58,7 @@ from duo_workflow_service.workflows.abstract_workflow import GraphInvocation
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+    AdditionalContext,
 )
 from lib.context import client_capabilities, gitlab_version
 from lib.events import GLReportingEventContext
@@ -872,6 +876,237 @@ class TestAMessageIsDeliveredOnce:
         assert len(model.calls) == 1
 
 
+_DEVELOPER_4 = Path(__file__).parents[5] / "ai/features/code/developer/config/4.0.0.yml"
+_PLAN_MODE = "Plan mode is on: this session is read-only."
+_PLAN_OFF = "Plan mode is off."
+
+
+def _client_context(text: str, version: Optional[str] = None) -> AdditionalContext:
+    return AdditionalContext(
+        category="agent_platform_client_context",
+        id="agent_platform_client_context",
+        content=json.dumps({"content": text}),
+        metadata={"version": version} if version else None,
+    )
+
+
+def _plan(enabled: bool) -> AdditionalContext:
+    return AdditionalContext(
+        category="plan_context",
+        id="plan_context",
+        content=json.dumps({"plan_enabled": enabled}),
+    )
+
+
+def _context(text: str) -> str:
+    return f"<context>\n{text}\n</context>\n\n"
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+class TestDeveloperFourTurnContext:
+    @pytest.fixture(name="model")
+    def model_fixture(self):
+        return RecordingModel(
+            responses=[AIMessage(content=f"answer {n}") for n in range(7)]
+        )
+
+    @pytest.fixture(name="flow")
+    def flow_fixture(self, model):
+        return template_chat_flow(model, _SESSION, config_path=_DEVELOPER_4)
+
+    @pytest.fixture(name="compiled")
+    def compiled_fixture(self, flow):
+        return chat_graph(flow).compile(checkpointer=MemorySaver())
+
+    @staticmethod
+    async def _turn(flow, compiled, status_event, goal, context):
+        flow._additional_context = context
+        _, state = await _turn(flow, compiled, status_event, goal)
+        return state
+
+    @pytest.mark.asyncio
+    async def test_a_turn_without_context_reaches_the_model_as_written(
+        self, flow, compiled, model
+    ):
+        await self._turn(flow, compiled, WorkflowStatusEventEnum.START, "hello", [])
+
+        assert model.conversation() == ["hello"]
+
+    @pytest.mark.asyncio
+    async def test_a_client_context_reaches_the_model_with_its_own_request_only(
+        self, flow, compiled, model
+    ):
+        start, resume = WorkflowStatusEventEnum.START, WorkflowStatusEventEnum.RESUME
+        for status, goal, context in [
+            (start, "mention", [_client_context("Mentioned in !1.")]),
+            (resume, "reply", []),
+            (resume, "mention again", [_client_context("Mentioned in #5.")]),
+        ]:
+            await self._turn(flow, compiled, status, goal, context)
+
+        assert model.conversation()[::2] == [
+            f"{_context('Mentioned in !1.')}mention",
+            "reply",
+            f"{_context('Mentioned in #5.')}mention again",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_mode_a_client_sent_is_stated_on_every_turn(
+        self, flow, compiled, model
+    ):
+        start, resume = WorkflowStatusEventEnum.START, WorkflowStatusEventEnum.RESUME
+        for status, goal, context in [
+            (start, "plan it", [_plan(True)]),
+            (resume, "build it", [_plan(False)]),
+            # The mode stays in `context.inputs`, so a request that leaves it out keeps it.
+            (resume, "thanks", []),
+        ]:
+            await self._turn(flow, compiled, status, goal, context)
+
+        assert model.conversation()[::2] == [
+            f"{_context(_PLAN_MODE)}plan it",
+            f"{_context(_PLAN_OFF)}build it",
+            f"{_context(_PLAN_OFF)}thanks",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_mode_comes_before_the_client_context(
+        self, flow, compiled, model
+    ):
+        await self._turn(
+            flow,
+            compiled,
+            WorkflowStatusEventEnum.START,
+            "mention",
+            [_client_context("Mentioned in !1."), _plan(False)],
+        )
+
+        assert model.conversation() == [
+            f"{_context(_PLAN_OFF)}{_context('Mentioned in !1.')}mention"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_system_prompt_is_the_same_whatever_a_turn_brings(
+        self, flow, compiled, model
+    ):
+        await self._turn(flow, compiled, WorkflowStatusEventEnum.START, "one", [])
+        await self._turn(
+            flow,
+            compiled,
+            WorkflowStatusEventEnum.RESUME,
+            "two",
+            [_plan(True), _client_context("ctx")],
+        )
+
+        first, second = (
+            [m.content for m in call if m.type == "system"] for call in model.calls
+        )
+        assert first == second
+        assert "ctx" not in str(second)
+        assert _PLAN_MODE not in str(second)
+
+    @pytest.mark.asyncio
+    async def test_ui_chat_log_holds_only_what_the_user_wrote(
+        self, flow, compiled, model
+    ):
+        state = await self._turn(
+            flow,
+            compiled,
+            WorkflowStatusEventEnum.START,
+            "first",
+            [_plan(True), _client_context("ctx")],
+        )
+        state = await self._turn(
+            flow, compiled, WorkflowStatusEventEnum.RESUME, "second", []
+        )
+
+        user_entries = [
+            entry["content"]
+            for entry in state[FlowStateKeys.UI_CHAT_LOG]
+            if entry["message_type"] == MessageTypeEnum.USER
+        ]
+        assert user_entries == ["first", "second"]
+        (history,) = state[FlowStateKeys.CONVERSATION_HISTORY].values()
+        assert history[0].text == f"{_context(_PLAN_MODE)}{_context('ctx')}first"
+
+    @pytest.mark.parametrize(
+        ("declared", "expected"),
+        [
+            ({"plan_context"}, ["plan_context"]),
+            (
+                {"plan_context", "agent_platform_client_context"},
+                ["plan_context", "agent_platform_client_context"],
+            ),
+        ],
+        ids=["as_a_notice", "read_by_the_flow"],
+    )
+    def test_the_inputs_keep_the_client_context_only_for_a_flow_that_reads_it(
+        self, flow, declared, expected
+    ):
+        with (
+            patch.object(
+                type(flow), "_declared_categories", return_value=frozenset(declared)
+            ),
+            patch.object(
+                Flow, "_process_additional_context", return_value={}
+            ) as processed,
+        ):
+            flow._process_additional_context([_plan(True), _client_context("ctx")])
+
+        (items, _discarded), _ = processed.call_args
+        assert [item.category for item in items] == expected
+
+    @pytest.mark.parametrize(
+        "versions",
+        [("1.0.0", "2.0.0"), ("2.0.0", "1.0.0")],
+        ids=["1x_first", "2x_first"],
+    )
+    def test_the_notice_takes_the_client_context_in_the_engines_version(
+        self, flow, versions
+    ):
+        # During a breaking change, GitLab sends the old and the new major side by side.
+        flow._additional_context = [
+            _client_context(f"from {version}", version) for version in versions
+        ]
+
+        notices = flow._notices([flow._message("hi")])
+
+        assert [notice.text for notice in notices] == ["from 1.0.0"]
+
+    def test_a_flow_that_reads_the_client_context_itself_gets_no_notice(self, flow):
+        flow._additional_context = [_client_context("ctx")]
+
+        with patch.object(
+            type(flow),
+            "_declared_categories",
+            return_value=frozenset({"agent_platform_client_context"}),
+        ):
+            assert flow._notices([flow._message("hi")]) == []
+
+    def test_a_client_context_in_no_version_the_engine_reads_fails_the_turn(self, flow):
+        flow._additional_context = [_client_context("from 2.0.0", "2.0.0")]
+
+        with pytest.raises(NotifiableAgentException, match="incompatible version"):
+            flow._notices([flow._message("hi")])
+
+    @pytest.mark.parametrize(
+        "content",
+        ["not json", json.dumps({"text": "In !1."}), json.dumps({"content": 42})],
+        ids=["not_json", "no_content", "not_text"],
+    )
+    def test_a_client_context_that_cant_be_read_fails_the_turn(self, flow, content):
+        flow._additional_context = [
+            AdditionalContext(
+                category="agent_platform_client_context",
+                id="agent_platform_client_context",
+                content=content,
+            )
+        ]
+
+        with pytest.raises(ValueError):
+            flow._notices([flow._message("hi")])
+
+
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
 @pytest.mark.parametrize(
     "rails_class",
@@ -1063,6 +1298,26 @@ class TestAMailboxMessageIsDeliveredOnce:
         assert rails.consumed_message_ids_sent() == [(200, (first, second))]
         _delivered_once(session, rails, _FIRST, first)
         _delivered_once(session, rails, _SECOND, second)
+
+    @pytest.mark.asyncio
+    async def test_a_client_context_comes_with_the_queued_message_and_is_not_consumed(
+        self, rails
+    ):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails)
+
+        request = await session.request(
+            "created", _FIRST, additional_context=[_client_context("Mentioned in !1.")]
+        )
+
+        # The row was queued before the request, so the notice is read after it, apart from what the user wrote, and
+        # shows in no USER entry.
+        assert request.conversations() == [
+            [f"{_FIRST}\n\n{_context('Mentioned in !1.').rstrip()}"]
+        ]
+        assert request.user_entries() == [_FIRST]
+        assert rails.consumed_message_ids_sent() == [(200, (message,))]
+        _delivered_once(session, rails, _FIRST, message)
 
     @pytest.mark.asyncio
     async def test_a_goal_that_is_one_of_the_queued_messages_logs_no_mismatch(

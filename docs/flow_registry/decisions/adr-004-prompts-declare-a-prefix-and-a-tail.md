@@ -181,7 +181,8 @@ branch on format:
 
 - The tail gets every variable the prefix gets, plus `inbound_messages`, which holds the messages claimed together,
   each with the same keys whatever its kind (`type`, `text`, `content` and `decision`). `inbound_messages.text` joins
-  their text.
+  their text, each kind its way: a notice is framed in `<context>`. A template that wants another rendering iterates
+  and branches on `type`.
 - Per-turn values, such as plan mode, stay out of the prefix, so it stays stable. A tail can render them as user-role
   content, frozen when the message renders, or the client can send a change once, as its own message.
 - ADR-002 defines the message, and ADR-003 delivers it. The `inputs` follow-up decides how authors reference it. The
