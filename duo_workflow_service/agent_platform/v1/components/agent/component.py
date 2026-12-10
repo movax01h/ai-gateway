@@ -62,10 +62,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery imp
     is_recovering,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
-    MAX_TOOL_APPROVAL_REVIEWER_CYCLES,
-    READ_ONLY_REVIEWER_TOOLS,
     TOOL_APPROVAL_REVIEW_MODEL_TAGS,
-    TOOL_APPROVAL_REVIEW_SCHEMA_ID,
     TOOL_APPROVAL_REVIEWER_AGENT_NAME,
     LLMReviewerBackend,
     OpenAIDecisionsBackend,
@@ -332,9 +329,6 @@ class AgentComponentBase(PromptReference, BaseComponent):
     _iteration_warning_offset: Optional[int] = PrivateAttr()
     # Set for a subagent, whose address its dispatcher makes for each run of it.
     _run_address: Optional[Callable[[FlowState], Address]] = PrivateAttr(default=None)
-    # Set when compiled as the auto mode classifier's reviewer (see `compile_as_tool_approval_reviewer`), which runs
-    # inside another agent's turn.
-    _reviews_tool_approvals: bool = PrivateAttr(default=False)
     # Whether the auto mode classifier reviews this component's promoted calls, set only by `FlowGraphBuilder` (see
     # `use_tool_approval_classifier`). Private, so no flow config can set it.
     _uses_tool_approval_classifier: bool = PrivateAttr(default=False)
@@ -774,10 +768,9 @@ class AgentComponentBase(PromptReference, BaseComponent):
     def _accepts_unaddressed(self) -> bool:
         """Whether this component takes inbox messages that name no recipient.
 
-        A subagent never does, and neither does a tool approval reviewer: it runs inside the calling agent's turn, so a
-        message the user sends meanwhile is for that agent.
+        A subagent never does.
         """
-        return not self._is_subagent() and not self._reviews_tool_approvals
+        return not self._is_subagent()
 
     def _claimant(self, state: FlowState) -> Claimant:
         """Which inbox messages this component's agent takes."""
@@ -873,7 +866,6 @@ class AgentComponentBase(PromptReference, BaseComponent):
                 if classifier is not None
                 else None
             ),
-            promoted_calls_need_review=not self._reviews_tool_approvals,
         )
 
         node_tool_approval_fetch = ToolApprovalFetchNode(
@@ -1280,71 +1272,11 @@ class AgentComponent(AgentComponentBase):
         self._run_address = address
         return self._compile_standalone()
 
-    def compile_as_tool_approval_reviewer(self) -> CompiledStateGraph:
-        """Compile this component's ReAct loop as the auto mode classifier's reviewer.
-
-        The same isolated graph as ``compile_as_subagent``, with these differences:
-
-        - ``checkpointer=False``: a review is a throwaway run inside ``ToolApprovalRequestNode``, never resumed. So one
-            node can run several reviews, since LangGraph allows only one checkpointed subgraph call per node, and an
-            ``interrupt()`` inside the reviewer, such as an approval for one of its own tools, is an error the
-            classifier treats as no verdict, instead of a pause of the whole flow.
-        - Its toolset must be read-only: the reviewer only inspects the workspace. So its own promoted reads run
-            unreviewed, even with ``duo_auto_mode_classifier`` on.
-        - No ``description`` is needed: nothing delegates to it.
-        - It never takes an inbox message that names no recipient (see ``_accepts_unaddressed``).
-        - ``max_cycles`` must be at most ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, so a review ends on its own loop bound
-            rather than being cancelled by the classifier's timeout.
-        - It must answer through the ``TOOL_APPROVAL_REVIEW_SCHEMA_ID`` response schema, which the LLM backend reads
-            its verdict from. Past ``max_cycles``, only that schema's tool stays bound, so the reviewer must answer.
-
-        The last three are checked by ``check_tool_approval_reviewer``.
-
-        Raises:
-            ValueError: If the toolset holds a tool outside ``READ_ONLY_REVIEWER_TOOLS``, ``max_cycles`` is above
-                ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``, or the response schema isn't ``TOOL_APPROVAL_REVIEW_SCHEMA_ID``.
-        """
-        self.check_tool_approval_reviewer()
-
-        self._reviews_tool_approvals = True
-        return self._compile_standalone(checkpointer=False)
-
-    def check_tool_approval_reviewer(self) -> None:
-        """Check that this component can run as the auto mode classifier's reviewer.
-
-        It may only hold read-only tools, must answer through the ``TOOL_APPROVAL_REVIEW_SCHEMA_ID`` response schema,
-        and its ``max_cycles`` must be at most ``MAX_TOOL_APPROVAL_REVIEWER_CYCLES``. ``FlowGraphBuilder`` runs this when
-        it builds the reviewer, so a bad reviewer fails the flow build, and compiling the reviewer runs it again.
-
-        Raises:
-            ValueError: If any of the above doesn't hold.
-        """
-        writable = sorted(set(self.toolset) - READ_ONLY_REVIEWER_TOOLS)
-        if writable:
-            raise ValueError(
-                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so it may only hold read-only "
-                f"tools ({', '.join(sorted(READ_ONLY_REVIEWER_TOOLS))}), but it holds {', '.join(writable)}."
-            )
-
-        if self.response_schema_id != TOOL_APPROVAL_REVIEW_SCHEMA_ID:
-            raise ValueError(
-                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so its response_schema_id must be "
-                f"'{TOOL_APPROVAL_REVIEW_SCHEMA_ID}', but it is {self.response_schema_id!r}."
-            )
-
-        if self._max_cycles_threshold > MAX_TOOL_APPROVAL_REVIEWER_CYCLES:
-            raise ValueError(
-                f"AgentComponent '{self.name}' reviews tool calls for auto mode, so its max_cycles must be at most "
-                f"{MAX_TOOL_APPROVAL_REVIEWER_CYCLES}, but it is {self._max_cycles_threshold}."
-            )
-
-    def _compile_standalone(
-        self, checkpointer: Optional[Literal[False]] = None
-    ) -> CompiledStateGraph:
+    def _compile_standalone(self) -> CompiledStateGraph:
         """Compile this component as an independent graph, terminated by its own ``EndComponent``.
 
-        ``None`` inherits the parent's checkpointer when the graph is invoked with the parent's config (see
-        ``compile_as_subagent``); ``False`` opts out of checkpointing (see ``compile_as_tool_approval_reviewer``).
+        It inherits the parent's checkpointer when the graph is invoked with the parent's config (see
+        ``compile_as_subagent``).
         """
         self._session_id_key = RuntimeIOKey(
             alias="session_id",
@@ -1372,7 +1304,7 @@ class AgentComponent(AgentComponentBase):
         # one.
         Router(from_component=self, to_component=end_component).attach(graph)
         graph.set_entry_point(self.__entry_hook__())
-        return graph.compile(checkpointer=checkpointer)
+        return graph.compile()
 
     def _agent_node_router(self, state: FlowState) -> str:
         # The agent of a subagent left the message that recovers the turn for its supervisor, so the history ends in a

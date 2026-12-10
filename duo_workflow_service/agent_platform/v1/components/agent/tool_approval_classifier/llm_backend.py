@@ -22,8 +22,6 @@ from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_class
 from lib.context import get_model_metadata
 
 __all__ = [
-    "MAX_TOOL_APPROVAL_REVIEWER_CYCLES",
-    "READ_ONLY_REVIEWER_TOOLS",
     "TOOL_APPROVAL_REVIEWER_AGENT_NAME",
     "TOOL_APPROVAL_REVIEW_MODEL_TAGS",
     "TOOL_APPROVAL_REVIEW_PROMPT_ID",
@@ -46,16 +44,6 @@ TOOL_APPROVAL_REVIEW_MODEL_TAGS = "small"
 # The ``agent_name`` the review's model calls log, as the reviewer agent's did, so review cost stays apart from the
 # reviewed agent's.
 TOOL_APPROVAL_REVIEWER_AGENT_NAME = "tool_approval_reviewer"
-
-# The only tools the former reviewer agent may hold (see ``AgentComponent.compile_as_tool_approval_reviewer``), which
-# is unused since the ``llm`` backend makes one prompt call.
-READ_ONLY_REVIEWER_TOOLS = frozenset(
-    {"read_file", "read_files", "grep", "find_files", "list_dir"}
-)
-
-# Most cycles a tool approval reviewer may run. A review must reach a verdict well inside the classifier's timeout, so
-# its own loop bound, not the timeout, should end it: past it, the agent is told to wrap up and answer.
-MAX_TOOL_APPROVAL_REVIEWER_CYCLES: int = 10
 
 
 class LLMReviewerBackend:
