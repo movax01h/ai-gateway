@@ -27,6 +27,7 @@ from duo_workflow_service.entities.server_tool_blocks import (
     ServerToolResults,
     warn_unmatched_server_tool_results,
 )
+from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 
 __all__ = [
     "UILogEventsAgent",
@@ -92,6 +93,14 @@ class UILogWriterAgentTools(BaseUILogWriter):
         message: Optional[str] = None,
         **kwargs,
     ) -> UiChatLog:
+        tool_info = build_tool_info(
+            tool.name, tool_call_args, kwargs.get("tool_response")
+        )
+        if isinstance(tool, DuoBaseTool) and (
+            links := tool.display_sources(kwargs.get("tool_response"))
+        ):
+            tool_info["sources"] = links
+
         return UiChatLog(
             message_type=MessageTypeEnum.TOOL,
             content=message
@@ -99,9 +108,7 @@ class UILogWriterAgentTools(BaseUILogWriter):
             timestamp=datetime.now(timezone.utc).isoformat(),
             status=ToolStatus.SUCCESS,
             correlation_id=kwargs.get("correlation_id"),
-            tool_info=build_tool_info(
-                tool.name, tool_call_args, kwargs.get("tool_response")
-            ),
+            tool_info=tool_info,
             additional_context=kwargs.get("context_elements", []),
             message_sub_type=tool.name,
             message_id=kwargs.get("message_id") or f"tool-{uuid4()!s}",
