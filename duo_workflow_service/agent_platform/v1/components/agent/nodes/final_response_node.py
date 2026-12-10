@@ -5,6 +5,7 @@ import structlog
 from langchain_core.messages import AIMessage, ToolMessage
 
 from ai_gateway.response_schemas.base import BaseAgentOutput
+from duo_workflow_service.agent_platform.core.inbox import uses_inbox
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -17,6 +18,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import 
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._session import (
     DEFAULT_SESSION_ID_KEY,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
+    SubagentOutcome,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
     log_server_tool_turn,
@@ -25,6 +29,7 @@ from duo_workflow_service.agent_platform.v1.state import (
     FlowState,
     IOKey,
     RuntimeIOKey,
+    merge_nested_dict,
 )
 from duo_workflow_service.agent_platform.v1.state.base import BaseIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import DefaultUILogWriter, UIHistory
@@ -44,6 +49,10 @@ log = structlog.stdlib.get_logger("final_response_node")
 
 class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-attributes
     """LangGraph node that handles the final response and writes the result to state.
+
+    For a subagent it also writes how the delegation ended, next to the answer, when its component gave it an
+    ``outcome_key``: answered, or interrupted by a recovery. A delegation the agent found undelivered ends here with no
+    answer, and its outcome stays.
 
     All state interactions are performed exclusively through ``IOKey`` instances,
     following the Flow Registry guideline of avoiding direct state dictionary
@@ -99,6 +108,8 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
         self._response_schema_tracking_context = response_schema_tracking_context or {}
         self._component_name = component_name
         self._tracker = tracker
+        # Where a subagent's component writes how its delegation ended, set by the component that owns the node.
+        self.outcome_key: Optional[RuntimeIOKey] = None
 
     def _skip_for_recovery(self, state: FlowState) -> dict:
         """Write no answer, because the turn is being recovered and no agent has read the message that recovers it.
@@ -112,9 +123,31 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
         log.info("Writing no final answer: the turn is being recovered", node=self.name)
         if not self.is_subagent:
             return {}
-        return self._output_key.to_iokey(state).to_nested_dict(None)
+        # Only the chat engine recovers a turn, and its runs have an inbox, so this writes the outcome on the same runs
+        # as `_run` does.
+        return merge_nested_dict(
+            self._output_key.to_iokey(state).to_nested_dict(None),
+            self._outcome_update(state, SubagentOutcome.INTERRUPTED),
+        )
+
+    def _outcome_update(self, state: FlowState, outcome: SubagentOutcome) -> dict:
+        if not self.is_subagent or self.outcome_key is None:
+            return {}
+        return self.outcome_key.to_iokey(state).to_nested_dict(outcome.value)
+
+    def _is_undelivered(self, state: FlowState) -> bool:
+        return (
+            self.is_subagent
+            and self.outcome_key is not None
+            and self.outcome_key.to_iokey(state).value_from_state(state)
+            == SubagentOutcome.UNDELIVERED
+        )
 
     async def _run(self, state: FlowState, runtime: Any = None) -> dict:
+        if self._is_undelivered(state):
+            # The agent never called the model, so there's no answer to read. The outcome it wrote tells the supervisor.
+            return self._output_key.to_iokey(state).to_nested_dict(None)
+
         history_iokey = self._history_iokey(state)
         output_iokey = self._output_key.to_iokey(state)
         session_id = self._session_id(state)
@@ -143,7 +176,14 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
         ):
             self._log_final_answer(final_response_text, session_id)
 
-        return {**self._ui_history.pop_state_updates(), **updates}
+        answered = (
+            self._outcome_update(state, SubagentOutcome.ANSWERED)
+            if uses_inbox(runtime)
+            else {}
+        )
+        return merge_nested_dict(
+            {**self._ui_history.pop_state_updates(), **updates}, answered
+        )
 
     def _log_final_answer(
         self,

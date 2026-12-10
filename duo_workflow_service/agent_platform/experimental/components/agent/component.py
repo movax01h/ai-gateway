@@ -447,6 +447,7 @@ class AgentComponent(AgentComponentBase):
         session_id_key: BaseIOKey = DEFAULT_SESSION_ID_KEY,
         tool_approval_decision_key: RuntimeIOKey,
         cycle_count_key: RuntimeIOKey,
+        outcome_key: Optional[RuntimeIOKey] = None,  # pylint: disable=unused-argument
     ) -> None:
         """Bind this agent to a supervisor.
 
@@ -479,6 +480,9 @@ class AgentComponent(AgentComponentBase):
                 cycle count key at runtime.  The cycle count is stored under a
                 subsession-scoped key, preventing race conditions when the same
                 subagent runs in multiple subsessions in parallel.
+            outcome_key: Taken because the v1 supervisor, which binds this
+                component too, passes it to every subagent. Only an agent that
+                renders messages keeps an outcome, and this one renders none.
 
         Raises:
             ValueError: If description is not set when binding to supervisor.

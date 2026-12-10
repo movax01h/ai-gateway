@@ -5197,6 +5197,190 @@ class TestTheAgentRendersWhatItReceives:
         # Still pending, for a component whose prompt does render it.
         assert inbox.claim(TaskId("later"), Claimant(accepts_unaddressed=True))
 
+    _OUTCOME_KEY = RuntimeIOKey(
+        alias="outcome",
+        factory=lambda _: IOKey(
+            target="context", subkeys=["supervisor", "agent", "1", "outcome"]
+        ),
+    )
+
+    @classmethod
+    def _subagent(cls, node: AgentNode) -> AgentNode:
+        """What a supervisor's binding gives the agent: it runs for the supervisor and reads its outcome."""
+        node.is_subagent = True
+        node.outcome_key = cls._OUTCOME_KEY
+        return node
+
+    @classmethod
+    def _after(cls, outcome: str | None, history: list[Any]) -> dict[str, Any]:
+        """A state whose subsession's last delegation ended with `outcome`, or is still running for `None`."""
+        return {
+            **cls._state(history),
+            FlowStateKeys.CONTEXT: {
+                "supervisor": {"agent": {"1": {"outcome": outcome}}}
+            },
+        }
+
+    @staticmethod
+    def _outcome(result: dict[str, Any]) -> Any:
+        return result[FlowStateKeys.CONTEXT]["supervisor"]["agent"]["1"]["outcome"]
+
+    _PRIOR = [HumanMessage(content="first task"), AIMessage(content="done")]
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            pytest.param(lambda cls: cls._state(), id="first_delegation"),
+            pytest.param(
+                lambda cls: cls._after("answered", cls._PRIOR), id="after_an_answer"
+            ),
+            pytest.param(
+                lambda cls: cls._after("undelivered", cls._PRIOR),
+                id="after_an_undelivered_one",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_delegation_that_starts_with_nothing_to_claim_is_handed_back_undelivered(
+        self, node, state
+    ):
+        result = await self._run(
+            self._subagent(node), state(TestTheAgentRendersWhatItReceives), _inbox()
+        )
+
+        assert self._outcome(result) == "undelivered"
+        # The model wasn't called: nothing was added to the history.
+        assert (
+            result[FlowStateKeys.CONVERSATION_HISTORY]["agent"]
+            == (
+                state(TestTheAgentRendersWhatItReceives)[
+                    FlowStateKeys.CONVERSATION_HISTORY
+                ]["agent"]
+            )
+        )
+
+    _GOAL_KEY = IOKey(
+        target="context", subkeys=["supervisor", "agent", "1", "goal"], optional=True
+    )
+
+    @classmethod
+    def _with_goal(
+        cls, goal: str, outcome: str | None = None, history: list[Any] | None = None
+    ) -> dict[str, Any]:
+        """A state whose subsession has `goal`, the task of its first delegation."""
+        return {
+            **cls._state(history),
+            FlowStateKeys.CONTEXT: {
+                "supervisor": {"agent": {"1": {"goal": goal, "outcome": outcome}}}
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_first_delegation_with_nothing_to_claim_is_read_from_its_goal(
+        self, node
+    ):
+        # The run that put the delegation in the inbox stopped before the agent stored its render.
+        node = self._subagent(node)
+        node.goal_key = self._GOAL_KEY
+
+        result = await self._run(node, self._with_goal("first task"), _inbox())
+
+        assert self._texts(result) == ["<msg>first task</msg>", "answer"]
+        assert self._outcome(result) is None
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            pytest.param(lambda cls: cls._with_goal("  "), id="a_blank_goal"),
+            pytest.param(
+                # The goal is the first delegation's, which a recovery ended before the agent rendered it.
+                lambda cls: cls._with_goal("first task", outcome="interrupted"),
+                id="a_goal_whose_delegation_ended",
+            ),
+            pytest.param(
+                lambda cls: cls._with_goal(
+                    "first task", outcome="answered", history=cls._PRIOR
+                ),
+                id="a_later_delegation",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_goal_that_isnt_the_delegation_that_starts_is_left_alone(
+        self, node, state
+    ):
+        node = self._subagent(node)
+        node.goal_key = self._GOAL_KEY
+
+        result = await self._run(
+            node, state(TestTheAgentRendersWhatItReceives), _inbox()
+        )
+
+        assert self._outcome(result) == "undelivered"
+
+    @pytest.mark.asyncio
+    async def test_a_delegation_that_starts_renders_what_it_claimed_and_clears_the_outcome(
+        self, node
+    ):
+        inbox = _inbox(*_messages("now part two", recipient="agent"))
+
+        result = await self._run(
+            self._subagent(node),
+            self._after(outcome="answered", history=self._PRIOR),
+            inbox,
+        )
+
+        assert self._texts(result) == [
+            "first task",
+            "done",
+            "<msg>now part two</msg>",
+            "answer",
+        ]
+        assert self._outcome(result) is None
+
+    @pytest.mark.asyncio
+    async def test_its_own_loop_needs_nothing_to_claim(self, node):
+        # Back from a tool or an approval: the delegation is already in the history, and the outcome was cleared.
+        result = await self._run(
+            self._subagent(node), self._after(None, self._PRIOR), _inbox()
+        )
+
+        assert self._texts(result) == ["first task", "done", "answer"]
+        assert self._outcome(result) is None
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_requires_nothing_without_an_inbox(self, node):
+        # A run that delivers its input as it did before the inbox: the task isn't a message, so the agent requires none
+        # and calls its model.
+        result = await self._run(self._subagent(node), self._state(), None)
+
+        assert self._texts(result) == ["answer"]
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_on_the_old_prompt_format_requires_nothing(
+        self, build_node
+    ):
+        # It reads its task from `goal`, and the supervisor puts nothing in the inbox for it.
+        node = self._subagent(
+            build_node(
+                prompt=Prompt(
+                    model_provider=ModelClassProvider.ANTHROPIC,
+                    model_factory=lambda **_: _FakeModel(
+                        responses=[AIMessage(content="answer")]
+                    ),
+                    config=PromptConfig(
+                        name="old",
+                        unit_primitive="duo_agent_platform",
+                        prompt_template={"system": "x"},
+                    ),
+                )
+            )
+        )
+
+        result = await self._run(node, self._state(), _inbox())
+
+        assert self._texts(result) == ["answer"]
+
 
 class _NoOptimizer:
     async def optimize(self, history):

@@ -181,6 +181,61 @@ class TestSubagentReturnNodeRun:
         assert tool_msg.tool_call_id == delegate_tool_call["id"]
 
     @pytest.mark.asyncio
+    async def test_an_undelivered_delegation_is_handed_back_as_an_error(
+        self,
+        supervisor_name,
+        developer_name,
+        delegate_task_cls,
+        active_subsession_key,
+        active_subagent_name_key,
+        supervisor_history_runtime_key,
+        final_answer_runtime_key,
+        ui_history,
+        delegation_tracker,
+        base_flow_state,
+        delegate_tool_call,
+    ):
+        """The supervisor's model is told to delegate again, and the user reads only that the task didn't arrive."""
+        outcome = IOKey(
+            target="context",
+            subkeys=[supervisor_name, developer_name, "1", "outcome"],
+            optional=True,
+        )
+        node = SubagentReturnNode(
+            name=f"{supervisor_name}#subagent_return",
+            delegate_task_cls=delegate_task_cls,
+            active_subsession_key=active_subsession_key,
+            active_subagent_name_key=active_subagent_name_key,
+            final_answer_key=final_answer_runtime_key,
+            supervisor_history_key=supervisor_history_runtime_key,
+            ui_history=ui_history,
+            tracker=delegation_tracker,
+            outcome_key=RuntimeIOKey(alias="outcome", factory=lambda _: outcome),
+        )
+        state = _state_with_delegate_history(
+            base_flow_state,
+            supervisor_name,
+            delegate_tool_call,
+            # An answer from an earlier delegation is still in state, and the outcome wins over it.
+            extra_context={
+                developer_name: {
+                    "1": {"final_answer": "Done.", "outcome": "undelivered"}
+                }
+            },
+        )
+
+        result = await node.run(state)
+
+        tool_msg = result[FlowStateKeys.CONVERSATION_HISTORY][supervisor_name][-1]
+        assert "<status>error</status>" in tool_msg.content
+        assert "never received its task" in tool_msg.content
+        assert "Delegate the task again." in tool_msg.content
+        assert (
+            ui_history.log.error.call_args.args[0]
+            == "The task didn't reach the subagent."
+        )
+
+    @pytest.mark.asyncio
     async def test_error_status_when_no_final_answer(
         self,
         return_node,

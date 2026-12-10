@@ -5,8 +5,10 @@ from unittest.mock import Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langgraph.runtime import Runtime
 
 from ai_gateway.response_schemas.base import BaseAgentOutput
+from duo_workflow_service.agent_platform.core.inbox import RunInbox
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -486,6 +488,101 @@ class TestFinalResponseNodeWhileTheTurnIsBeingRecovered:
 
         assert FlowStateKeys.CONVERSATION_HISTORY in result
         ui_history.log.success.assert_called_once()
+
+
+class TestFinalResponseNodeWritesHowADelegationEnded:
+    """A subagent that keeps an outcome writes how its delegation ended next to its answer, in a run with an inbox."""
+
+    _OUTCOME = IOKey(target="context", subkeys=["outcome"], optional=True)
+
+    @classmethod
+    def _node(cls, component_name, simple_output, ui_history, *, keeps_outcome=True):
+        node = FinalResponseNode(
+            name="test_node",
+            conversation_history_key=_make_conversation_history_key(component_name),
+            output_key=_make_output_key(simple_output),
+            ui_history=ui_history,
+            response_schema=AgentFinalOutput,
+            component_name=component_name,
+        )
+        node.is_subagent = True
+        if keeps_outcome:
+            node.outcome_key = RuntimeIOKey(
+                alias="outcome", factory=lambda _: cls._OUTCOME
+            )
+        return node
+
+    @staticmethod
+    def _with_inbox() -> Runtime[RunInbox]:
+        return Runtime[RunInbox](context=RunInbox())
+
+    @pytest.mark.asyncio
+    async def test_an_answer_is_written_as_answered(
+        self, component_name, simple_output, flow_state_with_message, ui_history
+    ):
+        node = self._node(component_name, simple_output, ui_history)
+
+        result = await node.run(flow_state_with_message, self._with_inbox())
+
+        assert result["context"]["outcome"] == "answered"
+
+    @pytest.mark.asyncio
+    async def test_a_run_without_an_inbox_writes_no_outcome(
+        self, component_name, simple_output, flow_state_with_message, ui_history
+    ):
+        node = self._node(component_name, simple_output, ui_history)
+
+        result = await node.run(flow_state_with_message)
+
+        assert "outcome" not in result["context"]
+
+    @pytest.mark.parametrize("recovering", [False, True], ids=["answer", "recovery"])
+    @pytest.mark.asyncio
+    async def test_a_subagent_that_keeps_no_outcome_writes_none(
+        self,
+        component_name,
+        simple_output,
+        flow_state_with_message,
+        ui_history,
+        recovering,
+    ):
+        node = self._node(
+            component_name, simple_output, ui_history, keeps_outcome=False
+        )
+        state = {**flow_state_with_message}
+        if recovering:
+            state[FlowStateKeys.STATUS] = WorkflowStatusEnum.RECOVERY
+
+        result = await node.run(state, self._with_inbox())
+
+        assert "outcome" not in result["context"]
+
+    @pytest.mark.asyncio
+    async def test_a_recovery_is_written_as_interrupted(
+        self, component_name, simple_output, flow_state_with_message, ui_history
+    ):
+        node = self._node(component_name, simple_output, ui_history)
+        state = {
+            **flow_state_with_message,
+            FlowStateKeys.STATUS: WorkflowStatusEnum.RECOVERY,
+        }
+
+        result = await node.run(state, self._with_inbox())
+
+        assert result == {"context": {"result": None, "outcome": "interrupted"}}
+
+    @pytest.mark.asyncio
+    async def test_an_undelivered_delegation_writes_no_answer_and_keeps_its_outcome(
+        self, component_name, simple_output, base_flow_state, ui_history
+    ):
+        # The agent never called its model, so there's no history to read an answer from.
+        node = self._node(component_name, simple_output, ui_history)
+        state = {**base_flow_state, "context": {"outcome": "undelivered"}}
+
+        result = await node.run(state, self._with_inbox())
+
+        assert result == {"context": {"result": None}}
+        ui_history.log.success.assert_not_called()
 
 
 class TestResponseSchemaTracking:
