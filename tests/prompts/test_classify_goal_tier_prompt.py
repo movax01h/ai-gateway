@@ -57,6 +57,28 @@ def test_renders_the_keyword_hint(template):
     assert 'the request mentions "typo", which usually means small.' in rendered
 
 
+def test_renders_the_context_apart_from_the_request(template):
+    rendered = jinja2_formatter(
+        template,
+        goal="Implement this issue",
+        context="Fix scheduler deadlock",
+        hint_tag=None,
+        hint_keyword=None,
+    )
+
+    assert "<request>\nImplement this issue\n</request>" in rendered
+    assert "<context>\nFix scheduler deadlock\n</context>" in rendered
+    assert "not the task" in " ".join(rendered.split())
+
+
+def test_omits_the_context_block_without_context(template):
+    rendered = jinja2_formatter(
+        template, goal="Add pagination", context="", hint_tag=None, hint_keyword=None
+    )
+
+    assert "<context>" not in rendered
+
+
 @pytest.fixture(name="rendered", scope="module")
 def rendered_fixture(template) -> str:
     # Collapse the hard-wrapped lines so the assertions don't depend on where they wrap.
@@ -70,7 +92,8 @@ def rendered_fixture(template) -> str:
 @pytest.mark.parametrize(
     "expected",
     [
-        "If you are torn between two tiers, or the request does not state exactly what the task is, pick medium.",
+        "If you are torn between two tiers, or the request and its context do not state exactly what the task is, "
+        "pick medium.",
         "If you were torn between two tiers, name both; otherwise give only the reason.",
         "Answer on the first line with one word: small, medium, or large. "
         "On the second line, say in one short sentence",

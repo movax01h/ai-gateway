@@ -1,10 +1,9 @@
 """Per-request model routing for Duo Developer.
 
-Reads the task once, before the flow is built: the triggering issue or merge request when there is
-one, otherwise the goal. For a mention the task is the discussion that ends with the comment, and
-the issue or merge request is only context. A small model picks the tag, with any BM25
-`models_for_tags` keyword match passed to it as a hint. The chosen tag's model becomes the request
-default.
+Reads the task once, before the flow is built: the goal, with the triggering issue or merge request
+as context. For a mention the task is the discussion that ends with the comment instead.
+A small model picks the tag, with any BM25 `models_for_tags` keyword match passed to it as a hint.
+The chosen tag's model becomes the request default.
 """
 
 import asyncio
@@ -42,6 +41,8 @@ CLASSIFIER_PROMPT_ID = "classify_goal_tier"
 # Haiku 5.5 thinks before answering: p90 2.9 s, slowest 4.9 s.
 CLASSIFIER_TIMEOUT_S = 8.0
 CLASSIFIER_MAX_CHARS = 6000
+# Room kept for the issue or merge request, so a long goal, such as one with an inlined Workplan, can't crowd it out.
+CLASSIFIER_CONTEXT_CHARS = 2000
 RESOURCE_PATHS = {"work_item": "issues", "merge_request": "merge_requests"}
 # Cancelled classifier calls that are still unwinding. The set keeps them from being garbage collected.
 _cancelling_calls: set[asyncio.Future] = set()
@@ -102,8 +103,7 @@ class RoutingDecision(BaseModel):
 
     Attributes:
         feature_setting: The feature setting whose `models_for_tags` policy was used.
-        tag: The tag the request routed to: the classifier's pick, except that a `small` pick for a
-            `large`-hinted task is raised to `medium`. The log line keeps the pick as `raw_answer`.
+        tag: The tag the classifier picked.
         matched_keywords: The keywords passed to the classifier as a hint: every keyword of the first declared tag
             found in the task, copied from `unit_primitives.yml`. Empty when no keyword matched. They can belong to
             a different tag than `tag` when the classifier overrode the hint.
@@ -153,24 +153,21 @@ async def route_default_model(
         return None
     try:
         resource = await resource_task_text(http_client, project, additional_context)
+        task_chars = CLASSIFIER_MAX_CHARS - min(len(resource), CLASSIFIER_CONTEXT_CHARS)
         trigger = trigger_context(additional_context)
         # Rails sends the event name, so the same check as source_type keeps free text out of telemetry.
         trigger_event = trackable_source_type(trigger.event_type if trigger else None)
         if trigger is None or trigger.event_type != "mention":
-            # Capped like a mention, so the keyword hint reads what the classifier reads.
-            return await route_default_model_by_classifier(
-                (resource or goal)[:CLASSIFIER_MAX_CHARS],
-                user,
-                prompt_registry,
-                trigger_event=trigger_event,
-            )
-
-        conversation = trigger.triggering_conversation or goal
+            # The goal is the task, so keyword hints come from it alone. The issue or merge request is background.
+            task = goal[:task_chars]
+        else:
+            # A mention's task is the discussion, ending with the comment that triggered it.
+            task = (trigger.triggering_conversation or goal)[-task_chars:]
         return await route_default_model_by_classifier(
-            conversation[-CLASSIFIER_MAX_CHARS:],
+            task,
             user,
             prompt_registry,
-            context=resource,
+            context=resource[: CLASSIFIER_MAX_CHARS - len(task)],
             trigger_event=trigger_event,
         )
     except Exception as e:
@@ -193,8 +190,8 @@ def trigger_context(
 ) -> Optional[TriggerContext]:
     """Parsed trigger context when an event started the session, otherwise None.
 
-    Only a mention changes what is classified, so another trigger, or content that doesn't parse, routes by the issue or
-    merge request instead of skipping routing.
+    Only a mention changes what is classified, so another trigger, or content that doesn't parse, routes by the goal
+    instead of skipping routing.
     """
     envelope = next(
         (
@@ -260,8 +257,8 @@ async def route_default_model_by_classifier(
 ) -> Optional[RoutingDecision]:
     """Ask the classifier (or small) tag's model for a tag.
 
-    The classifier reads `context` after the task, and keyword hints come from the task alone. A timeout, an error
-    or an answer that is not a tag keeps the default.
+    The classifier reads `context`, the issue or merge request, apart from the task, and keyword hints come from the
+    task alone. A timeout, an error or an answer that is not a tag keeps the default.
     """
     metadata_by_tag = current_model_metadata_with_size_context.get()
     if metadata_by_tag is None or not metadata_by_tag.feature_setting:
@@ -280,9 +277,6 @@ async def route_default_model_by_classifier(
     if classifier_model is None:
         return None
 
-    text = (
-        f"{task}\n\nFor context only, it was left on:\n{context}" if context else task
-    )
     started, answer = time.monotonic(), "error"
     reasoning, stop_reason = "", None
     try:
@@ -296,7 +290,8 @@ async def route_default_model_by_classifier(
         message = await _invoke_within(
             prompt.ainvoke(
                 {
-                    "goal": text[:CLASSIFIER_MAX_CHARS],
+                    "goal": task,
+                    "context": context,
                     "hint_tag": hint_tag,
                     "hint_keyword": hint_keyword,
                 }
@@ -313,20 +308,17 @@ async def route_default_model_by_classifier(
     except asyncio.TimeoutError:
         answer = "timeout"
 
-    # A large keyword hint means the task may be harder than it reads, so a small answer for one goes to
-    # medium, when the policy has one.
-    raw_answer = answer
-    if answer == "small" and "medium" in metadata_by_tag.by_tag and hint_tag == "large":
-        answer = "medium"
-
     routed = metadata_by_tag.by_tag.get(answer)
     log.info(
         "Classified goal tier",
         feature_setting=feature_setting,
         answer=answer,
-        raw_answer=raw_answer,
+        # Kept for log consumers; it equals `answer` now that no hint changes the answer.
+        raw_answer=answer,
         hint_tag=hint_tag,
         hint_keyword=hint_keyword,
+        request_chars=len(task),
+        resource_chars=len(context),
         latency_ms=round((time.monotonic() - started) * 1000),
         from_model=metadata_by_tag.default.llm_definition.gitlab_identifier,
         to_model=routed.llm_definition.gitlab_identifier if routed else None,

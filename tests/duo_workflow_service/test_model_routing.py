@@ -13,6 +13,7 @@ from ai_gateway.model_selection import ModelSelectionConfig
 from duo_workflow_service import model_routing
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.model_routing import (
+    CLASSIFIER_CONTEXT_CHARS,
     CLASSIFIER_MAX_CHARS,
     RoutingDecision,
     RoutingOutcome,
@@ -297,105 +298,17 @@ async def test_medium_answer_routes_to_the_medium_tier(routable_context):
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("flag_on")
-async def test_small_answer_for_a_large_hinted_goal_goes_to_medium(routable_context):
-    registry = _registry(AsyncMock(return_value=AIMessage(content="small")))
-
-    decision = await route_default_model(
-        "Fix the race condition in the cache warmer",
-        Mock(),
-        None,
-        None,
-        Mock(),
-        registry,
-    )
-
-    assert decision.tag == "medium"
-    assert current_model_metadata_context.get() is routable_context.by_tag["medium"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("flag_on")
-async def test_small_guard_logs_the_raw_answer(routable_context):
-    registry = _registry(AsyncMock(return_value=AIMessage(content="small")))
-
-    with capture_logs() as cap_logs:
-        await route_default_model(
-            "Fix the race condition in the cache warmer",
-            Mock(),
-            None,
-            None,
-            Mock(),
-            registry,
-        )
-
-    classified = next(e for e in cap_logs if e["event"] == "Classified goal tier")
-    assert (classified["raw_answer"], classified["answer"]) == ("small", "medium")
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("flag_on")
-@pytest.mark.parametrize(
-    ("answer", "goal", "expected_tag"),
-    [
-        ("large", "Fix the race condition in the cache warmer", "large"),
-        ("medium", "Fix the race condition in the cache warmer", "medium"),
-        # Length alone does not move a small answer.
-        ("small", "Add pagination " * 250, "small"),
-    ],
-)
-async def test_small_guard_leaves_other_answers_and_unhinted_goals_alone(
-    routable_context, answer, goal, expected_tag
-):
-    registry = _registry(AsyncMock(return_value=AIMessage(content=answer)))
-
-    decision = await route_default_model(goal, Mock(), None, None, Mock(), registry)
-
-    assert decision.tag == expected_tag
-    assert current_model_metadata_context.get() is routable_context.by_tag[expected_tag]
-
-
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("flag_on", "routable_context")
 async def test_a_long_goal_is_capped_before_the_keyword_hint():
     prompt = Mock(ainvoke=AsyncMock(return_value=AIMessage(content="small")))
     registry = Mock(get_on_behalf=Mock(return_value=prompt))
-    goal = "x" * CLASSIFIER_MAX_CHARS + " fix the race condition"
+    goal = "x" * CLASSIFIER_MAX_CHARS + " fix the typo"
 
     await route_default_model(goal, Mock(), None, None, Mock(), registry)
 
     inputs = prompt.ainvoke.call_args.args[0]
     assert len(inputs["goal"]) == CLASSIFIER_MAX_CHARS
     assert inputs["hint_tag"] is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("flag_on")
-async def test_small_answer_stays_small_when_the_policy_has_no_medium_tag(
-    routable_context,
-):
-    without_medium = routable_context.model_copy(
-        update={
-            "by_tag": {
-                tag: model
-                for tag, model in routable_context.by_tag.items()
-                if tag != "medium"
-            }
-        }
-    )
-    current_model_metadata_with_size_context.set(without_medium)
-    registry = _registry(AsyncMock(return_value=AIMessage(content="small")))
-
-    decision = await route_default_model(
-        "Fix the race condition in the cache warmer",
-        Mock(),
-        None,
-        None,
-        Mock(),
-        registry,
-    )
-
-    assert decision.tag == "small"
 
 
 @pytest.mark.asyncio
@@ -575,9 +488,9 @@ def _triggered_context(event_type, resource_type="merge_request", conversation=C
     return context
 
 
-async def _route_triggered(answer, context, goal="the goal"):
+async def _route_triggered(answer, context, goal="the goal", resource=RESOURCE):
     client = Mock()
-    title, description = RESOURCE.split("\n\n")
+    title, description = resource.split("\n\n")
     client.aget = AsyncMock(
         return_value=GitLabHttpResponse(
             200, json.dumps({"title": title, "description": description})
@@ -595,8 +508,7 @@ async def _route_triggered(answer, context, goal="the goal"):
 async def test_a_mention_is_classified_by_its_comment_with_the_resource_as_context():
     decision, inputs = await _route_triggered("large", _triggered_context("mention"))
 
-    assert inputs["goal"].startswith(COMMENT)
-    assert inputs["goal"].endswith(RESOURCE)
+    assert (inputs["goal"], inputs["context"]) == (COMMENT, RESOURCE)
     assert (inputs["hint_tag"], inputs["hint_keyword"]) == ("small", "typo")
     assert decision.tag == "large"
 
@@ -604,12 +516,13 @@ async def test_a_mention_is_classified_by_its_comment_with_the_resource_as_conte
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("flag_on", "routable_context")
 @pytest.mark.parametrize("event_type", ["assign", None])
-async def test_other_triggers_are_classified_by_the_resource(event_type):
+async def test_other_triggers_are_classified_by_the_goal_with_the_resource_as_context(
+    event_type,
+):
     with capture_logs() as cap_logs:
         _, inputs = await _route_triggered("large", _triggered_context(event_type))
 
-    assert inputs["goal"] == RESOURCE
-    assert (inputs["hint_tag"], inputs["hint_keyword"]) == ("large", "concurrency")
+    assert (inputs["goal"], inputs["context"]) == ("the goal", RESOURCE)
     assert "Ignoring malformed trigger context" not in [e["event"] for e in cap_logs]
 
 
@@ -633,6 +546,71 @@ async def test_the_decision_records_the_trigger_event(event_type, trigger_event)
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("flag_on", "routable_context")
 @pytest.mark.parametrize(
+    ("goal", "hint"),
+    [
+        # "typo" is only in the merge request text, which the goal didn't ask about.
+        ("Resolve the merge conflicts in this merge request", (None, None)),
+        ("Fix the typo this merge request introduced", ("small", "typo")),
+    ],
+)
+async def test_other_triggers_take_the_keyword_hint_from_the_goal_alone(goal, hint):
+    _, inputs = await _route_triggered(
+        "medium",
+        _triggered_context("assign"),
+        goal,
+        resource="Fix the typo in the README\n\nA one-word fix",
+    )
+
+    assert (inputs["hint_tag"], inputs["hint_keyword"]) == hint
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on", "routable_context")
+async def test_the_classifier_log_line_records_the_input_lengths():
+    with capture_logs() as cap_logs:
+        await _route_triggered("large", _triggered_context("assign"))
+
+    classified = next(e for e in cap_logs if e["event"] == "Classified goal tier")
+    assert (classified["request_chars"], classified["resource_chars"]) == (
+        len("the goal"),
+        len(RESOURCE),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on", "routable_context")
+@pytest.mark.parametrize(
+    ("goal_chars", "expected_goal_chars", "expected_context_chars", "expected_hint"),
+    [
+        # A long goal, such as one with an inlined Workplan, leaves room for the context.
+        # The keyword at its end is cut, so it gives no hint.
+        (
+            10_000,
+            CLASSIFIER_MAX_CHARS - CLASSIFIER_CONTEXT_CHARS,
+            CLASSIFIER_CONTEXT_CHARS,
+            None,
+        ),
+        # A short goal leaves the rest to the context and keeps its keyword.
+        (1000, 1000, CLASSIFIER_MAX_CHARS - 1000, "small"),
+    ],
+)
+async def test_other_triggers_split_the_cap_between_goal_and_context(
+    goal_chars, expected_goal_chars, expected_context_chars, expected_hint
+):
+    goal = "x" * (goal_chars - len(" fix the typo")) + " fix the typo"
+
+    _, inputs = await _route_triggered(
+        "small", _triggered_context("assign"), goal, resource="Title\n\n" + "y" * 10_000
+    )
+
+    assert inputs["goal"] == goal[:expected_goal_chars]
+    assert len(inputs["context"]) == expected_context_chars
+    assert inputs["hint_tag"] == expected_hint
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on", "routable_context")
+@pytest.mark.parametrize(
     "content",
     [
         "{not json",
@@ -641,7 +619,7 @@ async def test_the_decision_records_the_trigger_event(event_type, trigger_event)
         json.dumps({"event_type": "mention", "triggering_conversation": 123}),
     ],
 )
-async def test_a_malformed_trigger_context_is_classified_by_the_resource(content):
+async def test_a_malformed_trigger_context_is_classified_by_the_goal(content):
     context = _triggered_context(None) + [
         AdditionalContext(category="agent_platform_trigger_context", content=content)
     ]
@@ -649,7 +627,7 @@ async def test_a_malformed_trigger_context_is_classified_by_the_resource(content
     with capture_logs() as cap_logs:
         decision, inputs = await _route_triggered("large", context)
 
-    assert inputs["goal"] == RESOURCE
+    assert (inputs["goal"], inputs["context"]) == ("the goal", RESOURCE)
     assert decision.tag == "large"
     assert any(
         log["event"] == "Ignoring malformed trigger context"
@@ -673,9 +651,9 @@ async def test_a_mention_keeps_the_end_of_the_discussion(conversation, goal):
         "large", _triggered_context("mention", conversation=conversation), goal
     )
 
-    request = inputs["goal"].split("\n\nFor context only")[0]
-    assert request.endswith(COMMENT)
-    assert len(inputs["goal"]) <= CLASSIFIER_MAX_CHARS
+    assert inputs["goal"].endswith(COMMENT)
+    assert inputs["context"] == RESOURCE
+    assert len(inputs["goal"]) + len(inputs["context"]) <= CLASSIFIER_MAX_CHARS
 
 
 @pytest.mark.asyncio
