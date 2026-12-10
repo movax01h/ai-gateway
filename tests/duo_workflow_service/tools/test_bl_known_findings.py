@@ -1,6 +1,7 @@
 # pylint: disable=file-naming-for-tests
 """The writer pins a re-reported finding to the known finding at the same code."""
 
+import hashlib
 import json
 
 import pytest
@@ -434,3 +435,149 @@ async def test_a_model_supplied_cwe_change_reason_does_not_unpin_the_cwe(monkeyp
     )
     assert v["id"] == "K1"
     assert v["identifiers"][0]["value"] == "639"
+
+
+def _sha(k, cwe="639", fn="refund"):
+    return hashlib.sha1(f"{FILE}|{fn}[{k}]:{cwe}".encode()).hexdigest()
+
+
+def _hashed(kid="K1", k=0, **extra):
+    return {"id": kid, "file": FILE, "signature_sha": _sha(k), **extra}
+
+
+def test_a_hash_match_pins_identity_and_counter_to_the_known_entry():
+    entry = _hashed(title="Known title", severity="High", cwe="639")
+    (v,) = _report([_finding(4, "an edited excerpt")], [entry])
+    assert (v["id"], v["name"], v["severity"]) == ("K1", "Known title", "High")
+    assert _sig(v) == f"{FILE}|refund[0]:639"
+
+
+def test_the_hash_search_finds_a_counter_the_provisional_count_missed():
+    (v,) = _report([_finding(4, "db.delete(order_id)")], [_hashed(k=3)])
+    assert (v["id"], _sig(v)) == ("K1", f"{FILE}|refund[3]:639")
+
+
+def test_a_hash_that_matches_no_counter_does_not_pin():
+    (v,) = _report([_finding(4, "db.delete(order_id)")], [_hashed(k=17)])
+    assert v["id"] != "K1"
+
+
+def test_a_cwe_flip_does_not_match_by_hash():
+    (f,) = _matched([_finding(4, "db.delete(order_id)", cwe="CWE-863")], [_hashed()])
+    assert "known_finding_id" not in f.raw
+
+
+def test_an_entry_without_a_function_never_matches_by_excerpt():
+    entry = {"id": "K1", "file": FILE, "code_excerpt": "db.delete(order_id)"}
+    (f,) = _matched([_finding(4, "db.delete(order_id)")], [entry])
+    assert "known_finding_id" not in f.raw
+
+
+def test_an_entry_with_only_a_file_and_a_hash_is_accepted_and_uses_it_as_id():
+    entry = {"file": FILE, "signature_sha": _sha(0)}
+    assert bl._usable_known([entry]) == [{**entry, "id": _sha(0)}]
+
+
+def test_entries_without_a_file_an_id_or_a_valid_hash_are_dropped_and_counted():
+    bad = [
+        {"id": "K1", "signature_sha": _sha(0)},
+        {"file": FILE},
+        {"file": FILE, "signature_sha": "abc"},
+        {"file": FILE, "signature_sha": _sha(0).upper()},
+    ]
+    with capture_logs() as logs:
+        assert bl._usable_known(bad) == []
+    (drop,) = [e for e in logs if e["event"].endswith("dropped")]
+    assert drop["count"] == 4
+
+
+def test_an_entry_with_no_signature_hash_or_function_is_dropped_and_counted():
+    bad = {"id": "K1", "file": FILE, "code_excerpt": "db.delete(order_id)"}
+    good = _known("K2", "db.delete(order_id)", 0)
+    with capture_logs() as logs:
+        assert bl._usable_known([bad, good]) == [good]
+    (drop,) = [e for e in logs if e["event"].endswith("dropped")]
+    assert drop["count"] == 1
+
+
+def test_the_k_16_hash_pins_and_k_17_is_the_first_that_does_not():
+    (v,) = _report([_finding(4, "db.delete(order_id)")], [_hashed(k=16)])
+    assert (v["id"], _sig(v)) == ("K1", f"{FILE}|refund[16]:639")
+
+
+def test_entries_listed_in_another_order_do_not_swap_identities():
+    first, second = _report(
+        [_finding(2, "db.update(order_id)"), _finding(4, "db.delete(order_id)")],
+        [_hashed("K1", k=1), _hashed("K0", k=0)],
+    )
+    assert (first["id"], second["id"]) == ("K0", "K1")
+
+
+def test_a_hash_match_keeps_the_findings_own_cwe():
+    entry = {**_hashed(cwe="79"), "signature_sha": _sha(0, cwe="89")}
+    (v,) = _report([_finding(4, "x", cwe="CWE-89")], [entry])
+    assert v["identifiers"][0]["value"] == "89"
+    digest = hashlib.sha1(_sig(v).encode()).hexdigest()
+    assert (v["id"], digest) == ("K1", entry["signature_sha"])
+
+
+def test_an_unmatched_hashed_entry_is_counted_in_the_log():
+    with capture_logs() as logs:
+        _report([_finding(4, "x")], [_hashed(k=17)])
+    (unmatched,) = [e for e in logs if e["event"].endswith("unmatched")]
+    assert unmatched["count"] == 1
+
+
+def test_several_unmatched_hashed_entries_are_counted_in_one_log_line():
+    with capture_logs() as logs:
+        _report([_finding(4, "x")], [_hashed("K1", k=17), _hashed("K2", k=18)])
+    (unmatched,) = [e for e in logs if e["event"].endswith("unmatched")]
+    assert unmatched["count"] == 2
+
+
+@pytest.mark.parametrize("own_first", [True, False])
+def test_the_entry_with_the_findings_own_counter_wins_in_either_list_order(own_first):
+    quote = "db.delete(order_id)"
+    entries = [
+        _hashed("K0", k=0, code_excerpt=quote, function="refund"),
+        _hashed("K1", k=1, code_excerpt=quote, function="refund"),
+    ]
+    got = _report(
+        [_finding(2, "db.update(order_id)"), _finding(4, quote)],
+        entries[::-1] if own_first else entries,
+    )
+    assert {v["location"]["start_line"]: v["id"] for v in got}[4] == "K1"
+
+
+def test_two_entries_with_one_hash_never_give_two_findings_one_signature():
+    vulns = _report(
+        [_finding(2, "db.update(order_id)"), _finding(4, "db.delete(order_id)")],
+        [_hashed("K1", k=0), _hashed("K2", k=0)],
+    )
+    assert vulns[0]["id"] == "K1"
+    assert vulns[1]["id"] != "K2"
+    assert len({_sig(v) for v in vulns}) == 2
+
+
+@pytest.mark.parametrize("own_counter", [True, False])
+@pytest.mark.parametrize("site1_first", [True, False])
+def test_one_hash_only_entry_goes_to_the_same_finding_in_either_output_order(
+    site1_first, own_counter
+):
+    # k=1 is the second finding's own counter; k=5 fits neither, so the first site (by line) wins.
+    findings = [_finding(2, "db.update(order_id)"), _finding(4, "db.delete(order_id)")]
+    k = 1 if own_counter else 5
+    got = _report(findings if site1_first else findings[::-1], [_hashed(k=k)])
+    by_line = {v["location"]["start_line"]: v for v in got}
+    pinned_line = 4 if own_counter else 2
+    assert by_line[pinned_line]["id"] == "K1"
+    assert _sig(by_line[pinned_line]) == f"{FILE}|refund[{k}]:639"
+    other = by_line[2 if own_counter else 4]
+    assert other["id"] != "K1"
+    assert _sig(other) != _sig(by_line[pinned_line])
+
+
+def test_an_exact_re_report_claims_only_one_of_two_hash_only_entries():
+    dup = _finding(4, "db.delete(order_id)")
+    got = _matched([dup, dup], [_hashed("K1", k=0), _hashed("K2", k=1)])
+    assert [f.raw.get("known_finding_id") for f in got] == ["K1", None]

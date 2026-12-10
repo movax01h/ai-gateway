@@ -379,6 +379,10 @@ components:
       - from: "context:map_reviews_prep.tool_responses.units"
         as: "reviewed_units"
         optional: true
+      # Findings GitLab already tracks for this project (JSON text), so a re-reported finding keeps its identity.
+      - from: "context:inputs.agent_platform_bl_security_context.known_findings"
+        as: "known_findings"
+        optional: true
       # Each stage's coverage record becomes a sentence in scan.messages.
       # Optional, so a skipped stage still gets a report that calls its
       # coverage unknown.
@@ -502,6 +506,20 @@ flow:
             as consecutive 8-file units (still capped by the scan_effort
             tier), and the report is marked a partial scan. Omitted on
             whole-repository scans, which keep full repository discovery.
+          optional: true
+        known_findings:
+          type: string
+          description: >-
+            The findings GitLab already tracks for this project, as JSON text:
+            an array of entries with `file` and `signature_sha` (lowercase hex
+            SHA-1 of the signature) or `id`, plus optional `function`, `cwe`,
+            `title`, `severity` and `code_excerpt`. An entry needs one of
+            `signature`, `signature_sha` or `function`. `signature_sha` is
+            the SHA-1 hex of `file|function[k]:CWE` from the finding's own
+            file, function and CWE; it is the id when none is given, a match
+            keeps the finding's CWE, and counters above 16 never match. A
+            finding the scan re-reports keeps the known identity. Omitted,
+            the report is written as before.
           optional: true
 
 # The answer tools the review units end on. Each unit calls its tool once,

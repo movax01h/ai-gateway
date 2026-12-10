@@ -305,6 +305,43 @@ def _is_known(finding: Finding) -> bool:
     return "_known" in finding.raw
 
 
+# Counters tried when matching a known entry by the hash of its signature; GitLab stores only the hash, not the k.
+_MAX_HASHED_K = 16
+
+_SHA1_HEX = re.compile(r"[0-9a-f]{40}")
+
+
+def _signature_of(file: str, fn: str, k: int, cwe: str) -> str:
+    """The one place a ``scope_offset`` signature is built from its location."""
+    return f"{file}|{fn}[{k}]:{cwe}"
+
+
+def _counter_of(signature: Any) -> Optional[int]:
+    """The ``[k]`` of a signature string, or ``None``."""
+    m = re.search(r"\[(\d+)\]:\w*$", str(signature or ""))
+    return int(m.group(1)) if m else None
+
+
+def _hashed_k(
+    entry: dict, file: str, fn: str, cwe: str, taken: frozenset | set = frozenset()
+) -> Optional[int]:
+    """The counter whose signature hashes to the entry's ``signature_sha``, or ``None``; a counter already pinned to
+    another finding in ``taken`` is skipped, so two findings never share one signature.
+
+    The CWE is the finding's own, so a CWE flip never matches, as in GitLab's own identity.
+    """
+    sha = entry.get("signature_sha")
+    for k in range(_MAX_HASHED_K + 1) if sha else ():
+        if (file, fn, cwe, k) in taken:
+            continue
+        digest = hashlib.sha1(
+            _signature_of(file, fn, k, cwe).encode(), usedforsecurity=False
+        )
+        if digest.hexdigest() == sha:
+            return k
+    return None
+
+
 def _match_one(
     f: Finding,
     file: str,
@@ -317,11 +354,14 @@ def _match_one(
     """Link ``f`` to the first unused known finding its tier matches, by code and never by the model's wording.
 
     Tier 0 is the same normalized excerpt in the same file and enclosing function with the same ``scope_offset``
-    signature, tier 1 the excerpt alone, tier 2 the signature alone. Each names one site, so a similar finding
-    elsewhere never matches. Returns ``f`` itself when nothing matches, else a copy carrying ``known_finding_id`` and
+    signature, tier 1 the excerpt alone, tier 2 the signature alone and tier 3 the signature's hash at any counter
+    (tier 2 takes a hash only at the finding's own counter, so the hash search never steals a sibling's entry). Each
+    names one site, so a similar finding elsewhere never matches. An entry without a function never matches by
+    excerpt. Returns ``f`` itself when nothing matches, else a copy carrying ``known_finding_id`` and
     the private ``_known`` entry.
     """
     excerpt = f.norm_excerpt
+    cwe = f.cwe
 
     def same_code(k: dict) -> bool:
         return bool(
@@ -330,10 +370,20 @@ def _match_one(
             and k.get("function") == fn
         )
 
-    def same_site(k: dict) -> bool:
-        return bool(signature and k.get("signature") == signature)
+    def same_site(k: dict, own_counter: bool = False) -> bool:
+        if signature and k.get("signature") == signature:
+            return True
+        counter = _hashed_k(k, file, fn, cwe, used)
+        return counter is not None and (
+            not own_counter or counter == _counter_of(signature)
+        )
 
-    rule = (lambda k: same_code(k) and same_site(k), same_code, same_site)[tier]
+    rule = (
+        lambda k: same_code(k) and same_site(k),
+        same_code,
+        lambda k: same_site(k, own_counter=True),
+        same_site,
+    )[tier]
     hits = [
         k
         for k in known
@@ -341,9 +391,27 @@ def _match_one(
     ]
     if not hits:
         return f
-    hit = min(hits, key=lambda k: k.get("signature") != signature)
+    # Prefer the entry whose counter is the finding's own, so entries listed in another order cannot swap.
+    hit = min(
+        hits,
+        key=lambda k: (
+            k.get("signature") != signature,
+            _hashed_k(k, file, fn, cwe, used) != _counter_of(signature),
+        ),
+    )
     used.add(id(hit))
-    return Finding.from_dict({**f.raw, "known_finding_id": hit["id"], "_known": hit})
+    counter = _hashed_k(hit, file, fn, cwe, used)
+    pinned = hit
+    if counter is not None:
+        # The pinned counter comes from the matched hash, so the old one is reused; the CWE stays the finding's own,
+        # or the emitted signature would stop hashing to the stored one.
+        used.add((file, fn, cwe, counter))
+        pinned = {
+            **hit,
+            "signature": _signature_of(file, fn, counter, cwe),
+            "cwe": "",
+        }
+    return Finding.from_dict({**f.raw, "known_finding_id": hit["id"], "_known": pinned})
 
 
 def _match_known(
@@ -367,10 +435,18 @@ def _match_known(
     provisional = _number_signatures(findings, first)
     used: set = set()
     out = list(findings)
-    for tier in (0, 1, 2):
-        for file, fn, _, i in first:
+    # Visited by site, never by the model's output order, so a hash that fits several findings has one winner.
+    by_site = sorted(
+        first,
+        key=lambda t: (t[0], t[1], t[2], _fingerprint_of(findings[t[3]]), t[3]),
+    )
+    for tier in (0, 1, 2, 3):
+        for file, fn, _, i in by_site:
             if not _is_known(out[i]):
                 out[i] = _match_one(out[i], file, fn, provisional[i], known, used, tier)
+    unmatched = sum(1 for k in known if k.get("signature_sha") and id(k) not in used)
+    if unmatched:
+        _log.info("bl_write_sast_report known_findings unmatched", count=unmatched)
     return out
 
 
@@ -384,9 +460,9 @@ def _apply_pins(findings: List[Finding]) -> List[Finding]:
             out.append(f)
             continue
         pins: dict = {}
-        m = re.search(r"\[(\d+)\]:\w*$", str(hit.get("signature") or ""))
-        if m:
-            pins["_pinned_k"] = int(m.group(1))
+        k = _counter_of(hit.get("signature"))
+        if k is not None:
+            pins["_pinned_k"] = k
         for field in ("title", "severity"):
             if hit.get(field):
                 pins[field] = hit[field]
@@ -398,18 +474,21 @@ def _apply_pins(findings: List[Finding]) -> List[Finding]:
 
 
 def _usable_known(raw: Any) -> List[dict]:
-    """The known findings with a string or int id, file and function, one per id in order of first appearance (the last
+    """The known findings with a file, an id or a hex ``signature_sha`` (the id defaults to the hash) and a
+    ``signature``, ``signature_sha`` or ``function`` to match on, one per id in order of first appearance (the last
     entry of an id wins its slot); the rest are counted in the log, not raised."""
     items = coerce_to_list(raw)
     usable: dict = {}
     for k in items:
-        kid = k.get("id") if isinstance(k, dict) else None
+        sha = k.get("signature_sha") if isinstance(k, dict) else None
+        kid = k.get("id") or sha if isinstance(k, dict) else None
         if (
             kid
             and isinstance(kid, (str, int))
             and not isinstance(kid, bool)
             and k.get("file")
-            and k.get("function")
+            and (k.get("signature") or sha or k.get("function"))
+            and (sha is None or _SHA1_HEX.fullmatch(str(sha)))
         ):
             usable[str(kid)] = {**k, "id": str(kid)}
     empty = isinstance(raw, str) and json_or_none(raw) in ([], {})
@@ -440,7 +519,7 @@ def _number_signatures(findings: List[Finding], located: list) -> List[Optional[
                 seen[key] += 1
             k = seen[key]
             seen[key] += 1
-        out[i] = f"{key[0]}|{key[1]}[{k}]:{key[2]}"
+        out[i] = _signature_of(key[0], key[1], k, key[2])
     return out
 
 
@@ -920,9 +999,13 @@ class BlWriteSastReportInput(BaseModel):
     )
     known_findings: Optional[Any] = Field(
         default=None,
-        description="Optional findings already known for this project (a JSON array or string), each with `id`, "
-        "`file`, `function`, `cwe`, `title`, `severity`, `code_excerpt`, `signature` (`status` is accepted but "
-        "unused). A finding the model re-reports at the same code keeps the known id, title, severity, CWE and "
+        description="Optional findings already known for this project (a JSON array or string), each with `file`, "
+        "`id` or `signature_sha`, `function`, `cwe`, `title`, `severity`, `code_excerpt` and `signature` (`status` is "
+        "accepted but unused); an entry needs one of `signature`, `signature_sha` or `function`. "
+        "`signature_sha` is the SHA-1 hex (40 lowercase) of `file|function[k]:CWE` from the finding's own file, "
+        "function and CWE; it is the id when none is given, a match keeps the finding's CWE, and counters above 16 "
+        "never match. "
+        "A finding the model re-reports at the same code keeps the known id, title, severity, CWE and "
         "signature counter. Findings whose anchor was not located or whose file was not read are never pinned.",
     )
 

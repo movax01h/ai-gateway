@@ -67,7 +67,7 @@ DEFAULT_FAN_OUT_CAP = 150
 BL_CONTEXT_CATEGORY = "agent_platform_bl_security_context"
 BL_CONTEXT = f"context:inputs.{BL_CONTEXT_CATEGORY}"
 EFFORT_KEY = f"{BL_CONTEXT}.scan_effort"
-SCAN_DIALS = ("scan_effort", "target_files")
+SCAN_DIALS = ("scan_effort", "target_files", "known_findings")
 
 # The two passes that fan out over discovery units, and every fan-out stage.
 SCAN_STAGES = ("map_reviews", "sibling_scan")
@@ -435,6 +435,11 @@ class TestScanDialsAtRuntime:
     def test_a_missing_target_files_resolves_to_none(self, inputs):
         assert self._resolve("discover_units", "target_files", inputs) is None
         assert self._resolve("write_report", "target_files", inputs) is None
+
+    def test_known_findings_reach_the_writer_and_default_to_none(self):
+        found = {BL_CONTEXT_CATEGORY: {"known_findings": "[]"}}
+        assert self._resolve("write_report", "known_findings", found) == "[]"
+        assert self._resolve("write_report", "known_findings", {}) is None
 
     def test_scan_effort_resolves_to_none_without_the_category(self):
         for stage in (*FAN_OUT_STAGES, "discover_units"):
