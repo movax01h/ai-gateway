@@ -29,6 +29,7 @@ from duo_workflow_service.tools.repository_files import GetRepositoryFile
 from duo_workflow_service.tools.search import BlobSearch
 from duo_workflow_service.tools.toolset import (
     WORKFLOW_PROJECT_ID_OPTION,
+    OnApprovalNeeded,
     _field_expects_sequence,
 )
 from lib.context.approval_sources import (
@@ -124,6 +125,23 @@ class TestToolset:
         )
 
         assert toolset.denied_tools == {"denied_tool"}
+
+    def test_on_approval_needed_defaults_to_halt(self, toolset):
+        """A toolset built without an answer halts, as a session that cannot ask did before."""
+        assert toolset.on_approval_needed is OnApprovalNeeded.HALT
+
+    @pytest.mark.parametrize("answer", list(OnApprovalNeeded))
+    def test_on_approval_needed_exposed(
+        self, mock_all_tools, mock_pre_approved, answer
+    ):
+        """Toolsets expose the answer for a call that needs approval they were built with."""
+        toolset = Toolset(
+            pre_approved=mock_pre_approved,
+            all_tools=mock_all_tools,
+            on_approval_needed=answer,
+        )
+
+        assert toolset.on_approval_needed is answer
 
     def test_tool_options_validation_valid_key(self):
         """Test that valid tool option keys are accepted."""

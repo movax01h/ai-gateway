@@ -67,6 +67,7 @@ from duo_workflow_service.status_updater.gitlab_status_updater import (
     SessionAlreadyStopped,
 )
 from duo_workflow_service.tools import UNTRUSTED_MCP_WARNING
+from duo_workflow_service.tools.toolset import OnApprovalNeeded
 from duo_workflow_service.tracking import (
     MonitoringContext,
     current_monitoring_context,
@@ -74,6 +75,7 @@ from duo_workflow_service.tracking import (
 from duo_workflow_service.workflows.abstract_workflow import (
     AbstractWorkflow,
     GraphInvocation,
+    ToolAccessPolicies,
     TraceableException,
     _first_party_untrusted_reason,
     _token_issued_by_dws,
@@ -700,6 +702,7 @@ async def test_compile_and_run_graph(
         promoted_tools=[],
         promotable_tools=[],
         first_party_tools={},
+        on_approval_needed=OnApprovalNeeded.HALT,
     )
 
 
@@ -5645,6 +5648,119 @@ async def test_a_promote_only_claim_stays_ungoverned(workflow_config, capabiliti
     assert kwargs["promoted_tools"] == []
     assert kwargs["promotable_tools"] == []
     assert workflow._preapproved_tools == ["run_command"]
+
+
+_DONT_ASK_CLAIM = {"allow": ["read_file"], "ask": [], "deny": ["create_commit"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@pytest.mark.parametrize(
+    ("approval_mode", "can_ask", "expected"),
+    [
+        ("dont_ask", False, OnApprovalNeeded.DENY),
+        # An explicit null. The absent field has its own test below.
+        (None, False, OnApprovalNeeded.HALT),
+        # A session that can ask is asked, whatever the claim says.
+        ("dont_ask", True, OnApprovalNeeded.ASK),
+        (None, True, OnApprovalNeeded.ASK),
+    ],
+)
+async def test_dont_ask_denies_unanswered_approvals_only_in_a_session_that_cannot_ask(
+    workflow_config, approval_mode, can_ask, expected
+):
+    claim = {**_DONT_ASK_CLAIM, "approval_mode": approval_mode}
+
+    kwargs, _ = await _run_with_promotion(
+        json.dumps(claim), workflow_config, [], can_ask=can_ask
+    )
+
+    assert kwargs["on_approval_needed"] is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+async def test_approval_mode_absent_from_the_claim_halts(workflow_config):
+    kwargs, _ = await _run_with_promotion(
+        json.dumps(_DONT_ASK_CLAIM), workflow_config, [], can_ask=False
+    )
+
+    assert kwargs["on_approval_needed"] is OnApprovalNeeded.HALT
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+# Anything but a value this service knows keeps the run halting, including the old `cannot_ask` shapes.
+@pytest.mark.parametrize(
+    "approval_mode", ["bypass", "DONT_ASK", "deny", True, 1, ["dont_ask"]]
+)
+async def test_unknown_approval_mode_keeps_the_rest_of_the_claim(
+    workflow_config, approval_mode
+):
+    claim = {**_DONT_ASK_CLAIM, "approval_mode": approval_mode}
+
+    kwargs, workflow = await _run_with_promotion(
+        json.dumps(claim), workflow_config, [], can_ask=False
+    )
+
+    assert kwargs["on_approval_needed"] is OnApprovalNeeded.HALT
+    assert kwargs["allowed_tools"] == ["read_file"]
+    assert workflow._preapproved_tools == ["read_file"]
+    assert "create_commit" in workflow._denied_tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+async def test_cannot_ask_from_before_approval_mode_is_ignored(workflow_config):
+    """The boolean an earlier draft of the Rails bridge signed is not a contract this service reads."""
+    claim = {**_DONT_ASK_CLAIM, "cannot_ask": True}
+
+    kwargs, _ = await _run_with_promotion(
+        json.dumps(claim), workflow_config, [], can_ask=False
+    )
+
+    assert kwargs["on_approval_needed"] is OnApprovalNeeded.HALT
+
+
+@pytest.mark.parametrize(
+    ("approval_mode", "expect_warning"),
+    [(None, False), ("dont_ask", False), ("bypass", True), (True, True)],
+)
+def test_approval_mode_only_warns_about_a_value_it_does_not_know(
+    approval_mode, expect_warning
+):
+    with capture_logs() as logs:
+        ToolAccessPolicies.model_validate({"approval_mode": approval_mode})
+
+    warned = any("approval_mode" in log["event"] for log in logs)
+    assert warned is expect_warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+async def test_approval_mode_from_the_workflow_query_is_not_trusted(workflow_config):
+    """The workflow query goes through the client in a client-executed session, so only the signed claim counts."""
+    workflow_config["tool_access_policies"] = {
+        **_DONT_ASK_CLAIM,
+        "approval_mode": "dont_ask",
+    }
+
+    kwargs, workflow = await _run_with_promotion(
+        None, workflow_config, [], can_ask=False
+    )
+
+    assert "create_commit" in workflow._denied_tools
+    assert kwargs["on_approval_needed"] is OnApprovalNeeded.HALT
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+async def test_unparsable_claim_does_not_deny_unanswered_approvals(workflow_config):
+    claim = '{"allow": 5, "approval_mode": "dont_ask"}'
+
+    kwargs, _ = await _run_with_promotion(claim, workflow_config, [], can_ask=False)
+
+    assert kwargs["on_approval_needed"] is OnApprovalNeeded.HALT
 
 
 _UNGOVERNED_CLAIM = json.dumps({"allow": [], "ask": [], "deny": []})

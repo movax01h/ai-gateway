@@ -88,6 +88,7 @@ from duo_workflow_service.tools.mr_discussions import (
 )
 from duo_workflow_service.tools.mr_review import SubmitMrReview
 from duo_workflow_service.tools.notify_me_when import NotifyMeWhen
+from duo_workflow_service.tools.toolset import OnApprovalNeeded
 from duo_workflow_service.tools.update_form_fields import UpdateFormFields
 from duo_workflow_service.tools.vulnerabilities.get_vulnerability_details import (
     EvaluateVulnerabilityFalsePositiveStatus,
@@ -1219,6 +1220,43 @@ def test_approval_required_returns_true_for_enabled_but_not_preapproved_tool(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"on_approval_needed": OnApprovalNeeded.DENY}, OnApprovalNeeded.DENY),
+        (
+            {"on_approval_needed": OnApprovalNeeded.DENY, "can_ask": True},
+            OnApprovalNeeded.DENY,
+        ),
+        ({"can_ask": True}, OnApprovalNeeded.ASK),
+        ({}, OnApprovalNeeded.HALT),
+    ],
+)
+async def test_configure_forwards_on_approval_needed_to_toolsets(
+    gl_http_client, project_mock, kwargs, expected
+):
+    """An explicit ``on_approval_needed`` wins over the config's ``allow_agent_to_request_user``, which only picks ASK
+    or HALT when it is unset."""
+    kwargs = dict(kwargs)
+    can_ask = kwargs.pop("can_ask", False)
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["read_write_files"],
+            "pre_approved_agent_privileges_names": [],
+            "gitlab_host": "gitlab.example.com",
+            "allow_agent_to_request_user": can_ask,
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+        **kwargs,
+    )
+
+    assert registry.toolset(["read_file"]).on_approval_needed is expected
+
+
+@pytest.mark.asyncio
 async def test_registry_configuration_with_preapproved_tools(
     gl_http_client, project_mock
 ):
@@ -1373,6 +1411,7 @@ def test_toolset_method(
             approval_policy=registry,
             denied_tools=set(),
             project=tool_metadata["project"],
+            on_approval_needed=OnApprovalNeeded.HALT,
         )
         assert toolset == mock_toolset
 
@@ -3446,7 +3485,7 @@ def test_lone_first_party_alias_is_dropped(
             ),
         ),
         first_party_tools={_DUO_REVIEW: verdict},
-        can_ask_user=True,
+        on_approval_needed=OnApprovalNeeded.ASK,
     )
 
     assert registry.mcp_tool_names() == []
@@ -3477,7 +3516,7 @@ async def test_first_party_ask_honours_a_session_approval(
             ),
         ),
         first_party_tools={_DUO_REVIEW: "ask"},
-        can_ask_user=True,
+        on_approval_needed=OnApprovalNeeded.ASK,
     )
     toolset = registry.toolset(registry.mcp_tool_names())
 
@@ -3493,14 +3532,14 @@ async def test_first_party_ask_honours_a_session_approval(
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "verdict", "denied_tools", "can_ask_user", "expected"),
+    ("tool_name", "verdict", "denied_tools", "on_approval_needed", "expected"),
     [
         # Rails mirrors a first-party deny into the deny list; the verdict still explains the drop.
         (
             _DUO_REVIEW,
             "deny",
             [_DUO_REVIEW],
-            True,
+            OnApprovalNeeded.ASK,
             (
                 "Dropped first-party MCP tool by its first-party verdict",
                 "first_party_verdict",
@@ -3511,7 +3550,19 @@ async def test_first_party_ask_honours_a_session_approval(
             _DUO_REVIEW,
             "ask",
             [],
-            False,
+            OnApprovalNeeded.HALT,
+            (
+                "Dropped first-party MCP tool by its first-party verdict",
+                "first_party_verdict",
+                "ask_without_prompt",
+            ),
+        ),
+        # A session that denies unanswerable approvals drops an ask like one that halts.
+        (
+            _DUO_REVIEW,
+            "ask",
+            [],
+            OnApprovalNeeded.DENY,
             (
                 "Dropped first-party MCP tool by its first-party verdict",
                 "first_party_verdict",
@@ -3523,21 +3574,27 @@ async def test_first_party_ask_honours_a_session_approval(
             "salesforce_get_account",
             "allow",
             ["salesforce_get_account"],
-            True,
+            OnApprovalNeeded.ASK,
             ("Dropped MCP tool", "governed", None),
         ),
         (
             "mcp__duo..review__-",
             "deny",
             [],
-            True,
+            OnApprovalNeeded.ASK,
             ("Dropped MCP tool", "first_party_alias", None),
         ),
     ],
-    ids=["first_party_deny", "first_party_ask_without_prompt", "governed", "alias"],
+    ids=[
+        "first_party_deny",
+        "first_party_ask_without_prompt",
+        "first_party_ask_without_prompt_deny_mode",
+        "governed",
+        "alias",
+    ],
 )
 def test_mcp_tool_drop_logs_its_refusal_reason(
-    tool_metadata, tool_name, verdict, denied_tools, can_ask_user, expected
+    tool_metadata, tool_name, verdict, denied_tools, on_approval_needed, expected
 ):
     with capture_logs() as cap_logs:
         registry = ToolsRegistry(
@@ -3552,7 +3609,7 @@ def test_mcp_tool_drop_logs_its_refusal_reason(
                 ),
             ),
             first_party_tools={_DUO_REVIEW: verdict},
-            can_ask_user=can_ask_user,
+            on_approval_needed=on_approval_needed,
         )
 
     assert registry.mcp_tool_names() == []
@@ -3565,22 +3622,34 @@ def test_mcp_tool_drop_logs_its_refusal_reason(
 
 
 @pytest.mark.parametrize(
-    ("ask_tools", "denied_tools", "verdict", "can_ask_user", "expected_registered"),
+    (
+        "ask_tools",
+        "denied_tools",
+        "verdict",
+        "on_approval_needed",
+        "expected_registered",
+    ),
     [
         # A first-party ask prompts instead of removing the tool.
-        ([_DUO_REVIEW], [], "ask", True, True),
+        ([_DUO_REVIEW], [], "ask", OnApprovalNeeded.ASK, True),
         # Nobody can answer, so ask folds into deny like an admin ask rule does.
-        ([], [], "ask", False, False),
+        ([], [], "ask", OnApprovalNeeded.HALT, False),
+        ([], [], "ask", OnApprovalNeeded.DENY, False),
         # The ask list wins for approval over a map allow: registered, never pre-approved.
-        ([_DUO_REVIEW], [], "allow", False, True),
-        ([], [_DUO_REVIEW], "deny", True, False),
+        ([_DUO_REVIEW], [], "allow", OnApprovalNeeded.HALT, True),
+        ([], [_DUO_REVIEW], "deny", OnApprovalNeeded.ASK, False),
         # Deny wins even when the verdict disagrees with the deny list.
-        ([], [_DUO_REVIEW], "allow", True, False),
-        ([], [], "deny", True, False),
+        ([], [_DUO_REVIEW], "allow", OnApprovalNeeded.ASK, False),
+        ([], [], "deny", OnApprovalNeeded.ASK, False),
     ],
 )
 def test_first_party_verdict_decides_whether_a_governed_client_tool_stays(
-    tool_metadata, ask_tools, denied_tools, verdict, can_ask_user, expected_registered
+    tool_metadata,
+    ask_tools,
+    denied_tools,
+    verdict,
+    on_approval_needed,
+    expected_registered,
 ):
     registry = ToolsRegistry(
         enabled_tools=["run_mcp_tools"],
@@ -3595,7 +3664,7 @@ def test_first_party_verdict_decides_whether_a_governed_client_tool_stays(
             ),
         ),
         first_party_tools={_DUO_REVIEW: verdict},
-        can_ask_user=can_ask_user,
+        on_approval_needed=on_approval_needed,
     )
 
     assert (_DUO_REVIEW in registry.toolset(registry.mcp_tool_names())) is (
@@ -4284,7 +4353,7 @@ def _promotion_registry(tool_metadata, promoted_tools, **kwargs):
     """A session whose row pre-approves nothing, so every write tool is a default ask."""
     kwargs.setdefault("enabled_tools", list(_ROW_PRIVILEGES))
     kwargs.setdefault("preapproved_tools", [])
-    kwargs.setdefault("can_ask_user", True)
+    kwargs.setdefault("on_approval_needed", OnApprovalNeeded.ASK)
     promotion = Promotion(promoted_tools, kwargs.pop("promotable_tools", ()))
     return ToolsRegistry(tool_metadata=tool_metadata, promotion=promotion, **kwargs)
 
@@ -4420,8 +4489,15 @@ def test_toolset_passes_the_promoted_subset(tool_metadata):
     assert {"edit_file", "run_command"} <= toolset._pre_approved
 
 
-def test_a_session_that_cannot_prompt_is_never_promoted(tool_metadata):
-    registry = _promotion_registry(tool_metadata, ["edit_file"], can_ask_user=False)
+@pytest.mark.parametrize(
+    "on_approval_needed", [OnApprovalNeeded.HALT, OnApprovalNeeded.DENY]
+)
+def test_a_session_that_cannot_prompt_is_never_promoted(
+    tool_metadata, on_approval_needed
+):
+    registry = _promotion_registry(
+        tool_metadata, ["edit_file"], on_approval_needed=on_approval_needed
+    )
 
     assert "edit_file" not in registry._promoted_tool_names
     assert not registry.is_preapproved("edit_file")
@@ -4475,7 +4551,7 @@ def test_promotable_uses_the_promotion_filter_without_the_mode_gates(tool_metada
     registry = _promotion_registry(
         tool_metadata,
         [],
-        can_ask_user=False,
+        on_approval_needed=OnApprovalNeeded.HALT,
         promotable_tools=["edit_file", "run_command", "mkdir", "create_merge_request"],
         ask_tools=["run_command"],
         denied_tools=["mkdir"],
