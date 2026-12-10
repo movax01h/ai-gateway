@@ -10,8 +10,10 @@
 -   Workspace agent skills. ``research`` and ``planner`` each take an optional
     ``workspace_agent_skills`` input, render the shared skills partial, and get
     ``read_files`` so they can open skill bodies at the manifest's absolute paths.
--   Child work item tools. ``planner`` alone gets ``create_work_item`` and
-    ``gitlab_graphql`` so skills that decompose work can create children.
+-   Child work item tools. ``planner`` alone gets ``create_work_item`` so
+    skills that decompose work can create children. No authored component
+    gets ``gitlab_graphql``. Workspace agents bring their own toolset, so this
+    does not cover them.
 
 These invariants matter enough to pin in CI. The generic sweep in
 ``test_configs.py`` only proves the config binds and compiles with synthetic
@@ -54,7 +56,8 @@ SKILLS_INPUT = {
     "optional": True,
 }
 
-PLANNER_CHILD_ITEM_TOOLS = ["create_work_item", "gitlab_graphql"]
+PLANNER_CHILD_ITEM_TOOLS = ["create_work_item"]
+GRAPHQL_TOOL = "gitlab_graphql"
 
 SKILLS_PARTIAL = "{% include 'workspace_agent_skills/base/1.0.0.jinja' %}"
 
@@ -269,6 +272,12 @@ class TestWorkplanV120PlannerChildItemTools:
                 continue
             for tool in PLANNER_CHILD_ITEM_TOOLS:
                 assert tool not in (component.get("toolset") or []), component["name"]
+
+    def test_no_component_has_the_generic_graphql_tool(self):
+        for component in _config().components:
+            assert GRAPHQL_TOOL not in (component.get("toolset") or []), component[
+                "name"
+            ]
 
 
 class TestWorkplanV120MatchesV110OutsideAdditions:
