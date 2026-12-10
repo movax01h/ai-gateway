@@ -15,7 +15,7 @@ additional_properties:
   source:
     description: Which entry point started the session, from the workflow's source_type in GitLab (e.g. "web_chat", "duo_cli_run", "flow_trigger"). Null when GitLab sent none, or a value that is not a lowercase enum name of up to 64 characters.
   trigger_event:
-    description: The event that started a flow-triggered session (e.g. "mention", "assign"). Null for sessions that no event started.
+    description: The event that started a flow-triggered session (e.g. "mention", "assign"). Null when no event started the session, the trigger context does not parse, or the event name is not a lowercase enum name of up to 64 characters.
   feature_setting:
     description: The feature setting whose models_for_tags policy was used (e.g. "duo_developer")
   matched_keywords:
