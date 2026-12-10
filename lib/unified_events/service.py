@@ -52,9 +52,12 @@ class UnifiedEventService:
     REQUEST_TIMEOUT = (5.0, 10.0)  # requests' (connect, read) timeouts, in seconds
     MAX_SE_FIELD_LENGTH = 255
     MAX_PENDING_EVENTS = 1000
-    AI_CONTEXT_TOKEN_KWARGS = frozenset(
-        {"input_tokens", "output_tokens", "total_tokens"}
-    )
+    STANDARD_FIELD_KWARGS = frozenset(EventContext.model_fields) - {
+        "extra",
+        "context_generated_at",
+        "billing_subject_id",
+        "billing_subject_global_user_id",
+    }
 
     def __init__(
         self,
@@ -145,17 +148,11 @@ class UnifiedEventService:
         if additional_properties is None:
             additional_properties = InternalEventAdditionalProperties()
 
-        context: EventContext = current_event_context.get()
-        event_values = {
-            **context.model_dump(exclude={"user_id"}),
-            **kwargs,
-        }
-        passthrough_kwargs = {
-            k: v for k, v in kwargs.items() if k not in self.AI_CONTEXT_TOKEN_KWARGS
-        }
+        overrides = {k: v for k, v in kwargs.items() if k in self.STANDARD_FIELD_KWARGS}
+        context: EventContext = current_event_context.get().model_copy(update=overrides)
         extra = {
             **(context.extra or {}),
-            **passthrough_kwargs,
+            **{k: v for k, v in kwargs.items() if k not in overrides},
             **additional_properties.extra,
         }
         mr_url = merge_request_url_context.get(None)
@@ -175,9 +172,9 @@ class UnifiedEventService:
             workflow_id=extra.get("workflow_id"),
             flow_type=extra.get("workflow_type"),
             agent_name=extra.get("agent_name"),
-            input_tokens=event_values.get("input_tokens"),
-            output_tokens=event_values.get("output_tokens"),
-            total_tokens=event_values.get("total_tokens"),
+            input_tokens=context.input_tokens,
+            output_tokens=context.output_tokens,
+            total_tokens=context.total_tokens,
             ephemeral_5m_input_tokens=extra.get("ephemeral_5m_input_tokens"),
             ephemeral_1h_input_tokens=extra.get("ephemeral_1h_input_tokens"),
             cache_read=extra.get("cache_read"),
@@ -304,8 +301,7 @@ class UnifiedEventService:
                 ),
                 realm=cast(Optional[Realm], context.realm),
                 instance_id=context.instance_id,
-                unique_instance_id=context.unique_instance_id
-                or (context.instance_id if context.realm == "saas" else None),
+                unique_instance_id=context.unique_instance_id or None,
                 host_name=context.host_name,
                 instance_version=context.instance_version,
                 client_type=context.client_type,
@@ -319,6 +315,12 @@ class UnifiedEventService:
                 feature_enablement_type=context.feature_enablement_type,
                 feature_enabled_by_namespace_ids=context.feature_enabled_by_namespace_ids,
                 plan=context.plan,
+                model_engine=context.model_engine,
+                model_name=context.model_name,
+                model_provider=context.model_provider,
+                input_tokens=context.input_tokens,
+                output_tokens=context.output_tokens,
+                total_tokens=context.total_tokens,
                 metadata=metadata,
             )
         except ValidationError as e:
