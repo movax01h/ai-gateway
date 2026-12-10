@@ -29,6 +29,7 @@ from pydantic import BaseModel
 
 from duo_workflow_service import tools
 from duo_workflow_service.client_capabilities import is_client_capable
+from duo_workflow_service.entities.attachments import SessionFiles
 from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.gitlab_api import (
     Project,
@@ -77,6 +78,7 @@ class ToolMetadata(TypedDict):
     granted_privileges: NotRequired[frozenset[str]]
     web_search_blocked_domains: NotRequired[list[str]]
     can_ask_user: NotRequired[bool]
+    session_files: NotRequired[SessionFiles]
 
 
 # This tools agent uses to interact with its internal state, they are required for
@@ -182,6 +184,7 @@ _READ_ONLY_GITLAB_TOOLS: list[Type[BaseTool]] = [
     tools.GetCommitDiff,
     tools.GetCommitComments,
     tools.GetSessionContext,
+    tools.ViewAttachment,
     tools.ListVulnerabilities,
     tools.GetSecurityScanCoverage,
     tools.ListSecurityScanProfiles,
@@ -680,6 +683,7 @@ class ToolsRegistry:
         first_party_tools: Optional[Mapping[str, FirstPartyVerdict]] = None,
         promoted_tools: Optional[list[str]] = None,
         promotable_tools: Optional[list[str]] = None,
+        session_files: Optional[SessionFiles] = None,
     ):
         if not workflow_config:
             raise RuntimeError("Failed to find tools configuration for workflow")
@@ -710,6 +714,8 @@ class ToolsRegistry:
             ),
             can_ask_user=can_ask_user,
         )
+        if session_files is not None:
+            tool_metadata["session_files"] = session_files
 
         return cls(
             enabled_tools=agent_privileges,

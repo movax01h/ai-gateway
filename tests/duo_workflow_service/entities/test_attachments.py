@@ -1,10 +1,11 @@
 import asyncio
 import base64
 import json
-from unittest.mock import AsyncMock, MagicMock
+import re
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
 from structlog.testing import capture_logs
 
@@ -16,9 +17,12 @@ from duo_workflow_service.entities.attachments import (
     MAX_ATTACHMENTS,
     MAX_FILENAME_CHARS,
     MAX_TOTAL_ATTACHMENT_BYTES,
+    VIEW_ATTACHMENT_TOOL_NAME,
     Attachment,
+    SessionFiles,
     attachment_content_blocks,
     attachment_reference_envelopes,
+    fetch_session_attachment,
     parse_attachments,
     partition_attachment_envelopes,
     reinline_session_files,
@@ -1207,3 +1211,199 @@ class TestReinlineSessionFiles:
             if entry["event"] == "Could not reinline a session file"
         ]
         assert reason in warning["reason"]
+
+
+class TestFetchSessionAttachment:
+    @pytest.mark.asyncio
+    async def test_returns_the_fetched_file_as_an_attachment(self, gitlab_client):
+        attachment = await fetch_session_attachment(
+            SESSION_FILE_URL, gitlab_client, "1234", 5
+        )
+
+        gitlab_client.aget.assert_awaited_once_with(
+            path=SESSION_FILE_URL, parse_json=True
+        )
+        assert attachment == Attachment(
+            mime_type="image/png",
+            data=PNG_B64,
+            filename="dk.png",
+            byte_size=len(PNG_BYTES),
+            url=SESSION_FILE_URL,
+        )
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_file_of_another_session(self, gitlab_client):
+        with pytest.raises(
+            ValueError, match="^it is not a file uploaded to this session$"
+        ):
+            await fetch_session_attachment(SESSION_FILE_URL, gitlab_client, "999", 5)
+
+        gitlab_client.aget.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("response", "message"),
+        [
+            (GitLabHttpResponse(status_code=404, body={}), "GitLab returned HTTP 404"),
+            (
+                GitLabHttpResponse(
+                    status_code=200,
+                    body={"content_type": "image/png", "data": b64_for("image/jpeg")},
+                ),
+                "attachment '#5' does not look like image/png",
+            ),
+            (
+                GitLabHttpResponse(status_code=200, body={"data": PNG_B64}),
+                "attachment '#5' is missing 'mime_type'",
+            ),
+            (
+                GitLabHttpResponse(
+                    status_code=200,
+                    body={"content_type": "image/png", "data": PNG_B64, "filename": 7},
+                ),
+                "attachment #5 has a 'filename' that is not text",
+            ),
+        ],
+        ids=["missing", "mislabelled", "no_mime_type", "filename_not_text"],
+    )
+    async def test_raises_for_a_file_it_cannot_use(
+        self, response, message, gitlab_client
+    ):
+        gitlab_client.aget.return_value = response
+
+        with pytest.raises(ValueError, match=re.escape(message)) as exc_info:
+            await fetch_session_attachment(SESSION_FILE_URL, gitlab_client, "1234", 5)
+
+        assert SESSION_FILE_URL not in str(exc_info.value)
+
+
+def session_file_url(file_id: int) -> str:
+    return f"/api/v4/ai/duo_workflows/workflows/1234/session_files/{file_id}"
+
+
+def user_message_with_files(*file_ids: int) -> HumanMessage:
+    attachments = [
+        Attachment(
+            mime_type="image/png",
+            data=PNG_B64,
+            filename=f"{file_id}.png",
+            url=session_file_url(file_id),
+        )
+        for file_id in file_ids
+    ]
+    return assemble_user_message("look", attachments=session_file_records(attachments))
+
+
+def view(content) -> ToolMessage:
+    return ToolMessage(
+        content=content, name=VIEW_ATTACHMENT_TOOL_NAME, tool_call_id="call-1"
+    )
+
+
+class TestSessionFiles:
+    def test_starts_empty_with_no_views(self):
+        session_files = SessionFiles()
+
+        assert session_files.records == {}
+        assert session_files.remaining == 0
+
+    def test_records_the_files_of_every_turn_by_id(self):
+        session_files = SessionFiles()
+
+        session_files.load_files_and_views_left(
+            [user_message_with_files(5), AIMessage("ok"), user_message_with_files(7)]
+        )
+
+        assert set(session_files.records) == {5, 7}
+        assert session_files.records[5]["url"] == session_file_url(5)
+
+    @pytest.mark.parametrize(
+        "messages,remaining",
+        [
+            ([user_message_with_files()], MAX_ATTACHMENTS),
+            ([user_message_with_files(5, 6)], MAX_ATTACHMENTS - 2),
+            (
+                [user_message_with_files(5), view([{"type": "text"}])],
+                MAX_ATTACHMENTS - 2,
+            ),
+            ([user_message_with_files(5), view("refused")], MAX_ATTACHMENTS - 1),
+            (
+                [
+                    user_message_with_files(5),
+                    ToolMessage(
+                        content=[{"type": "text"}],
+                        name="read_file",
+                        tool_call_id="call-1",
+                    ),
+                ],
+                MAX_ATTACHMENTS - 1,
+            ),
+            (
+                [user_message_with_files(1, 2, 3), view([]), view([]), view([])],
+                0,
+            ),
+            (
+                [user_message_with_files(5, 6), view([]), user_message_with_files()],
+                MAX_ATTACHMENTS,
+            ),
+            ([view([])], MAX_ATTACHMENTS - 1),
+        ],
+        ids=[
+            "no files",
+            "files attached this turn",
+            "a view this turn",
+            "a refused view is free",
+            "another tool's content is free",
+            "never below zero",
+            "an earlier turn is not counted",
+            "no user message",
+        ],
+    )
+    def test_counts_the_views_left_in_the_latest_turn(self, messages, remaining):
+        session_files = SessionFiles()
+
+        session_files.load_files_and_views_left(messages)
+
+        assert session_files.remaining == remaining
+
+    def test_reloading_replaces_what_it_held(self):
+        session_files = SessionFiles()
+        session_files.load_files_and_views_left([user_message_with_files(5)])
+
+        session_files.load_files_and_views_left([user_message_with_files(7)])
+
+        assert set(session_files.records) == {7}
+
+    def test_reads_the_conversation_only_when_first_needed(self):
+        session_files = SessionFiles()
+        read_conversation = Mock(return_value=[user_message_with_files(5)])
+
+        session_files.read_conversation_from(read_conversation)
+
+        read_conversation.assert_not_called()
+        assert session_files.records == {}
+
+        session_files.load_if_needed()
+        session_files.load_if_needed()
+
+        read_conversation.assert_called_once()
+        assert set(session_files.records) == {5}
+        assert session_files.remaining == MAX_ATTACHMENTS - 1
+
+    def test_a_later_load_keeps_the_views_spent_since_the_first(self):
+        session_files = SessionFiles()
+        session_files.read_conversation_from(lambda: [user_message_with_files(5)])
+        session_files.load_if_needed()
+
+        session_files.remaining -= 1
+        session_files.load_if_needed()
+
+        assert session_files.remaining == MAX_ATTACHMENTS - 2
+
+    def test_nothing_to_read_leaves_it_empty(self):
+        session_files = SessionFiles()
+
+        session_files.load_if_needed()
+
+        assert session_files.records == {}
+        assert session_files.remaining == 0
