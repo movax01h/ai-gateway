@@ -64,6 +64,7 @@ from duo_workflow_service.slash_commands.error_handler import (
     SlashCommandValidationError,
 )
 from duo_workflow_service.tools import MalformedToolCallError, Toolset
+from duo_workflow_service.tools.toolset import OnApprovalNeeded
 from duo_workflow_service.tools.web_search import AgentCoreWebSearch, WebSearchState
 from lib.context import current_model_metadata_context, gitlab_version
 from lib.context.approval_sources import (
@@ -1011,8 +1012,11 @@ async def test_mixed_tool_calls_approval_only_for_requiring_tools(input, mock_to
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_tracker", [True, False])
+@pytest.mark.parametrize(
+    "on_approval_needed", [OnApprovalNeeded.HALT, OnApprovalNeeded.DENY]
+)
 async def test_unanswerable_approval_halts_when_session_cannot_prompt(
-    input, mock_toolset, with_tracker
+    input, mock_toolset, with_tracker, on_approval_needed
 ):
     """A session that cannot prompt (allow_agent_to_request_user=False) halts with ToolApprovalUnavailableError instead
     of parking in TOOL_CALL_APPROVAL_REQUIRED, with or without a tracker wired.
@@ -1028,6 +1032,8 @@ async def test_unanswerable_approval_halts_when_session_cannot_prompt(
     mock_tools_registry = Mock(spec=ToolsRegistry)
     # None = a fresh human decision is required for this tool.
     mock_toolset.resolve_approval_source = AsyncMock(return_value=None)
+    # The legacy chat agent keeps halting in a dont_ask session: only the v1 request node denies and continues.
+    mock_toolset.on_approval_needed = on_approval_needed
     mock_tracker = Mock(spec=ToolEventTracker) if with_tracker else None
 
     chat_agent = ChatAgent(
@@ -1282,7 +1288,7 @@ async def test_promoted_tool_records_auto_mode_source(input, tool_metadata):
         preapproved_tools=[],
         tool_metadata=tool_metadata,
         promotion=Promotion(promoted=["edit_file"]),
-        can_ask_user=True,
+        on_approval_needed=OnApprovalNeeded.ASK,
     )
 
     chat_agent = ChatAgent(
@@ -1327,7 +1333,7 @@ async def test_mixed_batch_persists_the_skip_sources(input, tool_metadata):
         preapproved_tools=[],
         tool_metadata=tool_metadata,
         promotion=Promotion(promoted=["edit_file"]),
-        can_ask_user=True,
+        on_approval_needed=OnApprovalNeeded.ASK,
     )
 
     chat_agent = ChatAgent(

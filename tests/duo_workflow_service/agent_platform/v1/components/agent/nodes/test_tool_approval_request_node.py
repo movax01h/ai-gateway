@@ -57,6 +57,7 @@ from duo_workflow_service.tools import (
     Toolset,
     UnknownToolError,
 )
+from duo_workflow_service.tools.toolset import OnApprovalNeeded
 from lib.context.approval_sources import (
     approval_sources,
     get_approval_source,
@@ -672,7 +673,7 @@ class TestToolApprovalRequestNodePreApproved:
             preapproved_tools=[],
             tool_metadata=tool_metadata,
             promotion=Promotion(promoted=["edit_file"]),
-            can_ask_user=True,
+            on_approval_needed=OnApprovalNeeded.ASK,
         )
         node = ToolApprovalRequestNode(
             name="test_agent#tool_approval_request",
@@ -1524,7 +1525,7 @@ class TestToolApprovalRequestNodeAutoModeClassifier:
                 promotable=["edit_file", "create_file_with_contents"],
             ),
             ask_tools=["create_file_with_contents"],
-            can_ask_user=True,
+            on_approval_needed=OnApprovalNeeded.ASK,
         )
 
     @pytest.fixture(name="flags")
@@ -2210,7 +2211,7 @@ class TestToolApprovalRequestNodeQuestionId:
             preapproved_tools=[],
             tool_metadata=tool_metadata,
             promotion=Promotion(promoted=["edit_file"], promotable=["edit_file"]),
-            can_ask_user=True,
+            on_approval_needed=OnApprovalNeeded.ASK,
         )
         node = ToolApprovalRequestNode(
             name=f"{component_name}#tool_approval_request",

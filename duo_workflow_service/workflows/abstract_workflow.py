@@ -128,6 +128,7 @@ from duo_workflow_service.tools.mcp_tools import (
     McpToolConfig,
     convert_mcp_tools_to_configs,
 )
+from duo_workflow_service.tools.toolset import OnApprovalNeeded
 from duo_workflow_service.tools.version_compatibility import (
     strips_client_mcp_trust,
     supports_tool_access_policies_field,
@@ -233,6 +234,28 @@ class ToolAccessPolicies(BaseModel):
     # Tools left at the built-in default of ask that Rails lets auto mode run without a
     # prompt. Applied only on a turn whose client declared auto mode and can prompt.
     promote: list[str] = []
+    # How a call that needs approval is handled in this session. Rails signs the first value, `dont_ask`, only for a
+    # client-executed session that cannot ask: deny a tool approval nobody can answer instead of halting. Any other
+    # value is ignored, so the run keeps halting. Later iterations add values, see
+    # https://gitlab.com/gitlab-org/gitlab/-/work_items/613544.
+    approval_mode: Optional[Literal["dont_ask"]] = None
+
+    @field_validator("approval_mode", mode="before")
+    @classmethod
+    def _coerce_approval_mode(cls, value: Any) -> Optional[str]:
+        """Accept only the values this service knows, and degrade anything else to none.
+
+        Rails and this service skew on self-managed instances, so a value this service does not know (one a later GitLab
+        adds, or a wrong type) must keep the run halting, not fail the rest of the claim closed.
+        """
+        if value is None or value == "dont_ask":
+            return value
+        structlog.stdlib.get_logger("workflow").warning(
+            "Ignoring an approval_mode value this service does not know",
+            value_type=type(value).__name__,
+            value=value if isinstance(value, str) else None,
+        )
+        return None
 
     @field_validator("promote", mode="before")
     @classmethod
@@ -810,6 +833,18 @@ class AbstractWorkflow(ABC):
         self._apply_tool_access_policies(policies)
         return True
 
+    def _on_approval_needed(self) -> OnApprovalNeeded:
+        """Ask when the session can, else deny only when the signed claim says so, else halt.
+
+        Reads the parsed JWT claim, never the workflow query, which a client can proxy.
+        """
+        if self._workflow_config.get("allow_agent_to_request_user", False):
+            return OnApprovalNeeded.ASK
+        claim = self._claimed_tool_access_policies
+        if isinstance(claim, ToolAccessPolicies) and claim.approval_mode == "dont_ask":
+            return OnApprovalNeeded.DENY
+        return OnApprovalNeeded.HALT
+
     @staticmethod
     def _requested_project_id() -> Optional[int]:
         event_context = current_event_context.get()
@@ -1192,6 +1227,7 @@ class AbstractWorkflow(ABC):
                     promotable_tools=self._promotable_tools,
                     registry_flow_id=self._registry_flow_id(),
                     first_party_tools=self._first_party_tools,
+                    on_approval_needed=self._on_approval_needed(),
                 )
             )
 

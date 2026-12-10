@@ -52,6 +52,7 @@ from duo_workflow_service.tools.mr_discussions import (
     SetDiscussionResolved,
 )
 from duo_workflow_service.tools.mr_review import SubmitMrReview
+from duo_workflow_service.tools.toolset import OnApprovalNeeded
 from duo_workflow_service.tools.update_form_fields import UpdateFormFields
 from duo_workflow_service.tools.version_compatibility import strips_client_mcp_trust
 from duo_workflow_service.tools.web_search import web_search_boto_session
@@ -666,7 +667,8 @@ class ToolsRegistry:
     _project: Optional[Project]
 
     @classmethod
-    async def configure(
+    # The session's governance inputs arrive one by one; a single SessionToolGovernance object would fold them.
+    async def configure(  # noqa: PLR0913, PLR0917
         cls,
         workflow_config: WorkflowConfig,
         gl_http_client: GitlabHttpClient,
@@ -685,6 +687,7 @@ class ToolsRegistry:
         promoted_tools: Optional[list[str]] = None,
         promotable_tools: Optional[list[str]] = None,
         session_files: Optional[SessionFiles] = None,
+        on_approval_needed: Optional[OnApprovalNeeded] = None,
     ):
         if not workflow_config:
             raise RuntimeError("Failed to find tools configuration for workflow")
@@ -731,7 +734,8 @@ class ToolsRegistry:
             admin_allowed_preapprovals=admin_allowed_preapprovals,
             first_party_tools=first_party_tools or {},
             promotion=Promotion(promoted_tools or [], promotable_tools or []),
-            can_ask_user=can_ask_user,
+            on_approval_needed=on_approval_needed
+            or (OnApprovalNeeded.ASK if can_ask_user else OnApprovalNeeded.HALT),
             gl_http_client=gl_http_client,
             workflow_id=workflow_id,
             registry_flow_id=registry_flow_id,
@@ -754,9 +758,9 @@ class ToolsRegistry:
         admin_allowed_preapprovals: Optional[set[str]] = None,
         registry_flow_id: Optional[str] = None,
         first_party_tools: Optional[Mapping[str, FirstPartyVerdict]] = None,
-        can_ask_user: bool = False,
         workflow_config: Optional[Mapping[str, Any]] = None,
         promotion: Promotion = Promotion(),
+        on_approval_needed: OnApprovalNeeded = OnApprovalNeeded.HALT,
     ):
         """Build the tools a workflow can use.
 
@@ -765,6 +769,7 @@ class ToolsRegistry:
         flow validator overrides ``_is_deployed``, so a config that names such a tool still validates.
         ``workflow_config`` is the session's settings, for tools whose ``is_available`` depends on them.
         """
+        can_ask_user = on_approval_needed is OnApprovalNeeded.ASK
         tools_for_agent_privileges: dict[str, ToolsOrConfigs] = dict(_AGENT_PRIVILEGES)
         first_party_tools = first_party_tools or {}
         # Matches how the workflow folds admin `ask` into deny when the flow cannot prompt:
@@ -825,6 +830,7 @@ class ToolsRegistry:
         self._not_deployed_tool_names: set[str] = set()
 
         self._registry_flow_id = registry_flow_id
+        self._on_approval_needed = on_approval_needed
         for privilege in enabled_tools:
             for tool_cls_or_config in tools_for_agent_privileges.get(privilege, []):
                 allowed_flows = getattr(tool_cls_or_config, "allowed_flows", None)
@@ -1304,6 +1310,7 @@ class ToolsRegistry:
             approval_policy=self,
             denied_tools=denied_tools,
             project=self._project,
+            on_approval_needed=self._on_approval_needed,
         )
 
     def _unavailable_reason(self, tool_name: str) -> UnavailableReason:

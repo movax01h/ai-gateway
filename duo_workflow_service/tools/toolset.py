@@ -1,4 +1,5 @@
 import collections.abc
+import enum
 import re
 import types
 from typing import (
@@ -73,6 +74,14 @@ class ApprovalPolicy(Protocol):
     ) -> bool: ...
 
 
+class OnApprovalNeeded(enum.StrEnum):
+    """What happens to a call that needs approval: ask the user, or, when nobody can answer, halt or deny it."""
+
+    ASK = "ask"
+    HALT = "halt"
+    DENY = "deny"
+
+
 class UnknownToolError(Exception):
     """Exception raised when trying to access an unknown tool."""
 
@@ -106,6 +115,7 @@ class Toolset(collections.abc.Mapping):
         promoted: Optional[set[str]] = None,
         promotable: Optional[set[str]] = None,
         project: Optional[Project] = None,
+        on_approval_needed: OnApprovalNeeded = OnApprovalNeeded.HALT,
     ):
         """Initialize a Toolset with pre-approved tools and all available tools.
 
@@ -124,6 +134,8 @@ class Toolset(collections.abc.Mapping):
             promotable: Optional names in the session's signed promote list, whether or
                 not this turn is in auto mode.
             project: The workflow's project, which ``context:project_id`` options resolve to.
+            on_approval_needed: What a call that needs approval gets in this session: ask the
+                user, or halt or deny it when nobody can answer. Defaults to ``HALT``.
         """
         self._all_tools = all_tools
         self._pre_approved = pre_approved
@@ -133,6 +145,7 @@ class Toolset(collections.abc.Mapping):
         self._approval_policy = approval_policy
         self._denied_tools = set(denied_tools or set())
         self._project = project
+        self._on_approval_needed = on_approval_needed
 
         for tool_name, options in self._tool_options.items():
             tool = self._all_tools.get(tool_name)
@@ -216,6 +229,11 @@ class Toolset(collections.abc.Mapping):
             return config_pre_approved
         # After "approve and enter auto mode" a session-approved tool is promoted, so in `_pre_approved` too.
         return not config_pre_approved
+
+    @property
+    def on_approval_needed(self) -> OnApprovalNeeded:
+        """What a call that needs approval gets in this session."""
+        return self._on_approval_needed
 
     @property
     def denied_tools(self) -> set[str]:
