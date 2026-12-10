@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Any, Callable, Final, Optional, override
+from typing import Any, Callable, Final, Optional, Sequence, override
 from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
@@ -51,6 +51,9 @@ _FLOW_PATH: Final = {
     EntryMode.RESUME: WorkflowStatusEventEnum.RESUME,
     EntryMode.RETRY: WorkflowStatusEventEnum.RETRY,
 }
+
+
+_NO_QUEUED_MESSAGE: Final = "No message is waiting for this session."
 
 
 class ChatFlow(Flow):
@@ -143,7 +146,9 @@ class ChatFlow(Flow):
             and event.kind is EntryEventKind.MESSAGE
             and not event.pinned
         ):
-            return self._enter_with(goal, self._first_message_state, graph_config)
+            return await self._enter_with(
+                goal, self._first_message_state, graph_config, compiled_graph
+            )
 
         snapshot = await compiled_graph.aget_state(graph_config)
         checkpoint = await compiled_graph.checkpointer.aget_tuple(graph_config)
@@ -167,18 +172,25 @@ class ChatFlow(Flow):
                     checkpoint_tuple=checkpoint_tuple,
                 )
             case EntryMode.START:
-                return self._enter_with(goal, self._first_message_state, graph_config)
+                return await self._enter_with(
+                    goal, self._first_message_state, graph_config, compiled_graph
+                )
             case EntryMode.TURN:
-                return self._start_turn(goal, graph_config, tip, snapshot)
+                return await self._start_turn(
+                    goal, graph_config, tip, snapshot, compiled_graph
+                )
             case EntryMode.RECOVER_TURN:
-                return self._recover_turn(goal, graph_config, tip, snapshot)
+                return await self._recover_turn(
+                    goal, graph_config, tip, snapshot, compiled_graph
+                )
 
-    def _start_turn(
+    async def _start_turn(
         self,
         goal: str,
         graph_config: RunnableConfig,
         tip: Optional[EntryTip],
         snapshot: StateSnapshot,
+        compiled_graph: Any,
     ) -> GraphInvocation:
         """Start a turn with plain graph input, which drops what the checkpoint still had to run.
 
@@ -186,15 +198,20 @@ class ChatFlow(Flow):
         so the message brings the session's initial state with it.
         """
         if _starts_session(tip, snapshot):
-            return self._enter_with(goal, self._first_message_state, graph_config)
-        return self._enter_with(goal, self._message_input, graph_config)
+            return await self._enter_with(
+                goal, self._first_message_state, graph_config, compiled_graph
+            )
+        return await self._enter_with(
+            goal, self._message_input, graph_config, compiled_graph
+        )
 
-    def _recover_turn(
+    async def _recover_turn(
         self,
         goal: str,
         graph_config: RunnableConfig,
         tip: Optional[EntryTip],
         snapshot: StateSnapshot,
+        compiled_graph: Any,
     ) -> GraphInvocation:
         """Recover a turn that stopped or failed: continue the tip, with the engine's ``Recovery`` beside the message.
 
@@ -205,35 +222,60 @@ class ChatFlow(Flow):
         drops it. An input checkpoint that holds no turn starts the session, as for a first message.
         """
         if tip is not None and tip.pre_run_input:
-            return self._start_turn(goal, graph_config, tip, snapshot)
-        return self._enter_with(
-            goal, self._recovery_input, graph_config, recovering=True
+            return await self._start_turn(
+                goal, graph_config, tip, snapshot, compiled_graph
+            )
+        return await self._enter_with(
+            goal, self._recovery_input, graph_config, compiled_graph, recovering=True
         )
 
-    def _enter_with(
+    async def _enter_with(
         self,
         goal: str,
-        graph_input_for: Callable[[str], dict[str, Any] | Command],
+        graph_input_for: Callable[[str, Sequence[str]], dict[str, Any] | Command],
         graph_config: RunnableConfig,
+        compiled_graph: Any,
         *,
         recovering: bool = False,
     ) -> GraphInvocation:
         """Enter the graph with a message, delivered through the run's inbox like any other input.
 
-        The message is made first, so one it refuses is rejected before anything else reads it.
+        On the mailbox the run takes the queued rows and never delivers ``goal``, so it does not check ``goal`` either,
+        and the USER entries are the rows'. An entry that finds no row is rejected: delivering ``goal`` would deliver
+        the message again. Without the mailbox the message is made from ``goal``, and one it refuses is rejected before
+        the run starts. A recovery's ``Recovery`` goes beside the message, or beside the rows.
 
-        Args:
-            goal: The request's text.
-            graph_input_for: Builds the graph input from the text.
-            graph_config: The config the run streams with.
-            recovering: Whether the message recovers a turn that stopped or failed. The engine then puts a
-                ``Recovery`` beside it, for the node that can't read the status: a parallel supervisor's dispatch.
+        Raises:
+            EntryRejectedException: When the message can't be delivered, or no row is queued for it.
+            InvalidRequestException: When the rows can't be listed, or one of them can't be delivered.
         """
-        inputs: list[InboxItem] = [self._message(goal)]
-        if recovering:
-            inputs.append(Recovery(id=f"recover-{uuid4()!s}"))
+        beside: list[InboxItem] = (
+            [Recovery(id=f"recover-{uuid4()!s}")] if recovering else []
+        )
+        rows = await self._mailbox_rows(compiled_graph)
+        if rows is None:
+            # Made first, so a message it refuses is rejected before anything else reads it.
+            message = self._message(goal)
+            return self._with_inbox(
+                GraphInvocation(graph_input_for(goal, [goal]), graph_config),
+                [message, *beside],
+            )
+
+        if not rows.messages:
+            raise EntryRejectedException(_NO_QUEUED_MESSAGE)
+        delivered = [row.text for row in rows.messages]
+        if goal not in delivered:
+            # The rows win. A goal that is none of them means GitLab and the client disagree on
+            # the turn's message. More rows are fine: one an earlier job never delivered goes too.
+            self.log.warning(
+                "The request's goal is none of the queued mailbox messages",
+                workflow_id=self._workflow_id,
+                queued_messages=len(delivered),
+            )
         return self._with_inbox(
-            GraphInvocation(graph_input_for(goal), graph_config), inputs
+            GraphInvocation(graph_input_for(goal, delivered), graph_config),
+            beside,
+            rows=rows,
         )
 
     def _decision(self) -> Optional[str]:
@@ -263,14 +305,16 @@ class ChatFlow(Flow):
 
         return message
 
-    def _first_message_state(self, goal: str) -> dict[str, Any]:
+    def _first_message_state(
+        self, goal: str, delivered: Sequence[str]
+    ) -> dict[str, Any]:
         # ``Flow``'s initial state, with the message's USER transcript entry in place of its "Starting Flow" entry.
         return {
             **self.get_workflow_state(goal),
-            FlowStateKeys.UI_CHAT_LOG: [_user_entry(goal)],
+            FlowStateKeys.UI_CHAT_LOG: [_user_entry(text) for text in delivered],
         }
 
-    def _recovery_input(self, goal: str) -> Command:
+    def _recovery_input(self, goal: str, delivered: Sequence[str]) -> Command:
         """A message recovering a turn that stopped or failed, as one update to the state the tip holds.
 
         Not graph input: input makes LangGraph drop what the tip still had to run, and a `Command` leaves it. The
@@ -293,12 +337,12 @@ class ChatFlow(Flow):
                         self._additional_context or []
                     ),
                 },
-                FlowStateKeys.UI_CHAT_LOG: [_user_entry(goal)],
+                FlowStateKeys.UI_CHAT_LOG: [_user_entry(text) for text in delivered],
                 **self._catalog_items_update(),
             }
         )
 
-    def _message_input(self, goal: str) -> dict[str, Any]:
+    def _message_input(self, goal: str, delivered: Sequence[str]) -> dict[str, Any]:
         """A message starting a turn as plain graph input, at the boundary or on a checkpoint a client pinned.
 
         Plain input makes LangGraph drop what the checkpoint still had to run, a pending approval included, so the
@@ -314,7 +358,7 @@ class ChatFlow(Flow):
                     self._additional_context or []
                 ),
             },
-            FlowStateKeys.UI_CHAT_LOG: [_user_entry(goal)],
+            FlowStateKeys.UI_CHAT_LOG: [_user_entry(text) for text in delivered],
             **self._catalog_items_update(),
         }
 
@@ -344,10 +388,10 @@ def _entry_tip(
     )
 
 
-def _user_entry(goal: str) -> UiChatLog:
+def _user_entry(text: str) -> UiChatLog:
     return UiChatLog(
         message_type=MessageTypeEnum.USER,
-        content=goal,
+        content=text,
         message_id=f"user-{uuid4()!s}",
         timestamp=datetime.now(timezone.utc).isoformat(),
         status=ToolStatus.SUCCESS,

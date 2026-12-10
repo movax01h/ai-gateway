@@ -32,6 +32,8 @@ log = structlog.stdlib.get_logger("mailbox")
 MAILBOX_CAPABILITY = "mailbox"
 
 # A run takes no more than one checkpoint save can name, and the rest stay queued.
+# GitLab's own page cap (`Kaminari.config.max_per_page`) is 100 as well, so raising the
+# save cap alone would leave this list at 100.
 MAX_MAILBOX_MESSAGES_PER_RUN = MAX_CONSUMED_MESSAGES_PER_SAVE
 
 _MAILBOX_EVENT_TYPE = "mailbox_message"

@@ -28,7 +28,7 @@ The chat engine is a boundary policy over the shared executor, not a second engi
 |------|--------------------|
 | `_graph_builder`: a builder subclass that seeds the terminal component and rejects graphs that cannot reach it | Where a turn ends |
 | `_resolve_graph_invocation`: classifies each entry from the checkpoint tip and the client event, then starts, continues or rejects it | Where a turn begins |
-| Entry delivery: `_enter_with` makes the turn's message and puts it in the run's inbox, where the agent claims and renders it | What crosses the line inbound |
+| Entry delivery: `_enter_with` makes the turn's message and puts it in the run's inbox, where the agent claims and renders it. Where GitLab keeps the session's messages as mailbox rows, the inbox takes the queued rows instead | What crosses the line inbound |
 
 Streaming is the shared mechanism end to end. The client's `startRequest.streaming` flag reaches `ChatFlow` through
 `Flow` and decides whether the notifier forwards model chunks. `AgentComponent` streams tokens only when its
@@ -192,6 +192,66 @@ component writes the USER UI log entry itself. What the wait does with the messa
 
 The message in the inbox isn't kept in state, so it lasts only as long as its run. A run that ends before the agent
 renders it loses it, and a retry replays the turn without it.
+
+### The mailbox
+
+GitLab can keep a user message as a mailbox row of the session
+([ADR-003](decisions/adr-003-user-input-reaches-agents-through-a-run-inbox.md) §2 and §4). It declares the `mailbox`
+capability for such a session. A run then takes its messages from the queued rows and from nowhere else:
+
+- **Every run start lists the queued rows**, with one call to
+  `GET /api/v4/ai/duo_workflows/workflows/:id/events?event_type=mailbox_message`, and puts them in the run's inbox,
+  oldest first. A row's `correlation_id` is the ID of its message. START and TURN list them, and so do a resume and a
+  reconnect, which bring no message of their own. A run takes at most 100 rows, which is what one checkpoint save can
+  name, and the rest stay queued for the next run.
+- **`goal` only decides the kind of entry.** `ChatFlow` neither checks it nor delivers it, so a blank one is not
+  rejected. The model reads the rows. The USER UI log entries are written from the rows that are
+  delivered, so the transcript shows what the model reads. `context.goal` is still the request's `goal`.
+- **A row is consumed with the first checkpoint that holds its render.** The first loop save after the claiming task
+  finishes names the row in `consumed_message_ids`, and GitLab consumes it in that save's transaction (ADR-003 §4).
+- **A run that ends before that save finds the row again.** A reconnect after a gateway that died lists the same row,
+  and the agent renders it once. A row that is consumed is not listed again, so no message is delivered twice.
+
+Three entries are rejected with an `InvalidRequestException`, so no run starts and nothing is marked failed:
+
+| Entry | Why |
+|-------|-----|
+| A message, and no row is queued | The message was delivered already, or GitLab handed it back. To deliver `goal` would deliver it again, for example when a CI job runs again after its turn |
+| The list call fails, or its answer can't be used | Without the list the engine can't tell what the user sent. The rows stay queued for the next entry. This holds for every kind of entry, a decision included |
+| A queued row can't be delivered, such as a blank one | The row stays queued, so GitLab must not write such a row |
+
+A typed reply to a wait is not such a message. It is an answer to the wait, and goes into the inbox beside the queued
+rows, which the agent takes at its next step.
+
+A stop of the session hands its queued rows back, and GitLab answers 409 to a save that names one of them. The run
+then ends as a stop request ends it: the node in flight is cancelled at once, nothing more is stored, and the `stop` it
+sends GitLab answers as already stopped.
+
+A run takes rows only when its saver can report them as consumed. Offline mode runs on LangGraph's memory saver,
+which can't, so it takes `goal` as a session without the capability does.
+
+Without the capability nothing changes: no list call, the message made from `goal` in the inbox, and no
+`consumed_message_ids` on any save.
+
+Limits:
+
+- It covers a gateway that dies and a connection that drops. A failed run is covered when its error entry is stored
+  on top of the run's own checkpoints, which a run pinned to a checkpoint doesn't do yet
+  ([ai-assist#4185](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/4185)).
+- A queued row that can't be delivered stops every entry of the session until GitLab removes it. The gateway logs the
+  row's ID, without its text.
+- A session whose only checkpoint is the first turn's input checkpoint takes no reconnect, with or without the
+  mailbox. The row stays queued.
+- A recovery turn whose run ends before the agent claims its row leaves the tip at RECOVERING. A reconnect there still
+  asks for a new message, so the row stays queued and goes with the next message. On the mailbox that dispatch row
+  could become RECOVER_TURN, as the comment on it in `dispatch.py` says, which isn't done yet.
+- The capability is read for each request. A run without it delivers `goal` and leaves the row queued, and the next
+  run with it delivers the row. GitLab must derive the capability from the session, so that it doesn't change in
+  the life of a session.
+- Nothing fences two live runs of one session (see [Invariants](#invariants)). The second run can render a row that
+  the first one is about to consume.
+- A row that a reconnect or a decision is the first to deliver gets no USER UI log entry, because neither is graph input.
+  This matters once GitLab queues a row outside a message entry, such as a message that is sent while a run is going.
 
 Two things don't cross yet. Attachments and the rest of the message's `additional_context` aren't rendered into the
 message. A platform directive such as `/compact` is typed as a directive, and no component runs it yet.
