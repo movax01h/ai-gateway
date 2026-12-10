@@ -640,22 +640,26 @@ Rails pushes the flag only when all of these are on:
 Rails reads both settings for the top-level group on GitLab.com, and for the instance on GitLab Self-Managed.
 
 Duo Workflow Service routes the request once, when the workflow starts and before the flow is built, so every turn of the flow runs on the same model.
-It reads the task: the title and description of the triggering issue or merge request (from the `agent_platform_resource_context` additional context), otherwise the goal of the `StartWorkflowRequest`.
+It reads the task: the goal of the `StartWorkflowRequest`.
+The title and description of the triggering issue or merge request (from the `agent_platform_resource_context` additional context) go to the classifier in a separate `context` block, which the prompt says is background, not the task.
+Every entry point sends a goal, but many goals only link to the issue or merge request, so the prompt sizes the work the context describes when the goal only points to it.
+The task and the context share a 6,000-character cap, and at least 2,000 characters are kept for the context, so a long goal, such as one with an inlined Workplan, can't crowd it out.
+Keyword hints come from the goal alone, so words in the issue or merge request that the goal didn't ask about can't raise the tier.
 A session started by a mention is read differently, because the comment is the task:
 
 - The task is the discussion that ends with the mention (`triggering_conversation` in the `agent_platform_trigger_context` additional context).
-- The issue or merge request is added after it as context.
+- The issue or merge request is the context, as for other sessions.
 
-The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, or `large` under an eight-second timeout. When the classifier is torn between two tiers, or the request does not state exactly what the task is, it picks `medium`. When it was torn, its one-sentence reason on the second line names both tiers. A timed-out call is canceled in the background, so a slow cancel doesn't delay the session.
+The model behind the `classifier` tag, or the `small` tag when no `classifier` tag is configured, then classifies the task with the `classify_goal_tier` prompt, answering `small`, `medium`, or `large` under an eight-second timeout. When the classifier is torn between two tiers, or the request and its context do not state exactly what the task is, it picks `medium`. When it was torn, its one-sentence reason on the second line names both tiers. A timed-out call is canceled in the background, so a slow cancel doesn't delay the session.
 An answer that names a tag in `models_for_tags` makes that tag's model the request's `default`.
-A `small` answer is raised to `medium` when a `large` keyword matched, because the task may be harder than it reads. HTML comments, such as the guidance in issue and merge request templates, are removed from the issue or merge request text before routing, so they cannot match a keyword. This needs a `medium` tag in `models_for_tags`. The log line keeps the classifier's answer as `raw_answer`.
+HTML comments, such as the guidance in issue and merge request templates, are removed from the issue or merge request text before routing, so the classifier doesn't read them.
 A timeout, an error, or an answer that isn't a tag keeps the configured `default_models`, and requests that name an explicit model `identifier` are never routed.
 
 Before the classifier runs, the task is scored against each tag's `keywords` with BM25, and the first matching tag (in the order tags are declared in `models_for_tags`) is passed to the classifier as a hint.
 A keyword matches when the task scores at least 75% of what the keyword scores against itself: a one-word keyword matches wherever it appears, but half of a phrase, such as `race` for `race condition`, does not.
 Matching ignores case, links, and @mentions, and allows plain plural and verb endings, so `typo` matches `typos` but not `typography`.
 
-The keyword lists come from the goal templates GitLab Rails renders for assignments, review requests, and mentions (`ee/app/models/ai/catalog/goal_templates/developer/`) — that template text is the whole goal for those requests and dictates the level of effort, so keep the lists free of words it contains. See the [model routing design document](model_routing/index.md).
+The keyword lists come from the goal templates GitLab Rails renders for assignments, review requests, and mentions (`ee/app/models/ai/catalog/goal_templates/developer/`) — that template text is the whole goal for those requests and dictates the level of effort, so keep the lists free of words it contains. As a result, sessions whose goal is only template text, such as assignments and review requests, get no keyword hint. Mentions still get hints from the comment. See the [model routing design document](model_routing/index.md).
 
 Components that declare their own `model_tags` are unaffected: they keep resolving through `ModelMetadataByTag.get`.
 
@@ -667,7 +671,7 @@ The models in each tier live in `unit_primitives.yml`, not on this page, because
 - Keep at least one model in every tier that doesn't require paid credits, so trials still route. `ModelSelectionConfig.validate()` rejects a tag where every model requires paid credits.
 - Mix vendors within a tier where the evals allow it, so a team that turns off one provider or model family still has a model in each tier.
 
-If a tier has no usable model for a request, routing keeps the default model. Apart from the `small` to `medium` step above, it never moves the request to a different tier.
+If a tier has no usable model for a request, routing keeps the default model. It never moves the request to a different tier.
 
 #### Routing telemetry
 
@@ -687,7 +691,7 @@ With the flag on, every workflow start where the classifier answers with a tag e
 
 No routing log line or event is emitted on the bypass paths (flag off, explicit `identifier`, an answer that isn't a tag, a timeout, or an error), because nothing was routed.
 
-Separately, the `Classified goal tier` log line is written for every classifier call that answers or times out, so it also covers an answer that isn't a tag and a timeout. It carries the model's `stop_reason` and, only where request data may be logged (the `expanded_ai_logging` feature flag, request logging with `AIGW_LOGGING__ENABLE_REQUEST_LOGGING`, or verbose AI logs on custom models), its `reasoning`: the text after the tier. Use them to investigate why the classifier picked a tier.
+Separately, the `Classified goal tier` log line is written for every classifier call that answers or times out, so it also covers an answer that isn't a tag and a timeout. It carries the model's `stop_reason` and, only where request data may be logged (the `expanded_ai_logging` feature flag, request logging with `AIGW_LOGGING__ENABLE_REQUEST_LOGGING`, or verbose AI logs on custom models), its `reasoning`: the text after the tier. `request_chars` and `resource_chars` are the lengths of the request and of the issue or merge request text the classifier read, so they show whether the context was there and how the cap split them. Use these fields to investigate why the classifier picked a tier.
 
 `tag` and `matched_keywords` never contain text from the task. `matched_keywords` is copied from the `keywords` lists in `unit_primitives.yml`, and a classifier answer that isn't a tag declared in `models_for_tags` produces no event.
 

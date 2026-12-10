@@ -379,13 +379,6 @@ configurable_unit_primitives:
           - claude_opus_5_5
           - kimi_k3_1_pro_fireworks
           - gemini_4_neon_vertex
-        keywords:
-          - refactor
-          - migration
-          - race condition
-          - concurrency
-          - architecture
-          - security
       medium:
         models:
           - claude_sonnet_5_5_vertex
