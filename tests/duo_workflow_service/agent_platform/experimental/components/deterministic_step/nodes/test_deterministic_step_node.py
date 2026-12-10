@@ -422,6 +422,28 @@ class TestDeterministicStepNode:
             failure_reason="Exception",
         )
 
+    @pytest.mark.asyncio
+    async def test_run_failure_logs_underlying_error(
+        self,
+        deterministic_step_node,
+        workflow_state,
+        mock_tool,
+        mock_logger,
+    ):
+        """Test run logs the underlying tool exception with step context."""
+        mock_tool.ainvoke = AsyncMock(side_effect=RuntimeError("boom"))
+
+        await deterministic_step_node.run(workflow_state)
+
+        mock_logger.error.assert_called_once_with(
+            "Deterministic step tool execution failed",
+            step="test_node",
+            tool_name="test_tool",
+            error_type="RuntimeError",
+            exception_class="RuntimeError",
+            exc_info=True,
+        )
+
 
 class TestDeterministicStepNodeEdgeCases:
     """Test suite for edge cases in DeterministicStepNode."""

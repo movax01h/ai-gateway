@@ -153,6 +153,7 @@ def deterministic_step_node_fixture(
     tool_responses_key,
     tool_error_key,
     execution_result_key,
+    mock_logger,
 ):
     """Fixture for DeterministicStepNode instance."""
     tracker = ToolEventTracker(
@@ -417,6 +418,28 @@ class TestDeterministicStepNode:
             flow_type=flow_type.value,
             tool_name="test_tool",
             failure_reason="Exception",
+        )
+
+    @pytest.mark.asyncio
+    async def test_run_failure_logs_underlying_error(
+        self,
+        deterministic_step_node,
+        workflow_state,
+        mock_tool,
+        mock_logger,
+    ):
+        """Test run logs the underlying tool exception with step context."""
+        mock_tool.ainvoke = AsyncMock(side_effect=RuntimeError("boom"))
+
+        await deterministic_step_node.run(workflow_state)
+
+        mock_logger.error.assert_called_once_with(
+            "Deterministic step tool execution failed",
+            step="test_node",
+            tool_name="test_tool",
+            error_type="RuntimeError",
+            exception_class="RuntimeError",
+            exc_info=True,
         )
 
 
