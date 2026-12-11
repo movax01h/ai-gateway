@@ -313,8 +313,6 @@ async def route_default_model_by_classifier(
         "Classified goal tier",
         feature_setting=feature_setting,
         answer=answer,
-        # Kept for log consumers; it equals `answer` now that no hint changes the answer.
-        raw_answer=answer,
         hint_tag=hint_tag,
         hint_keyword=hint_keyword,
         request_chars=len(task),
