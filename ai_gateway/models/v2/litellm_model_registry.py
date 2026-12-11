@@ -144,6 +144,8 @@ _GPT_6_1_SOL_BEDROCK_MANTLE_METADATA: Dict[str, Any] = {
     "max_output_tokens": 131_072,
 }
 
+# The effort and thinking flags mirror LiteLLM's bundled Fable 5.1 Bedrock entry.
+# Without them LiteLLM refuses `reasoning_effort="xhigh"` before sending the request.
 _FABLE_5_2_BEDROCK_METADATA: Dict[str, Any] = {
     "litellm_provider": "bedrock_converse",
     "mode": "chat",
@@ -158,6 +160,14 @@ _FABLE_5_2_BEDROCK_METADATA: Dict[str, Any] = {
     "supports_vision": True,
     "supports_reasoning": True,
     "supports_computer_use": True,
+    "supports_adaptive_thinking": True,
+    "thinking_always_on": True,
+    "supports_output_config": True,
+    "supports_xhigh_reasoning_effort": True,
+    "supports_max_reasoning_effort": True,
+    "bedrock_output_config_effort_ceiling": "xhigh",
+    "supports_sampling_params": False,
+    "supports_assistant_prefill": False,
 }
 
 # From the Bedrock model card: text in and out, tool use, structured outputs,
@@ -202,8 +212,9 @@ BUILTIN_MODEL_METADATA: Dict[str, Dict[str, Any]] = {
     "bedrock_mantle/openai.gpt-6.2-sol": _GPT_6_1_TERRA_BEDROCK_MANTLE_METADATA,
     "bedrock_mantle/openai.gpt-6-sol": _GPT_6_1_TERRA_BEDROCK_MANTLE_METADATA,
     "bedrock_mantle/openai.gpt-6-luna": _GPT_6_1_TERRA_BEDROCK_MANTLE_METADATA,
-    # Bedrock cross-region inference profiles for Claude Fable 5.2.
+    # Bedrock cross-region inference profiles for Claude Fable 5.2 (global and US, no EU profile).
     "global.anthropic.claude-fable-5-2": _FABLE_5_2_BEDROCK_METADATA,
+    "us.anthropic.claude-fable-5-2": _FABLE_5_2_BEDROCK_METADATA,
     "bedrock/global.anthropic.claude-fable-5-2": _FABLE_5_2_BEDROCK_METADATA,
     # Bedrock cross-region inference profiles for Amazon Ergo 1.0 (no in-Region profile).
     "global.amazon.ergo-1.0": _ERGO_1_0_BEDROCK_METADATA,
@@ -213,10 +224,18 @@ BUILTIN_MODEL_METADATA: Dict[str, Dict[str, Any]] = {
 
 
 # Without an entry in its bundled `bedrock_converse_models`, LiteLLM sends a Bedrock
-# model to InvokeModel, which only fits the Anthropic entries above. Ergo answers on
-# Converse, so it is added to that set until a LiteLLM release ships it there.
-# Remove with `_ERGO_1_0_BEDROCK_METADATA`: https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/issues/4332
-_BUILTIN_CONVERSE_BASE_MODELS = ("amazon.ergo-1.0",)
+# model to InvokeModel. Ergo answers only on Converse, and Fable 5.2 takes
+# `output_config.effort` only on Converse (on InvokeModel the effort is dropped and
+# xhigh is refused), so both are added to that set until a LiteLLM release ships them.
+# Remove each with its metadata entry above:
+# Ergo https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/issues/4332,
+# Fable 5.2 (and the effort flags in `_FABLE_5_2_BEDROCK_METADATA`) once the pinned LiteLLM
+# has it in `bedrock_converse_models` with those flags in its bundled map, as 1.113.1 does:
+# https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/issues/4434
+_BUILTIN_CONVERSE_BASE_MODELS = (
+    "amazon.ergo-1.0",
+    "anthropic.claude-fable-5-2",
+)
 
 
 def register_builtin_models() -> None:

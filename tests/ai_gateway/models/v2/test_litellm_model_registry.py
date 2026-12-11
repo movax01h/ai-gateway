@@ -3,6 +3,7 @@
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import litellm
@@ -13,6 +14,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.utils import supports_tool_choice
 
 from ai_gateway.model_selection.model_selection_config import (
@@ -193,6 +195,20 @@ class TestErgo10BedrockMetadata:
                 BedrockModelInfo.get_bedrock_route("bedrock/global.amazon.ergo-1.0")
                 == "converse"
             )
+
+
+class TestFable52BedrockRoute:
+    """Fable 5.2 on Bedrock must use Converse, the only Bedrock API that takes its effort level."""
+
+    def test_routed_to_converse(self, mock_register) -> None:
+        """Without the registration, LiteLLM's bundled map sends Fable 5.2 to InvokeModel."""
+        model = "bedrock/global.anthropic.claude-fable-5-2"
+        with patch.object(litellm, "bedrock_converse_models", set()):
+            assert BedrockModelInfo.get_bedrock_route(model) == "invoke"
+
+            register_builtin_models()
+
+            assert BedrockModelInfo.get_bedrock_route(model) == "converse"
 
 
 class TestLoadExternalModelMetadata:
@@ -504,6 +520,56 @@ class TestSelfHostedBundledCostMap:
             "BUILTIN_MODEL_METADATA in ai_gateway/models/v2/litellm_model_registry.py:\n"
             + "\n".join(failures)
         )
+
+    @pytest.mark.parametrize(
+        "profile",
+        ["global.anthropic.claude-fable-5-2", "us.anthropic.claude-fable-5-2"],
+    )
+    def test_fable_5_2_sends_its_effort_on_converse(
+        self, bundled_model_cost: None, profile: str
+    ) -> None:
+        """On the bundled map, Fable 5.2 accepts xhigh and sends it to Converse as ``output_config.effort``.
+
+        Without the registration, LiteLLM refuses xhigh before it sends anything.
+        """
+        sent: dict[str, Any] = {}
+
+        def capture_request(
+            _handler: HTTPHandler, url: str, data: str, **_kwargs: Any
+        ) -> None:
+            sent["url"] = url
+            sent["body"] = json.loads(data)
+            raise RuntimeError("request captured, not sent")
+
+        def complete() -> None:
+            litellm.completion(
+                model=f"bedrock/{profile}",
+                messages=[{"role": "user", "content": "hi"}],
+                reasoning_effort="xhigh",
+                aws_access_key_id="test",
+                aws_secret_access_key="test",
+                aws_region_name="us-east-1",
+                client=HTTPHandler(),
+            )
+
+        with (
+            patch.object(
+                litellm, "bedrock_converse_models", set(litellm.bedrock_converse_models)
+            ),
+            patch.object(HTTPHandler, "post", capture_request),
+        ):
+            with pytest.raises(litellm.BadRequestError, match="xhigh"):
+                complete()
+            assert not sent
+
+            register_builtin_models()
+            with pytest.raises(litellm.APIConnectionError):
+                complete()
+
+        assert sent["url"].endswith(f"/model/{profile}/converse")
+        assert sent["body"]["additionalModelRequestFields"]["output_config"] == {
+            "effort": "xhigh"
+        }
 
 
 class TestRegisterFireworksModels:
