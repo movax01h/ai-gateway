@@ -611,14 +611,12 @@ class TestDelegationNodeDeliversADelegation:
             == before
         )
 
-    @pytest.mark.parametrize(
-        "case", ["blank_prompt", "renders_no_messages", "no_inbox"]
-    )
+    @pytest.mark.parametrize("case", ["renders_no_messages", "no_inbox"])
     @pytest.mark.asyncio
     async def test_a_delegation_that_isnt_delivered_as_a_message_is_appended_as_before(
         self, delegation_node, resumed_state, supervisor_name, developer_name, case
     ):
-        prompt = "  " if case == "blank_prompt" else "Fix the bug"
+        prompt = "Fix the bug"
         inbox = RunInbox()
         runtime = None if case == "no_inbox" else self._runtime(inbox)
 
@@ -924,12 +922,17 @@ class TestDelegationNodeErrorHandling:
                 ["developer", "Do work"],
                 "Invalid delegate_task arguments: ",
             ),
+            (
+                {"subagent_name": "developer", "prompt": " \n"},
+                "Invalid delegate_task arguments: 1 validation error",
+            ),
         ],
         ids=[
             "unknown_subagent",
             "missing_prompt",
             "unknown_subagent_and_missing_prompt",
             "args_not_a_mapping",
+            "blank_prompt",
         ],
     )
     async def test_invalid_arguments_return_a_correction(

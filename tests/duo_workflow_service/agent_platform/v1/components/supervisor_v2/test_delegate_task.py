@@ -92,6 +92,16 @@ class TestDelegateTask:
         with pytest.raises(ValidationError):
             task.prompt = "Something else"
 
+    @pytest.mark.parametrize("prompt", ["", " \n\t"], ids=["empty", "whitespace"])
+    def test_a_blank_prompt_is_rejected(self, prompt):
+        """A subagent that is given no instructions has nothing to act on."""
+        with pytest.raises(ValidationError, match="prompt must not be blank"):
+            DelegateTask(
+                subagent_name="developer",
+                description="Implement the feature",
+                prompt=prompt,
+            )
+
     def test_from_ai_message_extracts_delegate_call(self, delegate_tool_call):
         ai_message = Mock(spec=AIMessage)
         ai_message.tool_calls = [delegate_tool_call]
