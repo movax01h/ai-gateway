@@ -1006,6 +1006,81 @@ async def test_lifespan_snowplow_shutdown_exception():
 
 
 @pytest.mark.asyncio
+async def test_lifespan_shutdown_order():
+    """Verify that the unified event service shuts down after billing and before the Snowplow-based clients."""
+    config = MagicMock()
+    config.instrumentator.thread_monitoring_enabled = False
+    app = MagicMock()
+    app.state.config = config
+    order = []
+
+    with (
+        patch("ai.apps.aigw.server.ContainerApplication") as mock_container,
+        patch("ai.apps.aigw.server.wire_and_validate"),
+        patch("ai.apps.aigw.server.discover_feature_prompts"),
+        patch("ai.apps.aigw.server.setup_litellm"),
+    ):
+        container = mock_container.return_value
+        container.usage_quota.service.return_value.aclose = AsyncMock()
+        container.billing_event.client.return_value.shutdown.side_effect = lambda: (
+            order.append("billing_event")
+        )
+        container.internal_event.unified_event_service.return_value.shutdown.side_effect = (
+            lambda: order.append("unified_event_service")
+        )
+        container.internal_event.client.return_value.shutdown.side_effect = lambda: (
+            order.append("internal_event")
+        )
+        container.snowplow.client.return_value.shutdown.side_effect = lambda: (
+            order.append("snowplow")
+        )
+        async with server.lifespan(app):
+            pass
+
+    assert order == [
+        "billing_event",
+        "unified_event_service",
+        "internal_event",
+        "snowplow",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_unified_event_service_shutdown_exception():
+    """Verify that an exception from the unified event service shutdown is logged and swallowed."""
+    config = MagicMock()
+    config.instrumentator.thread_monitoring_enabled = False
+    app = MagicMock()
+    app.state.config = config
+
+    with (
+        patch("ai.apps.aigw.server.ContainerApplication") as mock_container,
+        patch("ai.apps.aigw.server.wire_and_validate"),
+        patch("ai.apps.aigw.server.discover_feature_prompts"),
+        patch("ai.apps.aigw.server.setup_litellm"),
+    ):
+        mock_container.return_value.usage_quota.service.return_value.aclose = (
+            AsyncMock()
+        )
+        mock_container.return_value.internal_event.unified_event_service.return_value.shutdown.side_effect = RuntimeError(
+            "sidecar unavailable"
+        )
+
+        with capture_logs() as cap_logs:
+            async with server.lifespan(app):
+                pass
+
+    warning_logs = [
+        log
+        for log in cap_logs
+        if log.get("log_level") == "warning"
+        and log.get("event") == "Failed to shutdown unified event service"
+    ]
+    assert len(warning_logs) == 1
+    assert warning_logs[0]["error"] == "sidecar unavailable"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("client", "event"),
     [
