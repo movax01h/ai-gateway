@@ -245,3 +245,34 @@ async def test_fix_end_block_errors(
     )
 
     assert actual_completion == expected_completion
+
+
+@pytest.mark.parametrize(
+    ("prefix", "completion", "suffix"),
+    [
+        ("def f():\n    if a:\n", "        b = 1\n        c = 2\n", "        }\nfoo()"),
+        ("def f():\n", "    x = 1\n    y  =  2", "  ab\ncd"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_fix_end_block_errors_keeps_completion_when_suffix_starts_with_whitespace(
+    prefix: str, completion: str, suffix: str
+):
+    actual_completion = await fix_end_block_errors(
+        prefix, completion, suffix, lang_id=LanguageId.PYTHON
+    )
+
+    assert actual_completion == completion
+
+
+@pytest.mark.asyncio
+async def test_fix_end_block_errors_trims_at_first_suffix_line_with_leading_whitespace():
+    prefix = "func f() {\n    if a {\n"
+    completion = "        b()\n        c()\n    }"
+    suffix = "    }\n}"
+
+    actual_completion = await fix_end_block_errors(
+        prefix, completion, suffix, lang_id=LanguageId.GO
+    )
+
+    assert actual_completion == "        b()\n        c()"
