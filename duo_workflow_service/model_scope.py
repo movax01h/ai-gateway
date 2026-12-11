@@ -36,24 +36,12 @@ from lib.context.model import (
 
 __all__ = [
     "CLIENT_FLOW_FEATURES",
-    "FLAT_RATE_FLOW_FEATURE_SETTINGS",
     "flow_features",
     "log_flow_model_feature",
     "scope_flat_rate_flow_models",
 ]
 
 log = structlog.stdlib.get_logger("model_scope")
-
-# The feature setting of each flow in BILL_ONCE_PER_WORKFLOW_FEATURES. It is the `ai_feature` of the foundational flow
-# definition in GitLab Rails (`ee/app/models/ai/catalog/foundational_flow/<flow>/definition.rb`).
-FLAT_RATE_FLOW_FEATURE_SETTINGS: dict[str, str] = {
-    "business_context_security_guidelines": "vulnerability_context_flow",
-    "code_review": "review_merge_request_dap",
-    "resolve_dependency_bump": "resolve_dependency_bump",
-    "resolve_sast_vulnerability": "sast_vulnerability_resolution",
-    "sast_fp_detection": "sast_vulnerability_fp_detection",
-    "secrets_fp_detection": "secret_vulnerability_fp_detection",
-}
 
 # The features of a flow that the client sends as a config: an inline `flowConfig` or a fetched AI Catalog flow. The
 # client chooses the name of such a flow, so the name does not select an entry of the `flows` map. GitLab Rails sends
@@ -145,7 +133,8 @@ def scope_flat_rate_flow_models(
     ):
         return
 
-    feature_setting = FLAT_RATE_FLOW_FEATURE_SETTINGS[flow]
+    # A flat-rate flow lists one feature in the flows map. ModelSelectionConfig.validate() checks this.
+    feature_setting = ModelSelectionConfig.instance().get_flow_features()[flow][0]
     requested_model = requested.llm_definition.gitlab_identifier
     allowed = (
         requested_model

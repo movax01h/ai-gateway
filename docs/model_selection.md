@@ -990,12 +990,14 @@ So it gets `CLIENT_FLOW_FEATURES` (`duo_agent_platform`, then `duo_agent_platfor
 `duo_workflow_service/model_scope.py`, and its name does not select an entry of the map. A flow with a flat-rate name
 is the exception: it is billed by its name, so it gets the entry of that name, as in `scope_flat_rate_flow_models`.
 
-The map changes no model yet. The `Flow model feature` log shows what a check against it would do.
+For a flow that is not flat-rate, the map changes no model yet. The `Flow model feature` log shows what a check against it would do.
 
 When you add a flow, add its name and features to the map. `TestFlowFeatures` in
 `tests/duo_workflow_service/test_model_scope.py` fails for a shipped flow that the map does not list, and for an entry
 that is not a shipped flow. A flat-rate flow (`BILL_ONCE_PER_WORKFLOW_FEATURES`) must list exactly one feature, because
-it is billed by the name of the flow. `ModelSelectionConfig.validate()` checks that every feature in the map exists.
+it is billed by the name of the flow, and `scope_flat_rate_flow_models` serves the models of that feature.
+`ModelSelectionConfig.validate()` checks that every feature in the map exists, and that every flat-rate flow lists
+exactly one feature. So a catalog in `env` storage without these entries stops at startup.
 
 ### Find the requests that `enforce` mode would refuse
 

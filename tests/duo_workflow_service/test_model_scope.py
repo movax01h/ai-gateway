@@ -17,7 +17,6 @@ from duo_workflow_service.interceptors.model_metadata_interceptor import (
 )
 from duo_workflow_service.model_scope import (
     CLIENT_FLOW_FEATURES,
-    FLAT_RATE_FLOW_FEATURE_SETTINGS,
     flow_features,
     log_flow_model_feature,
     scope_flat_rate_flow_models,
@@ -90,26 +89,26 @@ def _served() -> tuple[str, list[str]]:
     )
 
 
-def test_every_flat_rate_flow_has_a_feature_setting():
-    assert FLAT_RATE_FLOW_FEATURE_SETTINGS.keys() == BILL_ONCE_PER_WORKFLOW_FEATURES
+# The `ai_feature` of each flat-rate foundational flow definition in GitLab Rails.
+FLAT_RATE_FLOW_FEATURES = {
+    "business_context_security_guidelines": "vulnerability_context_flow",
+    "code_review": "review_merge_request_dap",
+    "resolve_dependency_bump": "resolve_dependency_bump",
+    "resolve_sast_vulnerability": "sast_vulnerability_resolution",
+    "sast_fp_detection": "sast_vulnerability_fp_detection",
+    "secrets_fp_detection": "secret_vulnerability_fp_detection",
+}
 
 
-@pytest.mark.parametrize("feature_setting", FLAT_RATE_FLOW_FEATURE_SETTINGS.values())
-def test_every_feature_setting_exists(feature_setting):
-    assert (
-        feature_setting
-        in ModelSelectionConfig.instance().get_unit_primitive_config_map()
-    )
+def test_every_flat_rate_flow_has_a_feature():
+    assert FLAT_RATE_FLOW_FEATURES.keys() == BILL_ONCE_PER_WORKFLOW_FEATURES
 
 
 class TestModelNotAllowed:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("flow", "feature_setting"),
-        [
-            (f"{flow}/v1", feature)
-            for flow, feature in FLAT_RATE_FLOW_FEATURE_SETTINGS.items()
-        ],
+        [(f"{flow}/v1", feature) for flow, feature in FLAT_RATE_FLOW_FEATURES.items()],
     )
     async def test_serves_the_default_of_the_flow_feature(self, flow, feature_setting):
         await _resolve_header({"provider": "gitlab", "identifier": FABLE})
@@ -602,11 +601,9 @@ class TestFlowFeatures:
             f"Remove these flows from the flows map in unit_primitives.yml: {sorted(stale)}"
         )
 
-    @pytest.mark.parametrize("flow", sorted(BILL_ONCE_PER_WORKFLOW_FEATURES))
-    def test_a_flat_rate_flow_runs_as_one_feature(self, flow):
-        assert flow_features(f"{flow}/v1", client_flow=False) == (
-            FLAT_RATE_FLOW_FEATURE_SETTINGS[flow],
-        )
+    @pytest.mark.parametrize(("flow", "feature"), FLAT_RATE_FLOW_FEATURES.items())
+    def test_a_flat_rate_flow_runs_as_its_feature(self, flow, feature):
+        assert flow_features(f"{flow}/v1", client_flow=False) == (feature,)
 
     @pytest.mark.parametrize("feature_setting", CLIENT_FLOW_FEATURES)
     def test_every_client_flow_feature_exists(self, feature_setting):
@@ -628,6 +625,11 @@ class TestFlowFeatures:
                 ),
             ),
             ("chat", False, ("duo_agent_platform_agentic_chat",)),
+            (
+                "workplan/v1",
+                False,
+                ("duo_agent_platform", "duo_agent_platform_agentic_chat"),
+            ),
             ("developer/v1", True, CLIENT_FLOW_FEATURES),
             (CODE_REVIEW, True, (REVIEW_FEATURE,)),
             ("not_a_flow/v1", False, ()),
@@ -636,6 +638,7 @@ class TestFlowFeatures:
         ids=[
             "versioned",
             "legacy",
+            "chat-runs-the-flow",
             "client-flow",
             "client-flow-with-a-flat-rate-name",
             "no-entry",

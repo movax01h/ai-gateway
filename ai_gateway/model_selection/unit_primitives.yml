@@ -742,4 +742,4 @@ flows:
   software_development: [duo_agent_platform_agentic_chat]
   standard_code_review: [review_merge_request_dap_standard]
   support_assistant: [duo_agent_platform_agentic_chat]
-  workplan: [duo_agent_platform]
+  workplan: [duo_agent_platform, duo_agent_platform_agentic_chat]
