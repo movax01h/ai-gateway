@@ -1,6 +1,10 @@
 import pytest
 
-from duo_workflow_service.client_capabilities import is_client_capable
+from duo_workflow_service.client_capabilities import (
+    FILE_ACCESS_POLICY_CAPABILITY,
+    client_owns_path_policy,
+    is_client_capable,
+)
 from lib.context import client_capabilities, gitlab_version
 
 
@@ -38,3 +42,26 @@ def test_is_client_capable_in_unsupported_gitlab_version():
     assert is_client_capable(frozenset({"feature_a"})) is False
     assert is_client_capable(frozenset({"feature_b"})) is False
     assert is_client_capable(frozenset({"feature_c"})) is False
+
+
+def test_file_access_policy_capability_wire_name():
+    assert FILE_ACCESS_POLICY_CAPABILITY == "file_access_policy"
+
+
+@pytest.mark.parametrize(
+    "declared,version,expected",
+    [
+        ({"file_access_policy"}, "18.7.0", True),
+        (set(), "18.7.0", False),
+        ({"file_access_policy"}, "18.3.0", False),
+        ({"file_access_policy"}, None, False),
+    ],
+)
+def test_client_owns_path_policy(declared, version, expected):
+    caps = client_capabilities.set(declared)
+    ver = gitlab_version.set(version)
+    try:
+        assert client_owns_path_policy() is expected
+    finally:
+        gitlab_version.reset(ver)
+        client_capabilities.reset(caps)

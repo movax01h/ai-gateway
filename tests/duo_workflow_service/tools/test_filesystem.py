@@ -3074,3 +3074,190 @@ class TestImageSupportGated:
 
         assert isinstance(response, list)
         assert response[1]["type"] == "image"
+
+
+class TestClientOwnsPathPolicy:
+    """DWS skips its path checks for a client declaring `file_access_policy`."""
+
+    ABS = "/home/u/other/x.py"
+    DOTDOT = "../other/x.py"
+    DENY = ".env"
+    ABS_DENY = "/home/u/other/.ssh/config"
+    PATHS = [ABS, DOTDOT, DENY, ABS_DENY]
+
+    @staticmethod
+    def _metadata(project=None):
+        outbox = MagicMock()
+        outbox.put_action_and_wait_for_response = AsyncMock(
+            return_value=create_mock_client_event_with_response("ok")
+        )
+        return {"outbox": outbox, "project": project}
+
+    @staticmethod
+    def _project(exclusion_rules=None):
+        return Project(
+            id=1,
+            name="p",
+            description="p",
+            http_url_to_repo="http://example.com/repo.git",
+            web_url="http://example.com/repo",
+            languages=[],
+            exclusion_rules=exclusion_rules,
+        )
+
+    @staticmethod
+    def _sent(metadata):
+        return metadata["outbox"].put_action_and_wait_for_response.call_args[0][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("path", PATHS)
+    @pytest.mark.parametrize(
+        "tool_class,args,field,attr",
+        [
+            (ReadFile, (), "runReadFile", "filepath"),
+            (ReadFileChunked, (), "runReadFile", "filepath"),
+            (WriteFile, ("c",), "runWriteFile", "filepath"),
+            (EditFile, ("a", "b"), "runEditFile", "filepath"),
+            (ListDir, (), "listDirectory", "directory"),
+        ],
+    )
+    async def test_on_sends_path_verbatim(self, tool_class, args, field, attr, path):
+        tool = tool_class()
+        tool.metadata = self._metadata(self._project())
+
+        await tool._arun(path, *args)
+
+        assert getattr(getattr(self._sent(tool.metadata), field), attr) == path
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    async def test_on_read_files_sends_all_paths(self):
+        tool = ReadFiles()
+        tool.metadata = self._metadata(self._project())
+        paths = [self.ABS, self.DOTDOT, self.DENY]
+        tool.metadata[
+            "outbox"
+        ].put_action_and_wait_for_response.return_value = (
+            create_mock_client_event_with_response(
+                json.dumps(dict.fromkeys(paths, "x"))
+            )
+        )
+
+        await tool._arun(paths)
+
+        assert list(self._sent(tool.metadata).runReadFiles.filepaths) == paths
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_class,args",
+        [
+            (ReadFile, ()),
+            (ReadFileChunked, ()),
+            (WriteFile, ("c",)),
+            (EditFile, ("a", "b")),
+            (ListDir, ()),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "path,message",
+        [
+            (ABS, "Not accessing invalid path"),
+            (DOTDOT, "contains path traversal patterns"),
+            (DENY, "matches Duo Context Exclusion patterns"),
+        ],
+    )
+    @pytest.mark.parametrize("exclusion_rules", [None, ["*.pem"]])
+    async def test_off_refuses(self, tool_class, args, path, message, exclusion_rules):
+        tool = tool_class()
+        tool.metadata = self._metadata(self._project(exclusion_rules))
+
+        with pytest.raises(ToolException, match=f"Access denied.*{message}"):
+            await tool._arun(path, *args)
+
+        tool.metadata["outbox"].put_action_and_wait_for_response.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path,message",
+        [
+            (ABS, "Not accessing invalid path"),
+            (DOTDOT, "contains path traversal patterns"),
+        ],
+    )
+    @pytest.mark.parametrize("exclusion_rules", [None, ["*.pem"]])
+    async def test_off_read_files_refuses(self, path, message, exclusion_rules):
+        tool = ReadFiles()
+        tool.metadata = self._metadata(self._project(exclusion_rules))
+
+        with pytest.raises(ToolException, match=f"Access denied.*{message}"):
+            await tool._arun([path])
+
+        tool.metadata["outbox"].put_action_and_wait_for_response.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("path", ["../x", "/abs/x", "sub"])
+    async def test_on_mkdir_sends_path_verbatim(self, path):
+        tool = Mkdir()
+        tool.metadata = self._metadata()
+
+        await tool._arun(path)
+
+        assert self._sent(tool.metadata).mkdir.directory_path == path
+
+    @pytest.mark.asyncio
+    async def test_off_mkdir_refuses_dotdot(self):
+        tool = Mkdir()
+        tool.metadata = self._metadata()
+
+        result = await tool._arun("../x")
+
+        assert (
+            result == "Creating directories above the current directory is not allowed"
+        )
+        tool.metadata["outbox"].put_action_and_wait_for_response.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["sub", "./sub"])
+    async def test_off_mkdir_prefixes_dot_slash(self, path):
+        tool = Mkdir()
+        tool.metadata = self._metadata()
+
+        await tool._arun(path)
+
+        assert self._sent(tool.metadata).mkdir.directory_path == "./sub"
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class", [ReadFileChunked, ListDir])
+    async def test_on_project_exclusion_still_matches_as_before(self, tool_class):
+        """Pins the unchanged matching of an unanchored rule; exclusions are out of scope here.
+
+        Root-anchored rules are not matched against absolute paths, and DWS gives no guarantee for them under the
+        capability.
+        """
+        path = "/home/u/other/key.pem"
+        tool = tool_class()
+        tool.metadata = self._metadata(self._project(["*.pem"]))
+
+        result = await tool._arun(path)
+
+        assert result == FileExclusionPolicy.format_llm_exclusion_message([path])
+        tool.metadata["outbox"].put_action_and_wait_for_response.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    async def test_on_list_dir_drops_excluded_results(self):
+        tool = ListDir()
+        tool.metadata = self._metadata(self._project(["*.pem"]))
+        tool.metadata[
+            "outbox"
+        ].put_action_and_wait_for_response.return_value = (
+            create_mock_client_event_with_response("a.py\nkey.pem")
+        )
+
+        result = await tool._arun("/home/u/other")
+
+        assert "a.py" in result
+        assert "key.pem" not in result

@@ -11,6 +11,11 @@ MIN_CAPABILITIES_VERSION = Version("18.7.0")
 # clients released before that field, and for a GitLab whose Workhorse drops it.
 AUTO_MODE_CAPABILITY = "auto_mode"
 
+# Declared by a client that decides which folders its file tools may reach (the Duo CLI
+# language server, when GitLab advertises the `file_access_policy` server capability).
+# DWS then skips its own path-string checks for file tools; see `validate_file_tool_path`.
+FILE_ACCESS_POLICY_CAPABILITY = "file_access_policy"
+
 
 def is_client_capable(capabilities: str | frozenset[str]) -> bool:
     """Check if the client supports all of the given capabilities.
@@ -36,3 +41,8 @@ def is_client_capable(capabilities: str | frozenset[str]) -> bool:
     if isinstance(capabilities, str):
         return capabilities in declared
     return all(cap in declared for cap in capabilities)
+
+
+def client_owns_path_policy() -> bool:
+    """Whether the client enforces file-path policy itself, so DWS must not second-guess its paths."""
+    return is_client_capable(FILE_ACCESS_POLICY_CAPABILITY)

@@ -64,6 +64,10 @@ from duo_workflow_service.agent_platform.v1.catalog.errors import (
     is_catalog_refusal,
 )
 from duo_workflow_service.asyncio_io_context import install_clean_io_handle_context
+from duo_workflow_service.client_capabilities import (
+    FILE_ACCESS_POLICY_CAPABILITY,
+    client_owns_path_policy,
+)
 from duo_workflow_service.components import tools_registry
 from duo_workflow_service.errors.error_handler import ModelError
 from duo_workflow_service.errors.typing import (
@@ -819,6 +823,12 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         monitoring_context.set_model_identifier(current_model_metadata_context.get())
 
         client_capabilities.set(set(start_req.clientCapabilities))
+        if client_owns_path_policy():
+            log.info(
+                "Client owns file-path policy: DWS default path checks are skipped",
+                workflow_id=start_req.workflowID,
+                capability=FILE_ACCESS_POLICY_CAPABILITY,
+            )
         agent_mode.set(start_req.agent_mode)
 
         try:

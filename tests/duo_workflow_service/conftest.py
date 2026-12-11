@@ -399,3 +399,13 @@ def isolate_monitoring_context():
     token = current_monitoring_context.set(MonitoringContext())
     yield
     current_monitoring_context.reset(token)
+
+
+@pytest.fixture(name="client_owns_path_policy")
+def client_owns_path_policy_fixture():
+    """A client on a supported GitLab declares `file_access_policy`."""
+    caps_token = client_capabilities.set({"file_access_policy"})
+    version_token = gitlab_version.set("19.5.0")
+    yield
+    gitlab_version.reset(version_token)
+    client_capabilities.reset(caps_token)
