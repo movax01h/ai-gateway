@@ -1,8 +1,17 @@
 # Adding a New Tool to Duo Workflow Service
 
-For a quick reference you can
-use [this merge request](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/merge_requests/2630)
-to see all the code changes needed to add a new simple tool. You can continue reading to understand more complex cases.
+From phase 1 of the plan, a new tool that reads or writes GitLab data goes in the GitLab MCP server
+([rule 6](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/mcp_server_ssot_for_dap_tools/#rules-that-apply-everywhere)).
+Before phase 1, an MCP-only tool doesn't reach sessions where the `mcp_client` feature flag or the
+**Allow external MCP tools** setting is off. See the [MCP server development docs](https://docs.gitlab.com/development/duo_agent_platform/mcp/).
+
+This guide covers the tools that belong in Duo Workflow Service: tools that don't read or write GitLab data, such
+as file system and command tools that run through the executor, and tools that call an external service, such as
+`gitlab_support_kb_search`. Until phase 1 ships, it also covers tools that read or write GitLab data, because an
+MCP-only tool doesn't reach every session. For a quick reference, use
+[this merge request](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/merge_requests/7443)
+to see the AI Gateway changes for a tool that calls an external service. It has no Rails companion MR, so also follow
+[step 8](#8-register-the-tool-in-rails-ai-catalog). You can continue reading to understand more complex cases.
 
 This guide provides step-by-step instructions for implementing and integrating a new tool into the GitLab Duo Workflow
 Service.
@@ -362,6 +371,37 @@ CONTEXT_BUILDER_TOOLS = [
     "your_tool_name",
 ]
 ```
+
+### 8. Register the Tool in Rails (AI Catalog)
+
+The AI Catalog in `gitlab-org/gitlab` keeps its own built-in tool registry, independent of the AI Gateway's. A tool
+that exists only in the AI Gateway works in flows that name it, but custom agents can't select it, and tool governance
+skips it: admins can't create ask or deny rules for it. A read-only tool also stays pre-approved under the governance
+ceiling, which is why `test_ceiling_exempt_tool_names_snapshot` asks you to check the Rails side before you update it.
+
+Skip this step only for a write tool limited to specific flows with `allowed_flows`, such as the `bl_*` tools. Custom
+agents can't run it, and the governance ceiling doesn't pre-approve a write tool, so no entry is needed. A read-only
+tool limited with `allowed_flows` still needs this step: the governance ceiling pre-approves every tool in a read-only
+privilege group whatever its flows, so admins can't create ask or deny rules for it until Rails maps it. The entry
+lists a tool that custom agents can't run. For every other tool, open a companion MR in `gitlab-org/gitlab`:
+
+1. **Add a catalog entry** to `ee/lib/ai/catalog/built_in_tool_definitions.rb` with an `id` one higher than the highest
+   existing one, and the tool's `name`, `title`, and `description`. Never reuse a retired `id`, such as 87: the catalog
+   persists tool selections by number. The `name` must match the tool's `name` in the AI Gateway.
+
+1. **Add the tool to its privilege group** in `PRIVILEGE_GROUP_MAPPING` in `ee/lib/ai/tool_rules/registry.rb`, using
+   the same group as `_AGENT_PRIVILEGES` in `tools_registry.py`. A tool that is intentionally ungoverned, such as an
+   internal planning tool, goes in `UNGOVERNED_TOOLS` in the same file instead. The registry spec fails for a catalog
+   tool that is in neither.
+
+1. **Update the user docs**: the public tools table in `doc/user/duo_agent_platform/agents/tools.md`, keeping
+   alphabetical order by title. Edit `doc/user/ai-governance/tool-governance.md` only for a write tool that defaults to
+   **Always Allow**: add it to the table of those tools. A read-only tool needs no change there.
+
+1. **Update the specs** that cover the catalog and registry.
+
+Merge the AI Gateway MR first and the Rails MR after it deploys, so the catalog never offers a tool the AI Gateway can't
+run. Cross-link the two MRs in their descriptions.
 
 ## Best Practices
 
