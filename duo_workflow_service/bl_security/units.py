@@ -684,7 +684,15 @@ _PY_END_OF_STRING = re.compile(r"(?<!\\)((?:\\\\)*)\\Z")
 
 
 class TunerPattern:
-    """One tuner-written entry-point pattern, matched with RE2."""
+    """One tuner-written entry-point pattern, matched with RE2.
+
+    Args:
+        pattern: The tuner's regex; Python's end-of-string anchor is translated to RE2's.
+
+    Raises:
+        re2.error: RE2 does not compile the pattern.
+        UnicodeEncodeError: The pattern holds a lone surrogate.
+    """
 
     __slots__ = ("_set", "pattern")
 
