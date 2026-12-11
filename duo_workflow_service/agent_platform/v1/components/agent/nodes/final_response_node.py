@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from ai_gateway.response_schemas.base import BaseAgentOutput
 from duo_workflow_service.agent_platform.core.inbox import uses_inbox
+from duo_workflow_service.agent_platform.node_naming import component_name_from_node
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -68,8 +69,8 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
 
     ``component_name`` is embedded in ``UiChatLog`` entries via the ``ui_history``
     writer (see ``default_ui_log_writer_class``).  The node retains ``component_name``
-    only for response-schema tracking metrics; it is no longer forwarded to log
-    calls.
+    for response-schema tracking metrics and to find the UI entries ``AgentNode``
+    queued for a schema-less final answer; it is not forwarded to log calls.
 
     Args:
         name: LangGraph node name.
@@ -79,8 +80,10 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
         conversation_history_key: ``RuntimeIOKey`` that resolves the
             conversation-history ``IOKey`` at runtime.
         output_key: ``RuntimeIOKey`` that resolves the output ``IOKey`` at runtime.
-        component_name: Human-readable name of the owning component.  Used only
-            for response-schema tracking metrics, not for UI log entries.
+        component_name: Human-readable name of the owning component.  Used for
+            response-schema tracking metrics and as the scope of the ``context``
+            key ``AgentNode`` queues final-answer UI entries under.  When omitted,
+            that scope is derived from the node name, as ``AgentNode`` derives it.
         session_id_key: ``IOKey`` resolving the active subsession ID.
     """
 
@@ -197,7 +200,7 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
         from history as before.
         """
         queued = final_answer_ui_entries_key(
-            self._component_name or self.name
+            self._component_name or component_name_from_node(self.name) or self.name
         ).value_from_state(state)
         if queued is not None:
             for entry in queued:

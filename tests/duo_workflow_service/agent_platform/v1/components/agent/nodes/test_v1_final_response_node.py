@@ -9,6 +9,7 @@ from langgraph.runtime import Runtime
 
 from ai_gateway.response_schemas.base import BaseAgentOutput
 from duo_workflow_service.agent_platform.core.inbox import RunInbox
+from duo_workflow_service.agent_platform.node_naming import NODE_ROLE_SEPARATOR
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -498,6 +499,36 @@ class TestFinalResponseNode:
         ]
         # FinalResponseNode never rewrites conversation history.
         assert FlowStateKeys.CONVERSATION_HISTORY not in result
+
+    @pytest.mark.asyncio
+    async def test_run_without_component_name_reads_the_entries_agent_node_queued(
+        self, component_name, simple_output, base_flow_state, ui_history
+    ):
+        """``AgentNode`` queues the entries under the component part of its node name, so a node built without
+        ``component_name`` must read them from there and not from under its own node name."""
+        node = FinalResponseNode(
+            name=f"{component_name}{NODE_ROLE_SEPARATOR}final_response",
+            conversation_history_key=_make_conversation_history_key(component_name),
+            output_key=_make_output_key(simple_output),
+            ui_history=ui_history,
+        )
+
+        state = base_flow_state.copy()
+        state["conversation_history"] = {component_name: [AIMessage(content="Done.")]}
+        state["context"] = {
+            **state["context"],
+            component_name: {
+                "final_answer_ui_entries": [
+                    {"kind": "text", "text": "Queued answer.", "key": "msg-1"}
+                ]
+            },
+        }
+
+        await node.run(state)
+
+        assert [c.args[0] for c in ui_history.log.success.call_args_list] == [
+            "Queued answer."
+        ]
 
 
 class TestFinalResponseNodeWhileTheTurnIsBeingRecovered:

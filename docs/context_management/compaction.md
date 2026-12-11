@@ -255,14 +255,8 @@ alters the history.
 
 Regardless of whether compaction is enabled, **`LegacyTrimOptimizer` always
 runs as the final stage** of the optimizer pipeline. When compaction is
-disabled it is the sole optimizer; when compaction is enabled it follows
-`CompactionOptimizer` as a self-guarded safety net.
-
-`NativeWebHistoryOptimizer` always runs as the first stage. It converts provider-run
-web results in any message that wasn't stored through `native_web_history.to_history`
-into the same provider-neutral form, so compaction and trimming only see that form.
-Manual `/compact` runs outside the pipeline, so it applies the same conversion
-(`drop_unsecured_native_blocks`) to the history before summarizing it.
+disabled it is the only stage that shortens the history; when compaction is
+enabled it follows `CompactionOptimizer` as a self-guarded safety net.
 
 This terminal trim stage catches two failure modes that compaction alone cannot
 handle:
@@ -280,3 +274,19 @@ handle:
 `apply_token_based_trim` is self-guarded (it short-circuits when the history
 is already within the token budget), so the terminal trim stage adds no
 overhead after a successful compaction.
+
+## Native Web Results Stored Before Conversion
+
+`NativeWebHistoryOptimizer` always runs as the first stage of the optimizer
+pipeline, so compaction and trimming never see raw provider-run web results. It
+only changes messages that weren't stored through
+`native_web_history.to_history`, such as checkpoints written before that
+function existed.
+
+The result is more reduced than what `to_history` stores, because nothing is
+scanned at this stage: every provider server tool call and result is replaced,
+including fetch results and OpenAI `web_search_call` items that `to_history`
+keeps, and the notes carry no titles, URLs or quotes.
+
+Manual `/compact` runs outside the pipeline, so it applies the same conversion
+(`drop_unsecured_native_blocks`) to the history before summarizing it.
