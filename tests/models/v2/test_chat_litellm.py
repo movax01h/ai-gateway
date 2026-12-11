@@ -17,7 +17,8 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.ai import InputTokenDetails, UsageMetadata
 from langchain_core.outputs import ChatGenerationChunk
-from langchain_core.runnables import Runnable
+from langchain_core.runnables import Runnable, RunnableBinding
+from langchain_core.tools import tool
 from litellm.types.utils import Delta, PromptTokensDetailsWrapper
 from structlog.testing import capture_logs
 
@@ -2991,3 +2992,57 @@ class TestNonStreamedModelName:
             == "named-model"
         )
         assert result.llm_output["model"] == "named-model"
+
+
+@tool
+def _dummy_tool(x: int) -> int:
+    """Return x."""
+    return x
+
+
+class TestBindToolsToolChoice:
+    @pytest.mark.parametrize(
+        ("model", "custom_llm_provider", "tool_choice", "expected"),
+        [
+            # Self-hosted: the provider comes from the identifier, the model is the family placeholder.
+            ("gpt", "openai", "any", "required"),
+            ("gpt", "custom_openai", "any", "required"),
+            ("gpt", "azure", "any", "required"),
+            ("gpt", "bedrock", "any", "required"),
+            ("gpt", "bedrock_mantle", "any", "required"),
+            ("gpt", "hosted_vllm", "any", "required"),
+            ("llama3", "custom_openai", "any", "required"),
+            # GitLab-managed: the provider is the prefix of the model name.
+            ("bedrock/global.anthropic.claude-opus-4-8", None, "any", "required"),
+            ("bedrock_mantle/openai.gpt-5.6-luna", "bedrock_mantle", "any", "required"),
+            # Fallback: families without params.model default to gpt-3.5-turbo.
+            ("gpt-3.5-turbo", "vertex_ai", "any", "required"),
+            ("gpt-3.5-turbo", "anthropic", "any", "required"),
+            # Providers outside the allowlist keep "any".
+            ("claude-opus-5-5", "vertex_ai", "any", "any"),
+            ("claude-sonnet-4-5", "anthropic", "any", "any"),
+            ("accounts/fireworks/models/kimi-k3", "fireworks_ai", "any", "any"),
+            # LiteLLM cannot resolve a provider.
+            ("gpt", None, "any", "any"),
+            # Only "any" and bools change.
+            ("gpt", "openai", True, "required"),
+            ("gpt", "vertex_ai", True, "any"),
+            ("gpt", "openai", "auto", "auto"),
+            ("gpt", "openai", "required", "required"),
+            ("gpt", "openai", "none", "none"),
+        ],
+    )
+    def test_tool_choice(
+        self,
+        model: str,
+        custom_llm_provider: str | None,
+        tool_choice: str | bool,
+        expected: str,
+    ):
+        chat = ChatLiteLLM(model=model, custom_llm_provider=custom_llm_provider)
+
+        bound = cast(
+            RunnableBinding, chat.bind_tools([_dummy_tool], tool_choice=tool_choice)
+        )
+
+        assert bound.kwargs["tool_choice"] == expected

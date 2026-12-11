@@ -355,42 +355,6 @@ class LocalPromptRegistry(BasePromptRegistry):
             return None
         return resolved, versions[resolved]
 
-    def _adjust_tool_choice_for_model(
-        self, tool_choice: Optional[str], model_metadata: Optional[TypeModelMetadata]
-    ) -> Optional[str]:
-        """Adjust tool_choice based on model-specific requirements.
-
-        Different model providers have different tool_choice requirements. Bedrock,
-        Bedrock Mantle and Azure models don't support 'any' as a tool_choice value,
-        so we convert it to 'required'.
-
-        Args:
-            tool_choice: The original tool_choice value
-            model_metadata: The model metadata
-
-        Returns:
-            The adjusted tool_choice value
-        """
-        model_identifier = getattr(model_metadata, "identifier", None)
-        if model_identifier is None:
-            # GitLab-managed models don't have an identifier field
-            # use llm_definition.params.model which contains the provider-prefixed model path
-            llm_def = getattr(model_metadata, "llm_definition", None)
-            params = getattr(llm_def, "params", None)
-            model_identifier = getattr(params, "model", None) if params else None
-
-        if (
-            tool_choice == "any"
-            and model_identifier
-            and (
-                "bedrock/" in model_identifier
-                or "bedrock_mantle/" in model_identifier
-                or "azure/" in model_identifier
-            )
-        ):
-            return "required"
-        return tool_choice
-
     # prompt_version falls back to _DEFAULT_VERSION when None
     @override
     def get(
@@ -553,9 +517,6 @@ class LocalPromptRegistry(BasePromptRegistry):
             raise ValueError(
                 f"unrecognized model class provider `{model_class_provider}`."
             )
-
-        # Adjust tool_choice for model-specific requirements
-        tool_choice = self._adjust_tool_choice_for_model(tool_choice, model_metadata)
 
         return Prompt(
             model_class_provider,

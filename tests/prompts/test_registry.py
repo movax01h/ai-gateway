@@ -20,6 +20,7 @@ from langchain_core.runnables import (
     RunnableParallel,
     RunnableSequence,
 )
+from langchain_core.tools import tool
 from pydantic import BaseModel, HttpUrl, SecretStr
 from pyfakefs.fake_filesystem import FakeFilesystem
 
@@ -28,7 +29,7 @@ from ai_gateway.config import ConfigModelLimits, get_config
 from ai_gateway.integrations.amazon_q.chat import ChatAmazonQ
 from ai_gateway.integrations.amazon_q.client import AmazonQClientFactory
 from ai_gateway.model_metadata import ModelMetadata, create_model_metadata
-from ai_gateway.model_selection import LLMDefinition, ModelSelectionConfig
+from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.model_selection.model_selection_config import ChatLiteLLMDefinition
 from ai_gateway.model_selection.models import ChatLiteLLMParams
 from ai_gateway.models.litellm import KindLiteLlmModel
@@ -1265,104 +1266,53 @@ class TestLocalPromptRegistry:  # pylint: disable=too-many-public-methods
             "empty_prompt"
         )
 
+    @pytest.mark.usefixtures("mock_fs")
     @pytest.mark.parametrize(
-        ("tool_choice", "model_identifier", "expected_tool_choice"),
+        ("identifier", "expected_tool_choice"),
         [
-            # Bedrock models: 'any' should be converted to 'required'
-            ("any", "bedrock/anthropic.claude-v2", "required"),
-            ("any", "bedrock/anthropic.claude-3-sonnet-20240229-v1:0", "required"),
-            ("any", "bedrock/meta.llama3-70b-instruct-v1:0", "required"),
-            # Bedrock Mantle models: 'any' should be converted to 'required'
-            ("any", "bedrock_mantle/openai.gpt-5.5", "required"),
-            ("any", "bedrock_mantle/anthropic.claude-mythos-preview", "required"),
-            # Azure models: 'any' should be converted to 'required'
-            ("any", "azure/gpt-4", "required"),
-            ("any", "azure/gpt-35-turbo", "required"),
-            ("any", "azure/claude-3-opus", "required"),
-            # Non-bedrock/azure models: 'any' should remain 'any'
-            ("any", "anthropic/claude-3-opus-20240229", "any"),
-            ("any", "openai/gpt-4", "any"),
-            ("any", "vertex_ai/claude-3-sonnet", "any"),
-            # Other tool_choice values should remain unchanged
-            ("auto", "bedrock/anthropic.claude-v2", "auto"),
-            ("required", "bedrock/anthropic.claude-v2", "required"),
-            ("none", "bedrock/anthropic.claude-v2", "none"),
-            (None, "bedrock/anthropic.claude-v2", None),
-            ("auto", "azure/gpt-4", "auto"),
-            # Edge cases
-            ("any", None, "any"),  # No model identifier
-            (
-                "any",
-                "vertex_ai/bedrock-model",
-                "any",
-            ),  # "bedrock" not in provider position
-            (
-                "any",
-                "vertex_ai/azure-model",
-                "any",
-            ),  # "azure" not in provider position
+            ("openai/gpt-5.2", "required"),
+            ("custom_openai/my-deployment", "required"),
+            ("my-deployment", "required"),
+            ("azure/gpt-4", "required"),
+            ("bedrock/anthropic.claude-3-sonnet-20240229-v1:0", "required"),
+            ("bedrock_mantle/openai.gpt-5.5", "required"),
+            ("hosted_vllm/my-model", "required"),
+            ("vertex_ai/claude-3-sonnet", "any"),
         ],
     )
-    def test_adjust_tool_choice_for_model(
+    def test_get_binds_tool_choice_for_the_resolved_provider(
         self,
         registry: LocalPromptRegistry,
-        tool_choice: str | None,
-        model_identifier: str | None,
-        expected_tool_choice: str | None,
-        llm_definition: LLMDefinition,
+        identifier: str,
+        expected_tool_choice: str,
     ):
-        """Test that tool_choice is adjusted correctly based on model identifier."""
-        model_metadata = None
-        if model_identifier:
-            model_metadata = ModelMetadata(
-                provider="custom",
-                name="test_model",
-                identifier=model_identifier,
-                llm_definition=llm_definition,
-            )
+        """A self-hosted model binds the tool_choice that its provider accepts."""
 
-        result = registry._adjust_tool_choice_for_model(tool_choice, model_metadata)
-        assert result == expected_tool_choice
+        @tool
+        def dummy_tool(x: int) -> int:
+            """Return x."""
+            return x
 
-    def test_adjust_tool_choice_for_model_without_metadata(
-        self,
-        registry: LocalPromptRegistry,
-    ):
-        """Test that tool_choice remains unchanged when model_metadata is None."""
-        result = registry._adjust_tool_choice_for_model("any", None)
-        assert result == "any"
-
-    @pytest.mark.usefixtures("mock_fs")
-    def test_build_prompt_with_bedrock_model_adjusts_tool_choice(
-        self,
-        registry: LocalPromptRegistry,
-        prompt_config: PromptConfig,
-        tools: list[BaseTool],
-        llm_definition: LLMDefinition,
-    ):
-        """Test that tool_choice is automatically adjusted when getting a prompt with a Bedrock model."""
-        bedrock_metadata = ModelMetadata(
-            provider="custom",
-            name="bedrock_model",
-            identifier="bedrock/anthropic.claude-3-sonnet-20240229-v1:0",
-            llm_definition=llm_definition,
+        prompt = registry.get(
+            "chat/react",
+            "^1.0.0",
+            model_metadata=create_model_metadata(
+                {
+                    "name": "custom",
+                    "endpoint": HttpUrl("http://localhost:4000/"),
+                    "api_key": "token",
+                    "provider": "custom_openai",
+                    "identifier": identifier,
+                }
+            ),
+            tools=[dummy_tool],
+            tool_choice="any",
         )
 
-        with patch("ai_gateway.prompts.registry.Prompt") as prompt_class:
-            registry._build_prompt(
-                model_class_provider=ModelClassProvider.ANTHROPIC,
-                config=prompt_config,
-                prompt_id="test",
-                prompt_version="^1.0.0",
-                model_metadata=bedrock_metadata,
-                tools=tools,
-                tool_choice="any",
-            )
-
-        kwargs = prompt_class.call_args.kwargs
-        # tool_choice should be converted from 'any' to 'required'
-        assert kwargs.get("tool_choice") == "required"
-        assert kwargs.get("tools") == tools
+        node: Any = cast(RunnableSequence, prompt.bound).last
+        while "tool_choice" not in getattr(node, "kwargs", {}):
+            node = node.bound
+        assert node.kwargs["tool_choice"] == expected_tool_choice
 
     def test_completion_prompt_uses_passthrough_template(
         self,
@@ -1425,38 +1375,6 @@ class TestLocalPromptRegistry:  # pylint: disable=too-many-public-methods
                     {"provider": "gitlab", "identifier": "haiku"}
                 ),
             )
-
-    @pytest.mark.usefixtures("mock_fs")
-    def test_build_prompt_with_azure_model_adjusts_tool_choice(
-        self,
-        registry: LocalPromptRegistry,
-        prompt_config: PromptConfig,
-        tools: list[BaseTool],
-        llm_definition: LLMDefinition,
-    ):
-        """Test that tool_choice is automatically adjusted when getting a prompt with an Azure model."""
-        azure_metadata = ModelMetadata(
-            provider="custom",
-            name="azure_model",
-            identifier="azure/gpt-4",
-            llm_definition=llm_definition,
-        )
-
-        with patch("ai_gateway.prompts.registry.Prompt") as prompt_class:
-            registry._build_prompt(
-                model_class_provider=ModelClassProvider.ANTHROPIC,
-                config=prompt_config,
-                prompt_id="test",
-                prompt_version="^1.0.0",
-                model_metadata=azure_metadata,
-                tools=tools,
-                tool_choice="any",
-            )
-
-        kwargs = prompt_class.call_args.kwargs
-        # tool_choice should be converted from 'any' to 'required'
-        assert kwargs.get("tool_choice") == "required"
-        assert kwargs.get("tools") == tools
 
     def test_build_prompt_calls_prompt_initializer_with_expected_params(
         self,
