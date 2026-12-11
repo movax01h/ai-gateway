@@ -2628,16 +2628,26 @@ async def test_generate_token_propagates_skip_usage_cutoff(
         ("gitlab_global_user_id", {"gitlab_global_user_id": "global-user-1"}),
         ("gitlab_user_id", {"gitlab_user_id": "42"}),
         ("gitlab_subject_type", {"gitlab_subject_type": "user"}),
+        (
+            "gitlab_self_hosted_model_fingerprints",
+            {"gitlab_self_hosted_model_fingerprints": ["ktTm_EwT6572WMstsyejVw"]},
+        ),
+        (
+            "gitlab_self_hosted_model_fingerprints",
+            {"gitlab_self_hosted_model_fingerprints": []},
+        ),
         ("tool_access_policies", {}),
         ("gitlab_root_namespace_id", {}),
         ("gitlab_global_user_id", {}),
         ("gitlab_user_id", {}),
         ("gitlab_subject_type", {}),
+        ("gitlab_self_hosted_model_fingerprints", {}),
         ("tool_access_policies", None),
         ("gitlab_root_namespace_id", None),
         ("gitlab_global_user_id", None),
         ("gitlab_user_id", None),
         ("gitlab_subject_type", None),
+        ("gitlab_self_hosted_model_fingerprints", None),
     ],
 )
 @patch("duo_workflow_service.server.TokenAuthority")
