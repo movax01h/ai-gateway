@@ -11,6 +11,7 @@ from jose import jwt
 from jose.backends.base import Key
 
 from ai_gateway.api.v1 import api_router
+from lib.jwt import SELF_HOSTED_MODEL_FINGERPRINTS_CLAIM
 from lib.usage_quota.client import SKIP_USAGE_CUTOFF_CLAIM
 
 # JSON Web Key can be generated via https://mkjwk.org/
@@ -1003,3 +1004,32 @@ class TestSelfManagedUserIdentityClaims:
         assert "gitlab_user_id" not in decoded_token
         assert "gitlab_global_user_id" not in decoded_token
         assert "gitlab_subject_type" not in decoded_token
+
+
+class TestSelfManagedSelfHostedModelFingerprints:
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self):
+        claims = UserClaims(
+            scopes=["complete_code"],
+            gitlab_realm="self-managed",
+            gitlab_instance_id="1234",
+            extra={SELF_HOSTED_MODEL_FINGERPRINTS_CLAIM: ["ktTm_EwT6572WMstsyejVw"]},
+        )
+        return CloudConnectorUser(authenticated=True, claims=claims)
+
+    @pytest.mark.usefixtures("mock_track_internal_event")
+    def test_user_access_token_keeps_the_fingerprints(self, mock_client: TestClient):
+        headers = {
+            "X-Gitlab-Global-User-Id": GLOBAL_USER_ID,
+            "Authorization": "Bearer 12345",
+            "X-Gitlab-Authentication-Type": "oidc",
+            "X-Gitlab-Instance-Id": "1234",
+            "X-Gitlab-Realm": "self-managed",
+        }
+
+        response = mock_client.post("/code/user_access_token", headers=headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert _decode_token(response)[SELF_HOSTED_MODEL_FINGERPRINTS_CLAIM] == [
+            "ktTm_EwT6572WMstsyejVw"
+        ]

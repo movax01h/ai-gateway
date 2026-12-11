@@ -30,6 +30,11 @@ from lib.jwt.root_namespace import (
     root_namespace_id_from_claims_extra,
     root_namespace_id_from_header,
 )
+from lib.jwt.self_hosted_models import (
+    SELF_HOSTED_MODEL_FINGERPRINTS_CLAIM,
+    self_hosted_model_fingerprint,
+    self_hosted_model_fingerprints_from_claims_extra,
+)
 from lib.jwt.signing_key import load_signing_key
 from lib.jwt.user_identity import (
     GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM,
@@ -62,6 +67,7 @@ __all__ = [
     "MODEL_BOUNDARY_CLAIM",
     "MODEL_BOUNDARY_HEADER",
     "PAID_CREDIT_MODELS_ALLOWED_CLAIM",
+    "SELF_HOSTED_MODEL_FINGERPRINTS_CLAIM",
     "billing_subject_global_user_id_from_claims_extra",
     "billing_subject_id_from_claims_extra",
     "boundary_in_header",
@@ -81,6 +87,8 @@ __all__ = [
     "resolve_model_boundary",
     "root_namespace_id_from_claims_extra",
     "root_namespace_id_from_header",
+    "self_hosted_model_fingerprint",
+    "self_hosted_model_fingerprints_from_claims_extra",
     "subject_type_from_claims_extra",
     "subject_type_from_header",
     "trusted_instance_id",
