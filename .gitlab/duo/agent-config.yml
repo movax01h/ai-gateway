@@ -1,9 +1,9 @@
 # Agent environment config, see: https://docs.gitlab.com/user/duo_agent_platform/flows/execution/
-# All dependencies are installed in setup_script for reliability
 
-# Use minimal Python base image. #4330 switches this to the prebuilt duo-agent
-# image and replaces the install steps below with docker/agent/setup.sh.
-image: python:3.12.15-slim
+# The duo-agent image has main's tools and dependencies installed. The default
+# branch builds and publishes it (build:duo-agent-image in
+# .gitlab/ci/build.gitlab-ci.yml, from docker/agent/Dockerfile).
+image: registry.gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/duo-agent:main
 
 setup_script:
   # GitLab starts the agent session with `env -i` and an allowlist (see
@@ -19,65 +19,33 @@ setup_script:
   # below do not reach the session. To configure a tool for the session, write
   # its config file here (as the Ruby gem step below does).
 
-  # Install system dependencies
-  # Note: These cannot be cached in a Docker executor (container is fresh each
-  # run). To eliminate this step, consider switching to a custom image.
-  # npm is NOT installed via apt — mise-installed nodejs provides it.
-  - export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y --no-install-recommends
-    git
-    build-essential
-    libsqlite3-dev
-    curl
-    ca-certificates
-    libcurl4-openssl-dev
-    libexpat1-dev
-    gettext
-    libz-dev
-    libssl-dev
-    bubblewrap
-    socat
-    jq
-    ripgrep
-    unzip
-    ruby
-    ruby-dev
-    ruby-bundler
-  - apt-get clean
-  - rm -rf /var/lib/apt/lists/*
+  # Install the system packages, Poetry, the Python dependencies, the mise
+  # tools, protoc and the Sandbox Runtime. The duo-agent image already has
+  # them for main, so this applies only what the branch changes (see the
+  # header of docker/agent/setup.sh). Branches cut before the script existed
+  # run the image's copy.
+  #
+  # The sandbox can write only to the checkout and /tmp, so move the image's
+  # venv into the checkout and link /opt/venv back to it, for the #! lines of
+  # its console scripts. A .venv link to /opt/venv would be read-only in the
+  # session, and `poetry install` and Python's bytecode cache would fail. This
+  # file always comes from main, so the move also covers older branches whose
+  # setup.sh links .venv to /opt/venv: that script then finds .venv and only
+  # runs poetry sync. The line does nothing when the venv is already moved.
+  - 'if [ ! -e .venv ] && [ -d /opt/venv ] && [ ! -L /opt/venv ]; then moved=$(date +%s); mv /opt/venv .venv && ln -s "$PWD/.venv" /opt/venv && echo "duo-agent setup: python venv: moved /opt/venv into the checkout in $(($(date +%s) - moved))s"; fi'
+  - if [ -f docker/agent/setup.sh ]; then docker/agent/setup.sh; else /opt/agent/setup.sh; fi
+  # Put the mise tools' own bin directories on PATH. The shims alone fail
+  # outside the checkout (for example after `cd /tmp`), because a shim needs a
+  # .tool-versions in the current folder or a parent.
+  - eval "$(mise env -s bash)"
 
-  # Redirect tool caches into the project directory so they can be cached
-  # between runs. GitLab Runner only caches paths relative to the project dir.
-  - export POETRY_VERSION=2.3.1
-  - export POETRY_VIRTUALENVS_IN_PROJECT=true
-  - export POETRY_CACHE_DIR="$CI_PROJECT_DIR/.cache/pypoetry"
-  - export PIP_CACHE_DIR="$CI_PROJECT_DIR/.cache/pip"
-  - export MISE_DATA_DIR="$CI_PROJECT_DIR/.cache/mise/data"
-  - export MISE_CACHE_DIR="$CI_PROJECT_DIR/.cache/mise/cache"
+  # Keep the npm and Ruby gem downloads in the project directory so they can
+  # be cached between runs. GitLab Runner only caches paths relative to the
+  # project dir.
   - export NPM_CONFIG_CACHE="$CI_PROJECT_DIR/.cache/npm"
-  - export BUF_CACHE_DIR="$CI_PROJECT_DIR/.cache/buf"
   # The bundle install below writes to BUNDLE_USER_HOME. This export applies to
   # that setup step only: the session does not get it (see the note at the top).
   - export BUNDLE_USER_HOME="$CI_PROJECT_DIR/.cache/bundle-home"
-
-  # Install Poetry
-  - pip install "poetry==$POETRY_VERSION"
-
-  # Install Python dependencies
-  - poetry install --with test,lint --no-interaction --no-ansi
-
-  # Install mise and tools from .tool-versions needed for lefthook hooks.
-  # Only the minimum set is installed here; extend as needed (e.g. gcloud, ruby)
-  # if the agent requires more functionality like running the AI Gateway locally.
-  # Mise and its tool installations are cached between runs (see cache section).
-  - curl -sSL https://mise.run | sh
-  - export PATH="$HOME/.local/bin:$MISE_DATA_DIR/shims:$PATH"
-  # go and buf back the protobuf targets (gen-proto-go, lint-proto hook).
-  - mise install vale markdownlint-cli2 lefthook nodejs lychee go buf
-  - eval "$(mise env)"
-
-  # Pre-fetch protoc and the Go plugins: the session sandbox blocks the
-  # GitHub release download that gen-proto-go and gen-proto-node need.
-  - make bin/protoc gen-proto-go-install
 
   # Pre-fetch the tiktoken encoding: the session sandbox blocks the
   # openaipublic.blob.core.windows.net download that TikTokenCounter
@@ -94,10 +62,6 @@ setup_script:
 
   # Having lefthook here avoids problems with broken commits
   - lefthook install
-
-  # Install Anthropic Sandbox Runtime
-  - npm install -g @anthropic-ai/sandbox-runtime@0.0.77
-  - test -s "$(npm root -g)/@anthropic-ai/sandbox-runtime/package.json"
 
   # gVisor runner fleet: TEMPORARY, ported from
   # https://gitlab.com/gitlab-org/duo-workflow/default-docker-image/-/merge_requests/73
@@ -280,14 +244,15 @@ setup_script:
   - ruby --version && bundle --version
   - echo "Setup complete"
 
+# The image holds the Python venv and the mise tools, so the cache keeps only
+# the npm packages and the Ruby gems. Don't cache .venv/: setup moves the
+# image's venv there, and a restored copy would replace it.
 cache:
   key:
     files:
-      - poetry.lock
-      - pyproject.toml
-      - .tool-versions
+      - package-lock.json
+      - clients/ruby/Gemfile.lock
   paths:
-    - .venv/
     - node_modules/
     - .cache/
 

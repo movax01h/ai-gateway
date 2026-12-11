@@ -9,8 +9,7 @@
 #   the duo-agent image. Only the default branch publishes that image
 #   (build:duo-agent-image), so an MR can never change the image other
 #   sessions use.
-# - .gitlab/duo/agent-config.yml runs it at session start in the checkout
-#   (from #4330 on; until then agent-config.yml has its own install steps).
+# - .gitlab/duo/agent-config.yml runs it at session start in the checkout.
 #   When the branch changes a dependency (poetry.lock, .tool-versions, the
 #   protoc versions in the Makefile, or a version or package below), this run
 #   applies the difference on top of the main image. When it changes nothing,
@@ -39,8 +38,9 @@ if [ -z "$POETRY_VERSION" ]; then
 fi
 MISE_VERSION=v2026.6.9
 SRT_VERSION=0.0.77
-# The image's Python venv and protoc downloads. The checkout links or copies
-# them; see the Python and protoc steps.
+# The image's Python venv and protoc downloads. .gitlab/duo/agent-config.yml
+# moves the venv into the checkout before it runs this script, and the protoc
+# step copies the downloads.
 VENV_DIR=/opt/venv
 IMAGE_WORKDIR=/opt/agent
 MISE_TOOLS=(vale markdownlint-cli2 lefthook nodejs lychee go buf)
@@ -171,10 +171,9 @@ install_python_dependencies() {
         poetry sync --with test,lint --no-root --no-cache --no-interaction --no-ansi
         return
     fi
-    # Reuse the image's venv. On an image without one, poetry creates .venv.
-    if [ ! -e .venv ] && [ -d "$VENV_DIR" ]; then
-        ln -s "$VENV_DIR" .venv
-    fi
+    # In a session, agent-config.yml has already moved the image's venv to
+    # .venv: the move belongs to the session sandbox, so it lives there. When
+    # .venv doesn't exist, poetry creates it.
     poetry sync --with test,lint --no-interaction --no-ansi
 }
 
