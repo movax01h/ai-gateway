@@ -5,8 +5,8 @@ tool judges nothing: it adds up the scorer's ratings, applies the cap for what b
 list, so the same review always gives the same score. The feedback ends with the plan's own assumptions, copied as the
 planner wrote them, so the author finds everything to confirm in one place.
 
-The tool also returns the comment that announces the plan: the planner's text, followed by the score and what the
-feedback has. It always returns a result. A plan with no review, or with a review it can't read, gets the planner's
+The tool also returns the comment that announces the plan: the planner's text, followed by the readiness level and what
+the feedback has. It always returns a result. A plan with no review, or with a review it can't read, gets the planner's
 comment unchanged and no score, so the steps after it still write and announce the plan. The one case it refuses is a
 run with no plan at all, which has nothing to score, write or announce.
 
@@ -113,6 +113,12 @@ _SCORED_FIELDS = (
 _VERDICT_READY = "plan is ready"
 _VERDICT_NEEDS_REFINEMENT = "needs refinement"
 _VERDICT_INCOMPLETE = "incomplete"
+# The announcement names the readiness level of each verdict, not the score: the score stays in the widget.
+_READINESS_LEVELS = {
+    _VERDICT_READY: "High",
+    _VERDICT_NEEDS_REFINEMENT: "Medium",
+    _VERDICT_INCOMPLETE: "Low",
+}
 # Strings, because a router compares the text of the value with its route names.
 _REVISE = "revise"
 _PUBLISH = "publish"
@@ -314,14 +320,13 @@ def _where_to_read(work_item_url: str) -> str:
 
 
 def _readiness_note(
-    score: int,
     verdict: str,
     shown: List[_Point],
     assumptions: str,
     work_item_url: str,
 ) -> str:
-    """Return the lines that end the announcement: the score, what the review has, and where to read it."""
-    note = f"**Readiness score: {score} of {_MAX_SCORE} ({verdict}).**"
+    """Return the lines that end the announcement: the readiness level, what the review has, and where to read it."""
+    note = f"**Readiness: {_READINESS_LEVELS[verdict]} ({verdict}).**"
     blocking = sum(item.blocking for item in shown)
     non_blocking = len(shown) - blocking
     counted = _count(non_blocking, "non-blocking point") if non_blocking else ""
@@ -356,9 +361,10 @@ def readiness_verdict(
     Items that do not block cap the score inside the ready band: 95 for one, 90 for two, 85 for three or more.
     The feedback lists every blocking point, and points that do not block only while the list has fewer than three.
     The plan's assumptions are listed after the items and do not change the score. The announcement is the planner's
-    comment, followed by the score and what the feedback has, with a link to the readiness details panel of the
-    work item at `work_item_url`. `next_step` is "revise" when a blocking point is left, and `revision_feedback` lists every
-    point of the review for the reviser, blocking points first, when one of them blocks.
+    comment, followed by the readiness level (High, Medium or Low, not the score) and what the feedback has, with a
+    link to the readiness details panel of the work item at `work_item_url`. `next_step` is "revise" when a blocking
+    point is left, and `revision_feedback` lists every point of the review for the reviser, blocking points first,
+    when one of them blocks.
 
     Args:
         scorer: The scorer's ratings, its ruling on the falsifier's defect and its items.
@@ -403,7 +409,7 @@ def readiness_verdict(
     room = max(_MAX_FEEDBACK_ITEMS - len(blocking), 0)
     shown = blocking + non_blocking[:room]
     assumptions = _assumptions(plan)
-    note = _readiness_note(score, verdict, shown, assumptions, work_item_url)
+    note = _readiness_note(verdict, shown, assumptions, work_item_url)
     ratings = f"The ratings add up to {uncapped}"
 
     return {
@@ -474,8 +480,9 @@ class WorkplanReadinessVerdictInput(BaseModel):
     )
     announcement: Optional[str] = Field(
         default=None,
-        description="The planner's comment that announces the plan. It is returned with the score and what the "
-        "feedback has after it, or unchanged when the plan is not scored. Without it, a fixed line takes its place.",
+        description="The planner's comment that announces the plan. It is returned with the readiness level and what "
+        "the feedback has after it, or unchanged when the plan is not scored. Without it, a fixed line takes its "
+        "place.",
     )
     # Not `url`: target tool governance checks a GitLab write tool with a `url` argument before it runs, and this
     # tool writes nothing.
@@ -512,7 +519,7 @@ class WorkplanReadinessVerdict(DuoBaseTool):
         "blocking item, and lower when the scorer confirmed the falsifier's "
         "defect with repository evidence. It also returns the feedback list, "
         "followed by the assumptions of the plan, and the comment that "
-        "announces the plan with its score. A plan with no readable review "
+        "announces the plan with its readiness level. A plan with no readable review "
         'gets the comment unchanged and no score. `next_step` is "revise" when a '
         "blocking point is left, and `revision_feedback` then lists every "
         "point of the review, for a flow that revises the plan. With the reviser's answer "
@@ -562,7 +569,8 @@ class WorkplanReadinessVerdict(DuoBaseTool):
         if not plan or not plan.strip():
             raise ToolException(_NO_PLAN)
 
-        # Nor does it require the comment. Without one, the next step would post an empty comment, or only the score.
+        # Nor does it require the comment. Without one, the next step would post an empty comment, or only the readiness
+        # level.
         if not announcement or not announcement.strip():
             announcement = _NO_ANNOUNCEMENT
 
