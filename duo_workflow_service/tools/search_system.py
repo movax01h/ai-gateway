@@ -10,6 +10,7 @@ from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from contract import contract_pb2
+from duo_workflow_service.client_capabilities import client_owns_path_policy
 from duo_workflow_service.executor.action import _execute_action
 from duo_workflow_service.gitlab.url_parser import GitLabUrlParser
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
@@ -22,7 +23,7 @@ from duo_workflow_service.tools.filesystem import (
     DEFAULT_CONTEXT_EXCLUSIONS,
     _author_id,
     _format_no_matches_message,
-    validate_duo_context_exclusions,
+    validate_file_tool_path,
 )
 from lib.context import language_server_version
 
@@ -124,7 +125,7 @@ class Grep(DuoBaseTool):
     ) -> str:
         """Execute the standard grep command with the specified parameters."""
         search_directory = search_directory or "."
-        if ".." in search_directory:
+        if ".." in search_directory and not client_owns_path_policy():
             return "Searching above the current directory is not allowed"
 
         if search_directory not in ("", ".", "./"):
@@ -137,9 +138,9 @@ class Grep(DuoBaseTool):
                     [search_directory]
                 )
             try:
-                validate_duo_context_exclusions(search_directory)
+                validate_file_tool_path(search_directory)
             except ToolException:
-                # The denylist also rejects every absolute path.
+                # Without file_access_policy only; the denylist also rejects every absolute path.
                 self._log_refusal("denylisted_directory", search_directory)
                 raise
 
@@ -227,6 +228,9 @@ class Grep(DuoBaseTool):
         denylisted: bool = False,
     ) -> None:
         """Security event for a refused or filtered search; no contents or matched paths.
+
+        Under ``file_access_policy`` the path checks are skipped, so ``denylisted_directory`` never
+        fires and ``unfilterable_output`` is always a ``security.control`` event.
 
         Same shape as ``_log_write_denied_outside_allowlist``; the ``event_type`` values
         are provisional, pending a taxonomy agreed with Security Logging.
@@ -347,8 +351,9 @@ def _sends_headerless_snippets() -> bool:
 
 
 def _passes_default_exclusions(path: str) -> bool:
+    # Always True under file_access_policy: the client owns path policy.
     try:
-        validate_duo_context_exclusions(path)
+        validate_file_tool_path(path)
     except ToolException:
         return False
     return True

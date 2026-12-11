@@ -1,3 +1,4 @@
+import posixpath
 from pathlib import Path
 from typing import List
 
@@ -27,6 +28,16 @@ class FileExclusionPolicy:
 
         # Normalize path separators to forward slashes
         filename = str(Path(filename)).replace("\\", "/").lstrip("/")
+        # gitmatch raises on `..` segments, so resolve them first.
+        filename = posixpath.normpath(filename)
+        # Whether a path may leave the repository is not this class's call: the local
+        # file tools run `validate_file_tool_path` next, and the GitLab API only reaches
+        # repository files. Like an absolute path, the rest is matched so rules for any
+        # depth still apply.
+        while filename.startswith("../"):
+            filename = filename[3:]
+        if filename == "..":
+            return True
 
         # Use gitmatch to check if the file should be ignored
         return not self._matcher.match(filename)

@@ -2004,6 +2004,82 @@ async def test_execute_workflow_reports_task_ignoring_cancellation(
     assert [type(e) for e in logged] == [RuntimeError, TimeoutError]
 
 
+async def _start_workflow_and_drain(
+    mock_resolve_flow, mock_abstract_workflow_class, request_iterator, context, servicer
+):
+    workflow = mock_abstract_workflow_class.return_value
+    workflow.is_done = False
+    workflow.run = AsyncMock()
+    workflow.cleanup = AsyncMock()
+    workflow.get_from_outbox = AsyncMock(
+        side_effect=[OutboxSignal.NO_MORE_OUTBOUND_REQUESTS]
+    )
+    mock_resolve_flow.return_value = ResolvedFlow(factory=mock_abstract_workflow_class)
+    result = servicer.ExecuteWorkflow(
+        request_iterator,
+        context,
+        internal_event_client=create_mock_internal_event_client(),
+    )
+    async for _ in result:
+        pass
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.log")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_logs_when_client_owns_path_policy(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_log,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+    client_owns_path_policy,
+):
+    start_workflow_client_event.startRequest.clientCapabilities[:] = [
+        "file_access_policy"
+    ]
+
+    async def request_iterator():
+        yield start_workflow_client_event
+
+    await _start_workflow_and_drain(
+        mock_resolve_flow,
+        mock_abstract_workflow_class,
+        request_iterator(),
+        mock_context,
+        servicer,
+    )
+
+    messages = [c.args[0] for c in mock_log.info.call_args_list]
+    assert any("Client owns file-path policy" in m for m in messages)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.log")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_does_not_log_path_policy_without_capability(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_log,
+    start_request_iterator,
+    mock_context,
+    servicer,
+):
+    await _start_workflow_and_drain(
+        mock_resolve_flow,
+        mock_abstract_workflow_class,
+        start_request_iterator,
+        mock_context,
+        servicer,
+    )
+
+    messages = [c.args[0] for c in mock_log.info.call_args_list]
+    assert not any("Client owns file-path policy" in m for m in messages)
+
+
 @pytest.mark.asyncio
 @patch("duo_workflow_service.server.AbstractWorkflow")
 @patch("duo_workflow_service.server.resolve_flow")

@@ -7,6 +7,7 @@ import pytest
 from langchain_core.tools import ToolException
 
 from duo_workflow_service.gitlab.gitlab_api import Project
+from duo_workflow_service.tools import filesystem, search_system
 from duo_workflow_service.tools.search_system import (
     ExtractLinesFromText,
     ExtractLinesFromTextInput,
@@ -1050,3 +1051,166 @@ def test_extract_lines_from_text_format_display_message():
     message = tool.format_display_message(input_data)
     expected_message = "Extract lines 3-7 from content"
     assert message == expected_message
+
+
+class TestGrepClientOwnsPathPolicy:
+    """DWS skips its path checks for a client declaring `file_access_policy`."""
+
+    snippets = (
+        "Found 2 matches across 2 files\n"
+        "/home/u/other/.env:1_1\ntoken=1\n"
+        "src/a.py:2_2\ntoken\n"
+    )
+
+    @staticmethod
+    def _tool(tool_class, response, exclusion_rules=None):
+        outbox = MagicMock()
+        outbox.put_action_and_wait_for_response = AsyncMock(
+            return_value=create_mock_client_event_with_response(response)
+        )
+        tool = tool_class()
+        tool.metadata = {
+            "outbox": outbox,
+            "project": Project(
+                id=1,
+                name="p",
+                description="p",
+                http_url_to_repo="http://example.com/repo.git",
+                web_url="http://example.com/repo",
+                languages=[],
+                exclusion_rules=exclusion_rules,
+            ),
+        }
+        return tool
+
+    @staticmethod
+    def _sent_directory(tool):
+        call = tool.metadata["outbox"].put_action_and_wait_for_response.call_args
+        return call[0][0].grep.search_directory
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    @pytest.mark.parametrize(
+        "directory", ["../other", "src/..", "/home/u/other", ".ssh", "src"]
+    )
+    async def test_on_sends_directory_verbatim_and_logs_nothing(
+        self, tool_class, directory
+    ):
+        tool = self._tool(tool_class, "src/a.py:1_1\ntoken\n")
+
+        with (
+            patch.object(search_system, "_security_log") as grep_log,
+            patch.object(filesystem, "_security_log") as file_log,
+        ):
+            await tool._arun(keywords="token", search_directory=directory)
+
+        assert self._sent_directory(tool) == directory
+        grep_log.info.assert_not_called()
+        file_log.info.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    @pytest.mark.parametrize("directory", ["../other", "src/..", "/home/u/../other"])
+    async def test_on_dotdot_works_with_project_exclusions(self, tool_class, directory):
+        output = (
+            "Found 3 matches across 3 files\n"
+            "../other/a.py:1_1\ntoken\n"
+            "../other/key.pem:2_2\ntoken\n"
+            "src/../secrets/b.py:3_3\ntoken\n"
+        )
+        tool = self._tool(tool_class, output, ["secrets/**", "*.pem"])
+
+        result = await tool._arun(keywords="token", search_directory=directory)
+
+        assert self._sent_directory(tool) == directory
+        assert "../other/a.py" in result
+        assert "key.pem" not in result
+        assert "secrets/b.py" not in result
+        assert search_system._HIDDEN_NOTE in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    async def test_off_refuses_dotdot(self, tool_class):
+        tool = self._tool(tool_class, "")
+
+        result = await tool._arun(keywords="token", search_directory="../other")
+
+        assert result == "Searching above the current directory is not allowed"
+        tool.metadata["outbox"].put_action_and_wait_for_response.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    async def test_off_refuses_absolute_directory(self, tool_class):
+        tool = self._tool(tool_class, "")
+
+        with pytest.raises(ToolException, match="Not accessing invalid path"):
+            await tool._arun(keywords="token", search_directory="/home/u/other")
+
+        tool.metadata["outbox"].put_action_and_wait_for_response.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    async def test_on_keeps_outside_snippets(self, tool_class):
+        tool = self._tool(tool_class, self.snippets)
+
+        result = await tool._arun(keywords="token", search_directory="/home/u/other")
+
+        assert result == self.snippets
+        assert search_system._HIDDEN_NOTE not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    async def test_off_drops_outside_snippets(self, tool_class):
+        tool = self._tool(tool_class, self.snippets)
+
+        result = await tool._arun(keywords="token")
+
+        assert "/home/u/other/.env" not in result
+        assert search_system._HIDDEN_NOTE in result
+
+    unparsed_output = "src/a.py:1_000\n/home/u/other/b.py:token\n"
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    @pytest.mark.parametrize("lsp_version", [None], indirect=True)
+    async def test_on_keeps_unparsed_output_with_absolute_path(
+        self, lsp_version, tool_class
+    ):
+        tool = self._tool(tool_class, self.unparsed_output)
+
+        result = await tool._arun(keywords="token")
+
+        assert result == self.unparsed_output
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    @pytest.mark.parametrize("lsp_version", [None], indirect=True)
+    async def test_off_refuses_unparsed_output_with_absolute_path(
+        self, lsp_version, tool_class
+    ):
+        tool = self._tool(tool_class, self.unparsed_output)
+
+        result = await tool._arun(keywords="token")
+
+        assert result == search_system._UNFILTERABLE_MESSAGE
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    async def test_on_project_exclusions_still_apply(self, tool_class):
+        output = (
+            "Found 2 matches across 2 files\n"
+            "/home/u/other/key.pem:1_1\ntoken\n"
+            "src/a.py:2_2\ntoken\n"
+        )
+        tool = self._tool(tool_class, output, ["*.pem"])
+
+        result = await tool._arun(keywords="token")
+
+        assert "key.pem" not in result
+        assert "src/a.py" in result
+        assert search_system._HIDDEN_NOTE in result

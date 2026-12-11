@@ -1,6 +1,8 @@
 # pylint: disable=too-many-public-methods,use-implicit-booleaness-not-comparison
 """Tests for FileExclusionPolicy class."""
 
+import pytest
+
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.policies.file_exclusion_policy import FileExclusionPolicy
 
@@ -448,3 +450,52 @@ class TestFileExclusionPolicy:
 
         result = FileExclusionPolicy.format_llm_exclusion_message(blocked_files)
         assert result == ""
+
+
+DOTDOT_RULES = ["secrets/**", "*.pem"]
+
+
+def _dotdot_policy():
+    return FileExclusionPolicy(
+        Project(
+            id=1,
+            name="test-project",
+            description="Test project",
+            http_url_to_repo="http://example.com/repo.git",
+            web_url="http://example.com/repo",
+            languages=[],
+            exclusion_rules=DOTDOT_RULES,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "path,allowed",
+    [
+        ("src/../secrets/key.txt", False),
+        ("/src/../secrets/key.txt", False),
+        ("a/b/../key.pem", False),
+        ("src/../lib/a.py", True),
+        ("src/./a.py", True),
+    ],
+)
+def test_paths_with_dotdot_inside_the_repository_are_resolved(path, allowed):
+    assert _dotdot_policy().is_allowed(path) is allowed
+
+
+@pytest.mark.parametrize(
+    "path,allowed",
+    [
+        ("..", True),
+        ("../", True),
+        ("../..", True),
+        ("../other/a.py", True),
+        ("../../other/.env", True),
+        ("../other/key.pem", False),
+        ("../secrets/x", False),
+        ("/home/u/../other/key.pem", False),
+    ],
+)
+def test_paths_outside_the_repository_match_the_rest(path, allowed):
+    """Whether a path may leave the repository is the path check's call, not this class's."""
+    assert _dotdot_policy().is_allowed(path) is allowed

@@ -14,7 +14,10 @@ from pydantic.json_schema import SkipJsonSchema
 
 from ai_gateway.models.v2._model_compat import current_model_supports_vision
 from contract import contract_pb2
-from duo_workflow_service.client_capabilities import is_client_capable
+from duo_workflow_service.client_capabilities import (
+    client_owns_path_policy,
+    is_client_capable,
+)
 from duo_workflow_service.entities.image_response import (
     image_response_to_blocks,
     supported_image_formats_display,
@@ -354,6 +357,30 @@ def _upload_owner_urls_supported() -> bool:
 def _strip_note_unless(tool: DuoBaseTool, note: str, enabled: bool) -> None:
     if not enabled:
         tool.description = tool.description.replace(note, "")
+
+
+def validate_file_tool_path(
+    file_path: str, allow_trusted_absolute: bool = False
+) -> None:
+    """Run `validate_duo_context_exclusions`, unless the client owns file-path policy.
+
+    Under `file_access_policy` the client decides which paths its file tools reach, so the denylist, the
+    absolute-path ban and the `..` ban are skipped. Project exclusions are checked separately.
+
+    Args:
+        file_path: The path the model passed to the tool.
+        allow_trusted_absolute: Passed to `validate_duo_context_exclusions` when DWS runs its
+            own checks. Set it only for read-only tools.
+
+    Raises:
+        ToolException: Without the capability, if `validate_duo_context_exclusions` refuses
+            the path. Never under the capability.
+    """
+    if client_owns_path_policy():
+        return
+    validate_duo_context_exclusions(
+        file_path, allow_trusted_absolute=allow_trusted_absolute
+    )
 
 
 def _gate_read_file_notes(tool: DuoBaseTool, image_note: str) -> None:
@@ -817,7 +844,7 @@ class ReadFile(DuoBaseTool):
         if upload is not None:
             return upload
 
-        validate_duo_context_exclusions(file_path, allow_trusted_absolute=True)
+        validate_file_tool_path(file_path, allow_trusted_absolute=True)
 
         try:
             response = await _execute_action_accepting_image(
@@ -906,7 +933,7 @@ class ReadFileChunked(DuoBaseTool):
         if upload is not None:
             return upload
 
-        validate_duo_context_exclusions(file_path, allow_trusted_absolute=True)
+        validate_file_tool_path(file_path, allow_trusted_absolute=True)
 
         try:
             response = await _execute_action_accepting_image(
@@ -961,7 +988,7 @@ class ReadFiles(DuoBaseTool):
         log = structlog.stdlib.get_logger("workflow")
 
         for file_path in file_paths:
-            validate_duo_context_exclusions(file_path, allow_trusted_absolute=True)
+            validate_file_tool_path(file_path, allow_trusted_absolute=True)
 
         result_dict = {}
 
@@ -1068,7 +1095,7 @@ class WriteFile(DuoBaseTool):
         if not FileExclusionPolicy.is_allowed_for_project(self.project, file_path):
             return FileExclusionPolicy.format_llm_exclusion_message([file_path])
 
-        validate_duo_context_exclusions(file_path)
+        validate_file_tool_path(file_path)
         if adds_redactions(contents, ""):
             logger.warning(
                 "write_refused_added_redaction",
@@ -1222,11 +1249,11 @@ class Mkdir(DuoBaseTool):
         return file_tool_calls(self.name, "write", [path])
 
     async def _execute(self, directory_path: str) -> str:
-        if ".." in directory_path:
-            return "Creating directories above the current directory is not allowed"
-
-        if not directory_path.startswith("./") and directory_path != ".":
-            directory_path = f"./{directory_path}"
+        if not client_owns_path_policy():
+            if ".." in directory_path:
+                return "Creating directories above the current directory is not allowed"
+            if not directory_path.startswith("./") and directory_path != ".":
+                directory_path = f"./{directory_path}"
 
         return await _execute_action(
             self.metadata,  # type: ignore
@@ -1294,7 +1321,7 @@ class EditFile(DuoBaseTool):
         if not FileExclusionPolicy.is_allowed_for_project(self.project, file_path):
             return FileExclusionPolicy.format_llm_exclusion_message([file_path])
 
-        validate_duo_context_exclusions(file_path)
+        validate_file_tool_path(file_path)
         if adds_redactions(new_str, old_str):
             logger.warning(
                 "write_refused_added_redaction",
@@ -1372,7 +1399,7 @@ class ListDir(DuoBaseTool):
         if not FileExclusionPolicy.is_allowed_for_project(self.project, directory):
             return FileExclusionPolicy.format_llm_exclusion_message([directory])
 
-        validate_duo_context_exclusions(directory)
+        validate_file_tool_path(directory)
 
         result = await _execute_action(
             self.metadata,  # type: ignore
