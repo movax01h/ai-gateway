@@ -4,9 +4,10 @@ Publishes two keys:
 
 - `final_answer`: the list of the finding dicts of every readable unit
     answer, flattened in unit order.
-- `coverage`: the per-stage counts (emitted/dispatched/completed/errored/unread)
-    and the stage's `unit_noun` and `stage_label`. `bl_write_sast_report` turns them into the
-    report's coverage sentences.
+- `coverage`: the per-stage counts
+    (emitted/dispatched/completed/errored/refused/unread, where `refused` is a
+    subset of `errored`) and the stage's `unit_noun` and `stage_label`.
+    `bl_write_sast_report` turns them into the report's coverage sentences.
 """
 
 import json
@@ -19,6 +20,7 @@ from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from duo_workflow_service.bl_security.findings import audit_clause_of, verdict_of
+from duo_workflow_service.errors.typing import ModelRefusalError
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.tool_output_manager import TruncationConfig
@@ -138,6 +140,16 @@ class BlCollectAndFlattenInput(BaseModel):
     )
 
 
+def _refused_count(results: List[Any]) -> int:
+    """Failed units whose `for_each_error` record (see `item_error_record`) is a model refusal."""
+    return sum(
+        1
+        for r in results
+        if isinstance(r, dict)
+        and (r.get("for_each_error") or {}).get("type") == ModelRefusalError.__name__
+    )
+
+
 class BlCollectAndFlatten(DuoBaseTool):
     name: str = "bl_collect_and_flatten"
     description: str = (
@@ -162,8 +174,12 @@ class BlCollectAndFlatten(DuoBaseTool):
         # full for_each results list, which can push a checkpoint delta over
         # the gRPC transport cap.
         results = getattr(args, "results", None)
-        count = len(results) if isinstance(results, list) else "?"
-        return f"Collecting and flattening {count} unit results"
+        if not isinstance(results, list):
+            return "Collecting and flattening ? unit results"
+        message = f"Collecting and flattening {len(results)} unit results"
+        if refused := _refused_count(results):
+            message += f"; {refused} skipped: the model refused to review them"
+        return message
 
     async def _execute(
         self,
@@ -210,6 +226,8 @@ class BlCollectAndFlatten(DuoBaseTool):
                 "dispatched": len(results),
                 "completed": succeeded,
                 "errored": failed,
+                # Failed units the model refused to review, a subset of `errored`.
+                "refused": min(_refused_count(results), failed),
                 "unread": succeeded - (len(read) - len(garbled)),
                 "unit_noun": unit_noun,
                 "stage_label": stage_label,
