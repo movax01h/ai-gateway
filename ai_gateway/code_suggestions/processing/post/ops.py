@@ -227,8 +227,12 @@ async def fix_end_block_errors(
     # Hypothesis 1: the suffix contains only one line.
     suffix_first_line = stripped_suffix
 
-    # Hypothesis 2: the suffix contains more than one line; this overrides Hypothesis 1
-    idx_suffix_new_line = suffix_first_line.strip().find("\n")
+    # Hypothesis 2: the suffix contains more than one line; this overrides Hypothesis 1.
+    # Search for the newline after the leading whitespace. An index from the
+    # stripped text cuts the suffix too early, and a whitespace-only needle
+    # matches the completion many times.
+    leading_whitespace_len = len(stripped_suffix) - len(stripped_suffix.lstrip())
+    idx_suffix_new_line = stripped_suffix.find("\n", leading_whitespace_len)
     if idx_suffix_new_line != -1:
         # Hypothesis confirmed: keep only the first line within the variable.
         suffix_first_line = suffix_first_line[:idx_suffix_new_line]
