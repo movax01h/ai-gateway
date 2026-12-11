@@ -38,6 +38,9 @@ spec:
   # with CPU only during requests is checked on staging.
   # Tracking issue: https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/issues/4353
   request_based_billing: false
+  region_overrides:
+    europe-west9:
+      request_based_billing: true
   scalability:
     min_instances: 8
     max_instances: 100
