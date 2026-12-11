@@ -14,7 +14,11 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
+from contract import contract_pb2
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
+from duo_workflow_service.agent_platform.v1.components.agent.nodes import (
+    tool_approval_request_node,
+)
 from duo_workflow_service.checkpointer.notifier import UserInterface
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.state import MessageTypeEnum
@@ -116,13 +120,16 @@ def _tool_call(messages: list[BaseMessage]) -> AIMessage:
     )
 
 
-def _tools_registry(tools: bool) -> Mock:
-    """A registry with no tool, or with `run_command`, which runs with no approval."""
+def _tools_registry(tools: bool, approvals: bool) -> Mock:
+    """A registry with no tool, or with `run_command`, which runs with no approval unless `approvals` is set."""
     registry = Mock(spec=ToolsRegistry)
     registry.mcp_tool_names.return_value = []
     registry.ask_listed_tool_names.return_value = set()
     registry.toolset.return_value = (
-        Toolset(pre_approved={"run_command"}, all_tools={"run_command": run_command})
+        Toolset(
+            pre_approved=set() if approvals else {"run_command"},
+            all_tools={"run_command": run_command},
+        )
         if tools
         else Toolset(pre_approved=set(), all_tools={})
     )
@@ -166,6 +173,8 @@ class ChatSession:
     requests: list[ChatRequest] = field(default_factory=list)
     # The task of the request that is running, for a test that stops it.
     running: Optional[asyncio.Task] = None
+    # Whether the tool waits for the user's approval before it runs.
+    approvals: bool = False
 
     async def request(
         self,
@@ -180,6 +189,7 @@ class ChatSession:
         faults: Optional[dict[int, str]] = None,
         holds: Optional[dict[int, asyncio.Event]] = None,
         additional_context: Optional[list[AdditionalContext]] = None,
+        approval: Optional[contract_pb2.Approval] = None,
     ) -> ChatRequest:
         """Run one request to its end.
 
@@ -194,6 +204,7 @@ class ChatSession:
             faults: What happens to the nth checkpoint save of the request, on a `MailboxRails`.
             holds: The nth checkpoint save of the request waits for its event, on a `MailboxRails`.
             additional_context: The envelopes the request brings.
+            approval: The user's decision on a tool approval, sent with the request.
         """
         model = ScriptedModel(
             responses=list(responses),
@@ -208,8 +219,13 @@ class ChatSession:
             # mark, and the call's own error ends the run.
             model.on_kill = lambda: setattr(self.rails, "dead", True)
         flow = template_chat_flow(
-            model, SESSION, toolset=["run_command"] if self.tools else []
+            model,
+            SESSION,
+            toolset=["run_command"] if self.tools else [],
+            approval=approval,
         )
+        if self.approvals:
+            flow._config.components[0]["require_tool_approval"] = True
         # The flow reads GitLab through the client its saver writes through.
         flow._http_client = cast(Any, self.rails)
         # Tool governance is not what these requests are about.
@@ -237,9 +253,15 @@ class ChatSession:
             ),
             patch(
                 "duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure",
-                AsyncMock(return_value=_tools_registry(self.tools)),
+                AsyncMock(return_value=_tools_registry(self.tools, self.approvals)),
             ),
             patch.object(UserInterface, "send_event", record_and_send),
+            # `run_command` is a plain tool with no text of its own for the approval card.
+            patch.object(
+                tool_approval_request_node,
+                "format_tool_display_message",
+                return_value="Run a command",
+            ),
         ):
             self.running = asyncio.ensure_future(flow.run(goal))
             if isinstance(self.rails, MailboxRails):

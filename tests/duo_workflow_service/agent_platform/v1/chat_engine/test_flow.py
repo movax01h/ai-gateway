@@ -30,6 +30,12 @@ from duo_workflow_service.agent_platform.v1.chat_engine.dispatch import (
 from duo_workflow_service.agent_platform.v1.chat_engine.graph_builder import (
     ChatGraphBuilder,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.nodes import (
+    tool_approval_fetch_node,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_approval_fetch_node import (
+    ToolApprovalFetchNode,
+)
 from duo_workflow_service.agent_platform.v1.components.base import BaseComponent
 from duo_workflow_service.agent_platform.v1.flows.base import Flow
 from duo_workflow_service.agent_platform.v1.flows.flow_config import (
@@ -95,6 +101,13 @@ _FLOW_CHANNELS = {
     "context": None,
 }
 _APPROVED = contract_pb2.Approval(approval=contract_pb2.Approval.Approved())
+_REJECTED = contract_pb2.Approval(
+    rejection=contract_pb2.Approval.Rejected(message="Not that one")
+)
+_REJECTION = (
+    "Tool execution was rejected by user. Do not proceed with this tool call. Consider alternative approaches or"
+    " ask the user for guidance."
+)
 # What LangGraph reads from a session's first input checkpoint: every reducer channel at its default.
 _NO_TURN: dict[str, Any] = {
     "conversation_history": {},
@@ -2074,3 +2087,120 @@ class TestEachKindOfEntryOnTheMailbox:
 
         assert "Retry it before sending a new message" in _rejection(flow)
         assert rails.list_calls() == 0
+
+
+async def _pauses_as_gates_did_before_they_asked_questions(
+    session: ChatSession,
+) -> None:
+    with patch.object(tool_approval_fetch_node, "uses_inbox", return_value=False):
+        await session.request("created", "list the files", respond=tool_then_done)
+
+
+async def _is_cut_off_as_its_gate_runs(session: ChatSession) -> None:
+    """The approval request's checkpoint is saved, and the pause never is.
+
+    A process that is killed there tells GitLab nothing more, so the session still reads as waiting for the approval.
+    The run loop here outlives the cut, and the `drop` it sends is not part of what is tested.
+    """
+
+    async def cut_off(*_args: Any, **_kwargs: Any) -> None:
+        raise BaseException("The process was killed.")
+
+    with patch.object(ToolApprovalFetchNode, "run", cut_off):
+        await session.request("created", "list the files", respond=tool_then_done)
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+@pytest.mark.parametrize(
+    "rails_class",
+    [InMemoryRails, GraphQLTipRails],
+    ids=["tip read over REST", "tip from the workflow config"],
+)
+class TestADecisionOnAnApprovalWhoseQuestionWasNeverRecorded:
+    """The session waits for a tool approval and holds no question for the decision to answer."""
+
+    @pytest.fixture(name="session")
+    def session_fixture(self, rails_class):
+        return ChatSession(rails_class(), tools=True, approvals=True)
+
+    @pytest.fixture(
+        name="first_turn",
+        params=[
+            _pauses_as_gates_did_before_they_asked_questions,
+            _is_cut_off_as_its_gate_runs,
+        ],
+        ids=["paused before gates asked questions", "cut off as the gate ran"],
+    )
+    def first_turn_fixture(self, request):
+        """Runs a first turn that stops at its approval gate with no question recorded."""
+        return request.param
+
+    @staticmethod
+    async def _reply(session, goal="", approval=None):
+        return await session.request(
+            "tool_call_approval_required",
+            goal,
+            respond=tool_then_done,
+            approval=approval,
+        )
+
+    @staticmethod
+    def _status(request) -> str:
+        return request.client_events[-1][FlowStateKeys.STATUS]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("goal", "approval"),
+        [("", _APPROVED), ("", _REJECTED), ("Use another command", None)],
+        ids=["an approval", "a rejection", "a typed message"],
+    )
+    async def test_the_reply_answers_nothing_and_the_gate_asks_again(
+        self, session, first_turn, goal, approval
+    ):
+        await first_turn(session)
+
+        asked_again = await self._reply(session, goal, approval)
+
+        # No tool ran and the model read nothing: the run went to its gate, which recorded its question and paused.
+        assert asked_again.last_error is None
+        assert asked_again.conversations() == []
+        assert (
+            self._status(asked_again) == WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED
+        )
+        assert session.rails.status_events[-2:] == [
+            "resume",
+            "require_tool_call_approval",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_approval_sent_again_runs_the_tool(self, session, first_turn):
+        await first_turn(session)
+        await self._reply(session, approval=_APPROVED)
+
+        answered = await self._reply(session, approval=_APPROVED)
+
+        assert answered.last_error is None
+        assert answered.conversations() == [["list the files", "", "ran ls"]]
+        assert self._status(answered) == WorkflowStatusEnum.IDLE
+        assert session.rails.status_events[-2:] == ["resume", "require_input"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("goal", "approval", "reason"),
+        [
+            ("", _REJECTED, "Not that one"),
+            ("Use another command", None, "Use another command"),
+        ],
+        ids=["a rejection", "a typed message"],
+    )
+    async def test_a_refusal_sent_again_reaches_the_model_and_the_tool_does_not_run(
+        self, session, first_turn, goal, approval, reason
+    ):
+        await first_turn(session)
+        await self._reply(session, goal, approval)
+
+        answered = await self._reply(session, goal, approval)
+
+        assert answered.last_error is None
+        assert answered.conversations() == [["list the files", "", _REJECTION, reason]]
+        assert self._status(answered) == WorkflowStatusEnum.IDLE

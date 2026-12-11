@@ -190,6 +190,11 @@ no resume value: the resume wakes the gates that wait, and each claims the answe
 finds none pauses again. A reply that answers no waiting question is refused, and the turn stays paused. The waiting
 component writes the USER UI log entry itself. What the wait does with the message stays the waiting component's.
 
+A session can wait at a gate with no question recorded. That happens when the gate paused before gates asked
+questions, or when the run was cut off after the gate's step was scheduled and before its pause was saved. A reply
+can't be resolved to a question then, so it answers nothing. The resume retries the run to its pauses, as it does for
+a reconnect, and the gate records its question and asks again. The reply is answered when it's sent again.
+
 The message in the inbox isn't kept in state, so it lasts only as long as its run. A run that ends before the agent
 renders it loses it, and a retry replays the turn without it.
 
