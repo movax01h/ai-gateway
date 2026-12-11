@@ -433,12 +433,11 @@ class TestDeterministicStepNode:
 
         await deterministic_step_node.run(workflow_state)
 
-        mock_logger.error.assert_called_once_with(
+        mock_logger.warning.assert_called_once_with(
             "Deterministic step tool execution failed",
             step="test_node",
             tool_name="test_tool",
             error_type="RuntimeError",
-            exception_class="RuntimeError",
             exc_info=True,
         )
 
