@@ -57,6 +57,7 @@ Billing behavior differs by deployment type:
 | SaaS | `get_llm_operations()` context variable | Real token counts and model metadata from LLM response |
 | Self-managed | `get_llm_operations()` context variable | Same as SaaS |
 | Self-hosted Duo | `SelfHostedLLMOperations.get_operations()` | LLM runs on customer infrastructure; flat-rate pricing — actual token counts are unavailable, so standardized placeholder values are used |
+| Self-hosted Code Suggestions | `SelfHostedLLMOperations.get_operations()` | Rails sends one billing signal to the Cloud DWS for each request before proxying it to the self-hosted AI Gateway |
 
 See [Further reading](#further-reading) for links to each deployment type's documentation.
 
@@ -95,5 +96,6 @@ See [Application Settings](../application_settings.md) for the full configuratio
 
 - [Technical Overview](technical_overview.md): `BillingEventsClient` and `BillingEventService` API reference, `BillingEvent` enum, event types table, local testing setup, and best practices.
 - [Self-Hosted DAP Usage Billing](self-hosted-dap.md): Architecture for billing in self-hosted Duo deployments.
+- [Self-hosted Code Suggestions usage billing](self-hosted-code-suggestions.md): How Rails bills Code Suggestions requests served by self-hosted models.
 - [Usage Quota](usage_quota.md): Per-consumer credit checks before billable operations execute, `UsageQuotaEvent` enum, and decorator usage for HTTP and gRPC.
 - [Internal Events](../internal_events.md): `InternalEventsClient` used for `usage_billing_event` correlation tracking.
