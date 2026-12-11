@@ -1,8 +1,7 @@
 # Base image for Duo agent sessions in this repository, for
-# .gitlab/duo/agent-config.yml (which switches to it in #4330). The image only
-# saves time: agent-config.yml runs docker/agent/setup.sh again in the
-# checkout, which applies any dependency change in the branch on top of this
-# image.
+# .gitlab/duo/agent-config.yml. The image only saves time: agent-config.yml
+# runs docker/agent/setup.sh again in the checkout, which applies any
+# dependency change in the branch on top of this image.
 FROM python:3.12.15-slim
 
 # The session keeps PATH, so the tools installed below stay on it.

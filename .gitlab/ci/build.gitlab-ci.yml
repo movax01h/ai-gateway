@@ -133,8 +133,7 @@ sign:model-gateway:
     - vendor/**/*
     - .gitlab/ci/build.gitlab-ci.yml
 
-# Publishes duo-agent:main, the image .gitlab/duo/agent-config.yml starts from
-# (from #4330 on).
+# Publishes duo-agent:main, the image .gitlab/duo/agent-config.yml starts from.
 # It runs on the default branch only, so an MR can never replace the image that
 # other sessions use. An MR does not need its own image: agent-config.yml runs
 # docker/agent/setup.sh in the checkout, which installs the MR's dependency
