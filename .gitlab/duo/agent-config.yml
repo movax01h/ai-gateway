@@ -5,6 +5,13 @@
 # .gitlab/ci/build.gitlab-ci.yml, from docker/agent/Dockerfile).
 image: registry.gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/duo-agent:main
 
+# The image holds a bare copy of main (see docker/agent/Dockerfile). A session
+# borrows its objects and fetches only the commits since the image was built,
+# instead of cloning the whole repository. When the path is missing, GitLab
+# clones the repository as before.
+git_strategy:
+  reference_repository_path: /opt/agent/ref.git
+
 setup_script:
   # GitLab starts the agent session with `env -i` and an allowlist (see
   # ee/lib/gitlab/duo_workflow/sandbox.rb in gitlab-org/gitlab). The session
