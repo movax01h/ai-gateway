@@ -165,6 +165,8 @@ build:duo-agent-image:
       docker buildx build \
         --pull \
         --file docker/agent/Dockerfile \
+        --build-arg REFERENCE_REPOSITORY_URL="${CI_PROJECT_URL}.git" \
+        --build-arg REFERENCE_COMMIT="${CI_COMMIT_SHA}" \
         --tag "${CI_REGISTRY_IMAGE}/duo-agent:${IMAGE_HASH}" \
         --tag "${BUILD_IMAGE}" \
         --push \
@@ -196,7 +198,12 @@ test:duo-agent-image:
     - .docker
   needs: []
   script:
-    - docker buildx build --pull --load --tag duo-agent:test --file docker/agent/Dockerfile .
+    # The MR's merge-result commit isn't on a branch, so the reference
+    # repository gets the main commit the MR is based on.
+    - docker buildx build --pull --load --tag duo-agent:test --file docker/agent/Dockerfile
+        --build-arg REFERENCE_REPOSITORY_URL="${CI_PROJECT_URL}.git"
+        --build-arg REFERENCE_COMMIT="${CI_MERGE_REQUEST_DIFF_BASE_SHA}"
+        .
     - CONTAINER="$(docker create --workdir /checkout duo-agent:test docker/agent/setup.sh)"
     - docker cp . "$CONTAINER:/checkout"
     - docker start --attach "$CONTAINER"
