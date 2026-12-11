@@ -88,6 +88,7 @@ from langchain_core.tools import BaseTool
 from langchain_core.utils import get_from_dict_or_env
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_core.utils.pydantic import TypeBaseModel, is_basemodel_subclass
+import litellm
 from litellm.types.utils import Delta
 from litellm.utils import get_valid_models
 from pydantic import BaseModel, Field, model_validator
@@ -483,6 +484,48 @@ def _convert_message_to_dict(message: BaseMessage) -> dict:
 
 
 _OPENAI_MODELS = get_valid_models(custom_llm_provider="openai")
+
+# Providers where litellm maps "required" but mishandles "any": it passes "any" to an
+# endpoint that rejects it (OpenAI-compatible), or rejects or drops it (Bedrock).
+# vertex_ai and anthropic stay out: litellm drops "any" for Claude there, and "required"
+# would break Claude models that reject forced tool use, which work today. Gemini on
+# vertex_ai rejects "any" and relies on the gpt-3.5-turbo name fallback below.
+TOOL_CHOICE_REQUIRED_PROVIDERS = frozenset(
+    {"openai", "custom_openai", "azure", "bedrock", "bedrock_mantle", "hosted_vllm"}
+)
+
+
+def adjust_tool_choice(
+    tool_choice: Any, model: Optional[str], custom_llm_provider: Optional[str]
+) -> Any:
+    """Map "any" to "required" where litellm mishandles "any".
+
+    Self-hosted families set the model to a family placeholder (`gpt`, `llama3`, ...)
+    or to the default `gpt-3.5-turbo` (general, claude_3, gemini). The name check
+    keeps "required" for the default (Vertex Gemini rejects "any"). The provider
+    rule covers the rest.
+
+    Args:
+        tool_choice: The tool_choice value to bind.
+        model: The model name, which may be a self-hosted family placeholder such as `gpt`.
+        custom_llm_provider: The LiteLLM provider, if one was set explicitly.
+
+    Returns:
+        "required" when tool_choice is "any" and the model name is an OpenAI or Azure
+        name, or the provider is in TOOL_CHOICE_REQUIRED_PROVIDERS. Otherwise
+        tool_choice unchanged, including when LiteLLM cannot resolve the provider.
+    """
+    if tool_choice != "any" or not model:
+        return tool_choice
+    if "azure" in model or model in _OPENAI_MODELS:
+        return "required"
+    try:
+        _, provider, _, _ = litellm.get_llm_provider(
+            model=model, custom_llm_provider=custom_llm_provider
+        )
+    except litellm.exceptions.BadRequestError:
+        return tool_choice
+    return "required" if provider in TOOL_CHOICE_REQUIRED_PROVIDERS else tool_choice
 
 
 class ChatLiteLLM(BaseChatModel):
@@ -996,19 +1039,12 @@ class ChatLiteLLM(BaseChatModel):
 
         formatted_tools = [convert_to_openai_tool(tool) for tool in tools]
 
-        # In case of openai if tool_choice is `any` or if bool has been provided we
-        # change it to `required` as that is supported by openai.
-        if (
-            (self.model is not None and "azure" in self.model)
-            or (self.model_name is not None and "azure" in self.model_name)
-            or (self.model is not None and self.model in _OPENAI_MODELS)
-            or (self.model_name is not None and self.model_name in _OPENAI_MODELS)
-        ) and (tool_choice == "any" or isinstance(tool_choice, bool)):
-            tool_choice = "required"
-        # If tool_choice is bool apart from openai we make it `any`
-        elif isinstance(tool_choice, bool):
+        if isinstance(tool_choice, bool):
             tool_choice = "any"
-        elif isinstance(tool_choice, dict):
+        tool_choice = adjust_tool_choice(
+            tool_choice, self.model_name or self.model, self.custom_llm_provider
+        )
+        if isinstance(tool_choice, dict):
             tool_names = [
                 formatted_tool["function"]["name"] for formatted_tool in formatted_tools
             ]

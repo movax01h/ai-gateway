@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Optional
 from unittest.mock import MagicMock, call, patch
 
+import litellm
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
@@ -35,6 +36,7 @@ from ai_gateway.models.v2._model_compat import (
     strip_image_blocks_for_non_vision_model,
 )
 from ai_gateway.models.v2.chat_litellm import ChatLiteLLM
+from ai_gateway.vendor.langchain_litellm.litellm import TOOL_CHOICE_REQUIRED_PROVIDERS
 from lib.context import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
@@ -1744,4 +1746,49 @@ class TestShippedCatalogueVisionVerdicts:
         assert verdict in allowed, (
             f"{identifier}: flag+litellm say {verdict!r}, expected {expected!r} "
             f"(model={model!r}, provider={provider!r})"
+        )
+
+
+# LiteLLM providers that keep tool_choice="any". A new provider in models.yml must be
+# added here or to TOOL_CHOICE_REQUIRED_PROVIDERS.
+_TOOL_CHOICE_ANY_PROVIDERS = frozenset({"anthropic", "fireworks_ai", "vertex_ai"})
+
+
+def _shipped_litellm_providers() -> dict[str, str]:
+    """Map each LiteLLM chat model in models.yml to its resolved provider.
+
+    Self-hosted families have no provider here: the customer identifier sets it at run time.
+    """
+    providers = {}
+    for identifier, definition in (
+        ModelSelectionConfig.instance().get_llm_definitions().items()
+    ):
+        params = definition.params
+        if (
+            definition.model_class_provider != ModelClassProvider.LITE_LLM
+            or not params.model
+        ):
+            continue
+        try:
+            _, provider, _, _ = litellm.get_llm_provider(
+                model=params.model,
+                custom_llm_provider=getattr(params, "custom_llm_provider", None),
+            )
+        except litellm.exceptions.BadRequestError:
+            continue
+        providers[identifier] = provider
+    return providers
+
+
+class TestShippedLiteLLMToolChoiceProviders:
+    @pytest.mark.parametrize("identifier", sorted(_shipped_litellm_providers()))
+    def test_provider_is_classified(self, identifier):
+        provider = _shipped_litellm_providers()[identifier]
+
+        assert (
+            provider in TOOL_CHOICE_REQUIRED_PROVIDERS | _TOOL_CHOICE_ANY_PROVIDERS
+        ), (
+            f"{identifier}: provider {provider!r} is not classified. Add it to "
+            "TOOL_CHOICE_REQUIRED_PROVIDERS if litellm maps tool_choice='required' but "
+            "mishandles 'any', else to _TOOL_CHOICE_ANY_PROVIDERS."
         )
