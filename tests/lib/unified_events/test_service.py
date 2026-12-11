@@ -1,6 +1,7 @@
 """Tests for UnifiedEventService."""
 
 import threading
+import time
 import uuid
 from datetime import datetime
 from unittest.mock import Mock, patch
@@ -664,6 +665,200 @@ class TestUnifiedEventServiceTrackResult:
         mock_session.post.side_effect = requests.ConnectionError("down")
 
         assert service.track("request_duo_chat") is None
+
+
+class TestUnifiedEventServiceShutdown:
+    """Shutdown flushes queued posts, then drains the proxy, best-effort."""
+
+    @staticmethod
+    def _session(events_status=202, drain_status=204, drain_error=None):
+        session = Mock()
+
+        def post(url, *args, **kwargs):
+            if url.endswith("/v1/drain"):
+                if drain_error is not None:
+                    raise drain_error
+                return Mock(status_code=drain_status, text="")
+            return Mock(status_code=events_status, text="")
+
+        session.post.side_effect = post
+        return session
+
+    def test_disabled_shutdown_is_a_noop(self):
+        session = self._session()
+        svc = UnifiedEventService()
+        svc._session = session
+
+        svc.shutdown()
+
+        session.post.assert_not_called()
+
+    def test_flushes_queued_event_before_returning(self, event_context, tracked_events):
+        session = self._session()
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+
+        svc.track("request_duo_chat")
+        svc.shutdown()
+
+        urls = [call.args[0] for call in session.post.call_args_list]
+        assert urls == [
+            f"{UnifiedEventService.DEFAULT_SIDECAR_URL}/v1/events",
+            f"{UnifiedEventService.DEFAULT_SIDECAR_URL}/v1/drain",
+        ]
+
+    def test_drain_runs_after_every_queued_event(self, event_context, tracked_events):
+        session = self._session()
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+
+        svc.track("first_event")
+        svc.track("second_event")
+        svc.shutdown()
+
+        urls = [call.args[0] for call in session.post.call_args_list]
+        assert len(urls) == 3
+        assert urls[-1].endswith("/v1/drain")
+        assert all(url.endswith("/v1/events") for url in urls[:-1])
+
+    def test_second_shutdown_is_a_noop(self, event_context, tracked_events):
+        session = self._session()
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+
+        svc.track("request_duo_chat")
+        svc.shutdown()
+        first_call_count = session.post.call_count
+
+        svc.shutdown()
+
+        assert session.post.call_count == first_call_count
+
+    @pytest.mark.parametrize(
+        ("drain_error", "expected_event"),
+        [
+            (
+                requests.Timeout("drain timed out"),
+                "Timed out waiting for the sidecar to drain unified events",
+            ),
+            (
+                requests.ConnectionError("sidecar down"),
+                "Failed to drain unified events from sidecar",
+            ),
+        ],
+    )
+    def test_drain_request_error_is_logged_and_swallowed(
+        self, event_context, tracked_events, drain_error, expected_event
+    ):
+        session = self._session(drain_error=drain_error)
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+
+        with capture_logs() as logs:
+            svc.track("request_duo_chat")
+            svc.shutdown()
+
+        assert any(log.get("event") == expected_event for log in logs)
+
+    def test_drain_503_is_logged_and_swallowed(self, event_context, tracked_events):
+        session = self._session(drain_status=503)
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+
+        with capture_logs() as logs:
+            svc.track("request_duo_chat")
+            svc.shutdown()
+
+        assert any(
+            log.get("event") == "Sidecar did not drain unified events in time"
+            and log.get("status_code") == 503
+            for log in logs
+        )
+
+    def test_drain_unexpected_status_is_logged_and_swallowed(
+        self, event_context, tracked_events
+    ):
+        session = self._session(drain_status=500)
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+
+        with capture_logs() as logs:
+            svc.track("request_duo_chat")
+            svc.shutdown()
+
+        assert any(
+            log.get("event")
+            == "Sidecar returned an unexpected status draining unified events"
+            and log.get("status_code") == 500
+            for log in logs
+        )
+
+    def test_shutdown_is_bounded_when_a_send_hangs(self, event_context, tracked_events):
+        release = threading.Event()
+        session = Mock()
+
+        def post(url, *args, **kwargs):
+            if url.endswith("/v1/drain"):
+                return Mock(status_code=204, text="")
+            release.wait()
+            return Mock(status_code=202, text="")
+
+        session.post.side_effect = post
+
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+        svc.SHUTDOWN_FLUSH_TIMEOUT = 0.2
+
+        svc.track("request_duo_chat")
+        try:
+            started = time.monotonic()
+            with capture_logs() as logs:
+                svc.shutdown()
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            svc._executor.shutdown(wait=True)
+
+        assert elapsed < 2.0
+        assert session.post.call_args_list[-1].args[0].endswith("/v1/drain")
+        session.close.assert_not_called()
+        assert any(
+            log.get("event")
+            == "Unified events did not flush before the shutdown timeout"
+            for log in logs
+        )
+
+    def test_no_new_events_are_queued_after_shutdown(
+        self, event_context, tracked_events
+    ):
+        session = self._session()
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+
+        svc.shutdown()
+        result = svc.track("request_duo_chat")
+
+        assert result == ProxyRoutedFallbackReason.NOT_QUEUED
+        assert all(
+            not call.args[0].endswith("/v1/events")
+            for call in session.post.call_args_list
+        )
+
+    def test_session_close_error_is_logged_and_swallowed(
+        self, event_context, tracked_events
+    ):
+        session = self._session()
+        session.close.side_effect = RuntimeError("close boom")
+        svc = UnifiedEventService(enabled=True)
+        svc._session = session
+
+        with capture_logs() as logs:
+            svc.track("request_duo_chat")
+            svc.shutdown()
+
+        assert any(
+            log.get("event") == "Failed to close unified event session" for log in logs
+        )
 
 
 class TestUnifiedEventServiceCounter:

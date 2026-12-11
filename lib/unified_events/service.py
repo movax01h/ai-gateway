@@ -49,7 +49,10 @@ class UnifiedEventService:
 
     DEFAULT_SIDECAR_URL = "http://localhost:8130"
     ENDPOINT_PATH = "/v1/events"
+    DRAIN_PATH = "/v1/drain"
     REQUEST_TIMEOUT = (5.0, 10.0)  # requests' (connect, read) timeouts, in seconds
+    SHUTDOWN_FLUSH_TIMEOUT = 2.0
+    SHUTDOWN_DRAIN_TIMEOUT = 3.0
     MAX_SE_FIELD_LENGTH = 255
     MAX_PENDING_EVENTS = 1000
     STANDARD_FIELD_KWARGS = frozenset(EventContext.model_fields) - {
@@ -83,6 +86,7 @@ class UnifiedEventService:
             max_workers=1, thread_name_prefix="unified_events"
         )
         self._pending = threading.BoundedSemaphore(self.MAX_PENDING_EVENTS)
+        self._shutting_down = False
 
     @property
     def enabled(self) -> bool:
@@ -114,7 +118,7 @@ class UnifiedEventService:
             use a reason to fall back to another path, so one must never be
             returned after a submit.
         """
-        if not self._enabled:
+        if not self._enabled or self._shutting_down:
             return ProxyRoutedFallbackReason.NOT_QUEUED
 
         try:
@@ -137,6 +141,41 @@ class UnifiedEventService:
                     error=str(e),
                 )
         return reason
+
+    def shutdown(self) -> None:
+        """Flush queued events and drain the proxy before the process exits.
+
+        Stops accepting new events, waits up to ``SHUTDOWN_FLUSH_TIMEOUT`` for
+        already-queued posts to reach the proxy, then asks the proxy to deliver
+        everything it has accepted via ``POST /v1/drain`` within
+        ``SHUTDOWN_DRAIN_TIMEOUT``. Both bounds stay well inside the platform's
+        shutdown grace period. Best-effort: it never raises and is a no-op when
+        the service is disabled, so a slow or failing proxy cannot hold up or
+        break shutdown. The HTTP session is closed only after a complete flush:
+        after a flush timeout a worker thread may still be sending on it.
+        """
+        if not self._enabled or self._shutting_down:
+            return
+
+        self._shutting_down = True
+        self._logger.info("Shutting down unified event service, flushing queued events")
+
+        flushed = self._flush_pending(self.SHUTDOWN_FLUSH_TIMEOUT)
+        if not flushed:
+            self._logger.warning(
+                "Unified events did not flush before the shutdown timeout",
+                timeout=self.SHUTDOWN_FLUSH_TIMEOUT,
+            )
+
+        self._drain_proxy(self.SHUTDOWN_DRAIN_TIMEOUT)
+
+        if not flushed:
+            return
+
+        try:
+            self._session.close()
+        except Exception as e:
+            self._logger.warning("Failed to close unified event session", error=str(e))
 
     def _track(
         self,
@@ -269,6 +308,59 @@ class UnifiedEventService:
                 response_body=_truncate(response.text),
             )
             self._count(event_name, UnifiedEventOutcome.REJECTED)
+
+    def _flush_pending(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for queued posts to finish.
+
+        Runs the executor's blocking shutdown on a helper thread so the wait is bounded. Returns True once every queued
+        post has run, or False when the timeout is reached first.
+        """
+        finished = threading.Event()
+
+        def _await_executor() -> None:
+            self._executor.shutdown(wait=True)
+            finished.set()
+
+        waiter = threading.Thread(
+            target=_await_executor, name="unified_events_shutdown", daemon=True
+        )
+        waiter.start()
+        return finished.wait(timeout)
+
+    def _drain_proxy(self, timeout: float) -> None:
+        """Ask the proxy to deliver everything it has accepted.
+
+        The proxy answers ``204`` once nothing is buffered or in flight, or ``503`` if it does not go quiet within its
+        own ``GITLAB_EVENTS_DRAIN_TIMEOUT``. A client-side timeout (this bound firing first), a ``503``, any other
+        request error, and any other status are each logged as their own outcome and swallowed, so a slow or failing
+        proxy never breaks shutdown.
+        """
+        url = f"{self._sidecar_url}{self.DRAIN_PATH}"
+        try:
+            response = self._session.post(url, timeout=timeout)
+        except requests.Timeout:
+            self._logger.warning(
+                "Timed out waiting for the sidecar to drain unified events",
+                timeout=timeout,
+            )
+            return
+        except requests.RequestException as e:
+            self._logger.warning(
+                "Failed to drain unified events from sidecar", error=str(e)
+            )
+            return
+
+        if response.status_code == 204:
+            self._logger.info("Unified events drained by sidecar")
+        elif response.status_code == 503:
+            self._logger.warning(
+                "Sidecar did not drain unified events in time", status_code=503
+            )
+        else:
+            self._logger.warning(
+                "Sidecar returned an unexpected status draining unified events",
+                status_code=response.status_code,
+            )
 
     def _build_event_construct(
         self,

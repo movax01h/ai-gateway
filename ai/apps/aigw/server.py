@@ -136,6 +136,14 @@ async def lifespan(app: FastAPI):
             "Failed to shutdown billing events client", error=str(e)
         )
     try:
+        await asyncio.to_thread(
+            container_application.internal_event.unified_event_service().shutdown
+        )
+    except Exception as e:
+        structlog.stdlib.get_logger("unified_event_service").warning(
+            "Failed to shutdown unified event service", error=str(e)
+        )
+    try:
         container_application.internal_event.client().shutdown()
     except Exception as e:
         structlog.stdlib.get_logger("internal_events_client").warning(
