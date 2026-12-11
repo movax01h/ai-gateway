@@ -193,3 +193,12 @@ def test_code_suggestions_is_not_enforced_by_default():
 def test_code_security_features_are_enforced(feature_qualified_name):
     assert is_billing_validation_enforced("enforce", feature_qualified_name)
     assert not is_billing_validation_enforced("log", feature_qualified_name)
+
+
+@pytest.mark.parametrize(
+    "feature_qualified_name",
+    ["ci_expert_agent", "ci_expert_agent/v1"],
+)
+def test_ci_expert_agent_is_enforced(feature_qualified_name):
+    assert is_billing_validation_enforced("enforce", feature_qualified_name)
+    assert not is_billing_validation_enforced("log", feature_qualified_name)
