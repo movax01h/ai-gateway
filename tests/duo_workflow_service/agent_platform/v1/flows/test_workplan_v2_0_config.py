@@ -1067,7 +1067,7 @@ class TestWorkplanV200StepsRun:
         }
         assert _bound(announce.await_args.kwargs, "announce") == {
             "url": URL,
-            "body": "@dev ready\n\n**Readiness score: 80 of 100 (plan is ready).** "
+            "body": "@dev ready\n\n**Readiness: High (plan is ready).** "
             "The review has 1 non-blocking point. To read them, open the "
             f"[readiness details panel]({URL}?show=readiness).",
             "internal": False,
@@ -1165,7 +1165,7 @@ class TestWorkplanV200StepsRun:
         assert _written(write)["readiness_score"] == 100
         assert _keys(publish) == ["draft"]
         assert announce.await_args.kwargs["body"] == (
-            "@dev draft\n\n**Readiness score: 100 of 100 (plan is ready).**"
+            "@dev draft\n\n**Readiness: High (plan is ready).**"
         )
 
     @pytest.mark.asyncio
@@ -1187,7 +1187,7 @@ class TestWorkplanV200StepsRun:
         assert written["readiness_score_feedback"] == ""
         assert _keys(publish) == ["revised"]
         assert announce.await_args.kwargs["body"] == (
-            "@dev drafted\n\n**Readiness score: 100 of 100 (plan is ready).**"
+            "@dev drafted\n\n**Readiness: High (plan is ready).**"
         )
 
     @pytest.mark.asyncio

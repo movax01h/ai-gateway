@@ -52,20 +52,24 @@ async def _run(
 class TestScore:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("dimensions", "score", "verdict"),
+        ("dimensions", "score", "verdict", "level"),
         [
-            (_dimensions(), 100, "plan is ready"),
-            (_dimensions(15, coverage=20), 80, "plan is ready"),
-            (_dimensions(15), 75, "needs refinement"),
-            (_dimensions(10, coverage=0), 40, "needs refinement"),
-            (_dimensions(5, coverage=15), 35, "incomplete"),
-            (_dimensions(0), 0, "incomplete"),
+            (_dimensions(), 100, "plan is ready", "High"),
+            (_dimensions(15, coverage=20), 80, "plan is ready", "High"),
+            (_dimensions(15), 75, "needs refinement", "Medium"),
+            (_dimensions(10, coverage=0), 40, "needs refinement", "Medium"),
+            (_dimensions(5, coverage=15), 35, "incomplete", "Low"),
+            (_dimensions(0), 0, "incomplete", "Low"),
         ],
     )
-    async def test_score_is_the_sum_of_the_dimensions(self, dimensions, score, verdict):
-        result = await _run(_scorer(dimensions), NO_DEFECT)
+    async def test_score_is_the_sum_of_the_dimensions(
+        self, dimensions, score, verdict, level
+    ):
+        result = await _run(_scorer(dimensions), NO_DEFECT, PLAN, "@dev")
 
         assert (result["score"], result["verdict"]) == (score, verdict)
+        # The comment names the level of the verdict, never the score.
+        assert result["announcement"] == f"@dev\n\n**Readiness: {level} ({verdict}).**"
 
     @pytest.mark.asyncio
     async def test_the_result_of_a_scored_plan(self):
@@ -85,7 +89,7 @@ class TestScore:
             "unscored": None,
             "revision_feedback": "",
             "feedback": "1. **non-blocking** Name the file.",
-            "announcement": "@dev ready\n\n**Readiness score: 95 of 100 (plan is ready).** "
+            "announcement": "@dev ready\n\n**Readiness: High (plan is ready).** "
             "The review has 1 non-blocking point. "
             "To read them, open the readiness details panel.",
         }
@@ -691,7 +695,7 @@ class TestRevision:
         # The assumptions of the plan that was scored.
         assert result["feedback"] == "**Assumptions**\n\n- Revised."
         assert result["announcement"] == (
-            "@dev revised\n\n**Readiness score: 75 of 100 (needs refinement).** "
+            "@dev revised\n\n**Readiness: Medium (needs refinement).** "
             "The review lists the plan's assumptions. "
             "To read them, open the readiness details panel."
         )
@@ -863,7 +867,7 @@ class TestAnnouncement:
             pytest.param(
                 [BLOCKING, {"text": "Name the file."}, {"text": "Name the test."}],
                 ASSUMING,
-                "**Readiness score: 75 of 100 (needs refinement).** The review found "
+                "**Readiness: Medium (needs refinement).** The review found "
                 "1 blocking point to resolve before an implementer starts, plus "
                 f"2 non-blocking points and the plan's assumptions. {READ}",
                 id="blocking_and_non_blocking_points_and_assumptions",
@@ -871,7 +875,7 @@ class TestAnnouncement:
             pytest.param(
                 [BLOCKING, BLOCKING],
                 ASSUMING,
-                "**Readiness score: 75 of 100 (needs refinement).** The review found "
+                "**Readiness: Medium (needs refinement).** The review found "
                 "2 blocking points to resolve before an implementer starts, plus "
                 f"the plan's assumptions. {READ}",
                 id="blocking_points_with_assumptions",
@@ -879,35 +883,35 @@ class TestAnnouncement:
             pytest.param(
                 [BLOCKING],
                 PLAN,
-                "**Readiness score: 75 of 100 (needs refinement).** The review found "
+                "**Readiness: Medium (needs refinement).** The review found "
                 f"1 blocking point to resolve before an implementer starts. {READ}",
                 id="blocking_point_only",
             ),
             pytest.param(
                 [{"text": "Name the file."}],
                 ASSUMING,
-                "**Readiness score: 95 of 100 (plan is ready).** The review has "
+                "**Readiness: High (plan is ready).** The review has "
                 f"1 non-blocking point and lists the plan's assumptions. {READ}",
                 id="non_blocking_point_and_assumptions",
             ),
             pytest.param(
                 [{"text": "Name the file."}, {"text": "Name the test."}],
                 PLAN,
-                "**Readiness score: 90 of 100 (plan is ready).** The review has "
+                "**Readiness: High (plan is ready).** The review has "
                 f"2 non-blocking points. {READ}",
                 id="non_blocking_points_only",
             ),
             pytest.param(
                 [],
                 ASSUMING,
-                "**Readiness score: 100 of 100 (plan is ready).** The review lists "
+                "**Readiness: High (plan is ready).** The review lists "
                 f"the plan's assumptions. {READ}",
                 id="assumptions_only",
             ),
             pytest.param(
                 [],
                 PLAN,
-                "**Readiness score: 100 of 100 (plan is ready).**",
+                "**Readiness: High (plan is ready).**",
                 id="empty_feedback",
             ),
         ],
@@ -928,7 +932,7 @@ class TestAnnouncement:
         result = await _run(_scorer(items=items), NO_DEFECT, PLAN, "@dev ready")
 
         assert result["announcement"] == (
-            "@dev ready\n\n**Readiness score: 85 of 100 (plan is ready).** The review "
+            "@dev ready\n\n**Readiness: High (plan is ready).** The review "
             f"has 3 non-blocking points. {self.READ}"
         )
 
@@ -963,7 +967,7 @@ class TestAnnouncement:
         result = await _run(_scorer(), NO_DEFECT, PLAN, "@dev", URL)
 
         assert result["announcement"] == (
-            "@dev\n\n**Readiness score: 100 of 100 (plan is ready).**"
+            "@dev\n\n**Readiness: High (plan is ready).**"
         )
 
     @pytest.mark.asyncio
@@ -973,8 +977,7 @@ class TestAnnouncement:
         [
             pytest.param(
                 _scorer(),
-                "The Workplan is drafted.\n\n"
-                "**Readiness score: 100 of 100 (plan is ready).**",
+                "The Workplan is drafted.\n\n**Readiness: High (plan is ready).**",
                 id="scored",
             ),
             pytest.param(None, "The Workplan is drafted.", id="unscored"),
