@@ -1016,6 +1016,19 @@ class ModelSelectionConfig:
                 for feature in features
                 if feature not in feature_settings
             )
+
+        # The Duo Workflow Service serves a flat-rate flow the models of the one feature in its entry.
+        # lib.billing_events imports this module, so import it here.
+        from lib.billing_events import (  # pylint: disable=import-outside-toplevel
+            BILL_ONCE_PER_WORKFLOW_FEATURES,
+        )
+
+        flows = self.get_flow_features()
+        errors.extend(
+            f"Flat-rate flow '{flow}' must list exactly one feature in the flows map"
+            for flow in sorted(BILL_ONCE_PER_WORKFLOW_FEATURES)
+            if len(flows.get(flow, ())) != 1
+        )
         return errors
 
     def _validate_default_models_are_selectable(

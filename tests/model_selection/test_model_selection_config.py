@@ -118,6 +118,16 @@ def empty_model_restrictions(request):
         )
 
 
+@pytest.fixture(autouse=True)
+def no_flat_rate_flows():
+    """Expect no flat-rate flow in the flows map of the test catalogs.
+
+    tests/duo_workflow_service/test_model_scope.py checks the flat-rate flows of the shipped catalog.
+    """
+    with patch("lib.billing_events.BILL_ONCE_PER_WORKFLOW_FEATURES", frozenset()):
+        yield
+
+
 @pytest.mark.usefixtures("mock_fs")
 def test_load_llm_definitions(selection_config):
     assert selection_config.get_llm_definitions() == {
@@ -980,6 +990,38 @@ def test_validate_rejects_invalid_flow_features(selection_config, fs: FakeFilesy
         "Flow 'unknown_flow' in the flows map lists 'not_a_feature', which is not a feature setting"
         in error_message
     )
+
+
+def test_validate_rejects_a_flat_rate_flow_without_one_feature(
+    selection_config, fs: FakeFilesystem
+):
+    _create_config_with_flows(
+        fs,
+        """
+        flows:
+          my_flow: [test_config]
+          two_feature_flow: [test_config, other_config]
+        """,
+    )
+
+    with (
+        patch(
+            "lib.billing_events.BILL_ONCE_PER_WORKFLOW_FEATURES",
+            frozenset({"my_flow", "missing_flow", "two_feature_flow"}),
+        ),
+        pytest.raises(ValueError) as excinfo,
+    ):
+        selection_config.validate()
+
+    assert (
+        "Flat-rate flow 'missing_flow' must list exactly one feature in the flows map"
+        in str(excinfo.value)
+    )
+    assert (
+        "Flat-rate flow 'two_feature_flow' must list exactly one feature in the flows map"
+        in str(excinfo.value)
+    )
+    assert "Flat-rate flow 'my_flow'" not in str(excinfo.value)
 
 
 # editorconfig-checker-enable
