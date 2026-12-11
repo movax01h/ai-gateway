@@ -151,21 +151,21 @@ class TestCap:
                 DEFECT,
                 [],
                 _dimensions(),
-                75,
-                "1 blocking point",
-                id="confirmed_without_evidence_counts_as_plausible",
+                95,
+                "1 non-blocking point",
+                id="confirmed_without_evidence_does_not_block",
             ),
             pytest.param(
-                {"ruling": "plausible"},
+                {"ruling": "plausible", "evidence": EVIDENCE},
                 DEFECT,
                 [],
                 _dimensions(),
                 75,
                 "1 blocking point",
-                id="plausible",
+                id="plausible_with_evidence",
             ),
             pytest.param(
-                {"ruling": "plausible"},
+                {"ruling": "plausible", "evidence": EVIDENCE},
                 DEFECT,
                 [],
                 _dimensions(10),
@@ -174,13 +174,31 @@ class TestCap:
                 id="plausible_below_the_cap",
             ),
             pytest.param(
+                {"ruling": "plausible"},
+                DEFECT,
+                [],
+                _dimensions(),
+                95,
+                "1 non-blocking point",
+                id="plausible_without_evidence_does_not_block",
+            ),
+            pytest.param(
                 {"ruling": "none"},
+                DEFECT,
+                [],
+                _dimensions(),
+                95,
+                "1 non-blocking point",
+                id="no_ruling_on_a_reported_defect_does_not_block",
+            ),
+            pytest.param(
+                {"ruling": "none", "evidence": EVIDENCE},
                 DEFECT,
                 [],
                 _dimensions(),
                 75,
                 "1 blocking point",
-                id="no_ruling_on_a_reported_defect_counts_as_plausible",
+                id="no_ruling_with_evidence_on_a_reported_defect",
             ),
             pytest.param(
                 {"ruling": "refuted", "evidence": EVIDENCE},
@@ -196,9 +214,9 @@ class TestCap:
                 DEFECT,
                 [],
                 _dimensions(),
-                75,
-                "1 blocking point",
-                id="refuted_without_evidence_counts_as_plausible",
+                95,
+                "1 non-blocking point",
+                id="refuted_without_evidence_does_not_block",
             ),
             pytest.param(
                 {"ruling": "confirmed", "evidence": EVIDENCE},
@@ -275,13 +293,22 @@ class TestCap:
             ),
             # Both.
             pytest.param(
-                {"ruling": "plausible"},
+                {"ruling": "plausible", "evidence": EVIDENCE},
                 DEFECT,
                 [BLOCKING],
                 _dimensions(),
                 75,
                 "2 blocking points",
                 id="unsettled_defect_and_a_blocking_item",
+            ),
+            pytest.param(
+                {"ruling": "plausible"},
+                DEFECT,
+                [BLOCKING],
+                _dimensions(),
+                75,
+                "1 blocking point",
+                id="unsettled_defect_without_evidence_and_a_blocking_item",
             ),
             pytest.param(
                 {"ruling": "confirmed", "evidence": EVIDENCE},
@@ -311,6 +338,7 @@ class TestCap:
 
 class TestFeedback:
     PROBLEM = "1. **blocking** The plan fixes the importer, not the exporter."
+    NOT_BLOCKING = "1. **non-blocking** The plan fixes the importer, not the exporter."
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -339,41 +367,64 @@ class TestFeedback:
                 id="confirmed_with_a_known_fix",
             ),
             pytest.param(
-                {"ruling": "plausible"},
+                {"ruling": "plausible", "evidence": f" {EVIDENCE} "},
                 DEFECT,
                 [
                     PROBLEM,
                     "    - **Verify first:** Export one project and compare the file.",
+                    f"    - **Evidence:** {EVIDENCE}",
                 ],
                 1,
-                id="plausible",
+                id="plausible_with_evidence",
+            ),
+            pytest.param(
+                {"ruling": "plausible"},
+                DEFECT,
+                [
+                    NOT_BLOCKING,
+                    "    - **Verify first:** Export one project and compare the file.",
+                ],
+                0,
+                id="plausible_without_evidence_does_not_block",
             ),
             pytest.param(
                 {"ruling": "confirmed", "evidence": ""},
                 DEFECT,
                 [
-                    PROBLEM,
+                    NOT_BLOCKING,
                     "    - **Verify first:** Export one project and compare the file.",
                 ],
-                1,
-                id="confirmed_without_evidence_counts_as_plausible",
+                0,
+                id="confirmed_without_evidence_does_not_block",
             ),
             pytest.param(
                 {"ruling": "none"},
                 DEFECT,
                 [
-                    PROBLEM,
+                    NOT_BLOCKING,
                     "    - **Verify first:** Export one project and compare the file.",
                 ],
-                1,
-                id="no_ruling_on_a_reported_defect_counts_as_plausible",
+                0,
+                id="no_ruling_on_a_reported_defect_does_not_block",
             ),
             pytest.param(
                 {"ruling": "plausible"},
                 {**DEFECT, "falsification": " "},
-                [PROBLEM],
-                1,
+                [NOT_BLOCKING],
+                0,
                 id="no_experiment",
+            ),
+            pytest.param(
+                {"ruling": "plausible", "evidence": EVIDENCE},
+                {**DEFECT, "falsification": " "},
+                [
+                    PROBLEM,
+                    "    - **Verify first:** The review named no experiment. "
+                    "Check whether the evidence shows the defect.",
+                    f"    - **Evidence:** {EVIDENCE}",
+                ],
+                1,
+                id="no_experiment_with_evidence_is_still_to_verify",
             ),
             pytest.param(
                 {"ruling": "confirmed", "evidence": EVIDENCE},
@@ -383,11 +434,12 @@ class TestFeedback:
                 id="a_confirmed_defect_with_no_description_names_its_class",
             ),
             pytest.param(
-                {"ruling": "plausible"},
+                {"ruling": "plausible", "evidence": EVIDENCE},
                 {**DEFECT, "defect": " "},
                 [
                     UNDESCRIBED,
                     "    - **Verify first:** Export one project and compare the file.",
+                    f"    - **Evidence:** {EVIDENCE}",
                 ],
                 1,
                 id="an_unsettled_defect_with_no_description_names_its_class",
@@ -403,11 +455,11 @@ class TestFeedback:
                 {"ruling": "refuted"},
                 DEFECT,
                 [
-                    PROBLEM,
+                    NOT_BLOCKING,
                     "    - **Verify first:** Export one project and compare the file.",
                 ],
-                1,
-                id="refuted_without_evidence_counts_as_plausible",
+                0,
+                id="refuted_without_evidence_does_not_block",
             ),
             pytest.param(
                 {"ruling": "refuted", "evidence": EVIDENCE}, DEFECT, [], 0, id="refuted"
@@ -546,13 +598,22 @@ class TestNextStep:
                 id="a_blocking_item",
             ),
             pytest.param(
-                {"ruling": "plausible"},
+                {"ruling": "plausible", "evidence": EVIDENCE},
                 DEFECT,
                 [],
                 "revise",
                 "1. **blocking** The plan fixes the importer, not the exporter.\n"
-                "    - **Verify first:** Export one project and compare the file.",
-                id="an_unsettled_defect",
+                "    - **Verify first:** Export one project and compare the file.\n"
+                f"    - **Evidence:** {EVIDENCE}",
+                id="an_unsettled_defect_with_evidence",
+            ),
+            pytest.param(
+                {"ruling": "plausible"},
+                DEFECT,
+                [],
+                "publish",
+                "",
+                id="an_unsettled_defect_without_evidence",
             ),
             pytest.param(
                 {"ruling": "confirmed", "evidence": EVIDENCE, "resolution": "Fix it."},

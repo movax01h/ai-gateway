@@ -66,7 +66,8 @@ _INCOMPLETE_SCORE = 40
 # One whose fix is not known is not a plan yet.
 _CAP_RESOLUTION_KNOWN = 50
 _CAP_RESOLUTION_UNKNOWN = 20
-# Any other blocking item, and a defect the scorer could not settle: the plan is not ready until it is dealt with.
+# Any other blocking item, and a defect the scorer could not settle but has evidence for: the plan is not ready
+# until it is dealt with.
 _CAP_BLOCKING = 75
 # Each item that does not block takes this much off the highest score the plan can get, for up to three of them.
 _NON_BLOCKING_ITEM_COST = 5
@@ -97,6 +98,12 @@ _NO_PLAN = (
 _NO_ANNOUNCEMENT = "The Workplan is drafted."
 _UNDESCRIBED_DEFECT = (
     "The review found a defect of class `{defect_class}` and did not describe it."
+)
+
+# The reviser reads a blocking point with no **Verify first** line as checked against the repository. This line
+# stands in for the experiment the falsifier did not give, so that an unsettled point never reads as checked.
+_NO_EXPERIMENT = (
+    "The review named no experiment. Check whether the evidence shows the defect."
 )
 
 # What only a scored plan has. An unscored result returns them as None.
@@ -154,7 +161,7 @@ class _Item(_ReviewModel):
 
 
 class _Point(NamedTuple):
-    """One entry of the feedback list: the problem, and for a blocking point what to do and the evidence."""
+    """One entry of the feedback list: the problem, whether it blocks, and what to do about it and the evidence."""
 
     problem: str
     blocking: bool
@@ -186,13 +193,17 @@ def _is_confirmed(claim: _Claim) -> bool:
 
 
 def _claim_point(falsifier: _Falsifier, claim: _Claim) -> Optional[_Point]:
-    """Return the blocking point for the falsifier's defect, when the scorer did not refute it.
+    """Return the point for the falsifier's defect, when the scorer did not refute it.
 
-    A defect the scorer could not settle blocks too: the plan is not ready until someone verifies it, so the point
-    carries the falsifier's experiment. A confirmed defect carries the scorer's fix, when it knows one, and its evidence.
+    A confirmed defect blocks, and carries the scorer's fix, when it knows one, and its evidence. A defect the scorer
+    could not settle carries the falsifier's experiment. Like an item, it blocks only with evidence: what the scorer
+    read that points to the defect. A doubt with nothing behind it is listed for the author and does not hold the
+    plan back. When it blocks and the falsifier gave no experiment, a fixed line stands in for the experiment: only a
+    confirmed defect is a blocking point with no **Verify first** line.
 
     Only a ruling of "refuted" with evidence clears a defect. A scorer that answers "none" to a reported defect did not
-    rule on it, and one that refutes it without evidence did not check it, so the defect counts as not settled.
+    rule on it, and one that confirms or refutes it without evidence did not check it, so the defect counts as not
+    settled.
 
     A defect with a class and no description keeps its point while there is something for the author to read: the
     scorer's evidence when it confirmed the defect, or the falsifier's experiment. The point then names the class. With
@@ -208,7 +219,12 @@ def _claim_point(falsifier: _Falsifier, claim: _Claim) -> Optional[_Point]:
         defect = _UNDESCRIBED_DEFECT.format(defect_class=falsifier.defect_class)
 
     if not _is_confirmed(claim):
-        return _Point(defect, True, [("Verify first", falsifier.falsification)])
+        evidence = claim.evidence.strip()
+        experiment = falsifier.falsification.strip()
+        if evidence and not experiment:
+            experiment = _NO_EXPERIMENT
+        details = [("Verify first", experiment), ("Evidence", evidence)]
+        return _Point(defect, bool(evidence), details)
 
     return _Point(
         defect, True, [("Fix", claim.resolution), ("Evidence", claim.evidence)]
@@ -281,8 +297,8 @@ def _one_line(text: str) -> str:
 def _feedback(shown: List[_Point], assumptions: str) -> str:
     """Return the points as an ordered Markdown list, then the plan's assumptions.
 
-    What to do about a blocking point and its evidence are labelled lines under it, indented four spaces so that they
-    also nest under a point numbered 10 or above. Each text is put on one line.
+    What to do about a point and its evidence are labelled lines under it, indented four spaces so that they also nest
+    under a point numbered 10 or above. Each text is put on one line.
     """
     lines = []
     for number, point in enumerate(shown, start=1):
@@ -352,7 +368,8 @@ def readiness_verdict(
     """Return the readiness score, its verdict, the feedback and the announcement for one review of a plan.
 
     A blocking item caps the score just below the ready band, whoever raised it. A defect the scorer confirmed with
-    evidence caps it lower. An item the scorer marks blocking needs evidence, and is listed as not blocking without it.
+    evidence caps it lower. A defect it could not settle, and an item it marks blocking, need evidence, and are listed
+    as not blocking without it.
     Items that do not block cap the score inside the ready band: 95 for one, 90 for two, 85 for three or more.
     The feedback lists every blocking point, and points that do not block only while the list has fewer than three.
     The plan's assumptions are listed after the items and do not change the score. The announcement is the planner's
@@ -510,7 +527,8 @@ class WorkplanReadinessVerdict(DuoBaseTool):
         "the scorer's ratings, capped by the feedback items of the review: "
         "a little for items that do not block, below the ready band for a "
         "blocking item, and lower when the scorer confirmed the falsifier's "
-        "defect with repository evidence. It also returns the feedback list, "
+        "defect with repository evidence. A defect the scorer could not settle "
+        "blocks only when the scorer gives evidence for it. It also returns the feedback list, "
         "followed by the assumptions of the plan, and the comment that "
         "announces the plan with its score. A plan with no readable review "
         'gets the comment unchanged and no score. `next_step` is "revise" when a '

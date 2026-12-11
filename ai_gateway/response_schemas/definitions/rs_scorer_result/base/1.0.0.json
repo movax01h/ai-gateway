@@ -88,7 +88,7 @@
                 },
                 "evidence": {
                     "type": "string",
-                    "description": "The one thing you read that settles the ruling, quoted or named exactly, with no explanation. At most 200 characters. Required for 'confirmed' and 'refuted'. Empty otherwise."
+                    "description": "The one thing you read that settles the ruling, quoted or named exactly, with no explanation. At most 200 characters. Required for 'confirmed' and 'refuted'. For 'plausible', what you read that points to the defect without proving it: the defect blocks only with it, so leave it empty when you read nothing that does. Empty for 'none'."
                 },
                 "resolution": {
                     "type": "string",

@@ -927,13 +927,14 @@ prompts:
         ## Procedure
 
         1. Deal with every **blocking** point in <review>. A point with an
-          **Evidence** line was checked against the repository: change the
-          plan so that the point no longer holds, with the change its
-          **Fix** line names when it has one. A point with a **Verify
-          first** line is not settled: run its experiment with your read
-          tools. When the defect is real, change the plan. When it is not,
-          keep the plan and say under **Assumptions** what you read that
-          settles it.
+          **Evidence** line and no **Verify first** line was checked
+          against the repository: change the plan so that the point no
+          longer holds, with the change its **Fix** line names when it has
+          one. A point with a **Verify first** line is not settled, and its
+          **Evidence** line only points to the defect: run its experiment
+          with your read tools. When the defect is real, change the plan.
+          When it is not, keep the plan and say under **Assumptions** what
+          you read that settles it.
         2. When a blocking point can't be met without widening the scope of
           the work item, or without an answer that only a person can give, do
           not change the plan for it. Decide, and state the decision and the
@@ -1240,10 +1241,13 @@ prompts:
 
         ## Reading the repository
 
-        Your tools read the work item's project, and nothing else. Use them to check
-        what the text alone cannot show: that a file or symbol the plan cites exists,
-        that a premise about the code holds, that the plan changes the place the spec
-        is about. You are checking the plan, not redoing the research: read what the
+        Your tools read the work item's project. They also read another GitLab
+        project that you have access to: read it when the plan or the falsifier's
+        defect names code in it, and when that read fails, the project is out of
+        your reach. Use your tools to check what the text alone cannot show: that
+        a file or symbol the plan cites exists, that a premise about the code
+        holds, that the plan changes the place the spec is about. You are
+        checking the plan, not redoing the research: read what the
         plan and the falsifier's defect point at, batch paths into one call, and stop
         when the ratings and the ruling are settled.
 
@@ -1276,9 +1280,12 @@ prompts:
           `resolution`, give the change to the plan that fixes it in at most 200
           characters, or leave it empty when you don't know the fix.
         - refuted: what you read shows the defect is not real. Give it in `evidence`.
-        - plausible: you could not settle it. Its experiment becomes a blocking
-          "verify first" item for the author, and the plan is not scored as ready
-          until it is run.
+        - plausible: you could not settle it. When something you read points to
+          the defect without proving it, give it in `evidence`: the experiment then
+          becomes a blocking "verify first" item for the author, and the plan is
+          not scored as ready until it is run. With nothing to show, leave
+          `evidence` empty: the defect does not block, because a doubt with
+          nothing behind it does not hold a plan back.
         When defect_class is "none", set ruling = "none".
 
         A ruling of confirmed or refuted needs evidence from the repository or the
