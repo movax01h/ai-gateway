@@ -207,4 +207,5 @@ credits, the stream is rejected before any LLM calls can proceed.
 
 ## Further reading
 
+- [Self-hosted Code Suggestions usage billing](self-hosted-code-suggestions.md)
 - [Epic: Original design and high-level proposal (internal only)](https://gitlab.com/groups/gitlab-org/-/work_items/20495)
