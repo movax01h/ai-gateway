@@ -1,7 +1,6 @@
 # pylint: disable=too-many-lines
-import re
 from contextlib import contextmanager
-from typing import Annotated, Any, Optional, TypedDict
+from typing import Annotated, Any, Callable, Optional, TypedDict
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import uuid4
 
@@ -13,7 +12,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 from structlog.testing import capture_logs
 
 from ai_gateway.prompts.config.base import InMemoryPromptConfig
@@ -56,7 +55,6 @@ from duo_workflow_service.agent_platform.v1.components.base import (
 from duo_workflow_service.agent_platform.v1.flows.base import (
     _ENVELOPE_DEFAULT_CONSTRAINT,
     _ENVELOPE_DEFAULT_VERSION,
-    _QUESTION_NOT_RECORDED,
     Flow,
     MailboxRows,
     UserDecision,
@@ -128,11 +126,16 @@ class _GatedState(TypedDict, total=False):
 def _gated_graph(
     *, fails_before_its_gate: bool = False
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
-    """A graph whose one gate asks `_QUESTION`, after a step that can fail before the gate is reached."""
+    """A graph whose one gate asks `_QUESTION`, after a step that can fail once before the gate is reached."""
+    failures = iter(
+        [RuntimeError("The step before the gate was lost.")]
+        if fails_before_its_gate
+        else []
+    )
 
     async def work(state: _GatedState) -> _GatedState:
-        if fails_before_its_gate:
-            raise RuntimeError("The step before the gate was lost.")
+        for failure in failures:
+            raise failure
         return {}
 
     async def gate(state: _GatedState, *, runtime: Runtime[RunInbox]) -> _GatedState:
@@ -154,6 +157,46 @@ async def _paused_at_its_gate() -> CompiledStateGraph[Any, Any, Any, Any]:
 
 async def _stopped_before_its_gate() -> CompiledStateGraph[Any, Any, Any, Any]:
     graph = _gated_graph(fails_before_its_gate=True)
+    with pytest.raises(RuntimeError):
+        await graph.ainvoke({"answered": []}, _GATED_RUN, context=RunInbox())
+    return graph
+
+
+def _graph_whose_gate_is_next(
+    first_run: Callable[[], Any],
+) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """A graph whose gate does `first_run` the first time it runs, and asks `_QUESTION` every time after."""
+    runs = iter([first_run])
+
+    async def gate(state: _GatedState, *, runtime: Runtime[RunInbox]) -> _GatedState:
+        for run in runs:
+            run()
+        return {"answered": [answer_or_pause(runtime, _QUESTION)]}
+
+    builder = StateGraph(_GatedState, context_schema=RunInbox)
+    builder.add_node("gate", gate)
+    builder.add_edge(START, "gate")
+    return builder.compile(checkpointer=InMemorySaver())
+
+
+async def _paused_before_gates_asked_questions() -> CompiledStateGraph[
+    Any, Any, Any, Any
+]:
+    """A gate that paused with the plain string every gate paused with before it asked a question."""
+    graph = _graph_whose_gate_is_next(
+        lambda: interrupt("Workflow interrupted; waiting for tool approval.")
+    )
+    await graph.ainvoke({"answered": []}, _GATED_RUN, context=RunInbox())
+    return graph
+
+
+async def _stopped_as_its_gate_ran() -> CompiledStateGraph[Any, Any, Any, Any]:
+    """A gate whose run was lost before its pause was saved, so the gate is still the next step."""
+
+    def lost() -> None:
+        raise RuntimeError("The gate was lost before it paused.")
+
+    graph = _graph_whose_gate_is_next(lost)
     with pytest.raises(RuntimeError):
         await graph.ainvoke({"answered": []}, _GATED_RUN, context=RunInbox())
     return graph
@@ -523,19 +566,49 @@ class TestFlow:  # pylint: disable=too-many-public-methods
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("approval", "goal"),
-        [(_approval(), ""), (_rejection(), ""), (None, "Use the other file")],
+        "stopped",
+        [
+            _stopped_before_its_gate,
+            _paused_before_gates_asked_questions,
+            _stopped_as_its_gate_ran,
+        ],
+        ids=[
+            "stopped before its gate",
+            "paused in the old format",
+            "lost before its pause was saved",
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("approval", "goal", "choice"),
+        [
+            (_approval(), "", "approve"),
+            (_rejection(), "", "reject"),
+            (None, "Use the other file", None),
+        ],
         ids=["an approval", "a rejection", "a typed message"],
     )
-    async def test_a_reply_to_a_run_that_stopped_before_its_gate_is_refused_as_not_recorded_yet(
-        self, flow_instance: Flow, approval, goal: str
+    async def test_a_reply_to_a_run_that_recorded_no_question_is_answered_when_it_is_sent_again(
+        self, flow_instance: Flow, stopped, approval, goal: str, choice
     ):
-        graph = await _stopped_before_its_gate()
+        graph = await stopped()
 
-        with pytest.raises(
-            InvalidRequestException, match=re.escape(_QUESTION_NOT_RECORDED)
-        ):
-            await self._resume(flow_instance, graph, goal, approval)
+        first = await self._resume(flow_instance, graph, goal, approval)
+        state = await self._run(graph, first)
+
+        # The reply answered nothing: the run went to its pause, where the gate recorded its question.
+        assert first.graph_input is None
+        assert self._answers_in(first) == ()
+        assert state["answered"] == []
+        assert await waiting_questions(graph, _GATED_RUN) == (_QUESTION,)
+
+        again = await self._resume(flow_instance, graph, goal, approval)
+        state = await self._run(graph, again)
+
+        assert [
+            (answer.in_reply_to, answer.decision and answer.decision.choice)
+            for answer in state["answered"]
+        ] == [("question-1", choice)]
+        assert await waiting_questions(graph, _GATED_RUN) == ()
 
     @pytest.mark.asyncio
     async def test_a_request_that_says_nothing_retries_a_run_that_stopped_before_its_gate(

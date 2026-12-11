@@ -221,12 +221,6 @@ async def persist_error_to_ui_chat_log(
         )
 
 
-_QUESTION_NOT_RECORDED = (
-    "The session hasn't recorded the question this answers yet. Nothing was changed."
-    " Retry the session, then send the answer again."
-)
-
-
 @support_self_hosted_billing(class_schema="flow/v1")
 class Flow(AbstractWorkflow):
     _config: FlowConfig
@@ -443,9 +437,9 @@ class Flow(AbstractWorkflow):
         A run that takes its messages from the session's mailbox also gets the queued rows, on a resume beside the
         answers, so a run that died before saving a message finds it again.
 
-        A reply can arrive for a run that stopped before its gates paused, so no question is recorded yet. That reply
-        is refused, and a reconnect, which carries no reply, retries the run to its pauses. The reply is answered when
-        it's sent again.
+        A reply can arrive for a run that recorded no question: it stopped before its gates paused, or it paused
+        before gates asked questions. That reply answers nothing. The run is retried to its pauses, as it is for a
+        reconnect, so its gates record their questions, and the reply is answered when it's sent again.
 
         Raises:
             InvalidRequestException: If the reply answers no waiting question. The run stays paused.
@@ -585,17 +579,23 @@ class Flow(AbstractWorkflow):
     ) -> list[Answer]:
         """Resolve what the client sent to a paused run to the questions it answers.
 
+        Returns:
+            The answers, or none for a run that recorded no question and has steps left: the run is retried to its
+            pauses, and a reply the request carried answers nothing.
+
         Raises:
-            InvalidRequestException: If the reply answers no waiting question, or the run hasn't recorded its
-                questions yet and the client sent a reply.
+            InvalidRequestException: If the reply answers no waiting question.
         """
         reply = self._reply(goal)
         waiting = await waiting_questions(compiled_graph, graph_config)
         if not waiting and await has_steps_left(compiled_graph, graph_config):
-            # The run stopped short of its gates, so no question is recorded for a reply to answer. A reconnect, which
-            # carries no reply, retries the run to its pauses. A reply is refused until then.
+            # No question is recorded for a reply to answer. Whatever the request carries, the run is retried to its
+            # pauses, where its gates record their questions and ask again.
             if not reply.says_nothing:
-                raise InvalidRequestException(_QUESTION_NOT_RECORDED)
+                self.log.info(
+                    "A reply to a run that recorded no question answers nothing",
+                    workflow_id=self._workflow_id,
+                )
             return []
 
         answers = answers_to(reply, waiting)
