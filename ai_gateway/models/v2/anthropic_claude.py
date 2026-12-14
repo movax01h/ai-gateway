@@ -21,6 +21,7 @@ from ai_gateway.models.base import (
     init_anthropic_client,
     validate_custom_endpoint,
 )
+from ai_gateway.models.v2 import langchain_content_block_patch  # noqa: F401
 from ai_gateway.models.v2._model_compat import (
     remove_blank_text_blocks,
     remove_trailing_assistant_message,
