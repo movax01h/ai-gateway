@@ -69,7 +69,7 @@ used for longer-term analysis.
 | `agent_platform_session_resume_total` | Counter | `flow_type`, `<metadata>` | A flow resumes (`WORKFLOW_RESUME`). |
 | `agent_platform_session_retry_total` | Counter | `flow_type`, `<metadata>` | A flow is retried (`WORKFLOW_RETRY`). |
 | `agent_platform_session_reject_total` | Counter | `flow_type`, `<metadata>` | A flow is rejected (`WORKFLOW_REJECT`). |
-| `agent_platform_session_success_total` | Counter | `flow_type`, `<metadata>` | A flow finishes successfully (`WORKFLOW_FINISH_SUCCESS`). |
+| `agent_platform_session_success_total` | Counter | `flow_type`, `<metadata>` | A flow finishes successfully (`WORKFLOW_FINISH_SUCCESS`). A run that ends at its token's expiry is not counted, though it is tracked as `WORKFLOW_FINISH_SUCCESS` with the property `token_expired`. |
 | `agent_platform_session_failure_total` | Counter | `flow_type`, `failure_reason`, `session_type`, `<metadata>` | A flow fails (`WORKFLOW_FINISH_FAILURE`). `failure_reason` is the `error_type` of the internal event, `unknown` when absent. |
 | `agent_platform_session_abort_total` | Counter | `flow_type`, `session_type`, `<metadata>` | A flow is aborted (`WORKFLOW_ABORTED`). |
 | `duo_workflow_total_seconds` | Histogram | `workflow_type` | A flow finishes running, measured around `AbstractWorkflow.run`. Buckets: `WORKFLOW_TIME_SCALE_BUCKETS` (0.1s to 1h). |

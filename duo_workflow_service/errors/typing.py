@@ -1,9 +1,27 @@
+import json
+from typing import Optional
+
 from langchain_core.tools import ToolException
+
+from ai_gateway.model_selection.errors import ModelBoundaryRefusal
 
 GENERIC_WORKFLOW_ERROR_MESSAGE = (
     "There was an error processing your request in the"
     " Duo Agent Platform, please contact support if"
     " the issue persists."
+)
+
+
+BOUNDARY_TOKEN_EXPIRED_MESSAGE = (
+    "This run stopped because its session expired. Start it again to continue"
+    " under your organization's current Model governance settings."
+)
+BOUNDARY_TOKEN_EXPIRED_DETAILS = json.dumps(
+    {
+        "error": "model_boundary_session_expired",
+        "message": BOUNDARY_TOKEN_EXPIRED_MESSAGE,
+    },
+    separators=(",", ":"),
 )
 
 
@@ -72,6 +90,43 @@ class WorkflowTokenRejectedError(Exception):
     def __init__(self, details: str) -> None:
         super().__init__(details)
         self.details = details
+
+
+class ModelBoundaryRejectedError(WorkflowTokenRejectedError):
+    """The model boundary refuses a model the run would use, so the run is rejected before any work.
+
+    The person sees the refusal's sentence, and the gRPC details carry the refusal body as JSON.
+    """
+
+    drop_reason = "api_reported"
+
+    def __init__(self, refusal: ModelBoundaryRefusal) -> None:
+        super().__init__(json.dumps(refusal.body(), separators=(",", ":")))
+        self.refusal = refusal
+        self.user_message = refusal.message
+
+    def __repr__(self) -> str:
+        # Only the rule: the body names the level that refused (a group or project path) and the model, and a repr can
+        # reach product analytics. The body stays the exception's text, for the gRPC details.
+        return f"{type(self).__name__}(rule={self.refusal.rule!r})"
+
+
+def find_model_boundary_refusal(
+    error: Optional[BaseException],
+) -> Optional[ModelBoundaryRefusal]:
+    """Return the first ModelBoundaryRefusal in the error's explicit cause chain, if any.
+
+    A run rejected before it starts carries its refusal on the ModelBoundaryRejectedError rather than as a cause.
+    """
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ModelBoundaryRefusal):
+            return error
+        if isinstance(error, ModelBoundaryRejectedError):
+            return error.refusal
+        seen.add(id(error))
+        error = error.__cause__
+    return None
 
 
 class InvalidWorkflowIdException(Exception):

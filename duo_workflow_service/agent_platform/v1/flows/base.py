@@ -89,6 +89,7 @@ from duo_workflow_service.errors.typing import (
     CheckpointFetchError,
     EnvelopeVersionMismatchException,
     InvalidRequestException,
+    find_model_boundary_refusal,
 )
 from duo_workflow_service.gitlab.gitlab_service_context import GitLabServiceContext
 from duo_workflow_service.gitlab.mailbox import (
@@ -157,8 +158,9 @@ async def persist_error_to_ui_chat_log(
     that the reducer is bypassed entirely.  If ``aupdate_state`` raises, the
     exception is caught and a warning is logged instead of propagating.
 
-    When *error* is a :class:`NotifiableAgentException`, the safe ``ui_message``
-    is surfaced to the UI. Any other exception (or ``None``) falls back to the
+    When *error* is or was caused by a model boundary refusal, the refusal's sentence is
+    surfaced to the UI. When it is a :class:`NotifiableAgentException`, the safe ``ui_message``
+    is surfaced. Any other exception (or ``None``) falls back to the
     generic catch-all message to avoid leaking internal details.
 
     Args:
@@ -173,7 +175,10 @@ async def persist_error_to_ui_chat_log(
     # Only text the service writes itself is marked as a notice, which metadata-only
     # sessions still show; any branch that does not opt in keeps the plain prefix.
     message_id_prefix = "error-"
-    if isinstance(error, NotifiableAgentException):
+    if boundary_refusal := find_model_boundary_refusal(error):
+        error_message = boundary_refusal.message
+        message_id_prefix = ERROR_NOTICE_ID_PREFIX
+    elif isinstance(error, NotifiableAgentException):
         error_message = error.ui_message
         message_id_prefix = ERROR_NOTICE_ID_PREFIX
     elif isinstance(error, ValueError):

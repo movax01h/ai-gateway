@@ -1192,7 +1192,7 @@ def _inline_copy() -> FlowConfig:
     """The shipped config sent inline, as a caller could send its YAML."""
     struct = struct_pb2.Struct()
     struct.update(yaml.safe_load(_config_source()))
-    factory = _load_flow_from_inline_config(struct, "experimental")
+    factory = _load_flow_from_inline_config(struct, "experimental").factory
     assert isinstance(factory, functools.partial)
     return factory.keywords["config"]
 

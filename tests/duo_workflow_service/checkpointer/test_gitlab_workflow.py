@@ -38,6 +38,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, Send, interrupt
 from structlog.testing import capture_logs
 
+from ai_gateway.model_selection import ModelBoundaryRefusal
 from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
     Question,
@@ -78,6 +79,7 @@ from duo_workflow_service.errors.typing import (
     CheckpointRefusedError,
     CheckpointSaveError,
     InvalidRequestException,
+    NotifiableException,
     UnrecoverableWorkflowException,
     WorkflowAlreadyFinishedException,
 )
@@ -100,7 +102,9 @@ from duo_workflow_service.tracking.monitoring_context import (
     MonitoringContext,
     current_monitoring_context,
 )
+from duo_workflow_service.workflows.abstract_workflow import TraceableException
 from duo_workflow_service.workflows.type_definitions import (
+    AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     OUTGOING_MESSAGE_TOO_LARGE,
@@ -1532,6 +1536,7 @@ async def test_a_refusal_after_the_answer_was_due_ends_as_a_stop_not_a_finish(
     [
         (asyncio.CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST), "stopped"),
         (asyncio.CancelledError(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST), "stopped"),
+        (asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED), "stopped"),
         (asyncio.CancelledError("Client-side streaming has been closed."), "aborted"),
         (
             _cancelled_while_langgraph_unwinds(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
@@ -1541,6 +1546,7 @@ async def test_a_refusal_after_the_answer_was_due_ends_as_a_stop_not_a_finish(
     ids=[
         "user_stop",
         "infra_stop",
+        "token_expiry",
         "other_cancellation",
         "user_stop_while_langgraph_unwinds",
     ],
@@ -1557,7 +1563,8 @@ async def test_session_ended_audit_status_of_each_kind_of_stop(
 
     `ai_agent_session_ended.details.status` is a documented compliance field that customers can stream externally. An
     infra stop audits as it did before it got its own cancellation constant, and `aborted` is kept for every other kind
-    of cancellation. A stop that LangGraph wrapped audited as `aborted` before `cancel_message`.
+    of cancellation. A stop that LangGraph wrapped audited as `aborted` before `cancel_message`. A run the model
+    boundary ends at its token's expiry is a stop, and audits as `stopped`.
     """
     workflow_config = {
         "first_checkpoint": {"checkpoint": "{}"},
@@ -3605,6 +3612,198 @@ async def test_aexit_client_cancel_without_billable_status_falls_back_to_remote(
         workflow_id, WorkflowStatusEventEnum.DROP
     )
     status_handler.get_workflow_status.assert_awaited_once_with(workflow_id=workflow_id)
+
+
+async def _expire(billing_workflow, status_handler, last_status_event):
+    status_handler.get_workflow_status.return_value = "running"
+    billing_workflow._deferred_statuses = {}
+    billing_workflow._last_status_event = last_status_event
+
+    await billing_workflow.__aexit__(
+        asyncio.CancelledError,
+        asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED),
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_aexit_at_token_expiry_bills_a_reached_status_and_drops_with_the_reason(
+    billing_workflow: GitLabWorkflow,
+    billing_event_client: Mock,
+    status_handler: AsyncMock,
+    workflow_id: str,
+):
+    """A run the model boundary ends at its token's expiry bills exactly as any other drop: the turn's billable status.
+
+    Rails gets the drop, so the session is `failed` and the next message retries from the latest checkpoint, with
+    ``token_expired`` as the reason Rails shows.
+    """
+    await _expire(
+        billing_workflow, status_handler, WorkflowStatusEventEnum.REQUIRE_INPUT
+    )
+
+    billing_event_client.send_billing_event.assert_called_once()
+    assert (
+        billing_event_client.send_billing_event.call_args.args[1]
+        == BillingEvent.DAP_FLOW_ON_COMPLETION
+    )
+    status_handler.update_workflow_status.assert_awaited_once_with(
+        workflow_id, WorkflowStatusEventEnum.DROP, drop_reason="token_expired"
+    )
+
+
+@pytest.mark.asyncio
+async def test_aexit_at_token_expiry_bills_nothing_before_a_billable_status(
+    billing_workflow: GitLabWorkflow,
+    billing_event_client: Mock,
+    status_handler: AsyncMock,
+    workflow_id: str,
+):
+    await _expire(billing_workflow, status_handler, WorkflowStatusEventEnum.RESUME)
+
+    billing_event_client.send_billing_event.assert_not_called()
+    status_handler.update_workflow_status.assert_awaited_once_with(
+        workflow_id, WorkflowStatusEventEnum.DROP, drop_reason="token_expired"
+    )
+
+
+def _success_events(internal_event_client: Mock) -> list[str]:
+    return [
+        tracked.kwargs["additional_properties"].property
+        for tracked in internal_event_client.track_event.call_args_list
+        if tracked.kwargs.get("event_name") == EventEnum.WORKFLOW_FINISH_SUCCESS.value
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "last_status_event",
+    [
+        pytest.param(WorkflowStatusEventEnum.RESUME, id="nothing_billable"),
+        pytest.param(WorkflowStatusEventEnum.REQUIRE_INPUT, id="paused"),
+        pytest.param(WorkflowStatusEventEnum.FINISH, id="turn_finished"),
+    ],
+)
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_aexit_at_token_expiry_tracks_one_success_and_counts_none(
+    mock_duo_workflow_metrics,
+    billing_workflow: GitLabWorkflow,
+    internal_event_client: Mock,
+    status_handler: AsyncMock,
+    last_status_event: WorkflowStatusEventEnum,
+):
+    """One `token_expired` success event per expiry, even after a turn that finished, and no success count."""
+    status_handler.get_workflow_status.return_value = "running"
+    billing_workflow._deferred_statuses = {}
+    billing_workflow._last_status_event = last_status_event
+
+    await billing_workflow.__aexit__(
+        asyncio.CancelledError,
+        asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED),
+        None,
+    )
+
+    assert _success_events(internal_event_client) == [
+        EventPropertyEnum.TOKEN_EXPIRED.value
+    ]
+    mock_duo_workflow_metrics.count_agent_platform_session_success.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_aexit_a_finished_turn_counts_one_success(
+    mock_duo_workflow_metrics,
+    billing_workflow: GitLabWorkflow,
+    internal_event_client: Mock,
+    status_handler: AsyncMock,
+):
+    status_handler.get_workflow_status.return_value = "finished"
+    billing_workflow._deferred_statuses = {}
+    billing_workflow._last_status_event = WorkflowStatusEventEnum.FINISH
+
+    await billing_workflow.__aexit__(None, None, None)
+
+    assert _success_events(internal_event_client) == [
+        EventPropertyEnum.WORKFLOW_COMPLETED.value
+    ]
+    mock_duo_workflow_metrics.count_agent_platform_session_success.assert_called_once_with(
+        flow_type=billing_workflow._workflow_type.value
+    )
+
+
+@pytest.mark.asyncio
+async def test_aexit_at_token_expiry_logs_at_info_and_tracks_no_abort(
+    gitlab_workflow: GitLabWorkflow,
+    internal_event_client: Mock,
+    workflow_id: str,
+):
+    """An expiry is an expected stop: no error log, not tracked as aborted or as a user cancel."""
+    gitlab_workflow._internal_event_client = internal_event_client
+    gitlab_workflow._status_handler = AsyncMock()
+
+    with (
+        patch(
+            "duo_workflow_service.checkpointer.gitlab_workflow.log_exception"
+        ) as logged_exception,
+        capture_logs() as logs,
+    ):
+        await gitlab_workflow.__aexit__(
+            asyncio.CancelledError,
+            asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED),
+            None,
+        )
+
+    logged_exception.assert_not_called()
+    assert {
+        "event": "Session ended at its token's expiry",
+        "log_level": "info",
+    }.items() <= next(
+        log for log in logs if log["event"] == "Session ended at its token's expiry"
+    ).items()
+    tracked = [
+        (c.kwargs.get("event_name"), c.kwargs.get("additional_properties"))
+        for c in internal_event_client.track_event.call_args_list
+    ]
+    assert (
+        EventEnum.WORKFLOW_FINISH_SUCCESS.value,
+        InternalEventAdditionalProperties(
+            label=EventLabelEnum.WORKFLOW_FINISH_LABEL.value,
+            property=EventPropertyEnum.TOKEN_EXPIRED.value,
+            value=workflow_id,
+        ),
+    ) in tracked
+    assert EventEnum.WORKFLOW_ABORTED.value not in [name for name, _ in tracked]
+    assert all(
+        getattr(props, "property", None) != EventPropertyEnum.CANCELLED_BY_USER.value
+        for _, props in tracked
+    )
+
+
+def test_a_run_ended_at_token_expiry_ends_its_session_as_stopped(
+    gitlab_workflow: GitLabWorkflow,
+):
+    """The tool-loop summary names an expiry a stop, as the audit does, not an abort."""
+    expiry = asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED)
+
+    assert gitlab_workflow._session_ending(type(expiry), expiry) == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_aexit_at_a_token_expiry_that_arrives_while_langgraph_unwinds_drops_with_the_reason(
+    billing_workflow: GitLabWorkflow,
+    status_handler: AsyncMock,
+    workflow_id: str,
+):
+    """An expiry that reaches the run while LangGraph's loop unwinds carries the loop's exit task too."""
+    status_handler.get_workflow_status.return_value = "running"
+    billing_workflow._deferred_statuses = {}
+    expiry = _cancelled_while_langgraph_unwinds(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED)
+
+    await billing_workflow.__aexit__(asyncio.CancelledError, expiry, None)
+
+    status_handler.update_workflow_status.assert_awaited_once_with(
+        workflow_id, WorkflowStatusEventEnum.DROP, drop_reason="token_expired"
+    )
 
 
 @pytest.mark.parametrize(
@@ -10096,6 +10295,50 @@ class TestASaveThatGitLabRefuses:
         with pytest.raises(CheckpointRefusedError):
             await flow.request({"notes": []}, inbox=inbox)
         assert mailbox_rails.renders(_MESSAGE) == 0
+
+
+_LEAK_REFUSAL = ModelBoundaryRefusal(
+    "boundary.model",
+    "acme/platform/payments-api",
+    12,
+    "claude_haiku_5_5",
+    "acme/platform/payments-api doesn't allow Claude Haiku 5.5. Choose another model.",
+)
+
+
+def _notifiable_refusal() -> NotifiableException:
+    error = NotifiableException(_LEAK_REFUSAL.message)
+    error.__cause__ = _LEAK_REFUSAL
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inner",
+    [
+        pytest.param(_LEAK_REFUSAL, id="refusal"),
+        pytest.param(_notifiable_refusal(), id="notified-refusal"),
+    ],
+)
+async def test_a_refusal_during_the_run_tracks_the_rule_and_no_path_or_model(
+    gitlab_workflow: GitLabWorkflow, internal_event_client: Mock, inner
+):
+    """A refusal that ends a run part way is tracked as a failure by its rule: never the level's path nor the model."""
+    gitlab_workflow._internal_event_client = internal_event_client
+    gitlab_workflow._status_handler = AsyncMock()
+
+    await gitlab_workflow.__aexit__(TraceableException, TraceableException(inner), None)
+
+    failures = [
+        tracked.kwargs["additional_properties"]
+        for tracked in internal_event_client.track_event.call_args_list
+        if tracked.kwargs.get("event_name") == EventEnum.WORKFLOW_FINISH_FAILURE.value
+    ]
+    assert [properties.property for properties in failures] == ["boundary.model"]
+    for tracked in internal_event_client.track_event.call_args_list:
+        dumped = repr(tracked.kwargs.get("additional_properties"))
+        assert "acme" not in dumped
+        assert "Claude Haiku" not in dumped
 
 
 class TestWhatTheTipOfAStoppedTurnHolds:

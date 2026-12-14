@@ -8,7 +8,8 @@ from structlog.testing import capture_logs
 
 from ai_gateway.config import get_config
 from ai_gateway.model_metadata import DEFAULT_MODEL_REF_PREFIX
-from ai_gateway.model_selection import ModelSelectionConfig
+from ai_gateway.model_selection import ModelBoundaryRefusal, ModelSelectionConfig
+from ai_gateway.model_selection.boundary import allows_model
 from ai_gateway.model_selection.model_selection_config import ChatLiteLLMDefinition
 from duo_workflow_service.entities.state import (
     get_current_model_max_context_token_limit,
@@ -16,11 +17,18 @@ from duo_workflow_service.entities.state import (
 from duo_workflow_service.interceptors.authentication_interceptor import current_user
 from duo_workflow_service.interceptors.model_metadata_interceptor import (
     ModelMetadataInterceptor,
+    bound_tag_models,
 )
 from lib.context import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
 )
+from lib.context.model import (
+    model_boundary_ctx,
+    model_boundary_refusal_ctx,
+    model_boundary_reroute_ctx,
+)
+from lib.jwt.model_boundary import parse_model_boundary
 
 
 @pytest.fixture(name="mock_user")
@@ -704,3 +712,649 @@ async def test_self_hosted_model_keeps_any_effort_level(monkeypatch, mock_user):
     assert result == "continued"
     assert seen["default"].is_custom_model
     assert seen["default"].effort == "turbo"
+
+
+MMI_BOUNDARY_CHAT = "duo_agent_platform_agentic_chat"
+
+
+MMI_BOUNDARY_EXECUTE = "/DuoWorkflow/ExecuteWorkflow"
+
+
+MMI_BOUNDARY_PICK = "claude_haiku_5_5"
+
+
+MMI_BOUNDARY_SMALL_TAG_MODEL = "claude_haiku_4_5_20251001_vertex"
+
+
+MMI_BOUNDARY_ACME = {"set_by": "acme", "policy_version": 7}
+
+
+MMI_BOUNDARY_SELF_HOSTED = {
+    "provider": "openai",
+    "name": "claude_3",
+    "endpoint": "https://example.com",
+    "api_key": "key",
+    "identifier": "custom_openai/claude-sonnet-4-6",
+}
+
+
+def _mmi_boundary_claim(*levels, **overrides):
+    return {
+        "v": 1,
+        "gitlab_hosted_models_allowed": True,
+        "self_hosted_models_allowed": True,
+        "levels": list(levels),
+        **overrides,
+    }
+
+
+def _mmi_boundary_boundary(claim):
+    model_boundary_ctx.set(parse_model_boundary(claim))
+
+
+def _mmi_boundary_details(model_metadata, method=MMI_BOUNDARY_EXECUTE):
+    details = MagicMock()
+    details.method = method
+    details.invocation_metadata = [
+        ("x-gitlab-agent-platform-model-metadata", json.dumps(model_metadata))
+    ]
+    return details
+
+
+async def _mmi_boundary_intercept(model_metadata, method=MMI_BOUNDARY_EXECUTE):
+    seen = {}
+
+    async def continuation(_):
+        seen["default"] = current_model_metadata_context.get()
+        seen["by_tag"] = current_model_metadata_with_size_context.get()
+        seen["refusal"] = model_boundary_refusal_ctx.get()
+        return "continued"
+
+    result = await ModelMetadataInterceptor().intercept_service(
+        continuation, _mmi_boundary_details(model_metadata, method)
+    )
+    return result, seen
+
+
+def _mmi_boundary_pick(identifier=MMI_BOUNDARY_PICK):
+    return {
+        "provider": "gitlab",
+        "identifier": identifier,
+        "feature_setting": MMI_BOUNDARY_CHAT,
+    }
+
+
+def _mmi_boundary_identifier(metadata):
+    return metadata.llm_definition.gitlab_identifier
+
+
+class _PlainCloudGateway:
+    @pytest.fixture
+    def cloud_gateway(self, monkeypatch):
+        """Run as GitLab's own gateway.
+
+        Unlike the module's ``cloud_gateway``, it leaves the user to the test.
+        """
+        monkeypatch.setattr(get_config().custom_models, "enabled", False)
+
+
+class _BoundaryContext(_PlainCloudGateway):
+    @pytest.fixture(autouse=True)
+    def reset_context(self):
+        tokens = [
+            model_boundary_ctx.set(None),
+            model_boundary_reroute_ctx.set(None),
+            model_boundary_refusal_ctx.set(None),
+            current_model_metadata_context.set(None),
+            current_model_metadata_with_size_context.set(None),
+        ]
+        current_user.set(
+            CloudConnectorUser(True, claims=UserClaims(gitlab_realm="saas"))
+        )
+        yield
+        for var, token in zip(
+            (
+                model_boundary_ctx,
+                model_boundary_reroute_ctx,
+                model_boundary_refusal_ctx,
+                current_model_metadata_context,
+                current_model_metadata_with_size_context,
+            ),
+            tokens,
+        ):
+            var.reset(token)
+
+
+class TestModelMetadataInterceptorBoundary(_BoundaryContext):
+    """The model boundary in ModelMetadataInterceptor: the default model, a pick and a replayed model.
+
+    The tag models wait for the flow (TestBoundTagModels).
+    """
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestModelBoundary:
+        async def test_no_boundary_changes_nothing(self):
+            result, seen = await _mmi_boundary_intercept(_mmi_boundary_pick())
+
+            assert result == "continued"
+            assert _mmi_boundary_identifier(seen["default"]) == MMI_BOUNDARY_PICK
+            assert (
+                _mmi_boundary_identifier(seen["by_tag"].by_tag["small"])
+                == MMI_BOUNDARY_SMALL_TAG_MODEL
+            )
+            assert seen["refusal"] is None
+
+        async def test_an_allowed_pick_and_its_tags_run(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim({**MMI_BOUNDARY_ACME, "models": ["gpt_6_astra"]})
+            )
+
+            result, seen = await _mmi_boundary_intercept(_mmi_boundary_pick())
+
+            assert result == "continued"
+            assert _mmi_boundary_identifier(seen["default"]) == MMI_BOUNDARY_PICK
+            assert set(seen["by_tag"].by_tag) == {"small", "large"}
+            assert seen["refusal"] is None
+
+        async def test_a_blocked_pick_refuses_the_run_and_is_never_replaced(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {
+                        **MMI_BOUNDARY_ACME,
+                        "models": ["claude_haiku_5_5"],
+                        "reasons": {"claude_haiku_5_5": "cost"},
+                    }
+                )
+            )
+
+            result, seen = await _mmi_boundary_intercept(_mmi_boundary_pick())
+
+            assert result == "continued"
+            assert seen["default"] is None and seen["by_tag"] is None
+            refusal = seen["refusal"]
+            assert isinstance(refusal, ModelBoundaryRefusal)
+            assert refusal.body() == {
+                "error": "model_not_allowed",
+                "rule": "boundary.model",
+                "set_by": "acme",
+                "policy_version": 7,
+                "requested_model": MMI_BOUNDARY_PICK,
+                "message": refusal.message,
+            }
+            _assert_names(refusal.message, "acme", "Claude Haiku 5.5")
+
+        async def test_the_pick_is_refused_before_the_allowlist_could_replace_it(
+            self, monkeypatch
+        ):
+            monkeypatch.setattr(
+                get_config().model_selection, "feature_allowlist_mode_dws", "fallback"
+            )
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_5_5"]}
+                )
+            )
+
+            _, seen = await _mmi_boundary_intercept(_mmi_boundary_pick())
+
+            assert seen["default"] is None
+            assert seen["refusal"].rule == "boundary.model"
+
+        async def test_a_blocked_tag_model_waits_for_the_flow(self):
+            # Agentic Chat asks for no tag, so blocking its small tag model must not stop it here.
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_4_5"]}
+                )
+            )
+
+            result, seen = await _mmi_boundary_intercept(
+                {
+                    "provider": "gitlab",
+                    "identifier": "claude_sonnet_5_5",
+                    "feature_setting": MMI_BOUNDARY_CHAT,
+                }
+            )
+
+            assert result == "continued"
+            assert seen["refusal"] is None
+            assert _mmi_boundary_identifier(seen["default"]) == "claude_sonnet_5_5"
+            assert (
+                _mmi_boundary_identifier(seen["by_tag"].by_tag["small"])
+                == MMI_BOUNDARY_SMALL_TAG_MODEL
+            )
+
+        async def test_a_blocked_default_refuses_the_run(self):
+            # A replay of a previously used model, as Rails sends it on resume, is the default here.
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_sonnet_5_5"]}
+                )
+            )
+
+            _, seen = await _mmi_boundary_intercept(
+                {"provider": "gitlab", "name": "claude_sonnet_5_5"}
+            )
+
+            assert seen["default"] is None
+            assert seen["refusal"].requested_model == "claude_sonnet_5_5"
+            assert seen["refusal"].rule == "boundary.model"
+
+        async def test_a_replayed_model_on_resume_is_checked(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim({**MMI_BOUNDARY_ACME, "families": ["Claude"]})
+            )
+
+            _, seen = await _mmi_boundary_intercept(
+                {
+                    "provider": "gitlab",
+                    "name": MMI_BOUNDARY_PICK,
+                    "api_key": "",
+                    "endpoint": None,
+                }
+            )
+
+            assert seen["default"] is None
+            assert seen["refusal"].rule == "boundary.family"
+
+        async def test_a_provider_block_reroutes_inside_the_base_model_and_records_it(
+            self,
+        ):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim({**MMI_BOUNDARY_ACME, "providers": ["Anthropic"]})
+            )
+
+            result, seen = await _mmi_boundary_intercept(_mmi_boundary_pick())
+
+            assert result == "continued"
+            assert seen["refusal"] is None
+            served = seen["default"]
+            assert served.llm_definition.base_model == "claude_haiku_5_5"
+            assert served.llm_definition.provider != "Anthropic"
+            reroute = model_boundary_reroute_ctx.get()
+            assert reroute.requested_model == MMI_BOUNDARY_PICK
+            assert reroute.served_model == _mmi_boundary_identifier(served)
+            assert reroute.set_by == "acme"
+
+        async def test_a_rerouted_pick_keeps_its_effort_level(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim({**MMI_BOUNDARY_ACME, "providers": ["Anthropic"]})
+            )
+
+            result, seen = await _mmi_boundary_intercept(
+                {**_mmi_boundary_pick(), "effort": "high"}
+            )
+
+            assert result == "continued"
+            assert seen["default"].llm_definition.provider != "Anthropic"
+            assert seen["default"].effort == "high"
+
+        # Claude Opus 5 offers max on Anthropic and Vertex; its Bedrock variant stops at xhigh.
+        @pytest.mark.parametrize(
+            ("effort", "kept"),
+            [
+                pytest.param("xhigh", "xhigh", id="supported-carries-over"),
+                pytest.param("max", None, id="unsupported-dropped"),
+                pytest.param(None, None, id="none-stays-none"),
+            ],
+        )
+        async def test_a_rerouted_pick_keeps_a_level_the_variant_offers(
+            self, effort, kept
+        ):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {
+                        **MMI_BOUNDARY_ACME,
+                        "providers": ["Anthropic", "Gemini Enterprise Agent Platform"],
+                    }
+                )
+            )
+
+            result, seen = await _mmi_boundary_intercept(
+                {**_mmi_boundary_pick("claude_opus_5"), "effort": effort}
+            )
+
+            assert result == "continued"
+            assert _mmi_boundary_identifier(seen["default"]) == "claude_opus_5_bedrock"
+            assert seen["default"].effort == kept
+
+        async def test_a_default_pick_drops_a_level_its_variant_does_not_offer(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {
+                        **MMI_BOUNDARY_ACME,
+                        "providers": ["Anthropic", "Gemini Enterprise Agent Platform"],
+                    }
+                )
+            )
+
+            result, seen = await _mmi_boundary_intercept(
+                {
+                    "provider": "gitlab",
+                    "feature_setting": MMI_BOUNDARY_CHAT,
+                    "effort": "max",
+                }
+            )
+
+            assert result == "continued"
+            ran = seen["default"].llm_definition
+            assert ran.provider == "Bedrock"
+            assert allows_model(ran)
+            assert "max" not in ran.effort_levels
+            assert seen["default"].effort is None
+
+        async def test_without_a_boundary_a_default_pick_keeps_the_level(self):
+            model_boundary_ctx.set(None)
+
+            _, seen = await _mmi_boundary_intercept(
+                {
+                    "provider": "gitlab",
+                    "feature_setting": MMI_BOUNDARY_CHAT,
+                    "effort": "max",
+                }
+            )
+
+            assert seen["default"].effort == "max"
+
+        async def test_a_malformed_claim_denies_everything(self):
+            model_boundary_ctx.set(parse_model_boundary({"v": 2}))
+
+            _, seen = await _mmi_boundary_intercept(_mmi_boundary_pick())
+
+            assert seen["default"] is None
+            assert seen["refusal"].rule == "boundary.malformed"
+
+        async def test_gitlab_hosted_models_off_refuses(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {"set_by": "instance", "policy_version": 3},
+                    gitlab_hosted_models_allowed=False,
+                )
+            )
+
+            _, seen = await _mmi_boundary_intercept(_mmi_boundary_pick())
+
+            assert seen["refusal"].rule == "boundary.gitlab_hosted"
+            assert seen["refusal"].set_by == "instance"
+
+        async def test_an_unknown_catalog_entry_refuses_under_a_block(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim({**MMI_BOUNDARY_ACME, "models": ["gpt_6_astra"]})
+            )
+
+            result, seen = await _mmi_boundary_intercept(
+                _mmi_boundary_pick("no_such_model")
+            )
+
+            assert result == "continued"
+            assert seen["default"] is None
+            assert seen["refusal"].rule == "boundary.model"
+            assert seen["refusal"].requested_model == "no_such_model"
+
+        async def test_an_unknown_catalog_entry_falls_back_as_today_without_a_boundary(
+            self,
+        ):
+            result, seen = await _mmi_boundary_intercept(
+                _mmi_boundary_pick("no_such_model")
+            )
+
+            assert result == "continued"
+            assert seen == {"default": None, "by_tag": None, "refusal": None}
+
+        async def test_other_methods_abort_with_the_refusal_json(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_5_5"]}
+                )
+            )
+            continuation = AsyncMock()
+
+            handler = await ModelMetadataInterceptor().intercept_service(
+                continuation,
+                _mmi_boundary_details(
+                    _mmi_boundary_pick(), method="/DuoWorkflow/GenerateToken"
+                ),
+            )
+            context = AsyncMock()
+            await handler.unary_unary(None, context)
+
+            continuation.assert_not_called()
+            code, details = context.abort.await_args.args
+            assert code == grpc.StatusCode.PERMISSION_DENIED
+            body = json.loads(details)
+            assert body["error"] == "model_not_allowed"
+            assert body["rule"] == "boundary.model"
+            assert body["set_by"] == "acme"
+            assert body["requested_model"] == MMI_BOUNDARY_PICK
+
+        async def test_other_methods_log_the_refusal(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_5_5"]}
+                )
+            )
+
+            with capture_logs() as logs:
+                await ModelMetadataInterceptor().intercept_service(
+                    AsyncMock(),
+                    _mmi_boundary_details(
+                        _mmi_boundary_pick(), method="/DuoWorkflow/GenerateToken"
+                    ),
+                )
+
+            [entry] = [
+                e for e in logs if e["event"] == "Model boundary refused the request"
+            ]
+            assert entry["model_boundary_outcome"] == "refused"
+            assert entry["model_boundary_rule"] == "boundary.model"
+            assert entry["model_boundary_set_by"] == "acme"
+            assert (
+                entry["model_boundary_policy_version"]
+                == MMI_BOUNDARY_ACME["policy_version"]
+            )
+            assert entry["model_boundary_requested_model"] == MMI_BOUNDARY_PICK
+            assert entry["method"] == "/DuoWorkflow/GenerateToken"
+
+        async def test_other_methods_abort_for_an_unknown_catalog_entry_under_a_block(
+            self,
+        ):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim({**MMI_BOUNDARY_ACME, "models": ["gpt_6_astra"]})
+            )
+            continuation = AsyncMock()
+
+            handler = await ModelMetadataInterceptor().intercept_service(
+                continuation,
+                _mmi_boundary_details(
+                    _mmi_boundary_pick("no_such_model"),
+                    method="/DuoWorkflow/GenerateToken",
+                ),
+            )
+            context = AsyncMock()
+            await handler.unary_unary(None, context)
+
+            continuation.assert_not_called()
+            code, details = context.abort.await_args.args
+            assert code == grpc.StatusCode.PERMISSION_DENIED
+            body = json.loads(details)
+            assert body["rule"] == "boundary.model"
+            assert body["requested_model"] == "no_such_model"
+
+        async def test_a_self_hosted_model_is_refused_when_the_boundary_turns_them_off(
+            self, monkeypatch
+        ):
+            monkeypatch.setattr(get_config().custom_models, "enabled", True)
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {"set_by": "instance", "policy_version": 3},
+                    self_hosted_models_allowed=False,
+                )
+            )
+
+            result, seen = await _mmi_boundary_intercept(MMI_BOUNDARY_SELF_HOSTED)
+
+            assert result == "continued"
+            assert seen["default"] is None
+            assert seen["refusal"].rule == "boundary.self_hosted"
+            assert seen["refusal"].set_by == "instance"
+            assert seen["refusal"].requested_model == "custom_openai/claude-sonnet-4-6"
+
+        async def test_a_self_hosted_model_runs_when_the_boundary_allows_them(
+            self, monkeypatch
+        ):
+            monkeypatch.setattr(get_config().custom_models, "enabled", True)
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim({"set_by": "instance", "policy_version": 3})
+            )
+
+            result, seen = await _mmi_boundary_intercept(MMI_BOUNDARY_SELF_HOSTED)
+
+            assert result == "continued"
+            assert seen["refusal"] is None
+            assert seen["default"].is_custom_model
+
+
+async def _bound_tags_run(tags, identifier="claude_sonnet_5_5"):
+    seen = {}
+
+    async def continuation(_):
+        try:
+            bound_tag_models(tags, current_user.get())
+        except ModelBoundaryRefusal as refusal:
+            seen["refusal"] = refusal
+        seen["by_tag"] = current_model_metadata_with_size_context.get()
+        return "continued"
+
+    await ModelMetadataInterceptor().intercept_service(
+        continuation,
+        _mmi_boundary_details(
+            {
+                "provider": "gitlab",
+                "identifier": identifier,
+                "feature_setting": MMI_BOUNDARY_CHAT,
+            }
+        ),
+    )
+    return seen
+
+
+def _assert_names(text, *names):
+    for name in names:
+        assert name in text, (name, text)
+
+
+class TestBoundTagModels(_BoundaryContext):
+    """The tag models a flow can use, checked once the flow is known; any other tag where a step asks for it."""
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestTagsTheFlowUses:
+        async def test_a_tag_model_on_a_blocked_provider_runs_on_another_provider(
+            self,
+        ):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {
+                        **MMI_BOUNDARY_ACME,
+                        "providers": ["Gemini Enterprise Agent Platform"],
+                    }
+                )
+            )
+
+            seen = await _bound_tags_run(frozenset({"small"}))
+
+            assert "refusal" not in seen
+            small = _mmi_boundary_identifier(seen["by_tag"].by_tag["small"])
+            assert small != MMI_BOUNDARY_SMALL_TAG_MODEL
+            assert small.startswith("claude_haiku_4_5_20251001")
+
+        async def test_a_flow_that_asks_for_no_tag_runs_with_its_tag_model_blocked(
+            self,
+        ):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_4_5"]}
+                )
+            )
+
+            seen = await _bound_tags_run(frozenset())
+
+            assert "refusal" not in seen
+            assert (
+                _mmi_boundary_identifier(seen["by_tag"].by_tag["small"])
+                == MMI_BOUNDARY_SMALL_TAG_MODEL
+            )
+
+        async def test_a_flow_that_asks_for_the_blocked_tag_is_refused_before_it_runs(
+            self,
+        ):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_4_5"]}
+                )
+            )
+
+            seen = await _bound_tags_run(frozenset({"small"}))
+
+            refusal = seen["refusal"]
+            assert (refusal.rule, refusal.set_by, refusal.policy_version) == (
+                "boundary.model",
+                "acme",
+                7,
+            )
+            assert refusal.requested_model == MMI_BOUNDARY_SMALL_TAG_MODEL
+            _assert_names(refusal.message, "acme", "Claude Haiku 4.5", "Agentic Chat")
+
+        async def test_a_tag_the_flow_did_not_declare_is_refused_where_a_step_asks_for_it(
+            self,
+        ):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_4_5"]}
+                )
+            )
+
+            seen = await _bound_tags_run(frozenset({"large"}))
+
+            assert "refusal" not in seen
+            assert (
+                _mmi_boundary_identifier(seen["by_tag"].get("large"))
+                == "claude_sonnet_5_5_vertex"
+            )
+            with pytest.raises(ModelBoundaryRefusal) as refused:
+                seen["by_tag"].get("small")
+            # A pinned model leaves the request's tag models without a feature to name.
+            assert (refused.value.rule, refused.value.set_by) == (
+                "boundary.model",
+                "acme",
+            )
+            _assert_names(refused.value.message, "acme", "Claude Haiku 4.5")
+            assert refused.value.requested_model == MMI_BOUNDARY_SMALL_TAG_MODEL
+
+        async def test_no_boundary_changes_no_tag_model(self):
+            seen = await _bound_tags_run(frozenset({"small", "large"}))
+
+            assert "refusal" not in seen
+            assert {
+                tag: _mmi_boundary_identifier(metadata)
+                for tag, metadata in seen["by_tag"].by_tag.items()
+            } == {
+                "small": MMI_BOUNDARY_SMALL_TAG_MODEL,
+                "large": "claude_sonnet_5_5_vertex",
+            }
+            assert (
+                _mmi_boundary_identifier(seen["by_tag"].get("small"))
+                == MMI_BOUNDARY_SMALL_TAG_MODEL
+            )
+
+        async def test_a_request_without_model_metadata_has_no_tag_to_check(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_4_5"]}
+                )
+            )
+
+            bound_tag_models(frozenset({"small"}), current_user.get())
+
+            assert current_model_metadata_with_size_context.get() is None

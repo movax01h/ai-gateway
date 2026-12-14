@@ -54,6 +54,7 @@ class EventLabelEnum(StrEnum):
 class EventPropertyEnum(StrEnum):
     WORKFLOW_ID = "workflow_id"
     CANCELLED_BY_USER = "cancelled_by_user"
+    TOKEN_EXPIRED = "token_expired"
     WORKFLOW_COMPLETED = "workflow_completed"
 
     WORKFLOW_RESUME_BY_USER = "resume_request_by_user_duo_workflow"

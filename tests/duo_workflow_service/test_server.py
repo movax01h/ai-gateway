@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterable, List, Optional, cast
@@ -15,6 +16,8 @@ import litellm
 import pytest
 import structlog
 from anthropic import APIStatusError
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from dependency_injector import providers
 from gitlab_cloud_connector import (
     CloudConnectorConfig,
@@ -57,6 +60,7 @@ from ai_gateway.model_metadata import (
     TypeModelMetadata,
 )
 from ai_gateway.model_selection import (
+    ModelBoundaryRefusal,
     ModelSelectionConfig,
     RestrictedModelAccessError,
 )
@@ -81,14 +85,17 @@ from duo_workflow_service.components import tools_registry
 from duo_workflow_service.entities.state import WorkflowStatusEnum
 from duo_workflow_service.errors.error_handler import ModelError, ModelErrorType
 from duo_workflow_service.errors.typing import (
+    BOUNDARY_TOKEN_EXPIRED_DETAILS,
     CheckpointSaveError,
     EnvelopeVersionMismatchException,
     InvalidRequestException,
     InvalidWorkflowIdException,
+    ModelBoundaryRejectedError,
     WorkflowAlreadyFinishedException,
     WorkflowTokenRejectedError,
 )
 from duo_workflow_service.executor.outbox import (
+    Outbox,
     OutboxSignal,
     OutgoingMessageTooLargeError,
 )
@@ -98,9 +105,11 @@ from duo_workflow_service.flow_request import (
     LegacyWorkflowRequest,
     RegistryFlowRequest,
 )
+from duo_workflow_service.gitlab.executor_http_client import ExecutorGitLabHttpClient
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.gitlab.mailbox import MailboxListError
 from duo_workflow_service.interceptors.authentication_interceptor import (
+    AuthenticationInterceptor,
     current_user,
 )
 from duo_workflow_service.interceptors.metadata_context_interceptor import (
@@ -159,6 +168,7 @@ from duo_workflow_service.tools.session_context import GetSessionContext
 from duo_workflow_service.tracking import MonitoringContext, current_monitoring_context
 from duo_workflow_service.workflows.registry import ResolvedFlow
 from duo_workflow_service.workflows.type_definitions import (
+    AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     DWS_SERVER_SHUTDOWN_STOP_REASON,
@@ -172,8 +182,10 @@ from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
     get_model_metadata,
+    model_boundary_refusal_ctx,
     paid_credit_models_allowed_ctx,
     restricted_access_ctx,
+    stream_token_expires_at_ctx,
 )
 from lib.events import GLReportingEventContext
 from lib.events.contextvar import X_GITLAB_SELF_HOSTED_DAP_BILLING_ENABLED
@@ -374,6 +386,9 @@ def mock_context_fixture() -> grpc.ServicerContext:
     mock = MagicMock(spec=grpc.ServicerContext)
     mock.invocation_metadata.return_value = []
     mock.abort.side_effect = grpc.RpcError("Aborted")
+    # ExecuteWorkflow awaits this when a model boundary governs the stream, as the grpc aio context it stands in for
+    # allows.
+    mock.send_initial_metadata = AsyncMock()
 
     return mock
 
@@ -1036,6 +1051,7 @@ async def test_list_capabilities(mock_context, servicer):
         {"name": "inline_flow_config_binding", "metadata": ""},
         {"name": "fetch_flow_config", "metadata": ""},
         {"name": "fetch_ai_catalog_items", "metadata": ""},
+        {"name": "model_boundary", "metadata": ""},
     ]
 
 
@@ -1050,7 +1066,6 @@ async def test_list_capabilities(mock_context, servicer):
     "mock_gitlab_workflow_aget_tuple",
     "mock_gitlab_workflow_aput",
     "mock_get_event",
-    "mock_acompletion_with_retry",
     "use_real_model_path",
 )
 @patch(
@@ -1072,7 +1087,12 @@ async def test_execute_workflow_emits_billing_event(
     servicer,
     auth_user,
     mock_send_billing_event,
+    mock_acompletion_with_retry,
+    monkeypatch,
 ):
+    # A local .env can swap the catalog default for a model the LiteLLM stub
+    # doesn't cover, which then calls the provider for real.
+    monkeypatch.setattr(get_config().model_selection, "default_models", {})
     auth_user.can = MagicMock(return_value=True)
 
     mock_config = MagicMock()
@@ -1123,6 +1143,7 @@ async def test_execute_workflow_emits_billing_event(
     else:
         mock_on_before_llm_call.assert_not_called()
 
+    mock_acompletion_with_retry.assert_awaited()
     mock_send_billing_event.assert_called_once_with(
         auth_user,
         BillingEvent.DAP_FLOW_ON_COMPLETION,
@@ -1679,6 +1700,13 @@ def _cyclic_error() -> BaseException:
             "workflow execution failure: RuntimeError",
         ),
         (
+            asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED),
+            False,
+            None,
+            grpc.StatusCode.PERMISSION_DENIED,
+            BOUNDARY_TOKEN_EXPIRED_DETAILS,
+        ),
+        (
             WorkflowTokenRejectedError(
                 "Workflow token is not authorized for the requested workflow"
             ),
@@ -1784,6 +1812,224 @@ async def test_execute_workflow_status_codes(
         assert "got list" not in actual_detail
 
 
+async def _run_with_stream_token_expiring_in(
+    expires_in,
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_current_monitoring_context,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+    graph_ended=False,
+):
+    """Run a flow on a stream whose token expires ``expires_in`` seconds from now (None: an ungoverned stream).
+
+    Returns the workflow mock once the stream has ended.
+    """
+    client_done = asyncio.Event()
+
+    async def open_client_stream():
+        # The client keeps the stream open, as a flow waiting on its run does.
+        yield start_workflow_client_event
+        await client_done.wait()
+
+    mock_workflow = mock_abstract_workflow_class.return_value
+    mock_workflow.is_done = True
+    mock_workflow.cleanup = AsyncMock()
+    mock_workflow.successful_execution = MagicMock(return_value=False)
+    mock_workflow.last_error = None
+    mock_workflow.last_gitlab_status = "test_status"
+    mock_workflow.graph_ended = graph_ended
+    mock_workflow.get_from_outbox = AsyncMock(
+        return_value=OutboxSignal.NO_MORE_OUTBOUND_REQUESTS
+    )
+
+    async def run(_goal):
+        try:
+            await asyncio.sleep(0.2)
+            mock_workflow.successful_execution.return_value = True
+        except asyncio.CancelledError as err:
+            mock_workflow.last_error = err
+
+    mock_workflow.run = run
+    mock_resolve_flow.return_value = ResolvedFlow(factory=mock_abstract_workflow_class)
+    mock_current_monitoring_context.get.return_value = MagicMock(
+        workflow_stop_reason=None
+    )
+
+    token = stream_token_expires_at_ctx.set(
+        None if expires_in is None else int(time.time()) + expires_in
+    )
+    try:
+        result = servicer.ExecuteWorkflow(
+            open_client_stream(),
+            mock_context,
+            internal_event_client=create_mock_internal_event_client(),
+        )
+        with pytest.raises(StopAsyncIteration):
+            await anext(result)
+    finally:
+        client_done.set()
+        stream_token_expires_at_ctx.reset(token)
+    return mock_workflow
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.current_monitoring_context")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_ends_a_governed_run_when_its_token_expires(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_current_monitoring_context,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    """A run on a governed stream stops when the token it opened with expires."""
+    mock_workflow = await _run_with_stream_token_expiring_in(
+        -1,
+        mock_resolve_flow,
+        mock_abstract_workflow_class,
+        mock_current_monitoring_context,
+        start_workflow_client_event,
+        mock_context,
+        servicer,
+    )
+
+    assert AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED in str(mock_workflow.last_error)
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.PERMISSION_DENIED)
+    mock_context.set_details.assert_called_once_with(BOUNDARY_TOKEN_EXPIRED_DETAILS)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.current_monitoring_context")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_does_not_end_a_run_whose_graph_ended_before_its_token_expired(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_current_monitoring_context,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    """A finished graph only has teardown left, which a cancel at expiry would fail."""
+    mock_workflow = await _run_with_stream_token_expiring_in(
+        -1,
+        mock_resolve_flow,
+        mock_abstract_workflow_class,
+        mock_current_monitoring_context,
+        start_workflow_client_event,
+        mock_context,
+        servicer,
+        graph_ended=True,
+    )
+
+    assert mock_workflow.last_error is None
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.OK)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.current_monitoring_context")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_leaves_an_ungoverned_run_alone(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_current_monitoring_context,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    """A run on a stream with no token deadline is untouched."""
+    mock_workflow = await _run_with_stream_token_expiring_in(
+        None,
+        mock_resolve_flow,
+        mock_abstract_workflow_class,
+        mock_current_monitoring_context,
+        start_workflow_client_event,
+        mock_context,
+        servicer,
+    )
+
+    assert mock_workflow.last_error is None
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.OK)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.current_monitoring_context")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_ends_a_governed_run_waiting_on_a_tool_answer_at_token_expiry(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_current_monitoring_context,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    """A governed run waiting on the client's answer to a tool's HTTP request ends when its token expires, with no
+    further model call."""
+    outbox = Outbox()
+    client_done = asyncio.Event()
+    model_calls_after_tool: list[float] = []
+
+    async def open_client_stream():
+        # The client holds the tool answer: it keeps the stream open and never answers.
+        yield start_workflow_client_event
+        await client_done.wait()
+
+    mock_workflow = mock_abstract_workflow_class.return_value
+    mock_workflow.is_done = True
+    mock_workflow.cleanup = AsyncMock()
+    mock_workflow.successful_execution = MagicMock(return_value=False)
+    mock_workflow.last_error = None
+    mock_workflow.last_gitlab_status = "test_status"
+    mock_workflow.graph_ended = False
+    mock_workflow.get_from_outbox = outbox.get
+
+    async def run(_goal):
+        try:
+            await ExecutorGitLabHttpClient(outbox, rest_timeout=30).aget(
+                "/api/v4/projects/1"
+            )
+            model_calls_after_tool.append(time.time())
+            mock_workflow.successful_execution.return_value = True
+        except asyncio.CancelledError as err:
+            mock_workflow.last_error = err
+        finally:
+            outbox.close()
+
+    mock_workflow.run = run
+    mock_resolve_flow.return_value = ResolvedFlow(factory=mock_abstract_workflow_class)
+    mock_current_monitoring_context.get.return_value = MagicMock(
+        workflow_stop_reason=None
+    )
+
+    expires_at = int(time.time()) + 1
+    token = stream_token_expires_at_ctx.set(expires_at)
+    sent = []
+    try:
+        result = servicer.ExecuteWorkflow(
+            open_client_stream(),
+            mock_context,
+            internal_event_client=create_mock_internal_event_client(),
+        )
+        async with asyncio.timeout(10):
+            async for action in result:
+                sent.append(action.WhichOneof("action"))
+    finally:
+        client_done.set()
+        stream_token_expires_at_ctx.reset(token)
+
+    assert sent == ["runHTTPRequest"]
+    assert model_calls_after_tool == []
+    assert AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED in str(mock_workflow.last_error)
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.PERMISSION_DENIED)
+    mock_context.set_details.assert_called_once_with(BOUNDARY_TOKEN_EXPIRED_DETAILS)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cancel_error_message,expected_status,expected_detail_prefix",
@@ -1803,6 +2049,12 @@ async def test_execute_workflow_status_codes(
             (AIO_CANCEL_STOP_WORKFLOW_REQUEST, "<Task cancelled>"),
             grpc.StatusCode.OK,
             "workflow execution stopped",
+        ),
+        (
+            # The token-expiry cancel can land in the run's teardown, after its own handler.
+            AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
+            grpc.StatusCode.PERMISSION_DENIED,
+            BOUNDARY_TOKEN_EXPIRED_DETAILS,
         ),
         (
             "Some other cancellation",
@@ -1867,6 +2119,7 @@ async def test_execute_workflow_cancellation_handling(
         ("Some other cancellation", True),
         (AIO_CANCEL_STOP_WORKFLOW_REQUEST, False),
         (AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST, False),
+        (AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED, False),
     ],
 )
 @patch("duo_workflow_service.server.AbstractWorkflow")
@@ -2157,6 +2410,7 @@ async def test_generate_token(
             "inline_flow_config_binding",
             "fetch_flow_config",
             "fetch_ai_catalog_items",
+            "model_boundary",
         ],
     )
 
@@ -3021,6 +3275,7 @@ async def test_generate_token_with_legacy_duo_workflow_execute_workflow_up(
             "inline_flow_config_binding",
             "fetch_flow_config",
             "fetch_ai_catalog_items",
+            "model_boundary",
         ],
     )
 
@@ -3052,6 +3307,7 @@ async def test_generate_token_returns_server_capabilities(
         "inline_flow_config_binding",
         "fetch_flow_config",
         "fetch_ai_catalog_items",
+        "model_boundary",
     ]
 
 
@@ -8564,6 +8820,40 @@ async def test_execute_workflow_records_the_model_of_a_flat_rate_flow_that_runs(
 @pytest.mark.asyncio
 @patch("duo_workflow_service.server.AbstractWorkflow")
 @patch("duo_workflow_service.server.resolve_flow")
+async def test_a_flat_rate_flow_whose_models_the_boundary_blocks_is_refused_before_it_runs(
+    mock_resolve_flow, mock_workflow_class, mock_context
+):
+    """The flat-rate check's refusal fails the run with its sentence and drops the session, like the tag check.
+
+    Uncaught, it ended the call with an error before the run could tell the person why.
+    """
+    current_user.set(_workflow_token_user(flow_config_id=None))
+    flat_rate_refusal = patch(
+        "duo_workflow_service.server.scope_flat_rate_flow_models",
+        side_effect=SERVER_BOUNDARY_REFUSAL,
+    )
+
+    with flat_rate_refusal, capture_logs() as logs:
+        await _execute_registry_flow(
+            "code_review", mock_context, mock_resolve_flow, mock_workflow_class
+        )
+
+    mock_context.abort.assert_not_called()
+    assert [
+        {key: value for key, value in entry.items() if key != "log_level"}
+        for entry in logs
+        if entry["event"] == "Model boundary refused the request"
+    ] == [
+        {
+            "event": "Model boundary refused the request",
+            **SERVER_BOUNDARY_REFUSAL.log_fields(),
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
 async def test_execute_workflow_keeps_the_client_model_for_a_flow_billed_per_operation(
     mock_resolve_flow, mock_workflow_class, mock_context, monkeypatch
 ):
@@ -10416,3 +10706,657 @@ async def test_execute_workflow_fetched_flow_is_tracked_as_a_catalog_item(
         call(ANY, is_ai_catalog_item=True),
         call(ANY, True),
     ]
+
+
+GRPC_METHOD = "/boundary.Proof/Execute"
+
+
+GRPC_APPLIED = "x-gitlab-model-boundary-applied"
+
+
+async def _grpc_start(handler):
+    server = grpc.aio.server()
+    server.add_generic_rpc_handlers(
+        (
+            grpc.method_handlers_generic_handler(
+                "boundary.Proof",
+                {"Execute": grpc.stream_stream_rpc_method_handler(handler)},
+            ),
+        )
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    return server, port
+
+
+def _grpc_custom(metadata):
+    return {key: value for key, value in (metadata or ()) if key.startswith("x-")}
+
+
+class TestGrpcAioInitialMetadata:
+    """What Workhorse's stream-open boundary check relies on in grpc aio, shown on a real in-process server on loopback.
+
+    When a call carries a boundary, ExecuteWorkflow sends its initial metadata first, before it reads the start request.
+    Workhorse then reads the response headers before the first action. That only works if grpc aio puts the headers on the
+    wire as soon as ``send_initial_metadata`` is awaited.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sent", "expected"),
+        [
+            pytest.param(
+                ((GRPC_APPLIED, "v1:3,5"),), {GRPC_APPLIED: "v1:3,5"}, id="confirmation"
+            ),
+        ],
+    )
+    async def test_initial_metadata_reaches_the_client_before_any_message(
+        self, sent, expected
+    ):
+        release = asyncio.Event()
+        messages_sent = 0
+
+        async def handler(_request_iterator, context):
+            nonlocal messages_sent
+            await context.send_initial_metadata(sent)
+            await release.wait()
+            messages_sent += 1
+            yield b"action"
+
+        server, port = await _grpc_start(handler)
+        try:
+            async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+                call = channel.stream_stream(GRPC_METHOD)()
+
+                # The server is still holding its first message back, so the headers can only have come on their own.
+                metadata = await asyncio.wait_for(call.initial_metadata(), timeout=5)
+
+                assert messages_sent == 0
+                assert _grpc_custom(metadata) == expected
+
+                release.set()
+                assert await call.read() == b"action"
+                await call.done_writing()
+                assert await call.code() == grpc.StatusCode.OK
+        finally:
+            await server.stop(None)
+
+    @pytest.mark.asyncio
+    async def test_without_send_initial_metadata_the_headers_wait_for_the_first_message(
+        self,
+    ):
+        # The behaviour of a call without a boundary, and an older DWS's: nothing reaches the client before the first
+        # message, so the test above would fail without the explicit send.
+        release = asyncio.Event()
+
+        async def handler(_request_iterator, _context):
+            await release.wait()
+            yield b"action"
+
+        server, port = await _grpc_start(handler)
+        try:
+            async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+                call = channel.stream_stream(GRPC_METHOD)()
+                # Opens the stream; the server handler is now running and holding back.
+                await call.done_writing()
+
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.shield(call.initial_metadata()), timeout=0.5
+                    )
+
+                release.set()
+                assert await call.read() == b"action"
+                assert _grpc_custom(await call.initial_metadata()) == {}
+        finally:
+            await server.stop(None)
+
+
+SERVER_BOUNDARY_GITLAB = "https://gitlab.example.com"
+
+
+SERVER_BOUNDARY_CUSTOMERS_DOT = "https://customers.gitlab.com"
+
+
+SERVER_BOUNDARY_CLAIM = {
+    "v": 1,
+    "gitlab_hosted_models_allowed": True,
+    "self_hosted_models_allowed": True,
+    "levels": [
+        {
+            "set_by": "acme",
+            "policy_version": 7,
+            "models": ["claude_haiku_5_5"],
+            "reasons": {"claude_haiku_5_5": "cost"},
+        }
+    ],
+}
+
+
+SERVER_BOUNDARY_HEADER = json.dumps(
+    {"gitlab_model_boundary": SERVER_BOUNDARY_CLAIM}, separators=(",", ":")
+)
+
+
+SERVER_BOUNDARY_REFUSAL = ModelBoundaryRefusal(
+    "boundary.model",
+    "acme",
+    7,
+    "claude_haiku_5_5",
+    "acme doesn't allow Claude Haiku 5.5 because of its cost. Choose another model, or ask whoever manages Model governance for acme to allow it.",
+)
+
+
+SERVER_BOUNDARY_ENV = {
+    "CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service",
+    "DUO_WORKFLOW_AUTH__OIDC_GITLAB_URL": SERVER_BOUNDARY_GITLAB,
+}
+
+
+def _server_boundary_chained_refusal():
+    error = RuntimeError("prompt build failed")
+    error.__cause__ = SERVER_BOUNDARY_REFUSAL
+    return error
+
+
+def _server_boundary_caller(issuer, extra=None):
+    current_user.set(
+        CloudConnectorUser(
+            authenticated=True,
+            claims=UserClaims(
+                scopes=["duo_agent_platform"],
+                issuer=issuer,
+                subject="instance-uuid",
+                gitlab_realm="self-managed",
+                extra=extra,
+            ),
+        )
+    )
+
+
+async def _server_boundary_mint(context, header=None):
+    if header is not None:
+        context.invocation_metadata.return_value = [("x-gitlab-model-boundary", header)]
+    with patch("duo_workflow_service.server.TokenAuthority") as authority:
+        authority.return_value.encode.return_value = ("token", 0)
+        await DuoWorkflowService().GenerateToken(
+            contract_pb2.GenerateTokenRequest(), context
+        )
+    return authority.return_value.encode.call_args.kwargs["extra_claims"]
+
+
+async def _server_boundary_execute(context, workflow_id="42"):
+    start = contract_pb2.StartWorkflowRequest(
+        workflowDefinition="chat", workflowID=workflow_id, goal="hi"
+    )
+
+    async def requests() -> AsyncIterable[contract_pb2.ClientEvent]:
+        yield contract_pb2.ClientEvent(startRequest=start)
+
+    result = DuoWorkflowService().ExecuteWorkflow(
+        requests(), context, internal_event_client=MagicMock()
+    )
+    try:
+        await anext(result)
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+
+class TestServerModelBoundary:
+    """The model boundary in the Duo Workflow Service server: GenerateToken's mint and ExecuteWorkflow's refusal."""
+
+    @pytest.fixture(autouse=True)
+    def mock_usage_quota_service(self, mock_duo_workflow_service_container):
+        service = MagicMock()
+        service.execute = AsyncMock()
+        service.aclose = AsyncMock()
+        mock_duo_workflow_service_container.usage_quota.service.override(service)
+        yield service
+        mock_duo_workflow_service_container.usage_quota.service.reset_override()
+
+    @pytest.fixture(name="context")
+    def context_fixture(self):
+        context = MagicMock(spec=grpc.ServicerContext)
+        context.invocation_metadata.return_value = []
+        context.abort = AsyncMock(side_effect=grpc.RpcError("Aborted"))
+        context.send_initial_metadata = AsyncMock()
+        return context
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, SERVER_BOUNDARY_ENV)
+    class TestGenerateToken:
+        async def test_copies_the_claim_from_an_instance_signed_caller(self, context):
+            _server_boundary_caller(
+                SERVER_BOUNDARY_GITLAB, {"gitlab_model_boundary": SERVER_BOUNDARY_CLAIM}
+            )
+
+            assert (await _server_boundary_mint(context))[
+                "gitlab_model_boundary"
+            ] == SERVER_BOUNDARY_CLAIM
+
+        async def test_ignores_the_header_beside_an_instance_signed_caller(
+            self, context
+        ):
+            _server_boundary_caller(SERVER_BOUNDARY_GITLAB)
+
+            assert "gitlab_model_boundary" not in await _server_boundary_mint(
+                context, SERVER_BOUNDARY_HEADER
+            )
+
+        async def test_signs_the_header_in_for_a_customers_dot_caller(self, context):
+            _server_boundary_caller(SERVER_BOUNDARY_CUSTOMERS_DOT)
+
+            assert (await _server_boundary_mint(context, SERVER_BOUNDARY_HEADER))[
+                "gitlab_model_boundary"
+            ] == SERVER_BOUNDARY_CLAIM
+
+        async def test_a_customers_dot_caller_without_the_header_gets_no_boundary(
+            self, context
+        ):
+            _server_boundary_caller(SERVER_BOUNDARY_CUSTOMERS_DOT)
+
+            assert "gitlab_model_boundary" not in await _server_boundary_mint(context)
+
+        @pytest.mark.parametrize(
+            "header",
+            [
+                pytest.param("not json", id="malformed"),
+                pytest.param(
+                    json.dumps({"gitlab_model_boundary": {"v": 1}}), id="bad-shape"
+                ),
+                pytest.param(
+                    json.dumps(
+                        {
+                            "gitlab_model_boundary": {
+                                **SERVER_BOUNDARY_CLAIM,
+                                "levels": [
+                                    {
+                                        "set_by": "acme",
+                                        "policy_version": 1,
+                                        "models": ["m" * 4000],
+                                    }
+                                ],
+                            }
+                        }
+                    ),
+                    id="oversize",
+                ),
+            ],
+        )
+        async def test_refuses_to_mint_on_a_header_it_cannot_read(
+            self, context, header
+        ):
+            _server_boundary_caller(SERVER_BOUNDARY_CUSTOMERS_DOT)
+
+            with pytest.raises(grpc.RpcError):
+                await _server_boundary_mint(context, header)
+
+            context.abort.assert_awaited_once_with(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "The model boundary for this request can't be read, so no token was created",
+            )
+
+        async def test_logs_a_header_it_cannot_read_without_the_header(self, context):
+            _server_boundary_caller(SERVER_BOUNDARY_CUSTOMERS_DOT)
+
+            with capture_logs() as logs, pytest.raises(grpc.RpcError):
+                await _server_boundary_mint(context, "not json")
+
+            [entry] = [
+                e for e in logs if e["event"] == "Model boundary header unreadable"
+            ]
+            assert entry["reason"] == "boundary_unreadable"
+            assert "not json" not in str(entry)
+
+        async def test_an_issuer_that_is_both_keeps_its_claim_and_ignores_the_header(
+            self, context
+        ):
+            other = {
+                **SERVER_BOUNDARY_CLAIM,
+                "levels": [{"set_by": "acme", "policy_version": 9}],
+            }
+            _server_boundary_caller(
+                SERVER_BOUNDARY_GITLAB, {"gitlab_model_boundary": other}
+            )
+
+            with patch.dict(
+                os.environ,
+                {"DUO_WORKFLOW_AUTH__OIDC_CUSTOMER_PORTAL_URL": SERVER_BOUNDARY_GITLAB},
+            ):
+                extra = await _server_boundary_mint(context, SERVER_BOUNDARY_HEADER)
+
+            assert extra["gitlab_model_boundary"] == other
+
+        async def test_an_issuer_that_is_both_without_a_claim_signs_the_header_in(
+            self, context
+        ):
+            _server_boundary_caller(SERVER_BOUNDARY_GITLAB)
+
+            with patch.dict(
+                os.environ,
+                {"DUO_WORKFLOW_AUTH__OIDC_CUSTOMER_PORTAL_URL": SERVER_BOUNDARY_GITLAB},
+            ):
+                extra = await _server_boundary_mint(context, SERVER_BOUNDARY_HEADER)
+
+            assert extra["gitlab_model_boundary"] == SERVER_BOUNDARY_CLAIM
+
+        async def test_the_minted_token_carries_the_claim(self, context, monkeypatch):
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            private_pem = key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ).decode()
+            public_pem = (
+                key.public_key()
+                .public_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PublicFormat.SubjectPublicKeyInfo,
+                )
+                .decode()
+            )
+            monkeypatch.setenv("DUO_WORKFLOW_SELF_SIGNED_JWT__SIGNING_KEY", private_pem)
+            context.invocation_metadata.return_value = [
+                ("x-gitlab-global-user-id", "user-1"),
+                ("x-gitlab-realm", "self-managed"),
+                ("x-gitlab-instance-id", "instance-uuid"),
+            ]
+            _server_boundary_caller(
+                SERVER_BOUNDARY_GITLAB, {"gitlab_model_boundary": SERVER_BOUNDARY_CLAIM}
+            )
+
+            response = await DuoWorkflowService().GenerateToken(
+                contract_pb2.GenerateTokenRequest(), context
+            )
+
+            claims = jwt.decode(
+                response.token,
+                public_pem,
+                audience="gitlab-duo-workflow-service",
+                algorithms=[TokenAuthority.ALGORITHM],
+            )
+            assert claims["gitlab_model_boundary"] == SERVER_BOUNDARY_CLAIM
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, SERVER_BOUNDARY_ENV)
+    @patch("duo_workflow_service.server.resolve_flow")
+    class TestExecuteWorkflow:
+        @pytest.fixture(autouse=True)
+        def caller(self):
+            _server_boundary_caller(
+                SERVER_BOUNDARY_GITLAB, {"gitlab_model_boundary": SERVER_BOUNDARY_CLAIM}
+            )
+            token = model_boundary_refusal_ctx.set(None)
+            with patch.object(CloudConnectorUser, "can", return_value=True):
+                yield
+            model_boundary_refusal_ctx.reset(token)
+
+        async def test_a_refusal_fails_the_run_with_its_sentence_and_json(
+            self, resolve_flow, context
+        ):
+            model_boundary_refusal_ctx.set(SERVER_BOUNDARY_REFUSAL)
+
+            await _server_boundary_execute(context)
+
+            rejection = resolve_flow.return_value.factory.return_value.token_rejection
+            assert isinstance(rejection, ModelBoundaryRejectedError)
+            assert rejection.user_message == SERVER_BOUNDARY_REFUSAL.message
+            assert json.loads(rejection.details) == SERVER_BOUNDARY_REFUSAL.body()
+            assert rejection.drop_reason == "api_reported"
+            assert context.abort.await_args_list == []
+
+        async def test_without_a_refusal_the_run_is_not_rejected(
+            self, resolve_flow, context
+        ):
+            await _server_boundary_execute(context)
+
+            assert (
+                resolve_flow.return_value.factory.return_value.token_rejection is None
+            )
+
+        async def test_a_refusal_for_an_id_it_cannot_drop_aborts_with_the_json(
+            self, resolve_flow, context
+        ):
+            model_boundary_refusal_ctx.set(SERVER_BOUNDARY_REFUSAL)
+
+            await _server_boundary_execute(context, workflow_id="#42")
+
+            code, details = context.abort.await_args.args
+            assert code == grpc.StatusCode.PERMISSION_DENIED
+            assert json.loads(details) == SERVER_BOUNDARY_REFUSAL.body()
+            resolve_flow.assert_not_called()
+
+        @staticmethod
+        async def _end_with(resolve_flow, context, last_error):
+            workflow = MagicMock()
+            workflow.run = AsyncMock()
+            workflow.cleanup = AsyncMock()
+            workflow.successful_execution.return_value = False
+            workflow.last_error = last_error
+            workflow.get_from_outbox = AsyncMock(
+                return_value=OutboxSignal.NO_MORE_OUTBOUND_REQUESTS
+            )
+            resolve_flow.return_value = ResolvedFlow(
+                factory=MagicMock(return_value=workflow)
+            )
+            with capture_logs() as logs:
+                await _server_boundary_execute(context)
+            return [
+                entry
+                for entry in logs
+                if entry["event"] == "Model boundary refused the request"
+            ]
+
+        async def test_a_run_refused_before_it_starts_ends_permission_denied_with_the_json(
+            self, resolve_flow, context
+        ):
+            refused = await self._end_with(
+                resolve_flow,
+                context,
+                ModelBoundaryRejectedError(SERVER_BOUNDARY_REFUSAL),
+            )
+
+            context.set_code.assert_called_once_with(grpc.StatusCode.PERMISSION_DENIED)
+            assert (
+                json.loads(context.set_details.call_args.args[0])
+                == SERVER_BOUNDARY_REFUSAL.body()
+            )
+            # Logged where it is refused, not again here.
+            assert refused == []
+
+        @pytest.mark.parametrize(
+            "last_error",
+            [
+                pytest.param(SERVER_BOUNDARY_REFUSAL, id="during-the-run"),
+                pytest.param(_server_boundary_chained_refusal(), id="chained"),
+            ],
+        )
+        async def test_a_refusal_during_the_run_ends_permission_denied_and_is_logged(
+            self, resolve_flow, context, last_error
+        ):
+            refused = await self._end_with(resolve_flow, context, last_error)
+
+            context.set_code.assert_called_once_with(grpc.StatusCode.PERMISSION_DENIED)
+            assert (
+                json.loads(context.set_details.call_args.args[0])
+                == SERVER_BOUNDARY_REFUSAL.body()
+            )
+            assert refused == [
+                {
+                    "event": "Model boundary refused the request",
+                    "log_level": "info",
+                    **SERVER_BOUNDARY_REFUSAL.log_fields(),
+                    "phase": "during_run",
+                }
+            ]
+
+
+HEADER_GITLAB = "https://gitlab.example.com"
+
+
+HEADER_CHAT = "duo_agent_platform_agentic_chat"
+
+
+HEADER_ENV = {
+    "CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service",
+    "DUO_WORKFLOW_AUTH__ENABLED": "true",
+    "DUO_WORKFLOW_AUTH__OIDC_GITLAB_URL": HEADER_GITLAB,
+}
+
+
+HEADER_ACME = {"set_by": "acme", "policy_version": 7}
+
+
+def _header_claim(*levels):
+    return {
+        "v": 1,
+        "gitlab_hosted_models_allowed": True,
+        "self_hosted_models_allowed": True,
+        "levels": list(levels),
+    }
+
+
+def _header_user(issuer, extra=None):
+    return CloudConnectorUser(
+        True,
+        claims=UserClaims(
+            scopes=["duo_agent_platform"],
+            issuer=issuer,
+            subject="instance-uuid",
+            gitlab_realm="self-managed",
+            extra=extra,
+        ),
+    )
+
+
+async def _header_run(
+    mock_config,
+    context,
+    user,
+    boundary_metadata,
+    model_metadata,
+    model_tags=(),
+    workflow_id="42",
+):
+    """Start a chat run as Workhorse opens it, and return the rejection the flow was given (None if none).
+
+    ``model_tags`` are the tags the resolved flow asks for.
+    """
+    details = MagicMock()
+    details.method = "/DuoWorkflow/ExecuteWorkflow"
+    details.invocation_metadata = (
+        ("authorization", "bearer test-token"),
+        ("x-gitlab-agent-platform-model-metadata", json.dumps(model_metadata)),
+    ) + boundary_metadata
+
+    async def requests() -> AsyncIterable[contract_pb2.ClientEvent]:
+        yield contract_pb2.ClientEvent(
+            startRequest=contract_pb2.StartWorkflowRequest(
+                workflowDefinition="chat", workflowID=workflow_id, goal="hi"
+            )
+        )
+
+    seen = {}
+
+    async def execute(_):
+        with patch("duo_workflow_service.server.resolve_flow") as resolve_flow:
+            resolve_flow.return_value.model_tags = frozenset(model_tags)
+            result = DuoWorkflowService().ExecuteWorkflow(
+                requests(), context, internal_event_client=MagicMock()
+            )
+            try:
+                await anext(result)
+            except Exception:  # pylint: disable=broad-except
+                pass
+            seen["rejection"] = (
+                resolve_flow.return_value.factory.return_value.token_rejection
+            )
+
+    async def after_auth(call_details):
+        return await ModelMetadataInterceptor().intercept_service(execute, call_details)
+
+    with _header_authenticated_as(user):
+        await AuthenticationInterceptor(mock_config).intercept_service(
+            after_auth, details
+        )
+    return seen["rejection"]
+
+
+@contextmanager
+def _header_authenticated_as(user):
+    with (
+        patch.dict(os.environ, HEADER_ENV),
+        patch(
+            "duo_workflow_service.interceptors.authentication_interceptor.cloud_connector_ready",
+            return_value=True,
+        ),
+        patch(
+            "duo_workflow_service.interceptors.authentication_interceptor.authenticate",
+            return_value=(user, None),
+        ),
+        patch.object(CloudConnectorUser, "can", return_value=True),
+    ):
+        yield
+
+
+class TestServerModelBoundaryStart:
+    """ExecuteWorkflow confirms the boundary before anything else, and refuses a run whose flow needs a blocked tag
+    model before it starts."""
+
+    @pytest.fixture(name="context")
+    def context_fixture(self):
+        context = MagicMock(spec=grpc.ServicerContext)
+        context.invocation_metadata.return_value = []
+        context.abort = AsyncMock(side_effect=grpc.RpcError("Aborted"))
+        context.send_initial_metadata = AsyncMock()
+        return context
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_an_allowed_model_confirms_the_boundary_first(
+        self, mock_config, context
+    ):
+        claim = _header_claim(
+            {"set_by": "instance", "policy_version": 3},
+            {**HEADER_ACME, "models": ["gpt_6_astra"]},
+        )
+
+        rejection = await _header_run(
+            mock_config,
+            context,
+            _header_user(HEADER_GITLAB, {"gitlab_model_boundary": claim}),
+            (),
+            {
+                "provider": "gitlab",
+                "identifier": "claude_haiku_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+        )
+
+        assert rejection is None
+        assert context.send_initial_metadata.await_args_list[0].args[0][0] == (
+            "x-gitlab-model-boundary-applied",
+            "v1:3,7",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_a_flow_that_needs_a_blocked_tag_model_is_refused_before_it_runs(
+        self, mock_config, context
+    ):
+        claim = _header_claim({**HEADER_ACME, "models": ["claude_haiku_4_5"]})
+
+        rejection = await _header_run(
+            mock_config,
+            context,
+            _header_user(HEADER_GITLAB, {"gitlab_model_boundary": claim}),
+            (),
+            {
+                "provider": "gitlab",
+                "identifier": "claude_sonnet_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+            model_tags=("small",),
+        )
+
+        assert isinstance(rejection, ModelBoundaryRejectedError)

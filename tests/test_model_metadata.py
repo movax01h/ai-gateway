@@ -23,7 +23,11 @@ from ai_gateway.model_metadata import (
     drop_default_model_ref,
     resolve_provider_aware_metadata,
 )
-from ai_gateway.model_selection import ModelSelectionConfig, UnitPrimitiveConfig
+from ai_gateway.model_selection import (
+    ModelBoundaryRefusal,
+    ModelSelectionConfig,
+    UnitPrimitiveConfig,
+)
 from ai_gateway.model_selection.model_selection_config import (
     ChatAmazonQDefinition,
     ChatAnthropicDefinition,
@@ -1390,7 +1394,13 @@ class TestCreateModelMetadataByTag:
                 unit_primitives=[GitLabUnitPrimitive.DUO_CHAT],
                 default_models=["gitlab_model1"],
                 models_for_tags={
-                    "large": {"models": ["gitlab_model1", "gitlab_model2"]},
+                    "large": {
+                        "models": [
+                            "gitlab_model1",
+                            "model_that_does_not_exist",
+                            "gitlab_model2",
+                        ]
+                    },
                     "small": {"models": ["gitlab_model2"]},
                 },
             ),
@@ -1517,6 +1527,36 @@ class TestCreateModelMetadataByTag:
         assert result.by_tag["large"].llm_definition == request.getfixturevalue(
             expected_model
         )
+        # With no boundary every candidate stays in the pick, including one the catalog can't resolve.
+        assert ["gitlab_model1", "model_that_does_not_exist", "gitlab_model2"] in [
+            call.args[0] for call in choice.call_args_list
+        ]
+
+    def test_under_a_boundary_a_candidate_the_catalog_cannot_resolve_leaves_the_pick(
+        self, tag_request
+    ):
+        # A blocks list that blocks none of these models: the boundary is set, so the pick is filtered.
+        token = model_boundary_ctx.set(
+            parse_model_boundary(
+                {
+                    "v": 1,
+                    "gitlab_hosted_models_allowed": True,
+                    "self_hosted_models_allowed": True,
+                    "levels": [
+                        {"set_by": "acme", "policy_version": 7, "models": ["other"]}
+                    ],
+                }
+            )
+        )
+        try:
+            with mock.patch(
+                "ai_gateway.model_metadata.random.choice",
+                side_effect=lambda models: models[0],
+            ) as choice:
+                create_model_metadata_by_tag(tag_request())
+        finally:
+            model_boundary_ctx.reset(token)
+
         assert ["gitlab_model1", "gitlab_model2"] in [
             call.args[0] for call in choice.call_args_list
         ]
@@ -1593,6 +1633,47 @@ class TestModelMetadataByTagGet:
     def test_get_list_skips_unconfigured_tags(self, by_tag_metadata, small_metadata):
         # Unconfigured tags are skipped; the first configured tag wins.
         assert by_tag_metadata.get(["nonexistent", "small"]) is small_metadata
+
+    def test_get_checks_a_tag_model_where_a_step_asks_for_it(
+        self, small_metadata, large_metadata
+    ):
+        # The boundary blocks the large tag's model, never the small one.
+        by_tag = ModelMetadataByTag(
+            default=small_metadata,
+            by_tag={"small": small_metadata, "large": large_metadata},
+        )
+        token = model_boundary_ctx.set(
+            parse_model_boundary(
+                {
+                    "v": 1,
+                    "gitlab_hosted_models_allowed": True,
+                    "self_hosted_models_allowed": True,
+                    "levels": [
+                        {
+                            "set_by": "acme",
+                            "policy_version": 7,
+                            "models": ["gitlab_model1"],
+                        }
+                    ],
+                }
+            )
+        )
+        try:
+            assert by_tag.get() is small_metadata
+            assert by_tag.get("small") is small_metadata
+            with pytest.raises(ModelBoundaryRefusal) as refused:
+                by_tag.get(["large", "small"])
+        finally:
+            model_boundary_ctx.reset(token)
+
+        assert (refused.value.rule, refused.value.requested_model) == (
+            "boundary.model",
+            "gitlab_model1",
+        )
+        assert refused.value.set_by == "acme"
+        assert "acme" in refused.value.message
+        assert "gitlab_model" in refused.value.message
+        assert by_tag.get("large") is large_metadata
 
     def test_add_user_propagates_to_all_tag_metadata(
         self, by_tag_metadata, small_metadata, large_metadata

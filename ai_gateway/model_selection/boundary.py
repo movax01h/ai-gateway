@@ -55,6 +55,7 @@ __all__ = [
     "pick_default_model",
     "rerouted_effort",
     "route_named_model",
+    "tag_model_refusal",
 ]
 
 log = structlog.stdlib.get_logger("model_boundary")
@@ -73,6 +74,9 @@ _REASONS = {
     "no_zdr": " because it doesn't offer zero data retention",
     "other": "",
 }
+
+# How a tag model's refusal names the feature that can't run without it.
+_FEATURE_NAMES = {"duo_agent_platform_agentic_chat": "Agentic Chat"}
 
 
 @dataclass(frozen=True)
@@ -381,8 +385,14 @@ def _allowlist_permits(refs: frozenset[str], identifier: str) -> bool:
     )
 
 
-def _passes_named_checks(boundary: ModelBoundary, definition: LLMDefinition) -> bool:
-    """A re-route target must pass what a request naming it would: the allowlist claim and restricted access."""
+def _passes_named_checks(
+    config: ModelSelectionConfig, boundary: ModelBoundary, definition: LLMDefinition
+) -> bool:
+    """A re-route target must pass what a request naming it would: the allowlist claim and restricted access.
+
+    While the paid credits gate applies (mode "log" or "enforce"), a target that requires paid credits doesn't pass
+    either: a re-route is a new pick, and the run's start checks only the models it had before it.
+    """
     refs = boundary.allowed_model_refs
     if refs is not None and not _allowlist_permits(refs, definition.gitlab_identifier):
         return False
@@ -391,6 +401,10 @@ def _passes_named_checks(boundary: ModelBoundary, definition: LLMDefinition) -> 
             identifiers=[definition.gitlab_identifier], models=[definition.params.model]
         )
     except RestrictedModelAccessError:
+        return False
+    if paid_credit_models_gate_mode() is not None and config.paid_credit_models_for(
+        [definition.gitlab_identifier]
+    ):
         return False
     return True
 
@@ -448,7 +462,9 @@ def route_named_model(
     for target in _same_base_variants(definition, feature_setting):
         if _refusal_for(
             boundary, target, target.gitlab_identifier
-        ) is None and _passes_named_checks(boundary, target):
+        ) is None and _passes_named_checks(
+            ModelSelectionConfig.instance(), boundary, target
+        ):
             model_boundary_reroute_ctx.set(
                 BoundaryReroute(
                     requested_model=requested,
@@ -487,9 +503,8 @@ def pick_default_model(
 
     1. The weighted pool without its refused members, picked by weight.
     2. When the whole pool is refused, the first model in the feature's selectable list that is allowed and passes
-        what a request naming it would: the allowlist claim and restricted access. While the paid credits gate
-        applies to the request (mode "log" or "enforce", not "off" or an entitled request), a model that requires
-        paid credits is skipped. The replacement pick is new, so "log"'s observe-only purpose does not apply, and
+        ``_passes_named_checks``, which also skips a model that requires paid credits while the paid credits gate
+        applies to the request. The replacement pick is new, so "log"'s observe-only purpose does not apply, and
         skipping keeps the replacement consistent with the one Rails shows on the Model selection page. Default
         models never require paid credits (validated).
     3. When nothing is allowed, a ``boundary.empty`` refusal naming the first level.
@@ -517,13 +532,11 @@ def pick_default_model(
         return config.get_model(chosen)
 
     definitions = config.get_resolved_llm_definitions()
-    exclude_paid = paid_credit_models_gate_mode() is not None
     for identifier in feature.selectable_models:
         if (
             (candidate := definitions.get(identifier))
-            and not (exclude_paid and config.paid_credit_models_for([identifier]))
             and allows_model(candidate)
-            and _passes_named_checks(boundary, candidate)
+            and _passes_named_checks(config, boundary, candidate)
         ):
             return candidate
 
@@ -535,4 +548,43 @@ def pick_default_model(
         f"No model allowed in {_who(level.set_by, sentence_start=False)} can answer this request. "
         f"Ask whoever manages Model governance for {_who(level.set_by, sentence_start=False)} "
         "to allow more models.",
+    )
+
+
+def tag_model_refusal(
+    refusal: ModelBoundaryRefusal,
+    definition: Optional[LLMDefinition],
+    feature_setting: Optional[str],
+) -> ModelBoundaryRefusal:
+    """The refusal of a whole run whose feature uses a blocked model for some of its steps (a tag model).
+
+    The tag model is never swapped for another model, so the feature can't run. The message is built here, not from the
+    refusal's own, because the person can't pick the tag model.
+    """
+    name = _display_name(definition, refusal.requested_model)
+    feature = _FEATURE_NAMES.get(feature_setting or "", "This flow")
+    steps = f"{feature} uses {name} for some of its steps, so it can't run."
+    if refusal.set_by is None or refusal.rule in (RULE_GITLAB_HOSTED, RULE_SELF_HOSTED):
+        message = f"{refusal.message} {steps}"
+    elif refusal.rule == RULE_MODEL:
+        message = (
+            f"{_who(refusal.set_by)} doesn't allow {name}. {steps} Ask whoever manages Model governance for "
+            f"{_who(refusal.set_by, sentence_start=False)} to allow {name}."
+        )
+    else:
+        # The rule's own first sentence and its own ask, if it has one: allowing the one model wouldn't help when a
+        # family, a provider or a developer country is blocked. "Choose another model" goes, since it can't be chosen.
+        first, sep, _rest = refusal.message.partition(". ")
+        message = f"{first if sep else first.rstrip('.')}. {steps}"
+        _, asks, ask = refusal.message.partition(
+            "ask whoever manages Model governance for "
+        )
+        if asks:
+            message += f" Ask whoever manages Model governance for {ask}"
+    return ModelBoundaryRefusal(
+        refusal.rule,
+        refusal.set_by,
+        refusal.policy_version,
+        refusal.requested_model,
+        message,
     )

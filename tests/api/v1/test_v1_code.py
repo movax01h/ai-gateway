@@ -2,6 +2,7 @@
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 from fastapi import status
@@ -11,6 +12,7 @@ from jose import jwt
 from jose.backends.base import Key
 
 from ai_gateway.api.v1 import api_router
+from ai_gateway.config import get_config
 from lib.jwt import SELF_HOSTED_MODEL_FINGERPRINTS_CLAIM
 from lib.usage_quota.client import SKIP_USAGE_CUTOFF_CLAIM
 
@@ -284,6 +286,75 @@ class TestUserAccessTokenModelBoundary:
 
             assert response.status_code == status.HTTP_403_FORBIDDEN
             assert "token" not in response.json()
+
+        def test_a_malformed_header_logs_the_refusal_as_fields(
+            self, mock_client: TestClient, mock_track_internal_event
+        ):
+            with patch(
+                "ai_gateway.api.v1.code.user_access_token.starlette_context"
+            ) as context:
+                response = TestUserAccessTokenModelBoundary._post(
+                    mock_client, "not json"
+                )
+
+            assert response.status_code == status.HTTP_403_FORBIDDEN
+            context.update.assert_called_once_with(
+                {
+                    "model_boundary_outcome": "refused",
+                    "model_boundary_rule": "boundary.malformed",
+                }
+            )
+
+    class TestIssuerThatIsBoth:
+        """An issuer that is both the trusted instance and a configured CustomersDot URL, as in development."""
+
+        @pytest.fixture(autouse=True)
+        def customers_dot_url(self, monkeypatch):
+            monkeypatch.setenv("AIGW_CUSTOMER_PORTAL_URL", get_config().gitlab_url)
+
+        @pytest.fixture(name="claim_in_token")
+        def claim_in_token_fixture(self):
+            return {}
+
+        @pytest.fixture(name="auth_user")
+        def auth_user_fixture(self, claim_in_token):
+            claims = UserClaims(
+                scopes=["complete_code", "ai_gateway_model_provider_proxy"],
+                gitlab_realm="self-managed",
+                issuer=get_config().gitlab_url,
+                subject="instance-uuid",
+                gitlab_instance_id="1234",
+                extra=claim_in_token,
+            )
+            return CloudConnectorUser(authenticated=True, claims=claims)
+
+        @pytest.mark.parametrize(
+            "claim_in_token", [{"gitlab_model_boundary": BOUNDARY}]
+        )
+        def test_its_claim_decides_and_the_header_is_ignored(
+            self, mock_client: TestClient, mock_track_internal_event
+        ):
+            parent = TestUserAccessTokenModelBoundary
+            other = json.dumps(
+                {"gitlab_model_boundary": {**BOUNDARY, "levels": []}},
+                separators=(",", ":"),
+            )
+
+            decoded = parent._decode(parent._post(mock_client, other))
+
+            assert decoded["gitlab_model_boundary"] == BOUNDARY
+
+        def test_without_a_claim_the_header_is_signed_in(
+            self, mock_client: TestClient, mock_track_internal_event
+        ):
+            parent = TestUserAccessTokenModelBoundary
+            header = json.dumps(
+                {"gitlab_model_boundary": BOUNDARY}, separators=(",", ":")
+            )
+
+            decoded = parent._decode(parent._post(mock_client, header))
+
+            assert decoded["gitlab_model_boundary"] == BOUNDARY
 
 
 class TestUserAccessTokenSuccessSelfManaged:
