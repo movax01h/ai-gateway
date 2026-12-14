@@ -318,6 +318,7 @@
         "observability_all",
         "package_advisories",
         "package_licenses",
+        "package_versions",
         "refactor_code",
         "resolve_vulnerability",
         "review_merge_request",
