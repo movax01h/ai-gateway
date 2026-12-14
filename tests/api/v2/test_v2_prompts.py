@@ -535,6 +535,34 @@ class TestMisdirectedRequest:
         assert response.status_code == 421
         assert response.json() == {"detail": "401: Unauthorized"}
 
+    @pytest.mark.usefixtures("custom_models_gateway")
+    def test_misdirected_request_non_standard_status_code(
+        self, mock_registry_get, mock_client, model_metadata
+    ):
+        class _OverloadedError(Exception):
+            status_code = 529
+
+        with patch("ai_gateway.prompts.base.Prompt.ainvoke") as mock:
+            mock.side_effect = _OverloadedError("Overloaded")
+            response = mock_client.post(
+                "/prompts/test",
+                headers={
+                    "Authorization": "Bearer 12345",
+                    "X-Gitlab-Authentication-Type": "oidc",
+                },
+                json={
+                    "inputs": {"name": "John", "age": 20},
+                    "model_metadata": model_metadata
+                    and model_metadata.model_dump(
+                        exclude={"llm_definition", "friendly_name"},
+                        mode="json",
+                    ),
+                },
+            )
+
+        assert response.status_code == 421
+        assert response.json() == {"detail": "529: Unknown Status"}
+
 
 class TestContentBlockResponse:
     """Some providers (e.g. `google_genai`) return message content as a list of blocks rather than a plain string."""
