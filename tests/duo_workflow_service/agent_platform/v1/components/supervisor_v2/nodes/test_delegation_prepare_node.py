@@ -4,8 +4,16 @@ from unittest.mock import Mock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.runtime import Runtime
 from langgraph.types import Send
 
+from duo_workflow_service.agent_platform.core.inbox import (
+    Address,
+    Component,
+    Message,
+    RunInbox,
+    TextPart,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.component import (
     SUBSESSION_ID_CONTEXT_KEY,
 )
@@ -98,6 +106,7 @@ def prepare_node_fixture(
         delegation_count_key=delegation_count_key,
         max_subsession_id_key=max_subsession_id_key,
         supervisor_history_key=supervisor_history_runtime_key,
+        delivers_as_message=lambda _name: False,
         ui_history=ui_history,
         tracker=delegation_tracker,
     )
@@ -127,6 +136,45 @@ class TestDelegationPrepareNodeNewDispatch:
         assert initial_state["context"][SUBSESSION_ID_CONTEXT_KEY] == 1
         assert initial_state["context"][DELEGATION_CALL_ID_CONTEXT_KEY] == "c1"
         assert initial_state["conversation_history"] == {developer_name: []}
+
+    @pytest.mark.asyncio
+    async def test_a_delegation_to_a_subagent_that_renders_messages_is_put_in_the_inbox(
+        self,
+        prepare_node,
+        supervisor_flow_state,
+        supervisor_name,
+        developer_name,
+        tester_name,
+    ):
+        """The message is addressed to the run its call dispatches, and the dispatch still carries the goal."""
+        prepare_node._delivers_as_message = (  # pylint: disable=protected-access
+            lambda name: name == developer_name
+        )
+        state = _turn_with(
+            supervisor_flow_state,
+            supervisor_name,
+            _delegate_call("c1", developer_name, "Implement the feature"),
+            _delegate_call("c2", tester_name, "Test the feature"),
+        )
+        inbox = RunInbox()
+
+        command = await prepare_node.run(
+            state, config={}, runtime=Runtime[RunInbox](context=inbox)
+        )
+
+        # The tester's prompt renders no messages, so it reads its task from the goal alone.
+        assert inbox.peek() == (
+            Message(
+                id="c1",
+                content=(TextPart(type="text", text="Implement the feature"),),
+                sender=Component(name=supervisor_name),
+                recipient=str(Address.of(supervisor_name).child(developer_name, "c1")),
+            ),
+        )
+        assert [send.arg["context"]["goal"] for send in command.goto] == [
+            "Implement the feature",
+            "Test the feature",
+        ]
 
     @pytest.mark.asyncio
     async def test_a_stray_subsession_id_argument_still_starts_a_fresh_subsession(
@@ -683,6 +731,7 @@ class TestDelegationPrepareNodeInternalEvents:
             delegation_count_key=delegation_count_key,
             max_subsession_id_key=max_subsession_id_key,
             supervisor_history_key=supervisor_history_runtime_key,
+            delivers_as_message=lambda _name: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )
@@ -780,6 +829,7 @@ class TestDelegationPrepareNodeBatchSizeCap:
             delegation_count_key=delegation_count_key,
             max_subsession_id_key=max_subsession_id_key,
             supervisor_history_key=supervisor_history_runtime_key,
+            delivers_as_message=lambda _name: False,
             ui_history=ui_history,
             tracker=delegation_tracker,
         )

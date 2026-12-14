@@ -585,7 +585,7 @@ class TestSupervisorExecutionFlow:
         make_supervisor,
         renders_messages,
     ):
-        """It's asked when the node delegates and not here, because a prompt has no blocks to ask about until then."""
+        """It's asked when the node delegates, by which time every subagent is attached and has its prompt."""
         mock_sub_agents[developer_name].renders_messages = Mock(
             return_value=renders_messages
         )
