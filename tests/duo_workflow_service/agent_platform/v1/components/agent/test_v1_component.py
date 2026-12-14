@@ -3116,6 +3116,15 @@ class TestAgentComponentToolApprovalExecutionFlow:
         assert ui_history.log._ui_roles_as == MessageTypeEnum.USER
         # The user's own message reports no outcome, as on the HumanInput path.
         assert ui_history.log._success_status is None
+
+        # A rejected call's outcome is fixed too: a client settles the call with a tool entry, whatever
+        # ``ui_log_events`` asks for.
+        rejection_ui_history = call_kwargs["rejection_ui_history"]
+        assert rejection_ui_history.events == [
+            UILogEventsAgent.ON_TOOL_EXECUTION_FAILED
+        ]
+        assert rejection_ui_history.log._component_name == component_name
+        assert rejection_ui_history.log._ui_roles_as == MessageTypeEnum.TOOL
         # pylint: enable=protected-access
 
     @pytest.mark.usefixtures("all_node_mocks")
