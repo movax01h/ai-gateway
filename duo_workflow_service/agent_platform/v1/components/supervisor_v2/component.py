@@ -440,6 +440,14 @@ class SupervisorAgentComponentV2(AgentComponentBase):
             agent_name, call_id_key.value_from_state(state)
         )
 
+    def _delivers_as_message(self, subagent_name: str) -> bool:
+        """Whether ``DelegationPrepareNode`` sends a delegation to this subagent as a message in the run's inbox.
+
+        Only a subagent whose prompt has a ``message`` block renders one. Any other reads its task from the goal its
+        dispatch carries.
+        """
+        return bool(self.subagent_components[subagent_name].renders_messages())
+
     def _build_prompt(
         self,
         tools: list,
@@ -632,6 +640,7 @@ class SupervisorAgentComponentV2(AgentComponentBase):
             delegation_count_key=self._resolved_delegation_count_key,
             max_subsession_id_key=self._resolved_max_subsession_id_key,
             supervisor_history_key=supervisor_history_key,
+            delivers_as_message=self._delivers_as_message,
             ui_history=UIHistory(
                 events=[
                     UILogEventsSupervisor.ON_DELEGATION,

@@ -471,6 +471,28 @@ class TestSupervisorAgentComponentV2Attach:
             Address.of(supervisor_name).child(developer_name, "call-7")
         )
 
+    @pytest.mark.parametrize("renders_messages", [True, False])
+    def test_the_prepare_node_asks_whether_a_subagent_renders_messages(
+        self,
+        all_node_mocks,  # pylint: disable=unused-argument  # activates the node mocks
+        mock_delegation_prepare_node_cls,
+        mock_router,
+        mock_sub_agents,
+        developer_name,
+        make_supervisor,
+        renders_messages,
+    ):
+        mock_sub_agents[developer_name].renders_messages = Mock(
+            return_value=renders_messages
+        )
+
+        _compile(make_supervisor(), mock_router)
+
+        delivers_as_message = mock_delegation_prepare_node_cls.call_args.kwargs[
+            "delivers_as_message"
+        ]
+        assert delivers_as_message(developer_name) is renders_messages
+
 
 class TestSupervisorExecutionFlow:
     """Tests for SupervisorAgentComponentV2 execution via a real compiled graph."""
@@ -700,6 +722,9 @@ class TestSupervisorExecutionFlow:
         class _AddressRecordingSubagent:
             name = developer_name
             description = "A test subagent."
+
+            def renders_messages(self):
+                return False
 
             def compile_as_subagent(self, address=None):
                 def _run(state):
@@ -1294,10 +1319,11 @@ class TestDispatchedRunsClaimFromTheParentsInbox:
             for log in logs
             if log["event"] == "Claimed messages from the run's inbox"
         }
+        # A run's own delegation is addressed to it too, and it arrives after what the request brought.
         assert claimed_by == {
             "supervisor#agent": ["for-nobody"],
-            "developer#agent": ["for-the-developer-run"],
-            "tester#agent": ["for-the-tester-run"],
+            "developer#agent": ["for-the-developer-run", "delegate-developer"],
+            "tester#agent": ["for-the-tester-run", "delegate-tester"],
         }
         # A run of the same subagent that isn't going takes nothing, and no other run takes what is its own.
         assert [
