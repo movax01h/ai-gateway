@@ -1,6 +1,6 @@
 from datetime import datetime
 from http.client import responses
-from typing import Annotated, Any, AsyncIterator, Callable, Optional
+from typing import Annotated, Any, AsyncIterator, Callable, Optional, TypeVar
 
 from dependency_injector.providers import Configuration
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -43,9 +43,15 @@ class PromptInputs(RootModel):
 
     @model_validator(mode="before")
     @classmethod
-    def add_current_date(cls, values: dict[str, Any]) -> dict[str, Any]:
-        values.setdefault("current_date", datetime.now().strftime("%B %d, %Y"))
-        return values
+    def add_current_date(cls, values: Any) -> Any:
+        if not isinstance(values, dict):
+            return values
+        if "current_date" in values:
+            return values
+        return {
+            **values,
+            "current_date": datetime.now().strftime("%B %d, %Y"),
+        }
 
 
 class PromptRequest(BaseModel):
@@ -59,7 +65,10 @@ class PromptRequest(BaseModel):
 router = APIRouter()
 
 
-def _process_chunk(chunk: BaseMessage):
+_T = TypeVar("_T", bound=str | BaseModel)
+
+
+def _process_chunk(chunk: BaseMessage) -> str:
     return content_to_text(chunk.content)
 
 
@@ -76,7 +85,7 @@ async def invoke(
     current_user: Annotated[StarletteUser, Depends(get_current_user)],
     prompt_registry: Annotated[BasePromptRegistry, Depends(get_prompt_registry)],
     config: Annotated[Configuration, Depends(get_config)],
-):
+) -> str | StreamingResponse:
     return await _invoke(
         request=request,
         config=config,
@@ -141,9 +150,9 @@ async def _invoke(
     prompt_id: str,
     current_user: StarletteUser,
     prompt_registry: BasePromptRegistry,
-    process_chunk: Callable,
+    process_chunk: Callable[[BaseMessage], _T],
     internal_event_category: str,
-):
+) -> _T | StreamingResponse:
     try:
         check_prompt_model_metadata(
             prompt_registry, prompt_id, prompt_request.prompt_version
@@ -177,27 +186,27 @@ async def _invoke(
         # The app's handler answers with the refusal body at the top level.
         raise
     except ModelSelectionError as e:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
-    except ParseConstraintError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e)) from e
+    except ParseConstraintError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Invalid version constraint",
-        )
+        ) from e
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
-        )
-    except KeyError:
+        ) from e
+    except KeyError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Prompt '{prompt_id}' not found",
-        )
-    except WrongUnitPrimitives:
+        ) from e
+    except WrongUnitPrimitives as e:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Unauthorized to access '{prompt_id}'",
-        )
+        ) from e
 
     # We don't use `isinstance` because we don't want to match subclasses
     if type(prompt) is not Prompt:  # pylint: disable=unidiomatic-typecheck
@@ -216,15 +225,13 @@ async def _invoke(
                 prompt_request.inputs.root
             )
 
-            async def _handle_stream():
+            async def _handle_stream() -> AsyncIterator[str]:
                 async for chunk in response:
                     processed_chunk = process_chunk(chunk)
                     if isinstance(processed_chunk, BaseModel):
-                        processed_chunk = (
-                            processed_chunk.model_dump_json(exclude_none=True) + "\n"
-                        )
-
-                    yield processed_chunk
+                        yield processed_chunk.model_dump_json(exclude_none=True) + "\n"
+                    else:
+                        yield processed_chunk
 
             return StreamingResponse(_handle_stream(), media_type="text/event-stream")
 
@@ -240,16 +247,17 @@ async def _invoke(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(e),
-        )
+        ) from e
     except Exception as e:
-        if hasattr(e, "status_code"):
-            status_code = e.status_code
-            err_status = f"{status_code}: {responses[status_code]}"
+        status_code = getattr(e, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            reason = responses.get(status_code, "Unknown Status")
+            err_status = f"{status_code}: {reason}"
             raise HTTPException(
                 status_code=status.HTTP_421_MISDIRECTED_REQUEST,
                 # Misdirected Request https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/421
-                # To signal to the client the model has produced and error
+                # To signal to the client the model has produced an error
                 # and not the AI Gateway
                 detail=err_status,
-            )
-        raise e
+            ) from e
+        raise
