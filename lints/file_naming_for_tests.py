@@ -7,6 +7,7 @@ from pylint.lint import PyLinter
 
 # DO NOT ADD FILES FROM THE ai_gateway MODULE
 EXCLUDED_FILES = {
+    "/tests/agents_skills/test_merge_timeline.py",  # script lives under hidden .agents/
     "/tests/code_suggestions/test_authentication.py",
     "/tests/code_suggestions/test_engine.py",
     "/tests/code_suggestions/test_logging.py",
