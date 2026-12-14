@@ -17,7 +17,7 @@ import structlog
 from gitlab_cloud_connector import CloudConnectorUser
 from pydantic import BaseModel, ValidationError
 
-from ai_gateway.model_selection import ModelSelectionConfig
+from ai_gateway.model_selection import ModelBoundaryRefusal, ModelSelectionConfig
 from ai_gateway.prompts.base import BasePromptRegistry
 from ai_gateway.structured_logging import can_log_request_data
 from duo_workflow_service.gitlab.gitlab_api import Project, extract_id_from_global_id
@@ -308,7 +308,13 @@ async def route_default_model_by_classifier(
     except asyncio.TimeoutError:
         answer = "timeout"
 
-    routed = metadata_by_tag.by_tag.get(answer)
+    try:
+        routed = (
+            metadata_by_tag.get(answer) if answer in metadata_by_tag.by_tag else None
+        )
+    except ModelBoundaryRefusal:
+        # The boundary refuses the tier's model, so the run keeps its default.
+        routed = None
     log.info(
         "Classified goal tier",
         feature_setting=feature_setting,

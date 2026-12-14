@@ -54,12 +54,14 @@ from duo_workflow_service.workflows.registry import (
     _normalize_prompt_template_order,
     flow_config_from_fetched_definition,
     flow_factory,
+    flow_model_tags,
     get_flow_schema,
     list_configs,
     load_config_file,
     resolve_flow,
 )
 from duo_workflow_service.workflows.software_development import Workflow
+from lib.feature_flags.context import current_feature_flag_context
 
 
 @pytest.fixture
@@ -885,9 +887,9 @@ def test_load_flow_from_inline_config_accepts_valid_experimental_config():
     struct = struct_pb2.Struct()
     struct.update(_experimental_inline_config({"max_tokens": 1}))
 
-    factory = _load_flow_from_inline_config(struct, "experimental")
+    resolved = _load_flow_from_inline_config(struct, "experimental")
 
-    assert factory is not None
+    assert resolved.factory is not None
 
 
 class TestNormalizePromptTemplateOrder:
@@ -1236,10 +1238,10 @@ def test_inline_chat_partial_config_never_carries_a_registry_id():
             return_value=mocks["expected_dict"],
         ),
     ):
-        factory = _load_flow_from_inline_config(mocks["struct"], "v1")
+        resolved = _load_flow_from_inline_config(mocks["struct"], "v1")
 
-    assert factory.func is chat.Workflow
-    assert "registry_flow_id" not in factory.keywords
+    assert resolved.factory.func is chat.Workflow
+    assert "registry_flow_id" not in resolved.factory.keywords
 
 
 def test_engine_owned_config_is_normalized_before_it_reaches_chat_flow():
@@ -1529,3 +1531,126 @@ class TestChatPartialToolsKey:
                 chat.Workflow,
                 _chat_partial_config(config_cls, version, tools=[], toolset=[]),
             )
+
+
+def _inline_struct(schema_version, components):
+    struct = struct_pb2.Struct()
+    struct.update(
+        {
+            "version": schema_version,
+            "environment": "ambient",
+            "components": components,
+            "routers": [],
+            "flow": {"entry_point": "a"},
+        }
+    )
+    return struct
+
+
+class TestFlowModelTags:
+    """The model tags a flow's components ask for, which the run's boundary checks before it starts."""
+
+    def test_every_components_tags_count_with_the_deprecated_alias(self):
+        config = FlowConfig(
+            version="v1",
+            environment="ambient",
+            flow={"entry_point": "a"},
+            routers=[],
+            components=[
+                {"name": "a", "model_tags": ["large", "reasoning"]},
+                {"name": "b", "model_size_preference": "small"},
+                {"name": "c", "model_tags": "small"},
+                {"name": "d"},
+            ],
+        )
+
+        assert flow_model_tags(config) == {"large", "reasoning", "small"}
+
+    def test_a_chat_partial_config_asks_for_no_tag_unless_the_engine_owns_it(self):
+        components = [
+            {
+                "name": "chat_agent",
+                "type": "AgentComponent",
+                "toolset": [],
+                "model_tags": ["large"],
+            }
+        ]
+
+        assert not flow_model_tags(
+            engine_owned_chat_partial_config(components=components, prompts=[])
+        )
+        assert flow_model_tags(
+            engine_owned_chat_partial_config(components=components)
+        ) == {"large"}
+
+    @pytest.mark.parametrize(
+        ("config_id", "tags"),
+        [
+            pytest.param("agentic_chat", frozenset(), id="agentic-chat"),
+            # Its component asks for large, but legacy chat.Workflow never reads it.
+            pytest.param("orbit_agent", frozenset(), id="chat-partial"),
+        ],
+    )
+    def test_a_registry_flow_carries_its_tags(self, config_id, tags):
+        # Flows that live under ai/features/ resolve once their config dirs are registered, as at boot.
+        with patch.dict(flow_config._FEATURE_FLOW_ROOTS):
+            flow_config.discover_feature_flow_configs()
+            resolved = _load_flow_from_registry(config_id, "v1", "1.0.0")
+
+        assert resolved.model_tags == tags
+
+    @pytest.mark.parametrize("version", ["2.1.0-interactive", "4.0.0"])
+    @pytest.mark.parametrize(
+        ("flags", "tags"),
+        [
+            pytest.param(
+                {"duo_auto_mode_classifier"}, frozenset({"small"}), id="classifier-on"
+            ),
+            pytest.param(set(), frozenset(), id="classifier-off"),
+        ],
+    )
+    def test_a_flow_the_classifier_reviews_carries_the_classifier_tag(
+        self, version, flags, tags
+    ):
+        token = current_feature_flag_context.set(flags)
+        try:
+            with patch.dict(flow_config._FEATURE_FLOW_ROOTS):
+                flow_config.discover_feature_flow_configs()
+                resolved = _load_flow_from_registry("developer", "v1", version)
+        finally:
+            current_feature_flag_context.reset(token)
+
+        assert resolved.model_tags == tags
+
+    @pytest.mark.parametrize(
+        ("schema_version", "tags"),
+        [
+            pytest.param("v1", frozenset({"small"}), id="v1"),
+            pytest.param("experimental", frozenset(), id="experimental"),
+        ],
+    )
+    def test_an_inline_flow_carries_its_tags(self, schema_version, tags):
+        resolved = resolve_flow(
+            InlineFlowRequest(
+                config_struct=_inline_struct(
+                    schema_version, [{"name": "a", "model_tags": ["small"]}]
+                ),
+                schema_version=schema_version,
+            )
+        )
+
+        assert resolved.model_tags == tags
+
+    @pytest.mark.parametrize(
+        "request_",
+        [
+            pytest.param(
+                FetchedFlowRequest(workflow_definition="my_flow/v1"), id="fetched"
+            ),
+            pytest.param(LegacyWorkflowRequest(workflow_definition="chat"), id="chat"),
+        ],
+    )
+    def test_a_flow_known_only_at_run_time_or_a_legacy_workflow_declares_none(
+        self, request_
+    ):
+        assert resolve_flow(request_).model_tags == frozenset()

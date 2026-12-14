@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 from typing import Any, AsyncIterable, AsyncIterator, Optional, cast, override
@@ -42,6 +43,7 @@ from ai_gateway.config import Config, get_config, setup_litellm
 from ai_gateway.container import ContainerApplication
 from ai_gateway.model_metadata import TypeModelMetadata
 from ai_gateway.model_selection import (
+    ModelBoundaryRefusal,
     ModelSelectionConfig,
     PaidCreditsModelAccessError,
     RestrictedModelAccessError,
@@ -71,12 +73,15 @@ from duo_workflow_service.client_capabilities import (
 from duo_workflow_service.components import tools_registry
 from duo_workflow_service.errors.error_handler import ModelError
 from duo_workflow_service.errors.typing import (
+    BOUNDARY_TOKEN_EXPIRED_DETAILS,
     CheckpointSaveError,
     EnvelopeVersionMismatchException,
     InvalidRequestException,
     InvalidWorkflowIdException,
+    ModelBoundaryRejectedError,
     WorkflowAlreadyFinishedException,
     WorkflowTokenRejectedError,
+    find_model_boundary_refusal,
 )
 from duo_workflow_service.executor.outbox import (
     ACTION_TYPES_WITHOUT_RESPONSES,
@@ -115,6 +120,7 @@ from duo_workflow_service.interceptors.metadata_context_interceptor import (
 )
 from duo_workflow_service.interceptors.model_metadata_interceptor import (
     ModelMetadataInterceptor,
+    bound_tag_models,
 )
 from duo_workflow_service.interceptors.monitoring_interceptor import (
     MonitoringInterceptor,
@@ -162,6 +168,7 @@ from duo_workflow_service.tracking.source_type import trackable_source_type
 from duo_workflow_service.workflows.abstract_workflow import AbstractWorkflow
 from duo_workflow_service.workflows.registry import ResolvedFlow, resolve_flow
 from duo_workflow_service.workflows.type_definitions import (
+    AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     DWS_SERVER_SHUTDOWN_STOP_REASON,
@@ -188,7 +195,10 @@ from lib.context import agent_mode, client_capabilities, language_server_version
 from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
+    model_boundary_ctx,
+    model_boundary_refusal_ctx,
     restricted_access_ctx,
+    stream_token_expires_at_ctx,
 )
 from lib.events import GLReportingEventContext
 from lib.flow_enablement import (
@@ -215,10 +225,16 @@ from lib.jwt import (
     FEATURE_ENABLEMENT_TYPE_CLAIM,
     GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM,
     GITLAB_BILLING_SUBJECT_ID_CLAIM,
+    MODEL_BOUNDARY_APPLIED_HEADER,
+    MODEL_BOUNDARY_CLAIM,
+    MODEL_BOUNDARY_HEADER,
     PAID_CREDIT_MODELS_ALLOWED_CLAIM,
     SELF_HOSTED_MODEL_FINGERPRINTS_CLAIM,
+    applied_policy_versions,
+    boundary_in_header,
     instance_uid_claim,
     load_signing_key,
+    model_boundary_claim_from_header,
     trusted_instance_id,
 )
 from lib.jwt.user_identity import global_user_id_from_claims_extra
@@ -268,6 +284,7 @@ _PROPAGATED_EXTRA_CLAIMS = {
     "gitlab_global_user_id",
     "gitlab_user_id",
     "gitlab_subject_type",
+    MODEL_BOUNDARY_CLAIM,
 }
 
 _GITLAB_COM_ONLY_CLAIMS = {
@@ -319,6 +336,22 @@ def _names_a_session(requested: str) -> bool:
     Such a mismatch is aborted up front instead.
     """
     return _PLAIN_WORKFLOW_ID.fullmatch(requested) is not None
+
+
+async def _boundary_rejection(
+    context: grpc.ServicerContext, refusal: ModelBoundaryRefusal, requested: str
+) -> ModelBoundaryRejectedError:
+    """The rejection that fails the run with the refusal's sentence, or an abort when the run has no session to drop.
+
+    The call then ends with PERMISSION_DENIED and the refusal body as JSON.
+    """
+    boundary_rejection = ModelBoundaryRejectedError(refusal)
+    log.info("Model boundary refused the request", **refusal.log_fields())
+    if not _names_a_session(requested):
+        await context.abort(
+            grpc.StatusCode.PERMISSION_DENIED, boundary_rejection.details
+        )
+    return boundary_rejection
 
 
 def _workflow_binding_matches(bound: Any, requested: str) -> bool:
@@ -625,6 +658,33 @@ def _find_restricted_model_access_error(
     return None
 
 
+async def _sign_in_model_boundary(
+    context: grpc.ServicerContext,
+    user: CloudConnectorUser,
+    metadata: dict[str, Any],
+    extra_claims: dict[str, Any],
+) -> None:
+    """Put the caller's model boundary in the claims of the token GenerateToken mints.
+
+    A CustomersDot token can't carry the boundary, so Rails sends it in a header beside it, and that header is signed
+    in. A header that can't be read stops the mint: a token without it would run with no boundary at all. For any
+    other caller the boundary is the claim, which ``_PROPAGATED_EXTRA_CLAIMS`` already copied.
+    """
+    if not boundary_in_header(user.claims, oidc_gitlab_url()):
+        return
+    extra_claims.pop(MODEL_BOUNDARY_CLAIM, None)
+    if (header := metadata.get(MODEL_BOUNDARY_HEADER)) is None:
+        return
+    if (boundary := model_boundary_claim_from_header(header)) is None:
+        # The header itself is never logged.
+        log.warning("Model boundary header unreadable", reason="boundary_unreadable")
+        await context.abort(
+            grpc.StatusCode.PERMISSION_DENIED,
+            "The model boundary for this request can't be read, so no token was created",
+        )
+    extra_claims[MODEL_BOUNDARY_CLAIM] = boundary
+
+
 def _is_gitlab_com_instance_token(user: CloudConnectorUser) -> bool:
     """Whether the caller token is GitLab.com's own instance token.
 
@@ -812,6 +872,16 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         user: CloudConnectorUser = current_user_context_var.get()
         monitoring_context: MonitoringContext = current_monitoring_context.get()
 
+        # Workhorse lets no action through until this confirms the boundary Rails expects, so it is sent first, and
+        # Workhorse checks it when the stream opens. Only a call with a boundary sends it: early headers end the
+        # trailers-only response grpc needs to retry an UNAVAILABLE, so other calls keep their headers for the first
+        # action.
+        applied = applied_policy_versions(model_boundary_ctx.get())
+        if applied is not None:
+            await context.send_initial_metadata(
+                ((MODEL_BOUNDARY_APPLIED_HEADER, applied),)
+            )
+
         # Fetch the start workflow call
         start_workflow_request: contract_pb2.ClientEvent = await anext(
             aiter(request_iterator)
@@ -979,6 +1049,16 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                         UNBOUND_WORKFLOW_TOKEN_DETAILS,
                     )
 
+        # The model boundary refused a model of this call (ModelMetadataInterceptor). Like a token rejection, the run
+        # drops the session and shows the refusal's sentence, then the call ends with PERMISSION_DENIED and the
+        # refusal body as JSON.
+        if token_rejection is None and (
+            boundary_refusal := model_boundary_refusal_ctx.get()
+        ):
+            token_rejection = await _boundary_rejection(
+                context, boundary_refusal, start_req.workflowID
+            )
+
         workflow_definition = map_workflow_definition(
             flow_request.to_legacy_identifier()
         )
@@ -1070,7 +1150,13 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         )
         # A flat-rate flow is billed once whatever models it runs, so its models come from the allowlist of the
         # feature it is billed as, not from the client's choice.
-        scope_flat_rate_flow_models(gl_event_context.feature_qualified_name, user)
+        try:
+            scope_flat_rate_flow_models(gl_event_context.feature_qualified_name, user)
+        except ModelBoundaryRefusal as refusal:
+            if token_rejection is None:
+                token_rejection = await _boundary_rejection(
+                    context, refusal, start_req.workflowID
+                )
         # The flat-rate check can replace the requested model, so record the model that runs.
         monitoring_context.set_model_identifier(current_model_metadata_context.get())
 
@@ -1168,6 +1254,16 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
 
         monitoring_context.set_flow_identity(**resolved_flow.tracking_fields())
 
+        # Only now is the flow known, and with it the tags the run can use: their models must be inside the boundary
+        # before the run starts. Any other tag is checked where a step asks for it.
+        if token_rejection is None:
+            try:
+                bound_tag_models(resolved_flow.model_tags, user)
+            except ModelBoundaryRefusal as refusal:
+                token_rejection = await _boundary_rejection(
+                    context, refusal, start_req.workflowID
+                )
+
         # Mirror the resolved flow identity onto the event context so every
         # internal event for this session carries it, under the same names the
         # structured logs already use (structured_logging.add_workflow_identity).
@@ -1206,6 +1302,37 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
 
         workflow_task = asyncio.create_task(
             workflow.run(goal), name=f"{WORKFLOW_TASK_NAME_PREFIX}{workflow_id}"
+        )
+
+        # A governed stream runs on the boundary in the token it opened with, so it ends when that token expires.
+        # Otherwise a token minted just before an admin tightens the boundary keeps a blocked model running for up to
+        # the token's lifetime plus the stream's.
+        token_expires_at = stream_token_expires_at_ctx.get()
+
+        def end_run_at_token_expiry() -> None:
+            # A stop already under way (e.g. the user's) keeps its own outcome,
+            # and a finished graph only has teardown left, which a stop would fail.
+            if (
+                workflow.graph_ended
+                or monitoring_context.workflow_stop_reason
+                or workflow_task.cancelling()
+                or workflow_task.done()
+            ):
+                return
+            log.info(
+                "Model boundary ended the run: the token it opened with expired",
+                token_expires_at=token_expires_at,
+            )
+            workflow_task.cancel(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED)
+
+        # A run the boundary already rejects is failed (and its session dropped) by the rejection, so it needs no
+        # deadline that could cut that drop short.
+        token_expiry_deadline = (
+            asyncio.get_running_loop().call_later(
+                max(0.0, token_expires_at - time.time()), end_run_at_token_expiry
+            )
+            if token_expires_at is not None and token_rejection is None
+            else None
         )
 
         async def receive_events():
@@ -1340,6 +1467,9 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
             elif AIO_CANCEL_STOP_WORKFLOW_REQUEST in str(workflow.last_error):
                 context.set_code(grpc.StatusCode.OK)
                 context.set_details("workflow execution stopped")
+            elif AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED in str(workflow.last_error):
+                context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                context.set_details(BOUNDARY_TOKEN_EXPIRED_DETAILS)
             # ForbiddenStatusEvent (HTTP 403) indicates Rails API rejected a status update request.
             # This typically occurs when using deprecated direct connections, as Rails requires all workflow
             # requests (including checkpoints) to route through Workhorse (websocket). We distinguish between:
@@ -1412,6 +1542,18 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 # refusal branch; the body stays in the server log, never the gRPC status.
                 context.set_code(grpc.StatusCode.INTERNAL)
                 context.set_details(CATALOG_FETCH_FAILED_DETAILS)
+            elif boundary_refusal := find_model_boundary_refusal(workflow.last_error):
+                # A model the run reached later, such as one a flow's configuration names. A run refused before it
+                # started is a WorkflowTokenRejectedError, answered above and logged where it was refused.
+                log.info(
+                    "Model boundary refused the request",
+                    **boundary_refusal.log_fields(),
+                    phase="during_run",
+                )
+                context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                context.set_details(
+                    ModelBoundaryRejectedError(boundary_refusal).details
+                )
             elif restricted_error := _find_restricted_model_access_error(
                 workflow.last_error
             ):
@@ -1447,6 +1589,10 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
             ):
                 context.set_code(grpc.StatusCode.OK)
                 context.set_details("workflow execution stopped")
+            elif AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED in err_str:
+                # The token-expiry cancel landed outside the run's own handler, such as in its teardown.
+                context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                context.set_details(BOUNDARY_TOKEN_EXPIRED_DETAILS)
             else:
                 # This exception is raised when RPC is cancelled by the client.
                 context.set_code(grpc.StatusCode.CANCELLED)
@@ -1478,6 +1624,8 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         finally:
             if stream_limit_timer:
                 stream_limit_timer.cancel()
+            if token_expiry_deadline:
+                token_expiry_deadline.cancel()
             await workflow.cleanup(workflow_id)
             receive_events_task.cancel()
             monitoring_context.workflow_last_gitlab_status = workflow.last_gitlab_status
@@ -1838,6 +1986,8 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 global_user_id = (
                     global_user_id_from_claims_extra(incoming_extra) or global_user_id
                 )
+
+        await _sign_in_model_boundary(context, user, metadata, extra_claims)
 
         # Restricted models are enforced per model, not per flow: any caller gets a token
         # for a flow that has restricted models and can use its other models. Only

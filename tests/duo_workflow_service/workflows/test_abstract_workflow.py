@@ -24,6 +24,7 @@ from langgraph.errors import GraphRecursionError
 from langsmith import utils as ls_utils
 from structlog.testing import capture_logs
 
+from ai_gateway.model_selection import ModelBoundaryRefusal
 from ai_gateway.structured_logging import can_log_request_data
 from contract import contract_pb2
 from duo_workflow_service.agent_platform.constants import RECURSION_LIMIT
@@ -51,8 +52,11 @@ from duo_workflow_service.entities.state import (
     WorkflowStatusEnum,
 )
 from duo_workflow_service.errors.typing import (
+    BOUNDARY_TOKEN_EXPIRED_MESSAGE,
+    GENERIC_WORKFLOW_ERROR_MESSAGE,
     CheckpointRefusedError,
     InvalidRequestException,
+    ModelBoundaryRejectedError,
     NotifiableException,
     WorkflowAlreadyFinishedException,
     WorkflowTokenRejectedError,
@@ -81,6 +85,7 @@ from duo_workflow_service.workflows.abstract_workflow import (
     _token_issued_by_dws,
 )
 from duo_workflow_service.workflows.type_definitions import (
+    AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
 )
@@ -2015,6 +2020,68 @@ async def test_handle_compile_and_run_exception_marks_fixed_text_as_notice(
     entry = state["ui_chat_log"][0]
     assert entry["message_id"].startswith(ERROR_NOTICE_ID_PREFIX)
     assert reduce_ui_chat_log_entry(entry)["content"] == entry["content"]
+
+
+@pytest.mark.asyncio
+async def test_handle_compile_and_run_exception_token_expiry_tells_the_person_why(
+    workflow,
+):
+    """A run the boundary ends at token expiry fails with a notice that says why, and isn't logged as a failure."""
+    workflow.checkpoint_notifier = AsyncMock()
+
+    with (
+        patch.object(workflow, "_handle_workflow_failure") as handle_failure,
+        pytest.raises(TraceableException),
+    ):
+        await workflow._handle_compile_and_run_exception(
+            asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED), MagicMock(), {}
+        )
+
+    handle_failure.assert_not_called()
+    state = workflow.checkpoint_notifier.send_event.call_args.kwargs["state"]
+    assert state["status"] == WorkflowStatusEnum.ERROR
+    entry = state["ui_chat_log"][0]
+    assert entry["content"] == BOUNDARY_TOKEN_EXPIRED_MESSAGE
+    assert entry["message_id"].startswith(ERROR_NOTICE_ID_PREFIX)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.workflows.abstract_workflow.GitLabStatusUpdater")
+async def test_a_token_expiry_before_the_checkpointer_drops_the_session(
+    mock_status_updater_class, mock_fetch_workflow_and_container_data, workflow
+):
+    """Nothing else drops a session whose token expires before GitLabWorkflow is entered, so the handler does."""
+    mock_status_updater_class.return_value.update_workflow_status = AsyncMock()
+    mock_fetch_workflow_and_container_data.side_effect = asyncio.CancelledError(
+        AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED
+    )
+
+    with pytest.raises(TraceableException):
+        await workflow._compile_and_run_graph("Test goal")
+
+    mock_status_updater_class.return_value.update_workflow_status.assert_awaited_once_with(
+        workflow._workflow_id,
+        WorkflowStatusEventEnum.DROP,
+        drop_reason="token_expired",
+    )
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.workflows.abstract_workflow.GitLabStatusUpdater")
+async def test_a_token_expiry_inside_the_checkpointer_leaves_the_drop_to_it(
+    mock_status_updater_class, workflow
+):
+    """GitLabWorkflow.__aexit__ drops the session, so the handler doesn't drop it a second time."""
+    mock_status_updater_class.return_value.update_workflow_status = AsyncMock()
+    workflow.checkpoint_notifier = AsyncMock()
+    workflow._checkpointer_entered = True
+
+    with pytest.raises(TraceableException):
+        await workflow._handle_compile_and_run_exception(
+            asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED), MagicMock(), {}
+        )
+
+    mock_status_updater_class.return_value.update_workflow_status.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -6010,3 +6077,184 @@ def test_container_urls_record_the_relative_url_root(workflow, root):
         return gitlab_relative_url_root.get()
 
     assert contextvars.copy_context().run(record) == root
+
+
+ABSTRACT_REFUSAL = ModelBoundaryRefusal(
+    "boundary.model",
+    "acme/platform/payments-api",
+    12,
+    "claude_haiku_5_5",
+    "acme/platform/payments-api doesn't allow Claude Haiku 5.5. Choose another model, or ask whoever manages Model governance for acme/platform/payments-api to allow it.",
+)
+
+
+def _wrapped_abstract_refusal() -> NotifiableException:
+    """A fresh notice with the refusal as its cause, so no test shares a mutable exception."""
+    error = NotifiableException(GENERIC_WORKFLOW_ERROR_MESSAGE)
+    error.__cause__ = ABSTRACT_REFUSAL
+    return error
+
+
+class _AbstractWorkflow(AbstractWorkflow):
+    def _compile(self, goal, tools_registry, checkpointer):
+        raise NotImplementedError
+
+    def get_workflow_state(self, goal):
+        return {"goal": goal}
+
+    async def _handle_workflow_failure(self, error, compiled_graph, graph_config):
+        pass
+
+
+def _abstract_reply(notifier):
+    state = notifier.send_event.await_args.kwargs["state"]
+    assert state["status"] == WorkflowStatusEnum.ERROR
+    (entry,) = state["ui_chat_log"]
+    assert entry["message_type"] == MessageTypeEnum.AGENT
+    assert entry["status"] == ToolStatus.FAILURE
+    return entry["content"]
+
+
+class TestAbstractWorkflowModelBoundary:
+    """What the person sees when the model boundary refuses a run: the refusal's sentence, not the generic error."""
+
+    @pytest.fixture(autouse=True)
+    def prepare_container(  # pylint: disable=unused-argument
+        self,
+        mock_duo_workflow_service_container,
+    ):
+        token = current_monitoring_context.set(MonitoringContext())
+        yield
+        current_monitoring_context.reset(token)
+
+    @pytest.fixture(name="workflow")
+    def workflow_fixture(self, user, internal_event_client):
+        workflow = _AbstractWorkflow(
+            "42",
+            {},
+            GLReportingEventContext.from_workflow_definition("chat"),
+            user,
+        )
+        workflow._internal_event_client = internal_event_client
+        return workflow
+
+    @pytest.mark.asyncio
+    @patch("duo_workflow_service.workflows.abstract_workflow.GitLabStatusUpdater")
+    @patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
+    @patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+    async def test_a_refused_run_shows_the_sentence_and_drops_the_session(
+        self,
+        mock_gitlab_workflow,
+        mock_user_interface,
+        mock_status_updater,
+        mock_fetch_workflow_and_container_data,
+        workflow,
+    ):
+        rejection = ModelBoundaryRejectedError(ABSTRACT_REFUSAL)
+        workflow.token_rejection = rejection
+        notifier = AsyncMock()
+        mock_user_interface.return_value = notifier
+        mock_status_updater.return_value.update_workflow_status = AsyncMock()
+
+        with pytest.raises(TraceableException):
+            await workflow._compile_and_run_graph("hi")
+
+        assert _abstract_reply(notifier) == ABSTRACT_REFUSAL.message
+        (entry,) = notifier.send_event.await_args.kwargs["state"]["ui_chat_log"]
+        assert entry["message_id"].startswith(ERROR_NOTICE_ID_PREFIX)
+        mock_status_updater.return_value.update_workflow_status.assert_awaited_once_with(
+            "42", WorkflowStatusEventEnum.DROP, drop_reason="api_reported"
+        )
+        mock_fetch_workflow_and_container_data.assert_not_called()
+        mock_gitlab_workflow.assert_not_called()
+        assert workflow.last_error is rejection
+
+    @pytest.mark.asyncio
+    @patch("duo_workflow_service.workflows.abstract_workflow.GitLabStatusUpdater")
+    @patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
+    @patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+    async def test_a_refused_run_tracks_the_rule_and_no_path_or_model(
+        self,
+        _mock_gitlab_workflow,
+        mock_user_interface,
+        mock_status_updater,
+        mock_fetch_workflow_and_container_data,  # pylint: disable=unused-argument
+        workflow,
+        internal_event_client,
+    ):
+        """Product analytics gets the rule only: never the level's group or project path, nor the model."""
+        workflow.token_rejection = ModelBoundaryRejectedError(ABSTRACT_REFUSAL)
+        mock_user_interface.return_value = AsyncMock()
+        mock_status_updater.return_value.update_workflow_status = AsyncMock()
+
+        with pytest.raises(TraceableException):
+            await workflow._compile_and_run_graph("hi")
+
+        tracked = [
+            call.kwargs["additional_properties"]
+            for call in internal_event_client.track_event.call_args_list
+        ]
+        assert tracked
+        assert tracked[0].property == "boundary.model"
+        for properties in tracked:
+            dumped = repr(properties)
+            assert "acme" not in dumped
+            assert "claude_haiku_5_5" not in dumped
+            assert "Claude Haiku" not in dumped
+
+    def test_the_rejection_repr_names_the_rule_only(self):
+        rejection = ModelBoundaryRejectedError(ABSTRACT_REFUSAL)
+
+        assert repr(rejection) == "ModelBoundaryRejectedError(rule='boundary.model')"
+        # The gRPC details still carry the whole refusal body.
+        assert json.loads(str(rejection))["set_by"] == "acme/platform/payments-api"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "make_error",
+        [
+            pytest.param(lambda: ABSTRACT_REFUSAL, id="refusal"),
+            pytest.param(_wrapped_abstract_refusal, id="wrapped-refusal"),
+        ],
+    )
+    @patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
+    @patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+    @patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+    async def test_a_refusal_later_in_the_run_shows_the_sentence(
+        self,
+        mock_tools_registry,
+        _mock_gitlab_workflow,
+        mock_user_interface,
+        mock_fetch_workflow_and_container_data,  # pylint: disable=unused-argument
+        workflow,
+        make_error,
+    ):
+        mock_tools_registry.side_effect = make_error()
+        notifier = AsyncMock()
+        mock_user_interface.return_value = notifier
+
+        with pytest.raises(TraceableException):
+            await workflow._compile_and_run_graph("hi")
+
+        assert _abstract_reply(notifier) == ABSTRACT_REFUSAL.message
+
+    @pytest.mark.asyncio
+    @patch("duo_workflow_service.workflows.abstract_workflow.UserInterface")
+    @patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+    @patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+    async def test_another_failure_keeps_the_generic_message(
+        self,
+        mock_tools_registry,
+        _mock_gitlab_workflow,
+        mock_user_interface,
+        mock_fetch_workflow_and_container_data,  # pylint: disable=unused-argument
+        workflow,
+    ):
+        mock_tools_registry.side_effect = RuntimeError("boom")
+        notifier = AsyncMock()
+        mock_user_interface.return_value = notifier
+
+        with pytest.raises(TraceableException):
+            await workflow._compile_and_run_graph("hi")
+
+        assert _abstract_reply(notifier) == GENERIC_WORKFLOW_ERROR_MESSAGE

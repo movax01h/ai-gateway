@@ -22,6 +22,8 @@
     - ai_gateway/feature_allowlist.py
     - ai_gateway/model_metadata.py
     - ai_gateway/model_selection/*.py
+    - ai_gateway/model_selection/boundary.py
+    - ai_gateway/model_selection/errors.py
     - ai_gateway/model_selection/models.py
     - ai_gateway/models/v2/_model_compat.py
     - ai_gateway/models/v2/openai_decisions.py

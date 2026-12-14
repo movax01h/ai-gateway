@@ -12,8 +12,10 @@ from lib.jwt.instance_id import (
     trusted_instance_id,
 )
 from lib.jwt.model_boundary import (
+    MODEL_BOUNDARY_APPLIED_HEADER,
     MODEL_BOUNDARY_CLAIM,
     MODEL_BOUNDARY_HEADER,
+    applied_policy_versions,
     boundary_in_header,
     model_boundary_claim_from_header,
     resolve_model_boundary,
@@ -64,10 +66,12 @@ __all__ = [
     "GITLAB_USER_ID_CLAIM",
     "MAX_FEATURE_ENABLEMENT_TYPE_LENGTH",
     "MISSING_SAAS_ROOT_NAMESPACE_CLAIM_ERROR",
+    "MODEL_BOUNDARY_APPLIED_HEADER",
     "MODEL_BOUNDARY_CLAIM",
     "MODEL_BOUNDARY_HEADER",
     "PAID_CREDIT_MODELS_ALLOWED_CLAIM",
     "SELF_HOSTED_MODEL_FINGERPRINTS_CLAIM",
+    "applied_policy_versions",
     "billing_subject_global_user_id_from_claims_extra",
     "billing_subject_id_from_claims_extra",
     "boundary_in_header",

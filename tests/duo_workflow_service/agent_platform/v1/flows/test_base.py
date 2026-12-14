@@ -15,6 +15,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 from structlog.testing import capture_logs
 
+from ai_gateway.model_selection.errors import ModelBoundaryRefusal
 from ai_gateway.prompts.config.base import InMemoryPromptConfig
 from ai_gateway.prompts.in_memory_registry import InMemoryPromptRegistry
 from ai_gateway.response_schemas.config import InlineResponseSchemaConfig
@@ -82,6 +83,7 @@ from duo_workflow_service.entities.state import (
     WorkflowStatusEnum,
 )
 from duo_workflow_service.errors.typing import (
+    GENERIC_WORKFLOW_ERROR_MESSAGE,
     CheckpointFetchError,
     EnvelopeVersionMismatchException,
     InvalidRequestException,
@@ -2066,6 +2068,32 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         assert error_entry["message_id"].startswith(ERROR_NOTICE_ID_PREFIX)
         reduced = reduce_ui_chat_log_entry(error_entry)
         assert reduced["content"] == error_entry["content"]
+
+    @pytest.mark.asyncio
+    async def test_handle_workflow_failure_saves_a_model_boundary_refusal(
+        self, flow_instance
+    ):
+        """A refusal mid-run is saved with its own sentence, as a notice, not as the generic error."""
+        notifier = MagicMock()
+        notifier.ui_chat_log = []
+        flow_instance.checkpoint_notifier = notifier
+        graph = AsyncMock()
+        refusal = ModelBoundaryRefusal(
+            rule="boundary.model",
+            set_by="acme",
+            policy_version=7,
+            requested_model="claude_opus_5",
+            message="acme doesn't allow Claude Opus 5.",
+        )
+        try:
+            raise RuntimeError("model call failed") from refusal
+        except RuntimeError as error:
+            await flow_instance._handle_workflow_failure(error, graph, {})
+
+        error_entry = graph.aupdate_state.call_args[0][1]["ui_chat_log"].value[0]
+        assert error_entry["content"] == "acme doesn't allow Claude Opus 5."
+        assert error_entry["message_id"].startswith(ERROR_NOTICE_ID_PREFIX)
+        assert GENERIC_WORKFLOW_ERROR_MESSAGE not in error_entry["content"]
 
     @pytest.mark.asyncio
     async def test_handle_workflow_failure_run_text_is_not_marked_as_notice(

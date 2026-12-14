@@ -1,6 +1,9 @@
 # pylint: disable=direct-environment-variable-reference
 
+import base64
+import binascii
 import contextvars
+import json
 import os
 from typing import Callable, Dict, override
 
@@ -20,12 +23,18 @@ from ai_gateway.config import Config
 from duo_workflow_service.gitlab.help_links import gitlab_instance_url
 from duo_workflow_service.interceptors import GRPC_HEALTH_METHODS, abort_handler
 from lib.context import cloud_connector_token_context_var
-from lib.context.model import paid_credit_models_allowed_ctx
+from lib.context.model import (
+    model_boundary_ctx,
+    paid_credit_models_allowed_ctx,
+    stream_token_expires_at_ctx,
+)
 from lib.jwt import (
     GITLAB_ROOT_NAMESPACE_ID_CLAIM,
     MISSING_SAAS_ROOT_NAMESPACE_CLAIM_ERROR,
+    MODEL_BOUNDARY_HEADER,
     lacks_saas_root_namespace_claim,
     paid_credit_models_allowed_from_claims_extra,
+    resolve_model_boundary,
 )
 
 logger = structlog.get_logger(__name__)
@@ -40,6 +49,19 @@ class AuthenticationError(Exception):
 def oidc_gitlab_url() -> str:
     """Return the GitLab instance whose OIDC keys sign the instance tokens we accept."""
     return gitlab_instance_url()
+
+
+def _token_expiry(token: str) -> int | None:
+    """The `exp` claim of a token that has already been verified, or None when it can't be read."""
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        )
+    except (IndexError, ValueError, binascii.Error):
+        return None
+    exp = claims.get("exp") if isinstance(claims, dict) else None
+    return exp if isinstance(exp, int) and not isinstance(exp, bool) else None
 
 
 class AuthenticationInterceptor(grpc.aio.ServerInterceptor):
@@ -60,6 +82,9 @@ class AuthenticationInterceptor(grpc.aio.ServerInterceptor):
     async def intercept_service(
         self, continuation: Callable, handler_call_details: grpc.HandlerCallDetails
     ) -> grpc.RpcMethodHandler:
+        model_boundary_ctx.set(None)
+        stream_token_expires_at_ctx.set(None)
+
         # Health checks (and reflection when enabled) don't require authentication
         if handler_call_details.method in self._allow_unauthenticated_methods:
             cloud_connector_user, _ = authenticate({}, None, bypass_auth=True)
@@ -114,6 +139,26 @@ class AuthenticationInterceptor(grpc.aio.ServerInterceptor):
                 claims.extra if claims else None
             )
         )
+
+        # Resolved once, so that every model this call runs is checked against it. Beside a CustomersDot token the
+        # boundary is the x-gitlab-model-boundary header, which only Rails writes: Workhorse opens the stream with the
+        # headers Rails returns, and a client writes only message bodies. For any other issuer the claim decides.
+        model_boundary_ctx.set(
+            resolve_model_boundary(
+                cloud_connector_user.claims,
+                metadata.get(MODEL_BOUNDARY_HEADER),
+                oidc_gitlab_url(),
+            )
+        )
+
+        # The boundary above is read from this token once, for the whole stream, so a governed stream must end when
+        # the token does (ExecuteWorkflow). The token is already verified, so its exp can be read without the key.
+        # An exp that can't be read counts as already passed: the boundary fails closed.
+        if model_boundary_ctx.get() is not None:
+            stream_token_expires_at_ctx.set(
+                _token_expiry(cloud_connector_token_context_var.get()) or 0
+            )
+
         current_user.set(cloud_connector_user)
         return await continuation(handler_call_details)
 
