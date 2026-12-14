@@ -31,6 +31,7 @@ from duo_workflow_service.agent_platform.v1.components.one_off.ui_log import (
 )
 from duo_workflow_service.agent_platform.v1.state import FlowStateKeys, IOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
+from duo_workflow_service.entities.native_web_history import to_history
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
 from duo_workflow_service.tools.web_search import (
@@ -627,8 +628,10 @@ class TestToolNodeWithErrorCorrectionRun:
     @pytest.mark.usefixtures(
         "mock_tool_monitoring", "mock_prompt_security", "mock_logger"
     )
+    @pytest.mark.parametrize("searched", [False, True], ids=["plain", "searched"])
     async def test_run_no_tool_calls_reasoning_log_included_in_result(
         self,
+        searched,
         component_name,
         mock_toolset,
         flow_id,
@@ -640,7 +643,10 @@ class TestToolNodeWithErrorCorrectionRun:
         conversation_history_key,
         base_flow_state,
     ):
-        """Test that ON_AGENT_REASONING log is included in the result when no tool calls."""
+        """Test that ON_AGENT_REASONING log is included in the result when no tool calls.
+
+        A reply that searched the web is stored with ``to_history`` notes; the log shows only the model's text.
+        """
         ui_history = UIHistory(
             events=[UILogEventsOneOff.ON_AGENT_REASONING],
             writer_class=one_off_ui_log_writer_class(component_name=component_name),
@@ -663,10 +669,37 @@ class TestToolNodeWithErrorCorrectionRun:
             tracker=tracker,
         )
 
+        text = "I cannot determine the exact file path."
         ai_message = AIMessage(
-            content="I cannot determine the exact file path.",
-            id="lc_run--019f65e8-b75a-7141-ae41-de3b46fae734",
+            content=text, id="lc_run--019f65e8-b75a-7141-ae41-de3b46fae734"
         )
+        if searched:
+            ai_message = to_history(
+                AIMessage(
+                    content=[
+                        {
+                            "type": "server_tool_use",
+                            "id": "srvtu_1",
+                            "name": "web_search",
+                            "input": {"query": "file path"},
+                        },
+                        {
+                            "type": "web_search_tool_result",
+                            "tool_use_id": "srvtu_1",
+                            "content": [
+                                {
+                                    "type": "web_search_result",
+                                    "url": "https://docs.example.com/x",
+                                    "title": "Docs",
+                                }
+                            ],
+                        },
+                        {"type": "text", "text": text},
+                    ],
+                    id=ai_message.id,
+                )
+            )
+            assert "web_results_note" in ai_message.text
         state = base_flow_state.copy()
         state[FlowStateKeys.CONVERSATION_HISTORY] = {component_name: [ai_message]}
 
@@ -674,7 +707,7 @@ class TestToolNodeWithErrorCorrectionRun:
 
         logs = result.get(FlowStateKeys.UI_CHAT_LOG, [])
         assert len(logs) == 1
-        assert logs[0]["content"] == "I cannot determine the exact file path."
+        assert logs[0]["content"] == text
         assert logs[0]["message_sub_type"] == "reasoning"
         # The reasoning entry must reuse the originating AIMessage's id so it
         # is consistent with the id used by the streaming path, avoiding a

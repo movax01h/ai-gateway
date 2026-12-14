@@ -35,6 +35,10 @@ from duo_workflow_service.conversation.history_optimizer.optimizers.compaction i
 from duo_workflow_service.conversation.history_optimizer.pipeline import (
     HistoryOptimizerPipeline,
 )
+from duo_workflow_service.entities.native_web_history import (
+    drop_unsecured_native_blocks,
+    to_history,
+)
 from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolResults,
@@ -466,10 +470,13 @@ class ChatAgent:
         return LLMOperationType.WEB_SEARCH_AGENTCORE
 
     async def _build_response(
-        self, agent_response: BaseMessage, state: ChatWorkflowState
+        self,
+        agent_response: BaseMessage,
+        history_message: BaseMessage,
+        state: ChatWorkflowState,
     ) -> Dict[str, Any]:
         result = {
-            "conversation_history": {self.name: [agent_response]},
+            "conversation_history": {self.name: [history_message]},
             "status": WorkflowStatusEnum.INPUT_REQUIRED,
         }
 
@@ -731,7 +738,10 @@ class ChatAgent:
                 ],
             }
 
-        history = state["conversation_history"].get(self.name, [])
+        # `/compact` returns before the optimizer pipeline, so it needs the pipeline's native web backstop itself.
+        history = drop_unsecured_native_blocks(
+            state["conversation_history"].get(self.name, [])
+        )
         history_to_compact = history[:-1]
 
         if not history_to_compact:
@@ -915,10 +925,13 @@ class ChatAgent:
                             get_agent_response=self._get_agent_response,
                         )
 
-            response = await self._build_response(agent_response, state)
+            history_message = to_history(agent_response)
+            response = await self._build_response(
+                agent_response, history_message, state
+            )
             if history_modified or len(history) > pre_llm_message_count:
                 response["conversation_history"] = self._replace_history_update(
-                    state, [*history, agent_response]
+                    state, [*history, history_message]
                 )
             ui_chat_logs = self._append_optimizer_ui_logs(
                 response["ui_chat_log"], optimizer_ui_logs

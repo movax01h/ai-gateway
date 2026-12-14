@@ -1,11 +1,12 @@
 import json
-from typing import Any, Optional, Type
+from typing import Any, Optional, Type, cast
 
 import structlog
 from langchain_core.messages import AIMessage, ToolMessage
 
 from ai_gateway.response_schemas.base import BaseAgentOutput
 from duo_workflow_service.agent_platform.core.inbox import uses_inbox
+from duo_workflow_service.agent_platform.node_naming import component_name_from_node
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
@@ -23,6 +24,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.outcome import (
 )
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
+    final_answer_ui_entries_key,
     log_server_tool_turn,
 )
 from duo_workflow_service.agent_platform.v1.state import (
@@ -35,7 +37,8 @@ from duo_workflow_service.agent_platform.v1.state.base import BaseIOKey
 from duo_workflow_service.agent_platform.v1.ui_log import DefaultUILogWriter, UIHistory
 from duo_workflow_service.audit_events.context import get_audit_collector
 from duo_workflow_service.audit_events.event_types import ToolInvokedEvent
-from duo_workflow_service.entities.state import ApprovalSource
+from duo_workflow_service.entities.native_web_history import answer_text
+from duo_workflow_service.entities.state import ApprovalSource, UiChatLog
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.tracking.response_schema_tracking_context import (
     response_schema_tracking_results,
@@ -66,8 +69,8 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
 
     ``component_name`` is embedded in ``UiChatLog`` entries via the ``ui_history``
     writer (see ``default_ui_log_writer_class``).  The node retains ``component_name``
-    only for response-schema tracking metrics; it is no longer forwarded to log
-    calls.
+    for response-schema tracking metrics and to find the UI entries ``AgentNode``
+    queued for a schema-less final answer; it is not forwarded to log calls.
 
     Args:
         name: LangGraph node name.
@@ -77,8 +80,10 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
         conversation_history_key: ``RuntimeIOKey`` that resolves the
             conversation-history ``IOKey`` at runtime.
         output_key: ``RuntimeIOKey`` that resolves the output ``IOKey`` at runtime.
-        component_name: Human-readable name of the owning component.  Used only
-            for response-schema tracking metrics, not for UI log entries.
+        component_name: Human-readable name of the owning component.  Used for
+            response-schema tracking metrics and as the scope of the ``context``
+            key ``AgentNode`` queues final-answer UI entries under.  When omitted,
+            that scope is derived from the node name, as ``AgentNode`` derives it.
         session_id_key: ``IOKey`` resolving the active subsession ID.
     """
 
@@ -158,23 +163,16 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
             final_response_text, updates = self._extract_structured_response(
                 last_message, history, history_iokey, output_iokey, state
             )
-        else:
-            final_response_text, updates = self._extract_text_response(
-                last_message, output_iokey
-            )
-
-        # In schema mode the answer is a tool call, so AgentNode logged this
-        # message's server-tool cards along with its reasoning already.
-        if self._response_schema is not None or not log_server_tool_turn(
-            self._ui_history,
-            last_message,
-            log_text=lambda text, message_id: self._log_final_answer(
-                text, session_id, message_id
-            ),
-            component_name=self._component_name,
-            subsession_id=session_id,
-        ):
+            # In schema mode the answer is a tool call, with no text of its own to split around
+            # server-tool cards; AgentNode already logged this message's cards and reasoning text
+            # while the loop was still deliberating in schema mode.
             self._log_final_answer(final_response_text, session_id)
+        else:
+            final_response_text = self._extract_text_response(last_message)
+            updates = output_iokey.to_nested_dict(final_response_text)
+            self._log_schema_less_final_answer(
+                state, last_message, final_response_text, session_id
+            )
 
         answered = (
             self._outcome_update(state, SubagentOutcome.ANSWERED)
@@ -184,6 +182,47 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
         return merge_nested_dict(
             {**self._ui_history.pop_state_updates(), **updates}, answered
         )
+
+    def _log_schema_less_final_answer(
+        self,
+        state: FlowState,
+        last_message: AIMessage,
+        final_response_text: str,
+        session_id: Optional[str],
+    ) -> None:
+        """Log this schema-less final answer's text and any server-tool cards.
+
+        ``AgentNode`` always stores the reduced completion now, so there is nothing left to scan or
+        reduce here. When the stored completion had native web blocks, ``AgentNode`` also queued the
+        unreduced completion's cards and text through a component-scoped ``context`` key; replaying
+        those with this node's own writer means the notes ``to_history`` inserted into the stored
+        message never reach the UI, and nothing is scanned twice. Otherwise, build the entries here
+        from history as before.
+        """
+        queued = final_answer_ui_entries_key(
+            self._component_name or component_name_from_node(self.name) or self.name
+        ).value_from_state(state)
+        if queued is not None:
+            for entry in queued:
+                if entry.get("kind") == "text":
+                    self._log_final_answer(entry["text"], session_id, entry.get("key"))
+                else:
+                    self._ui_history.add(
+                        cast(UiChatLog, {**entry, "subsession_id": session_id}),
+                        event=UILogEventsAgent.ON_TOOL_EXECUTION_SUCCESS,
+                    )
+            return
+
+        if not log_server_tool_turn(
+            self._ui_history,
+            last_message,
+            log_text=lambda text, message_id: self._log_final_answer(
+                text, session_id, message_id
+            ),
+            component_name=self._component_name,
+            subsession_id=session_id,
+        ):
+            self._log_final_answer(final_response_text, session_id)
 
     def _log_final_answer(
         self,
@@ -301,12 +340,13 @@ class FinalResponseNode(BaseAgentComponentNode):  # pylint: disable=too-many-ins
 
         return parsed_response.to_string_output(), updates
 
-    def _extract_text_response(
-        self, last_message: AIMessage, output_iokey: IOKey
-    ) -> tuple[str, dict]:
-        final_response_text = last_message.text
+    def _extract_text_response(self, last_message: AIMessage) -> str:
+        """The final answer's text, with any ``to_history`` notes left out.
 
-        return final_response_text, output_iokey.to_nested_dict(final_response_text)
+        Safe unconditionally: a message ``AgentNode`` never routed through ``to_history`` (nothing
+        native to scan) round-trips through ``answer_text`` unchanged.
+        """
+        return answer_text(last_message)
 
     def _resolve_tracking_context(self, state: FlowState) -> dict[str, str | None]:
         """Resolve response_schema_tracking_context paths against state."""
