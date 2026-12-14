@@ -536,6 +536,7 @@ def _outcome_note(result: Dict[str, Any]) -> str:
 
 class WorkplanPublishTracks(WorkItemBaseTool):
     name: str = "workplan_publish_tracks"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset({"workplan"})
     description: str = (
         "Create one child work item per track of a Workplan, in dependency "
         "order, with a BLOCKED_BY link for each dependency. Creates nothing "
@@ -544,9 +545,6 @@ class WorkplanPublishTracks(WorkItemBaseTool):
     )
     args_schema: Type[BaseModel] = WorkplanPublishTracksInput
     tool_version: ClassVar[Version] = Version("0.1.0")
-    # No `allowed_flows`: the dry-run flow validator builds its registry with
-    # no flow id, so it would drop a flow-limited tool from a v1 flow. The
-    # tool can do nothing that `create_work_item` cannot.
     # The result carries the titles of existing child items and GitLab error
     # text, which users can write.
     trust_level: ToolTrustLevel = ToolTrustLevel.UNTRUSTED_USER_CONTENT

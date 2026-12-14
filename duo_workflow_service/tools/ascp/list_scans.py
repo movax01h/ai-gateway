@@ -53,6 +53,10 @@ class ListAscpScans(DuoBaseTool):
     tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
 
     name: str = "ascp_list_scans"
+    # No flow config calls it yet: this is its default home until an agent does.
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"business_context_security_guidelines"}
+    )
     description: str = """
     List ASCP scans for a GitLab project.
 

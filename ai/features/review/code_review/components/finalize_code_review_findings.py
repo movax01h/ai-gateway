@@ -13,7 +13,7 @@ mapping is never truncated anyway, so a smaller budget would only corrupt the st
 the whole payload.
 """
 
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, ClassVar, Dict, List, Optional, Type
 
 import structlog
 from pydantic import BaseModel, Field
@@ -77,6 +77,9 @@ class FinalizeCodeReviewFindings(DuoBaseTool):
     )
 
     name: str = "finalize_code_review_findings"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"standard_code_review"}
+    )
     description: str = (
         "Finalize a code review from structured findings without posting it. "
         "Applies the confidence gate, orders by severity, computes per-severity "

@@ -2,6 +2,7 @@
 
 from typing import Any, Literal, Optional, Protocol, Self, Union
 
+import structlog
 from gitlab_cloud_connector import GitLabUnitPrimitive
 from pydantic import BaseModel, ConfigDict
 
@@ -12,6 +13,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
 from duo_workflow_service.agent_platform.v1.components.supervisor.ui_log import (
     UILogEventsSupervisor,
 )
+from duo_workflow_service.components.tools_registry import allowed_flows_for_tool
 
 __all__ = [
     "ITEM_PROMPT_VARIABLE",
@@ -24,6 +26,8 @@ __all__ = [
 ]
 
 ITEM_PROMPT_VARIABLE = "item_prompt"
+
+logger = structlog.stdlib.get_logger(__name__)
 
 _DELEGATION_UI_LOG_EVENTS = (
     UILogEventsSupervisor.ON_DELEGATION,
@@ -126,6 +130,26 @@ def promote_claimant(
     return rewritten
 
 
+def _without_flow_limited_tools(item: SubagentItem) -> list[str]:
+    """The item's toolset without the tools limited to some flows.
+
+    A customer wrote the item, so it never gets such a tool, even in a flow the tool is limited to: the lock is for the
+    flow's own components. The tool is dropped and logged, as ``ToolsRegistry.toolset`` drops any unavailable tool, so
+    one item cannot stop the flow from starting.
+    """
+    limited = sorted(
+        name for name in item.toolset if allowed_flows_for_tool(name) is not None
+    )
+    if limited:
+        logger.info(
+            "Flow-limited tools dropped from catalog item",
+            item_name=item.name,
+            flow_restricted_tools=limited,
+        )
+
+    return [name for name in item.toolset if name not in limited]
+
+
 def synthesized_agent_config(
     template: AgentComponentTemplate, item: SubagentItem, claimant_config: dict
 ) -> dict:
@@ -143,7 +167,7 @@ def synthesized_agent_config(
     config = template.model_dump(exclude_unset=True)
     config["name"] = item.name
     config["description"] = item.description
-    config["toolset"] = list(item.toolset)
+    config["toolset"] = _without_flow_limited_tools(item)
     config["inputs"] = list(config.get("inputs", [])) + [
         literal_input(item.prompt, ITEM_PROMPT_VARIABLE)
     ]

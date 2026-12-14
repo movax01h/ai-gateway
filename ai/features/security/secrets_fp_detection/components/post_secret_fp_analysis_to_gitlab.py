@@ -1,5 +1,5 @@
 import json
-from typing import Any, ClassVar, Type
+from typing import Any, ClassVar, Optional, Type
 
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,9 @@ class PostSecretFpAnalysisToGitlabInput(BaseModel):
 class PostSecretFpAnalysisToGitlab(DuoBaseTool):
     tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
     name: str = "post_secret_fp_analysis_to_gitlab"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"secrets_fp_detection"}
+    )
     description: str = """Post Secret Detection False Positive detection analysis results to GitLab via API.
     This tool posts the false positive analysis for a specific secret vulnerability using GitLab's API.
     For example:

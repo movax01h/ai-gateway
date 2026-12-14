@@ -246,6 +246,11 @@ class TestBindWithAMatch:
         with pytest.raises(CatalogItemsError, match="declares an unusable tool"):
             _bind(_items(_agent()), tools_registry=tools_registry)
 
+    def test_a_flow_limited_tool_is_dropped(self):
+        bound = _bind(_items(_agent(toolset=["post_duo_code_review", "run_tests"])))
+
+        assert bound[1]["toolset"] == ["run_tests"]
+
     def test_a_name_that_collides_with_a_component_raises(self):
         claimant = {
             "name": "ai-catalog/agents/tester (42)",

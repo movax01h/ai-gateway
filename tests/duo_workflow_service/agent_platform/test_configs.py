@@ -18,6 +18,9 @@ from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
 from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     config_from_data as experimental_config_from_data,
 )
+from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
+    load_config as load_experimental_config,
+)
 from duo_workflow_service.agent_platform.utils.validation import (
     ExtraInputVariablesError,
     FlowValidator,
@@ -42,7 +45,11 @@ from duo_workflow_service.agent_platform.v1.flows.validation import (
     DryRunFlowValidator,
     _make_validation_tools_registry,
 )
-from duo_workflow_service.components.tools_registry import ToolSelector, ToolsRegistry
+from duo_workflow_service.components.tools_registry import (
+    ToolSelector,
+    ToolsRegistry,
+    allowed_flows_for_tool,
+)
 from duo_workflow_service.workflows.registry import (
     flow_factory,
     get_flow_schema,
@@ -216,6 +223,17 @@ def _load_flow_config(config_path: Path) -> FlowConfig:
     return config_from_data(yaml_content).to_config()
 
 
+def _load_registry_flow_config(config_path: Path) -> FlowConfig:
+    """Load a bundled config with the registry identity ``load_registry_file`` gives it in production.
+
+    Without it the dry-run validator builds its registry with no flow id, which drops every tool limited to the
+    flow through ``allowed_flows``.
+    """
+    config = _load_flow_config(config_path)
+    config.set_registry_identity(_registry_flow_id(config_path), config_path.stem)
+    return config
+
+
 def _iter_entry_names(entries: Any) -> Iterator[str]:
     """Yield each tool name in a ``toolset`` or ``pre_approved_tools`` list.
 
@@ -384,6 +402,27 @@ def test_validation_registry_resolves_the_support_kb_tool_whatever_the_deploymen
     assert registry.get("gitlab_support_kb_search") is not None
 
 
+@pytest.mark.parametrize(
+    "flow_id", ["business_context_security_guidelines", "bl_security"]
+)
+def test_experimental_configs_flow_limited_tools_need_their_registry_id(
+    flow_id, tools_registry: ToolsRegistry
+):
+    """A flow-limited tool an experimental config uses is not in the registry without a flow id.
+
+    ``test_experimental_config_tool_names_are_defined_in_the_registry`` checks that these tools
+    resolve under the flow's own id.
+    """
+    config = load_experimental_config(flow_id)
+    declared = {name for _, name in _iter_declared_tool_names(config)} | {
+        name for _, selector in _iter_selectors(config) for name in selector.names
+    }
+    limited = {name for name in declared if allowed_flows_for_tool(name) is not None}
+
+    assert limited
+    assert all(tools_registry.get(name) is None for name in limited)
+
+
 @pytest.fixture(scope="module", name="tools_registry")
 def tools_registry_fixture() -> ToolsRegistry:
     """The registry the dry-run flow validator builds: all privileges, all capabilities, no I/O.
@@ -499,7 +538,7 @@ class TestValidateFlowConfigs:
         """
         # Tools the config already declares, so resolution is exercised against names
         # this flow is known to allow.
-        config = _load_flow_config(config_path)
+        config = _load_registry_flow_config(config_path)
         toolset = _declared_toolset_names(config)[:1]
         items = CatalogItems(
             workspace_agents=[

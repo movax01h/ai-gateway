@@ -1,5 +1,5 @@
 import json
-from typing import Any, List, Literal, Type
+from typing import Any, ClassVar, List, Literal, Optional, Type
 
 import structlog
 from pydantic import BaseModel, Field
@@ -41,6 +41,7 @@ class SubmitMergeRequestRiskAssessmentInput(BaseModel):
 
 class SubmitMergeRequestRiskAssessment(DuoBaseTool):
     name: str = "submit_merge_request_risk_assessment"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset({"risk_assessment"})
     description: str = """Submit per-area risk levels for a merge request to GitLab.
 
     Records one risk level and reason for each area the change touches. GitLab applies each area's

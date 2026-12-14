@@ -1,4 +1,4 @@
-from typing import Any, Optional, Type
+from typing import Any, ClassVar, Optional, Type
 
 from langchain_core.tools import ToolException
 from pydantic import BaseModel, ConfigDict, Field
@@ -58,6 +58,9 @@ class ListAscpComponents(DuoBaseTool):
     """
 
     name: str = "ascp_list_components"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"business_context_security_guidelines"}
+    )
     description: str = """
     List ASCP components for a GitLab project.
 
