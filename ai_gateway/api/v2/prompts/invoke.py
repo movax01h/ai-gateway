@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Request, status
 from gitlab_cloud_connector import GitLabFeatureCategory
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel, Field
+from starlette.responses import StreamingResponse
 
 from ai_gateway.api.content_utils import content_to_text
 from ai_gateway.api.feature_category import feature_category
@@ -29,7 +30,7 @@ class PromptResponse(BaseModel):
 router = APIRouter()
 
 
-def _process_chunk(chunk: BaseMessage):
+def _process_chunk(chunk: BaseMessage) -> PromptResponse:
     return PromptResponse(
         content=content_to_text(chunk.content),
         # `or None` so an initialized-but-empty accumulator ({}) is omitted from the
@@ -52,7 +53,7 @@ async def invoke(
     current_user: Annotated[StarletteUser, Depends(get_current_user)],
     prompt_registry: Annotated[BasePromptRegistry, Depends(get_prompt_registry)],
     config: Annotated[Configuration, Depends(get_config)],
-):
+) -> PromptResponse | StreamingResponse:
     init_token_usage()
 
     return await _invoke(

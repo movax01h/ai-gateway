@@ -12,6 +12,7 @@ from structlog.testing import capture_logs
 
 from ai_gateway.api.client_disconnect import ClientDisconnectedError
 from ai_gateway.api.v1 import api_router
+from ai_gateway.api.v1.prompts.invoke import PromptInputs
 from ai_gateway.model_metadata import (
     AmazonQModelMetadata,
     ModelMetadata,
@@ -686,6 +687,85 @@ class TestMisdirectedRequest:
         )
         assert response.status_code == 421
         assert response.json() == {"detail": "401: Unauthorized"}
+
+    @pytest.mark.usefixtures("custom_models_gateway")
+    def test_misdirected_request_non_standard_status_code(
+        self, mock_registry_get, mock_client, model_metadata
+    ):
+        class _OverloadedError(Exception):
+            status_code = 529
+
+        with patch("ai_gateway.prompts.base.Prompt.ainvoke") as mock:
+            mock.side_effect = _OverloadedError("Overloaded")
+            response = mock_client.post(
+                "/prompts/test",
+                headers={
+                    "Authorization": "Bearer 12345",
+                    "X-Gitlab-Authentication-Type": "oidc",
+                },
+                json={
+                    "inputs": {"name": "John", "age": 20},
+                    "model_metadata": model_metadata
+                    and model_metadata.model_dump(
+                        exclude={"llm_definition", "friendly_name"},
+                        mode="json",
+                    ),
+                },
+            )
+
+        assert response.status_code == 421
+        assert response.json() == {"detail": "529: Unknown Status"}
+
+    @pytest.mark.usefixtures("custom_models_gateway")
+    def test_misdirected_request_none_status_code_reraises(
+        self, mock_registry_get, mock_client, model_metadata
+    ):
+        class _NoStatusError(Exception):
+            status_code = None
+
+        with patch("ai_gateway.prompts.base.Prompt.ainvoke") as mock:
+            mock.side_effect = _NoStatusError("Connection dropped")
+            with pytest.raises(_NoStatusError, match="Connection dropped"):
+                mock_client.post(
+                    "/prompts/test",
+                    headers={
+                        "Authorization": "Bearer 12345",
+                        "X-Gitlab-Authentication-Type": "oidc",
+                    },
+                    json={
+                        "inputs": {"name": "John", "age": 20},
+                        "model_metadata": model_metadata
+                        and model_metadata.model_dump(
+                            exclude={"llm_definition", "friendly_name"},
+                            mode="json",
+                        ),
+                    },
+                )
+
+
+class TestPromptInputsValidation:
+    @pytest.mark.parametrize("invalid_inputs", ["invalid", ["a", "b"], None, 123])
+    def test_non_dict_inputs_returns_422(self, mock_client, invalid_inputs):
+        response = mock_client.post(
+            "/prompts/test",
+            headers={
+                "Authorization": "Bearer 12345",
+                "X-Gitlab-Authentication-Type": "oidc",
+            },
+            json={"inputs": invalid_inputs},
+        )
+
+        assert response.status_code == 422
+
+    def test_add_current_date_does_not_mutate_and_preserves_explicit_value(self):
+        raw = {"name": "John"}
+        validated = PromptInputs.model_validate(raw)
+        assert "current_date" not in raw
+        assert "current_date" in validated.root
+
+        explicit = {"name": "John", "current_date": "January 01, 2025"}
+        validated_explicit = PromptInputs.model_validate(explicit)
+        assert validated_explicit.root["current_date"] == "January 01, 2025"
 
 
 class TestClientDisconnect:
