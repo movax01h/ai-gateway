@@ -7,7 +7,7 @@ import gitmatch
 import structlog
 from langchain_core.tools import ToolException
 from packaging.version import Version
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from contract import contract_pb2
 from duo_workflow_service.client_capabilities import client_owns_path_policy
@@ -23,6 +23,7 @@ from duo_workflow_service.tools.filesystem import (
     DEFAULT_CONTEXT_EXCLUSIONS,
     _author_id,
     _format_no_matches_message,
+    apply_client_path_policy_texts,
     validate_file_tool_path,
 )
 from lib.context import language_server_version
@@ -79,11 +80,15 @@ class GrepInput(BaseModel):
     )
 
 
+_GREP_GITIGNORE_SENTENCE = "in the given directory, respecting .gitignore rules."
+_GREP_CLIENT_POLICY_SENTENCE = "in the given directory. `search_directory` may be absolute or relative to the workspace."
+
+
 class Grep(DuoBaseTool):
     name: str = "grep"
-    description: str = """Search code and text content within files across the codebase.
+    description: str = f"""Search code and text content within files across the codebase.
 
-    This tool searches, recursively, through all files in the given directory, respecting .gitignore rules.
+    This tool searches, recursively, through all files {_GREP_GITIGNORE_SENTENCE}
 
     **Primary use cases:**
     Use this search tool for finding:
@@ -111,6 +116,20 @@ class Grep(DuoBaseTool):
     - Listing directory contents (use list_dir instead)
     """
     args_schema: Type[BaseModel] = GrepInput
+
+    @model_validator(mode="after")
+    def _gate_client_path_policy_description(self) -> "Grep":
+        apply_client_path_policy_texts(
+            self,
+            (_GREP_GITIGNORE_SENTENCE, _GREP_CLIENT_POLICY_SENTENCE),
+            field_swaps={
+                "search_directory": (
+                    "The relative path of directory in which to search.",
+                    "The directory in which to search, absolute or relative to the workspace.",
+                )
+            },
+        )
+        return self
 
     def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         path = as_directory(kwargs.get("search_directory") or ".")
