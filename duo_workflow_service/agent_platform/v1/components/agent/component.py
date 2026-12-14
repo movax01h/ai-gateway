@@ -895,6 +895,17 @@ class AgentComponentBase(PromptReference, BaseComponent):
                     success_status=None,
                 ),
             ),
+            # Fixed, not from `ui_log_events`, like the feedback above: a rejection
+            # resolves a call the user was shown as waiting, so it must always be
+            # reported.
+            rejection_ui_history=UIHistory(
+                events=[UILogEventsAgent.ON_TOOL_EXECUTION_FAILED],
+                writer_class=default_ui_log_writer_class(
+                    events_class=UILogEventsAgent,
+                    ui_role_as="tool",
+                    component_name=self.name,
+                ),
+            ),
             session_id_key=session_id_key,
             tracker=tracker,
             approval_requests_key=approval_requests_key,
