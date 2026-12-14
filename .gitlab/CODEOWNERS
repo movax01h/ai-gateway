@@ -48,6 +48,22 @@
 /ai/features/workflow/generate_session_title/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/agent-foundations/agent-execution/agent-observability
 /ai/features/workflow/summarize_duo_workflow/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/agent-foundations/agent-execution/agent-observability
 
+# Workplan flow, prompts, response schemas, and tools are co-owned by Plan (see work item 91)
+/ai/features/plan/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/duo_workflow_service/agent_platform/v1/flows/configs/workplan/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/prompts/definitions/workplan/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/workplan_decision/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/workplan_research_decision/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_evaluator_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_falsifier_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_crossexam_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_crossexam_falsifier_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_scorer_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/duo_workflow_service/tools/workplan_*.py @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/duo_workflow_service/graphql_queries/tools_queries/get_workplan_*.graphql @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/tests/duo_workflow_service/tools/test_workplan_*.py @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/tests/duo_workflow_service/agent_platform/v1/flows/test_workplan_*.py @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+
 # Pipeline features under ai/features/pipeline/ (team ownership still under discussion)
 /ai/features/pipeline/ @gitlab-org/maintainers/duo-workflow-service
 
@@ -157,6 +173,22 @@
 # Workflow session prompts under ai/features/workflow/
 /ai/features/workflow/generate_session_title/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/agent-foundations/agent-execution/agent-observability
 /ai/features/workflow/summarize_duo_workflow/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/ai-powered/agent-foundations/agent-execution/agent-observability
+
+# Workplan flow, prompts, response schemas, and tools
+/ai/features/plan/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/duo_workflow_service/agent_platform/v1/flows/configs/workplan/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/prompts/definitions/workplan/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/workplan_decision/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/workplan_research_decision/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_evaluator_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_falsifier_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_crossexam_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_crossexam_falsifier_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/ai_gateway/response_schemas/definitions/rs_scorer_result/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/duo_workflow_service/tools/workplan_*.py @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/duo_workflow_service/graphql_queries/tools_queries/get_workplan_*.graphql @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/tests/duo_workflow_service/tools/test_workplan_*.py @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
+/tests/duo_workflow_service/agent_platform/v1/flows/test_workplan_*.py @gitlab-org/maintainers/duo-workflow-service @gitlab-org/plan-stage/project-management-group/engineers
 
 # Pipeline features under ai/features/pipeline/ (team ownership still under discussion)
 /ai/features/pipeline/ @gitlab-org/maintainers/duo-workflow-service
