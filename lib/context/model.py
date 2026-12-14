@@ -43,10 +43,22 @@ model_boundary_ctx: ContextVar[Optional[Any]] = ContextVar(
     "model_boundary_ctx", default=None
 )
 
+# When the token this stream opened with expires, in epoch seconds. Set only when a model boundary governs
+# the stream: the boundary in the token is what the stream runs on, so the stream must not outlive it.
+stream_token_expires_at_ctx: ContextVar[Optional[int]] = ContextVar(
+    "stream_token_expires_at_ctx", default=None
+)
+
 # Set when the boundary served another provider variant of the model the request named
 # (ai_gateway.model_selection.boundary.BoundaryReroute), for the response to report.
 model_boundary_reroute_ctx: ContextVar[Optional[Any]] = ContextVar(
     "model_boundary_reroute_ctx", default=None
+)
+
+# Set by the Duo Workflow Service model metadata interceptor when the boundary refuses a model of an ExecuteWorkflow
+# call (ai_gateway.model_selection.ModelBoundaryRefusal). The run fails with its message instead of starting.
+model_boundary_refusal_ctx: ContextVar[Optional[Any]] = ContextVar(
+    "model_boundary_refusal_ctx", default=None
 )
 
 

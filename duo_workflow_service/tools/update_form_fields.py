@@ -1,5 +1,5 @@
 import json
-from typing import Any, Type
+from typing import Any, ClassVar, Optional, Type
 
 from pydantic import BaseModel, Field
 
@@ -33,13 +33,17 @@ class UpdateFormFieldsInput(BaseModel):
 class UpdateFormFields(DuoBaseTool):
     """Generic tool for updating a UI form by selecting or clearing named fields.
 
-    Designed to be reusable across any foundational agent that edits a GitLab UI
-    form. The caller must supply `form_id` as instructed by the system prompt;
-    the prompt receives it from the flow's `form_context` additional_context
-    envelope.
+    Built to be reused by any foundational agent that edits a GitLab UI form; add
+    that agent's flow to `allowed_flows` to grant it. The caller must supply `form_id`
+    as instructed by the system prompt; the prompt receives it from the flow's
+    `form_context` additional_context envelope.
     """
 
     name: str = "update_form_fields"
+    # No flow config calls it yet: this is its default home until an agent does.
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"duo_permissions_assistant"}
+    )
     description: str = (
         "Update a UI form by selecting or clearing named fields or options. "
         "Use this tool to apply changes to any form in the GitLab UI. "

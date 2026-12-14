@@ -1,14 +1,18 @@
 import asyncio
 import gc
 import json
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import pytest_asyncio
 from langchain_core.messages import AIMessage
 from structlog.testing import capture_logs
 
-from ai_gateway.model_metadata import ModelMetadata, ModelMetadataByTag
+from ai_gateway.model_metadata import (
+    ModelMetadata,
+    ModelMetadataByTag,
+    build_model_metadata_by_tag,
+)
 from ai_gateway.model_selection import ModelSelectionConfig
 from duo_workflow_service import model_routing
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
@@ -26,6 +30,7 @@ from duo_workflow_service.workflows.type_definitions import AdditionalContext
 from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
+    model_boundary_ctx,
 )
 from lib.feature_flags import FeatureFlag
 from lib.feature_flags.context import current_feature_flag_context
@@ -33,6 +38,7 @@ from lib.internal_events.ai_context import AIContext
 from lib.internal_events.client import InternalEventsClient
 from lib.internal_events.context import InternalEventAdditionalProperties
 from lib.internal_events.event_enum import EventEnum
+from lib.jwt.model_boundary import parse_model_boundary
 
 
 def _metadata(identifier: str) -> ModelMetadata:
@@ -687,6 +693,87 @@ async def test_tag_without_a_model_falls_back_to_default(routable_context):
     assert decision.outcome == RoutingOutcome.FALLBACK_DEFAULT
     assert decision.gitlab_identifier == "claude_sonnet_4_6_vertex"
     assert current_model_metadata_with_size_context.get() is without_large
+
+
+@pytest.fixture(name="duo_developer_under_boundary")
+def duo_developer_under_boundary_fixture():
+    """Set a boundary that blocks the given base models, then build duo_developer's models as the interceptor does."""
+
+    def build(models: list[str]) -> ModelMetadataByTag:
+        model_boundary_ctx.set(
+            parse_model_boundary(
+                {
+                    "v": 1,
+                    "gitlab_hosted_models_allowed": True,
+                    "self_hosted_models_allowed": True,
+                    "levels": [
+                        {"set_by": "acme", "policy_version": 7, "models": models}
+                    ],
+                }
+            )
+        )
+        by_tag = ModelMetadataByTag(
+            default=_metadata("claude_sonnet_5_5_vertex"),
+            by_tag=build_model_metadata_by_tag("duo_developer"),
+            feature_setting="duo_developer",
+        )
+        current_model_metadata_with_size_context.set(by_tag)
+        current_model_metadata_context.set(by_tag.default)
+        return by_tag
+
+    yield build
+    current_model_metadata_with_size_context.set(None)
+    current_model_metadata_context.set(None)
+    model_boundary_ctx.set(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on")
+async def test_a_large_answer_runs_an_allowed_large_model_when_one_is_blocked(
+    duo_developer_under_boundary,
+):
+    def pick_kimi_if_offered(candidates):
+        return (
+            "kimi_k3_1_pro_fireworks"
+            if "kimi_k3_1_pro_fireworks" in candidates
+            else candidates[0]
+        )
+
+    with patch("ai_gateway.model_metadata.random.choice", pick_kimi_if_offered):
+        duo_developer_under_boundary(["kimi_k3_1_pro"])
+    registry = _registry(AsyncMock(return_value=AIMessage(content="large")))
+
+    decision = await route_default_model(
+        "Add pagination", Mock(), None, None, Mock(), registry
+    )
+
+    assert decision.outcome == RoutingOutcome.ROUTED
+    assert decision.gitlab_identifier in {"claude_opus_5_5", "gemini_4_neon_vertex"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on")
+async def test_a_large_answer_keeps_the_default_when_every_large_model_is_blocked(
+    duo_developer_under_boundary,
+):
+    # The pick stands when the boundary allows none. Claude Opus 5.5, because the test config has no Fireworks
+    # endpoint for Kimi's metadata.
+    with patch(
+        "ai_gateway.model_metadata.random.choice", lambda candidates: candidates[0]
+    ):
+        by_tag = duo_developer_under_boundary(
+            ["claude_opus_5_5", "kimi_k3_1_pro", "gemini_4_neon"]
+        )
+    assert by_tag.by_tag["large"].llm_definition.gitlab_identifier == "claude_opus_5_5"
+    registry = _registry(AsyncMock(return_value=AIMessage(content="large")))
+
+    decision = await route_default_model(
+        "Add pagination", Mock(), None, None, Mock(), registry
+    )
+
+    assert decision.outcome == RoutingOutcome.FALLBACK_DEFAULT
+    assert decision.gitlab_identifier == "claude_sonnet_5_5_vertex"
+    assert current_model_metadata_context.get() is by_tag.default
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from lib.jwt.model_boundary import (
     MAX_MODEL_BOUNDARY_BYTES,
     MODEL_BOUNDARY_CLAIM,
     BoundaryLevel,
+    applied_policy_versions,
     model_boundary_claim_from_header,
     parse_model_boundary,
     resolve_model_boundary,
@@ -450,3 +451,65 @@ class TestResolve:
 
         assert boundary is not None
         assert boundary.allowed_model_refs == expected
+
+
+class TestAppliedPolicyVersions:
+    def test_lists_every_level_top_first(self):
+        assert applied_policy_versions(parse_model_boundary(CLAIM)) == "v1:" + ",".join(
+            str(level["policy_version"]) for level in CLAIM["levels"]
+        )
+
+    # The same case as "expects a confirmation that is never empty when a hosting switch is off and no level is saved"
+    # in gitlab ee/spec/models/ai/model_boundary/claim_spec.rb.
+    @pytest.mark.parametrize(
+        "switch", ["gitlab_hosted_models_allowed", "self_hosted_models_allowed"]
+    )
+    def test_a_boundary_with_no_levels_and_a_switch_off_confirms_a_value_that_is_never_empty(
+        self, switch
+    ):
+        boundary = parse_model_boundary({**CLAIM, "levels": [], switch: False})
+
+        assert applied_policy_versions(boundary) == "v1:"
+
+    @pytest.mark.parametrize(
+        "boundary",
+        [
+            pytest.param(None, id="no-boundary"),
+            pytest.param(parse_model_boundary({"v": 2}), id="malformed"),
+        ],
+    )
+    def test_nothing_readable_confirms_nothing(self, boundary):
+        assert applied_policy_versions(boundary) is None
+
+
+# The same claim as `.expected_confirmation` in gitlab ee/spec/models/ai/model_boundary/claim_spec.rb (the start
+# state). Rails expects, and DWS confirms, the same string, or every run with a boundary would be stopped.
+PAIRED_START_STATE_CLAIM = {
+    "v": 1,
+    "gitlab_hosted_models_allowed": True,
+    "self_hosted_models_allowed": True,
+    "levels": [
+        {
+            "set_by": "instance",
+            "policy_version": 1505,
+            "countries": ["CN"],
+            "models": ["claude_opus_5"],
+            "reasons": {"claude_opus_5": "cost"},
+        },
+        {"set_by": "acme", "policy_version": 1452},
+        {"set_by": "acme/platform", "policy_version": 2081, "providers": ["Bedrock"]},
+        {
+            "set_by": "acme/platform/payments-api",
+            "policy_version": 2057,
+            "models": ["gpt_6_astra"],
+            "reasons": {"gpt_6_astra": "no_zdr"},
+        },
+    ],
+}
+
+
+def test_the_confirmation_matches_what_rails_expects_for_the_paired_claim():
+    assert (
+        applied_policy_versions(parse_model_boundary(PAIRED_START_STATE_CLAIM))
+        == "v1:1505,1452,2081,2057"
+    )

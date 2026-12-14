@@ -86,13 +86,16 @@ from duo_workflow_service.entities.state import (
     policy_ref_to_log_dict,
 )
 from duo_workflow_service.errors.typing import (
+    BOUNDARY_TOKEN_EXPIRED_MESSAGE,
     GENERIC_WORKFLOW_ERROR_MESSAGE,
     CheckpointRefusedError,
     InvalidRequestException,
+    ModelBoundaryRejectedError,
     NamespaceLevelWorkflowNotSupportedException,
     NotifiableException,
     WorkflowAlreadyFinishedException,
     WorkflowTokenRejectedError,
+    find_model_boundary_refusal,
 )
 from duo_workflow_service.executor.outbox import Outbox, OutboxSignal
 from duo_workflow_service.gitlab.events import get_event
@@ -140,8 +143,10 @@ from duo_workflow_service.tracking import (
     tag_current_run,
 )
 from duo_workflow_service.workflows.type_definitions import (
+    AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+    BOUNDARY_TOKEN_EXPIRED_DROP_REASON,
     AdditionalContext,
     cancel_message,
 )
@@ -417,6 +422,8 @@ class AbstractWorkflow(ABC):
     # then fails loudly instead of the stream aborting before Rails hears of it.
     token_rejection: WorkflowTokenRejectedError | None = None
     checkpoint_notifier: Optional[UserInterface] = None
+    # Whether the run got inside GitLabWorkflow, whose __aexit__ then owns the session's final status.
+    _checkpointer_entered: bool = False
     _workflow_type: GLReportingEventContext
     _stream: bool = False
     _additional_context: list[AdditionalContext] | None
@@ -1244,6 +1251,7 @@ class AbstractWorkflow(ABC):
                     asyncio.current_task()
                 ),
             ) as checkpointer:
+                self._checkpointer_entered = True
                 status_event = getattr(checkpointer, "initial_status_event", None)
                 checkpoint_tuple = (
                     self._workflow_config.get("latest_checkpoint", None)
@@ -1438,6 +1446,7 @@ class AbstractWorkflow(ABC):
             not stopped_by_gitlab
             and cancel_message(e) == AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
         )
+        is_token_expired = cancel_message(e) == AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED
         is_invalid_request = isinstance(e, InvalidRequestException)
         is_already_finished = isinstance(e, WorkflowAlreadyFinishedException)
         is_already_stopped = isinstance(e, SessionAlreadyStopped)
@@ -1498,6 +1507,11 @@ class AbstractWorkflow(ABC):
         # The gRPC status (UNAVAILABLE for a Workhorse drain, so its stop-handshake ack
         # is preserved) is set by the server layer from `last_error`, which is assigned
         # above. See gitlab-org/modelops/applied-ml/code-suggestions/ai-assist#2641.
+        # GitLabWorkflow.__aexit__ drops a session whose token expires inside it. Before that, and while its
+        # __aenter__ runs (which gets no __aexit__), nothing else drops the session, so the handler does.
+        if is_token_expired and not self._checkpointer_entered:
+            await self._drop_session(BOUNDARY_TOKEN_EXPIRED_DROP_REASON)
+
         if is_infra_cancel:
             self.log.info(
                 "Infrastructure-initiated cancellation; skipping failure handling and "
@@ -1513,7 +1527,9 @@ class AbstractWorkflow(ABC):
         # log internal_detail server-side and persist the safe ui_message to the UI
         # chat log via aupdate_state.
         # This needs to come before the send_event so we don't mess up the ui_chat_log.
-        if not is_notifiable and not is_cancel:
+        # An expired token is the boundary doing its job, so it writes no failure to the chat log. GitLabWorkflow's
+        # __aexit__ logs it at info and audits the session as stopped.
+        if not is_notifiable and not is_cancel and not is_token_expired:
             await self._handle_workflow_failure(e, compiled_graph, graph_config)
 
         if is_cancel:
@@ -1531,7 +1547,13 @@ class AbstractWorkflow(ABC):
             # Only text the service writes itself is marked as a notice, which metadata-only
             # sessions still show; any branch that does not opt in keeps the plain prefix.
             message_id_prefix = "error-"
-            if isinstance(e, NotifiableAgentException):
+            if is_token_expired:
+                content = BOUNDARY_TOKEN_EXPIRED_MESSAGE
+                message_id_prefix = ERROR_NOTICE_ID_PREFIX
+            elif boundary_refusal := find_model_boundary_refusal(e):
+                content = boundary_refusal.message
+                message_id_prefix = ERROR_NOTICE_ID_PREFIX
+            elif isinstance(e, NotifiableAgentException):
                 content = e.ui_message
                 message_id_prefix = ERROR_NOTICE_ID_PREFIX
             elif isinstance(e, NotifiableException):
@@ -1735,7 +1757,11 @@ class AbstractWorkflow(ABC):
             event_name=EventEnum.WORKFLOW_REJECT,
             additional_properties=InternalEventAdditionalProperties(
                 label=EventLabelEnum.WORKFLOW_REJECT_LABEL.value,
-                property=repr(error),
+                property=(
+                    error.refusal.rule
+                    if isinstance(error, ModelBoundaryRejectedError)
+                    else repr(error)
+                ),
                 value=self._workflow_id,
                 error_type=type(error).__name__,
             ),

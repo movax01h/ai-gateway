@@ -4,8 +4,10 @@ from typing import Optional
 from pydantic import BaseModel
 
 __all__ = [
+    "AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED",
     "AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST",
     "AIO_CANCEL_STOP_WORKFLOW_REQUEST",
+    "BOUNDARY_TOKEN_EXPIRED_DROP_REASON",
     "DWS_SERVER_SHUTDOWN_STOP_REASON",
     "DWS_STREAM_LIMIT_STOP_REASON",
     "INFRA_STOP_REASONS",
@@ -30,6 +32,12 @@ AIO_CANCEL_STOP_WORKFLOW_REQUEST = "AIO_CANCEL_STOP_WORKFLOW_REQUEST"
 # discrimination self-contained in the cancellation signal and avoids overloading
 # ``MonitoringContext`` with a new responsibility.
 AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST = "AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST"
+# The token the stream opened with expired while a model boundary governs it. The boundary is read from that
+# token once, so the run stops rather than keep running on rules that may have changed since.
+AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED = "AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED"
+# The `drop_reason` such a run ends its Rails session with, so Rails shows why it ended. A Rails that doesn't know the
+# reason records `api_reported`.
+BOUNDARY_TOKEN_EXPIRED_DROP_REASON = "token_expired"
 OUTGOING_MESSAGE_TOO_LARGE = "OUTGOING_MESSAGE_TOO_LARGE"
 
 

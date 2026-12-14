@@ -1131,7 +1131,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
                 "routers": [{"from": "c", "to": "end"}],
             }
         )
-        factory = _load_flow_from_inline_config(struct, "experimental")
+        factory = _load_flow_from_inline_config(struct, "experimental").factory
         with self._run_patches() as (_, user_interface, audit_collector):
             flow = factory(
                 workflow_id="wf-inline",

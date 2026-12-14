@@ -548,7 +548,7 @@ class WorkplanReadinessVerdict(DuoBaseTool):
     )
     args_schema: Type[BaseModel] = WorkplanReadinessVerdictInput
     tool_version: ClassVar[Version] = Version("0.1.0")
-    # No `allowed_flows`, for the reason `workplan_publish_tracks` gives.
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset({"workplan"})
     # The feedback quotes the reviewers, who quote the work item and the repository.
     trust_level: ToolTrustLevel = ToolTrustLevel.UNTRUSTED_USER_CONTENT
 

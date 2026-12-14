@@ -46,6 +46,9 @@ from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
 )
 from duo_workflow_service.agent_platform.v1 import list_configs as v1_list_configs
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
+from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier.llm_backend import (
+    TOOL_APPROVAL_REVIEW_MODEL_TAGS,
+)
 from duo_workflow_service.agent_platform.v1.components.prompt_reference import (
     prompt_reference_of,
 )
@@ -61,6 +64,9 @@ from duo_workflow_service.agent_platform.v1.flows import (
 from duo_workflow_service.agent_platform.v1.flows import load_config as v1_load_config
 from duo_workflow_service.agent_platform.v1.flows import (
     load_config_file as v1_load_config_file,
+)
+from duo_workflow_service.agent_platform.v1.flows.graph_builder import (
+    auto_mode_classifier_reviews,
 )
 from duo_workflow_service.agent_platform.v1.flows.prompt_format import (
     opts_into_chat_engine,
@@ -124,6 +130,9 @@ class ResolvedFlow:
     flow_id: Optional[str] = None
     schema_version: Optional[str] = None
     flow_version: Optional[str] = None
+    # The model tags the flow's components ask for, known before the run. A fetched flow's definition arrives only
+    # once the run starts, so its tags are checked where a step resolves them.
+    model_tags: frozenset[str] = frozenset()
 
     def tracking_fields(self) -> dict[str, str]:
         """Return the populated identity fields for monitoring/LangSmith, omitting None or empty values.
@@ -479,6 +488,40 @@ def load_config_file(
     )
 
 
+def flow_model_tags(
+    config: Union[
+        ExperimentalFlowConfig,
+        ExperimentalPartialFlowConfig,
+        V1FlowConfig,
+        V1PartialFlowConfig,
+    ],
+) -> frozenset[str]:
+    """The model tags the components of a flow config ask for.
+
+    Only v1 components read ``model_tags`` (or its deprecated alias ``model_size_preference``). A chat-partial config
+    runs as legacy ``chat.Workflow``, which reads no tag, unless its prompts opt it into the chat engine.
+    """
+    if not isinstance(config, V1FlowConfig):
+        return frozenset()
+    if config.environment == CHAT_PARTIAL_ENVIRONMENT and not opts_into_chat_engine(
+        config
+    ):
+        return frozenset()
+    tags: set[str] = set()
+    for component in config.components:
+        requested = component.get("model_tags") or component.get(
+            "model_size_preference"
+        )
+        if isinstance(requested, str):
+            tags.add(requested)
+        elif isinstance(requested, list):
+            tags.update(tag for tag in requested if isinstance(tag, str))
+    # The auto mode classifier isn't a component of the config, but its reviewer runs on this tag's model.
+    if auto_mode_classifier_reviews(config):
+        tags.add(TOOL_APPROVAL_REVIEW_MODEL_TAGS)
+    return frozenset(tags)
+
+
 def _load_flow_from_registry(
     config_id: str,
     schema_version: str,
@@ -517,6 +560,7 @@ def _load_flow_from_registry(
             flow_id=config_id,
             schema_version=schema_version,
             flow_version=config.resolved_version,
+            model_tags=flow_model_tags(config),
         )
     except FileNotFoundError as e:
         raise ValueError(
@@ -538,7 +582,7 @@ def _load_flow_from_registry(
 def _load_flow_from_inline_config(
     config_struct: struct_pb2.Struct,
     schema_version: str,
-) -> FlowFactory:
+) -> ResolvedFlow:
     """Create a flow from an inline protobuf Struct config."""
     try:
         schema = get_flow_schema(schema_version)
@@ -546,7 +590,11 @@ def _load_flow_from_inline_config(
             struct=config_struct,
             flow_config_schema_version=schema_version,
         )
-        return flow_factory(schema.flow_cls, config)
+        return ResolvedFlow(
+            factory=flow_factory(schema.flow_cls, config),
+            schema_version=schema_version,
+            model_tags=flow_model_tags(config),
+        )
     except SecurityException:
         raise
     except Exception as e:
@@ -598,13 +646,9 @@ def resolve_flow(flow_request: FlowRequest) -> ResolvedFlow:
         )
 
     if isinstance(flow_request, InlineFlowRequest):
-        factory = _load_flow_from_inline_config(
+        return _load_flow_from_inline_config(
             flow_request.config_struct,
             flow_request.schema_version,
-        )
-        return ResolvedFlow(
-            factory=factory,
-            schema_version=flow_request.schema_version,
         )
 
     if isinstance(flow_request, FetchedFlowRequest):

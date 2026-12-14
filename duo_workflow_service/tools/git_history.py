@@ -492,6 +492,11 @@ class ListLocalCommitsInput(BaseModel):
 
 class ListLocalCommits(ReadOnlyGitTool):
     name: str = "list_local_commits"
+    # Not flow plumbing: locked until GitLab's tool governance catalogues it, then opened only for GitLab versions that
+    # do (https://gitlab.com/gitlab-org/gitlab/-/work_items/647055).
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"standard_code_review"}
+    )
     description: str = (
         "List commits from the local git checkout, newest first, for judging whether "
         "code the change removed or rewrote was load-bearing.\n"
@@ -732,6 +737,11 @@ class GetLocalCommitDiffInput(BaseModel):
 
 class GetLocalCommitDiff(ReadOnlyGitTool):
     name: str = "get_local_commit_diff"
+    # Not flow plumbing: locked until GitLab's tool governance catalogues it, then opened only for GitLab versions that
+    # do (https://gitlab.com/gitlab-org/gitlab/-/work_items/647055).
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"standard_code_review"}
+    )
     description: str = (
         "Show one commit from the local git checkout: its message, author, parents, the "
         "files it touched and its patch.\n"

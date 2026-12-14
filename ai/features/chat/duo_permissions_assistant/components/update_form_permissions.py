@@ -1,5 +1,5 @@
 import json
-from typing import Any, Type
+from typing import Any, ClassVar, Optional, Type
 
 from pydantic import BaseModel, Field
 
@@ -19,6 +19,9 @@ class UpdateFormPermissionsInput(BaseModel):
 
 class UpdateFormPermissions(DuoBaseTool):
     name: str = "update_form_permissions"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"duo_permissions_assistant"}
+    )
     description: str = (
         "Update the access token form with the suggested permissions. "
         "Use this tool to select or clear fine-grained permissions on the form."

@@ -95,6 +95,12 @@ def _context(
             WorkflowStatusEventEnum.RETRY,
             EventPropertyEnum.WORKFLOW_RESUME_BY_USER,
         ),
+        # A session dropped at its token's expiry is `failed` in Rails, a status DWS has no member for.
+        (
+            _context(cast(WorkflowStatusEnum, "failed"), latest_checkpoint=_CHECKPOINT),
+            WorkflowStatusEventEnum.RETRY,
+            EventPropertyEnum.WORKFLOW_RESUME_BY_USER,
+        ),
     ],
     ids=[
         "created-starts",
@@ -105,6 +111,7 @@ def _context(
         "first-checkpoint-backfill",
         "stopped-detects-stop-recovery",
         "execution-retries",
+        "failed-retries",
     ],
 )
 async def test_rails_status_dispatch(ctx, expected_event, expected_property):

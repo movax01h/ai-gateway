@@ -792,13 +792,15 @@ The model boundary limits which models a request can run, by where the model run
 and provider. GitLab Rails writes the boundary into the token of each request, or into the `x-gitlab-model-boundary`
 header beside a CustomersDot token. A request with no boundary runs as it did before.
 
-The AI Gateway confirms the boundary it applied:
+The AI Gateway and the Duo Workflow Service each confirm the boundary they applied:
 
 - The AI Gateway adds `x-gitlab-model-boundary-applied` to the HTTP response of each request that a boundary check
   ran on: the routes that run a model, such as prompts, chat, code suggestions and embeddings. The `/v1/proxy/*`
   routes run no boundary check, so they send no confirmation. The gateway refuses a malformed boundary, and that
   refusal gets no header. Docs search runs no model, and Amazon Q runs outside the boundary on the customer's own AWS
   role, so neither gets the header.
+- The Duo Workflow Service sends the same value as gRPC initial metadata, and lists `model_boundary` in its
+  capabilities.
 - `GET /v1/models/definitions` reports `model_boundary_version`, the claim shape that the gateway enforces. GitLab sends
   a request that relies on the boundary only to a gateway that reports it.
 
@@ -806,11 +808,16 @@ A GitLab release that checks the confirmation refuses a successful response that
 refuses anything. A service that doesn't confirm doesn't fail open: GitLab stops the response instead. Deploy in this
 order:
 
-1. Ship this change to the GitLab-operated AI Gateway before any instance turns the `model_boundary` flag on. An older
-   AI Gateway can't send the confirmation, so a request that reaches it stops.
+1. Ship this change to the GitLab-operated Duo Workflow Service and AI Gateway before any instance turns the `model_boundary` flag
+   on. An older Duo Workflow Service or AI Gateway can't send the confirmation, so a run that reaches it stops.
 1. For the HTTP paths, ship the AI Gateway before GitLab Rails. A Rails release that expects the confirmation, sent to
    an older gateway, stops the request.
 1. Turn the flag on last.
+
+The confirmation shows that the service that answered applied the boundary. It can't stop an older Duo Workflow Service
+from calling a model before its first action reaches Workhorse. Nothing from that run reaches the person, but the call
+has happened. On an older Duo Workflow Service, a first action that takes longer than 20 seconds (execute) or 10 seconds
+(detached execute) is stopped after the response is committed, and the stop is only logged.
 
 ## Feature allowlist for GitLab-managed models
 

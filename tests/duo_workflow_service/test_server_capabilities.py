@@ -13,6 +13,7 @@ def test_get_dws_capabilities():
         "inline_flow_config_binding",
         "fetch_flow_config",
         "fetch_ai_catalog_items",
+        "model_boundary",
     ]
 
 
@@ -24,6 +25,7 @@ def test_get_dws_capabilities_with_metadata():
         CapabilityInfo(name="inline_flow_config_binding", metadata=""),
         CapabilityInfo(name="fetch_flow_config", metadata=""),
         CapabilityInfo(name="fetch_ai_catalog_items", metadata=""),
+        CapabilityInfo(name="model_boundary", metadata=""),
     ]
 
 

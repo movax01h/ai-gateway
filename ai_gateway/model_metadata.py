@@ -18,13 +18,16 @@ from pydantic_core import PydanticCustomError
 from ai_gateway.config import get_config
 from ai_gateway.model_selection import (
     LLMDefinition,
+    ModelBoundaryRefusal,
     ModelSelectionConfig,
     paid_credit_models_gate_mode,
 )
 from ai_gateway.model_selection.boundary import (
     allows_model,
+    check_model_metadata,
     rerouted_effort,
     route_named_model,
+    tag_model_refusal,
 )
 from ai_gateway.model_selection.model_selection_config import DEFAULT_MODEL_REF_PREFIX
 from ai_gateway.model_selection.models import ModelClassProvider
@@ -349,6 +352,10 @@ class ModelMetadataByTag(BaseModel):
         Returns:
             The ``TypeModelMetadata`` for the first matching tag, or ``default`` when no
             tag matches or ``model_tags`` is ``None``.
+
+        Raises:
+            ModelBoundaryRefusal: The request's model boundary refuses the matching tag's model. A run checks only the
+                tags its flow declares before it starts, so this stops any other tag here, where a step uses it.
         """
         if model_tags is None:
             return self.default
@@ -357,6 +364,12 @@ class ModelMetadataByTag(BaseModel):
         for tag in model_tags:
             tag_metadata = self.by_tag.get(tag)
             if tag_metadata is not None:
+                try:
+                    check_model_metadata(tag_metadata)
+                except ModelBoundaryRefusal as refusal:
+                    raise tag_model_refusal(
+                        refusal, tag_metadata.llm_definition, self.feature_setting
+                    ) from refusal
                 return tag_metadata
         return self.default
 
@@ -423,9 +436,21 @@ def build_model_metadata_by_tag(
                 )
             if not candidates:
                 continue
+            # A boundary narrows the pick to the candidates it allows, as for a default pick (pick_default_model).
+            # When it allows none, the pick stands, and the run's check of the tag refuses it. With no boundary the
+            # pick is as it was.
+            allowed = (
+                [
+                    model_id
+                    for model_id in candidates
+                    if _allowed_by_boundary(configs, model_id)
+                ]
+                if model_boundary_ctx.get() is not None
+                else candidates
+            )
             # The interceptor builds this once per gRPC call, so a tag's model
             # stays stable for the whole flow.
-            model_id = random.choice(candidates)
+            model_id = random.choice(allowed or candidates)
             try:
                 llm_def = configs.get_model(model_id)
                 by_tag[tag] = resolve_provider_aware_metadata(
@@ -444,6 +469,13 @@ def build_model_metadata_by_tag(
                 )
 
     return by_tag
+
+
+def _allowed_by_boundary(configs: ModelSelectionConfig, model_id: str) -> bool:
+    try:
+        return allows_model(configs.get_model(model_id))
+    except ValueError:
+        return False
 
 
 def create_model_metadata_by_tag(
@@ -639,6 +671,9 @@ def _create_gitlab_metadata(data: dict[str, Any]) -> ModelMetadata:
                 data["effort"] = rerouted_effort(llm_definition, data.get("effort"))
         elif feature_setting:
             llm_definition = configs.get_model_for_feature(feature_setting)
+            if model_boundary_ctx.get() is not None:
+                # The boundary may have picked another default, whose variant may not offer the level.
+                data["effort"] = rerouted_effort(llm_definition, data.get("effort"))
         else:
             raise ValueError(
                 "Argument error: either identifier or feature_setting must be present."
@@ -838,6 +873,9 @@ def build_default_feature_setting_metadata(
         llm_def = configs.get_model(identifier)
     elif feature_setting:
         llm_def = configs.get_model_for_feature(feature_setting)
+        if model_boundary_ctx.get() is not None:
+            # The boundary may have picked another default, whose variant may not offer the level.
+            effort = rerouted_effort(llm_def, effort)
     else:
         raise ValueError("Either identifier or feature_setting must be provided.")
 

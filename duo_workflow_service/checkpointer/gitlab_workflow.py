@@ -81,6 +81,7 @@ from duo_workflow_service.errors.typing import (
     InvalidRequestException,
     UnrecoverableWorkflowException,
     WorkflowAlreadyFinishedException,
+    find_model_boundary_refusal,
 )
 from duo_workflow_service.executor.outbox import OutgoingMessageTooLargeError
 from duo_workflow_service.gitlab.gitlab_api import Checkpoint as GitLabCheckpoint
@@ -114,8 +115,10 @@ from duo_workflow_service.tracking.response_schema_tracking_context import (
     response_schema_tracking_results,
 )
 from duo_workflow_service.workflows.type_definitions import (
+    AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+    BOUNDARY_TOKEN_EXPIRED_DROP_REASON,
     cancel_message,
 )
 from lib.billing_events import BillingEvent, BillingEventService, ExecutionEnvironment
@@ -600,16 +603,23 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
     ) -> None:
         return
 
-    async def _update_workflow_status(self, status: WorkflowStatusEventEnum) -> None:
+    async def _update_workflow_status(
+        self, status: WorkflowStatusEventEnum, drop_reason: Optional[str] = None
+    ) -> None:
         self._last_status_event = status
 
         if self._offline_mode:
             return
 
         rails_status = rails_status_event(status)
-        await self._status_handler.update_workflow_status(
-            self._workflow_id, rails_status
-        )
+        if drop_reason is None:
+            await self._status_handler.update_workflow_status(
+                self._workflow_id, rails_status
+            )
+        else:
+            await self._status_handler.update_workflow_status(
+                self._workflow_id, rails_status, drop_reason=drop_reason
+            )
 
     def _track_internal_event(
         self,
@@ -662,8 +672,12 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 flow_type=self._workflow_type.value,
             )
 
-        # For session success events
-        if event_name == EventEnum.WORKFLOW_FINISH_SUCCESS:
+        # For session success events. A run the model boundary ends at its token's expiry is tracked as a success for
+        # Snowplow, but it is not a flow that finished, so it is not counted here.
+        if (
+            event_name == EventEnum.WORKFLOW_FINISH_SUCCESS
+            and additional_properties.property != EventPropertyEnum.TOKEN_EXPIRED.value
+        ):
             duo_workflow_metrics.count_agent_platform_session_success(
                 flow_type=self._workflow_type.value,
             )
@@ -871,9 +885,13 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 # while LangGraph unwinds, or a save refused because GitLab stopped the
                 # session, audits as "stopped" too; before `_stop_kind` it audited as
                 # "aborted" or "failure".
-                if self._stop_kind(exc_value) in (
+                is_stop_request = self._stop_kind(exc_value) in (
                     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
                     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+                )
+                if (
+                    is_stop_request
+                    or cancel_message(exc_value) == AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED
                 ):
                     audit_status = "stopped"
                 elif isinstance(exc_value, asyncio.exceptions.CancelledError):
@@ -922,7 +940,11 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
         )
         # Rails stopping the session during the run ends it as a stop, like a stop request.
-        if is_stop_request or isinstance(exc_value, SessionAlreadyStopped):
+        if (
+            is_stop_request
+            or isinstance(exc_value, SessionAlreadyStopped)
+            or cancel_message(exc_value) == AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED
+        ):
             return "stopped"
         if isinstance(exc_value, asyncio.exceptions.CancelledError):
             return "aborted"
@@ -1067,6 +1089,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                     self._track_billing_event()
                 return False
 
+            drop_reason: Optional[str] = None
             if stop_kind == AIO_CANCEL_STOP_WORKFLOW_REQUEST:
                 status = WorkflowStatusEventEnum.STOP
             elif isinstance(exc_value, SessionAlreadyStopped):
@@ -1077,6 +1100,24 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                     status_event=exc_value.status_event,
                 )
                 status = WorkflowStatusEventEnum.STOP
+            elif cancel_message(exc_value) == AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED:
+                # The model boundary ended the run at its token's expiry: an expected stop, not a failure. It still
+                # ends as a drop, so billing and the next message's replay from the latest checkpoint stay as they are,
+                # with a reason Rails shows as the cause.
+                status = WorkflowStatusEventEnum.DROP
+                drop_reason = BOUNDARY_TOKEN_EXPIRED_DROP_REASON
+                self._logger.info(
+                    "Session ended at its token's expiry",
+                    workflow_id=self._workflow_id,
+                )
+                self._track_internal_event(
+                    event_name=EventEnum.WORKFLOW_FINISH_SUCCESS,
+                    additional_properties=InternalEventAdditionalProperties(
+                        label=EventLabelEnum.WORKFLOW_FINISH_LABEL.value,
+                        property=EventPropertyEnum.TOKEN_EXPIRED.value,
+                        value=self._workflow_id,
+                    ),
+                )
             else:
                 status = WorkflowStatusEventEnum.DROP
 
@@ -1097,8 +1138,13 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             # billing: the executor relays the PATCH and may never answer it.
             # Completion errors are swallowed so they don't override the
             # original teardown exception.
+            reason = {} if drop_reason is None else {"exit_drop_reason": drop_reason}
             await self._handle_completion(
-                exc_type, exc_value, reraise_errors=False, exit_status_event=status
+                exc_type,
+                exc_value,
+                reraise_errors=False,
+                exit_status_event=status,
+                **reason,
             )
             return None
 
@@ -1277,10 +1323,11 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         self,
         exc_type: Optional[type[BaseException]],
         exit_status_event: Optional[WorkflowStatusEventEnum],
+        exit_drop_reason: Optional[str] = None,
     ) -> None:
         """Send the status PATCHes that end the session; each is relayed, and may be stalled, by the executor."""
         if exit_status_event is not None:
-            await self._update_workflow_status_safely(exit_status_event)
+            await self._send_exit_status(exit_status_event, exit_drop_reason)
 
         # The graph loop has drained and its terminal checkpoint is
         # persisted: drain FINISH by design, the rest as a backstop so no
@@ -1315,6 +1362,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         exc_value: Optional[BaseException] = None,
         reraise_errors: bool = True,
         exit_status_event: Optional[WorkflowStatusEventEnum] = None,
+        exit_drop_reason: Optional[str] = None,
     ) -> None:
         """Send the session's final status to Rails and track its completion, billing it when billable.
 
@@ -1327,6 +1375,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             reraise_errors: Whether to reraise errors raised while handling completion, or only log them.
             exit_status_event: Status event an exception exit ends the session with (e.g. STOP or DROP). An exception
                 exit that omits it logs an error and ends the session as DROP.
+            exit_drop_reason: The ``drop_reason`` a DROP exit sends, or None for none.
         """
         # An exception exit must say how it ends the session: without an exit
         # status, a billable cached status would be billed while
@@ -1345,7 +1394,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
 
         if self._offline_mode:
             if exit_status_event is not None:
-                await self._update_workflow_status_safely(exit_status_event)
+                await self._send_exit_status(exit_status_event, exit_drop_reason)
             return
 
         # Prefer the DWS-decided final status event whenever it ends or pauses
@@ -1376,7 +1425,9 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
 
                 # The status PATCHes go out whether or not tracking raised.
                 try:
-                    await self._send_completion_statuses(exc_type, exit_status_event)
+                    await self._send_completion_statuses(
+                        exc_type, exit_status_event, exit_drop_reason
+                    )
                 except Exception:
                     if tracking_error is not None:
                         # Both failed. The PATCH error is the one that propagates
@@ -1396,7 +1447,9 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                     raise tracking_error
                 return
 
-            await self._send_completion_statuses(exc_type, exit_status_event)
+            await self._send_completion_statuses(
+                exc_type, exit_status_event, exit_drop_reason
+            )
 
             status = await self._status_handler.get_workflow_status(
                 workflow_id=self._workflow_id
@@ -1416,10 +1469,17 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
     async def _handle_workflow_exception(
         self, exc_value: Any, event: EventEnum = EventEnum.WORKFLOW_FINISH_FAILURE
     ) -> None:
-        """Track workflow failure event."""
+        """Track workflow failure event.
+
+        A model boundary refusal is tracked by its rule alone: its sentence names the level that refused, a group or
+        project path, and the model.
+        """
+        refusal = find_model_boundary_refusal(
+            getattr(exc_value, "original_exception", exc_value)
+        )
         properties = InternalEventAdditionalProperties(
             label=EventLabelEnum.WORKFLOW_FINISH_LABEL.value,
-            property=repr(exc_value),
+            property=refusal.rule if refusal else repr(exc_value),
             value=self._workflow_id,
             error_type=type(exc_value).__name__,
         )
@@ -1504,6 +1564,9 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             label = EventLabelEnum.WORKFLOW_PAUSE_LABEL.value
             prop = EventPropertyEnum.WORKFLOW_PAUSE_BY_PLAN_AWAIT_APPROVAL.value
         elif status in ("finished", "stopped"):
+            if cancel_message(exc_value) == AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED:
+                # The expiry already sent this session's one success event, with the property token_expired.
+                return
             self.log_if_finished_due_to_stopped(status)
             event = EventEnum.WORKFLOW_FINISH_SUCCESS
             label = EventLabelEnum.WORKFLOW_FINISH_LABEL.value
@@ -1540,8 +1603,18 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             ),
         )
 
+    async def _send_exit_status(
+        self, status: WorkflowStatusEventEnum, drop_reason: Optional[str]
+    ) -> None:
+        if drop_reason is None:
+            await self._update_workflow_status_safely(status)
+        else:
+            await self._update_workflow_status_safely(status, drop_reason)
+
     async def _update_workflow_status_safely(
-        self, status: WorkflowStatusEventEnum = WorkflowStatusEventEnum.DROP
+        self,
+        status: WorkflowStatusEventEnum = WorkflowStatusEventEnum.DROP,
+        drop_reason: Optional[str] = None,
     ):
         """Attempt to update workflow status to DROP, handling any exceptions.
 
@@ -1549,7 +1622,10 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             bool: False to indicate non-successful completion
         """
         try:
-            await self._update_workflow_status(status)
+            if drop_reason is None:
+                await self._update_workflow_status(status)
+            else:
+                await self._update_workflow_status(status, drop_reason)
         except SessionAlreadyStopped:
             self._logger.info(
                 "Session already stopped; skipping its status update",

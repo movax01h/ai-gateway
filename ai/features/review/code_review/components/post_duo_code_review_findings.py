@@ -10,7 +10,7 @@ order and returns the finalized review to the client instead.
 """
 
 import json
-from typing import Annotated, Any, Dict, List, Literal, Optional, Type
+from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Type
 
 import structlog
 from langchain_core.tools import InjectedToolArg, ToolException
@@ -158,6 +158,9 @@ class PostDuoCodeReviewFindings(DuoBaseTool):
     )
 
     name: str = "post_duo_code_review_findings"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"code_review", "standard_code_review"}
+    )
     description: str = (
         "Post a Duo Code Review to a merge request from structured findings. "
         "Applies the confidence gate, orders by severity, composes the summary and "

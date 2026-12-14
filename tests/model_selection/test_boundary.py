@@ -4,6 +4,7 @@ import pytest
 from gitlab_cloud_connector import CloudConnectorUser
 from structlog.testing import capture_logs
 
+from ai_gateway.config import get_config
 from ai_gateway.model_metadata import (
     build_fallback_code_completions_metadata,
     create_model_metadata,
@@ -14,12 +15,14 @@ from ai_gateway.model_selection import (
     ModelSelectionConfig,
     validate_model_selection_config,
 )
+from ai_gateway.model_selection import boundary as boundary_module
 from ai_gateway.model_selection.boundary import (
     BoundaryReroute,
     allows_model,
     check_model,
     check_model_metadata,
     route_named_model,
+    tag_model_refusal,
 )
 from ai_gateway.model_selection.model_selection_config import (
     DEVELOPER_COUNTRY_NAMES,
@@ -33,6 +36,7 @@ from lib.context.model import (
     model_boundary_check_ctx,
     model_boundary_ctx,
     model_boundary_reroute_ctx,
+    paid_credit_models_allowed_ctx,
 )
 from lib.jwt.model_boundary import parse_model_boundary
 
@@ -120,6 +124,61 @@ class TestCountryRuleWithoutOriginData:
         self, config, boundary
     ):
         check_model(None, "not_in_the_catalog")
+
+
+def test_a_tag_model_refused_by_a_hosting_switch_keeps_the_switchs_sentence():
+    refusal = ModelBoundaryRefusal(
+        rule="boundary.gitlab_hosted",
+        set_by="instance",
+        policy_version=3,
+        requested_model="claude_haiku_4_5_20251001_vertex",
+        message="This instance has turned off GitLab-hosted models.",
+    )
+
+    tagged = tag_model_refusal(refusal, None, "duo_agent_platform_agentic_chat")
+
+    assert tagged.message.startswith(
+        "This instance has turned off GitLab-hosted models. Agentic Chat uses "
+    )
+    assert tagged.message.endswith("for some of its steps, so it can't run.")
+
+
+@pytest.mark.parametrize(
+    ("rule", "message", "expected"),
+    [
+        pytest.param(
+            "boundary.family",
+            "acme doesn't allow Kimi models. Choose a model from another family, or ask whoever manages Model "
+            "governance for acme to allow them.",
+            "acme doesn't allow Kimi models. Agentic Chat uses kimi_k3 for some of its steps, so it can't run. "
+            "Ask whoever manages Model governance for acme to allow them.",
+            id="family",
+        ),
+        pytest.param(
+            "boundary.provenance",
+            "acme doesn't allow models from developers based in China, so kimi_k3 isn't available. Choose another "
+            "model.",
+            "acme doesn't allow models from developers based in China, so kimi_k3 isn't available. Agentic Chat "
+            "uses kimi_k3 for some of its steps, so it can't run.",
+            id="provenance",
+        ),
+    ],
+)
+def test_a_tag_model_refused_by_another_rule_keeps_the_rules_sentence_and_ask(
+    rule, message, expected
+):
+    refusal = ModelBoundaryRefusal(
+        rule=rule,
+        set_by="acme",
+        policy_version=3,
+        requested_model="kimi_k3",
+        message=message,
+    )
+
+    assert (
+        tag_model_refusal(refusal, None, "duo_agent_platform_agentic_chat").message
+        == expected
+    )
 
 
 def test_no_boundary_changes_nothing(config):
@@ -483,6 +542,35 @@ class TestRerouteEffort:
         assert metadata.llm_definition.gitlab_identifier == "claude_opus_5_bedrock"
         assert metadata.effort == kept
 
+    def test_a_default_pick_drops_a_level_its_variant_does_not_offer(self, boundary):
+        metadata = create_model_metadata(
+            {
+                "provider": "gitlab",
+                "feature_setting": "duo_agent_platform_agentic_chat",
+                "effort": "max",
+            }
+        )
+
+        ran = metadata.llm_definition
+        assert ran.provider == "Bedrock"
+        assert allows_model(ran)
+        assert "max" not in ran.effort_levels
+        assert metadata.effort is None
+
+
+def test_without_a_boundary_a_default_pick_keeps_the_level(config):
+    model_boundary_ctx.set(None)
+
+    metadata = create_model_metadata(
+        {
+            "provider": "gitlab",
+            "feature_setting": "duo_agent_platform_agentic_chat",
+            "effort": "max",
+        }
+    )
+
+    assert metadata.effort == "max"
+
 
 @pytest.mark.parametrize(
     "boundary", [_levels({**ACME, "providers": ["Anthropic"]})], indirect=True
@@ -564,6 +652,56 @@ class TestReroute:
 
         assert error.value.rule == "boundary.provider"
         assert model_boundary_reroute_ctx.get() is None
+
+    @pytest.mark.parametrize("mode", ["log", "enforce"])
+    def test_never_serves_a_paid_variant_to_a_request_without_paid_credits(
+        self, config, boundary, monkeypatch, mode
+    ):
+        monkeypatch.setattr(
+            get_config().model_selection, "paid_credit_models_gate_mode", mode
+        )
+        token = paid_credit_models_allowed_ctx.set(False)
+        try:
+            with patch.object(
+                config,
+                "paid_credit_models_for",
+                side_effect=lambda identifiers=(), models=(): [
+                    i for i in identifiers if i == SONNET_VERTEX
+                ],
+            ):
+                with pytest.raises(ModelBoundaryRefusal) as error:
+                    route_named_model(config.get_model(SONNET), "code_completions")
+        finally:
+            paid_credit_models_allowed_ctx.reset(token)
+
+        assert error.value.rule == "boundary.provider"
+        assert model_boundary_reroute_ctx.get() is None
+
+    def test_checks_paid_credits_on_the_config_it_is_given(
+        self, config, boundary, monkeypatch
+    ):
+        # ModelSelectionConfig.instance() is the config fixture, where SONNET_BEDROCK needs no paid credits.
+        other = ModelSelectionConfig(default_models_override={})
+        target = other.get_model(SONNET_BEDROCK)
+        monkeypatch.setattr(
+            get_config().model_selection, "paid_credit_models_gate_mode", "enforce"
+        )
+        token = paid_credit_models_allowed_ctx.set(False)
+        try:
+            with patch.object(
+                other, "paid_credit_models_for", return_value=[SONNET_BEDROCK]
+            ):
+                on_other = boundary_module._passes_named_checks(
+                    other, model_boundary_ctx.get(), target
+                )
+            on_singleton = boundary_module._passes_named_checks(
+                config, model_boundary_ctx.get(), target
+            )
+        finally:
+            paid_credit_models_allowed_ctx.reset(token)
+
+        assert on_other is False
+        assert on_singleton is True
 
     def test_never_switches_to_another_base_model(self, config, boundary):
         model_boundary_ctx.set(

@@ -6,7 +6,7 @@ publish step can say so without the large context passing through its logged too
 """
 
 import re
-from typing import Any, Dict, Optional, Type
+from typing import Any, ClassVar, Dict, Optional, Type
 
 import structlog
 from pydantic import BaseModel, Field
@@ -47,6 +47,9 @@ class DetectReviewContextTruncation(DuoBaseTool):
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
 
     name: str = "detect_review_context_truncation"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"standard_code_review"}
+    )
     description: str = (
         "Check whether the merge request context a code review was given was "
         "truncated, and what percentage of it was shown. Returns structured data."

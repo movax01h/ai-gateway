@@ -26,6 +26,7 @@ _DWS_CAPABILITIES: list[CapabilityInfo] = [
     # Fetches a session's AI Catalog items with the PullAiCatalogItems action, so a client that answers may leave them
     # out of its start request.
     CapabilityInfo(name="fetch_ai_catalog_items", metadata=""),
+    CapabilityInfo(name="model_boundary", metadata=""),
 ]
 
 

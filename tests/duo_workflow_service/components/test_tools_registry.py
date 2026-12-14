@@ -10,29 +10,15 @@ from langchain.tools import BaseTool
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
-from ai.features.chat.duo_permissions_assistant.components import (
-    SetFormPermissions,
-    UpdateFormPermissions,
-)
 from ai.features.review.code_review.components import (
     BuildReviewMergeRequestContext,
-    DetectReviewContextTruncation,
-    FinalizeCodeReviewFindings,
-    PostDuoCodeReview,
-    PostDuoCodeReviewFindings,
 )
 from ai.features.review.recommend_reviewers.components import (
     AddMergeRequestReviewers,
     PostSuggestedReviewers,
 )
-from ai.features.review.risk_assessment.components import (
-    SubmitMergeRequestRiskAssessment,
-)
 from ai.features.security.sast_fp_detection.components.post_sast_fp_analysis_to_gitlab import (
     PostSastFpAnalysisToGitlab,
-)
-from ai.features.security.secrets_fp_detection.components.post_secret_fp_analysis_to_gitlab import (
-    PostSecretFpAnalysisToGitlab,
 )
 from contract import contract_pb2
 from duo_workflow_service import tools
@@ -59,13 +45,6 @@ from duo_workflow_service.entities.attachments import SessionFiles
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient, GitLabHttpResponse
-from duo_workflow_service.tools.ascp import (
-    CreateAscpComponent,
-    CreateAscpScan,
-    CreateAscpSecurityContext,
-    ListAscpComponents,
-    ListAscpScans,
-)
 from duo_workflow_service.tools.branch import CreateBranch
 from duo_workflow_service.tools.command import RunCommand, ShellCommand
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
@@ -89,11 +68,8 @@ from duo_workflow_service.tools.mr_discussions import (
 from duo_workflow_service.tools.mr_review import SubmitMrReview
 from duo_workflow_service.tools.notify_me_when import NotifyMeWhen
 from duo_workflow_service.tools.toolset import OnApprovalNeeded
-from duo_workflow_service.tools.update_form_fields import UpdateFormFields
 from duo_workflow_service.tools.vulnerabilities.get_vulnerability_details import (
-    EvaluateVulnerabilityFalsePositiveStatus,
     GetVulnerabilityDetails,
-    ResolveVulnerabilityTargetBranch,
 )
 from duo_workflow_service.tools.wiki import GetWikiPage
 from lib.feature_roots import default_features_dir
@@ -212,11 +188,7 @@ _outbox = MagicMock(spec=Outbox)
                 "list_group_audit_events",
                 "list_project_audit_events",
                 "get_current_user",
-                "ascp_list_scans",
-                "ascp_list_components",
                 "get_vulnerability_details",
-                "evaluate_vuln_fp_status",
-                "resolve_vulnerability_target_branch",
                 "get_work_item",
                 "list_work_items",
                 "get_work_item_notes",
@@ -306,49 +278,33 @@ _outbox = MagicMock(spec=Outbox)
                 "attach_security_scan_profile",
                 "confirm_vulnerability",
                 "get_current_user",
-                "ascp_create_scan",
-                "ascp_create_component",
-                "ascp_create_security_context",
-                "ascp_list_scans",
-                "ascp_list_components",
                 "create_work_item",
                 "create_work_item_note",
                 "link_vulnerability_to_issue",
                 "link_vulnerability_to_merge_request",
                 "get_vulnerability_details",
-                "evaluate_vuln_fp_status",
-                "resolve_vulnerability_target_branch",
                 "update_work_item",
-                "workplan_publish_tracks",
-                "workplan_readiness_verdict",
                 "revert_to_detected_vulnerability",
                 "create_vulnerability_issue",
                 "get_work_item",
                 "list_work_items",
                 "get_work_item_notes",
                 "get_work_item_statuses",
-                "post_duo_code_review",
-                "post_duo_code_review_findings",
-                "submit_merge_request_risk_assessment",
                 "extract_lines_from_text",
                 "get_glql_schema",
                 "fetch_glql_schema",
                 "run_glql_query",
                 "post_sast_fp_analysis_to_gitlab",
-                "post_secret_fp_analysis_to_gitlab",
                 "build_review_merge_request_context",
                 "get_security_finding_details",
                 "list_security_findings",
                 "get_wiki_page",
                 "gitlab_api_get",
                 "gitlab_graphql",
-                "update_form_fields",
-                "update_form_permissions",
                 "submit_mr_review",
                 "list_mr_discussions",
                 "reply_to_discussion",
                 "set_discussion_resolved",
-                "set_form_permissions",
             },
         ),
         (
@@ -384,10 +340,6 @@ _outbox = MagicMock(spec=Outbox)
                 "find_files",
                 "grep",
                 "extract_lines_from_text",
-                "finalize_code_review_findings",
-                "detect_review_context_truncation",
-                "list_local_commits",
-                "get_local_commit_diff",
                 "handover_tool",
                 "request_user_clarification_tool",
                 "clarification_question",
@@ -415,10 +367,6 @@ _outbox = MagicMock(spec=Outbox)
                 "bl_collect_and_flatten",
                 "mkdir",
                 "extract_lines_from_text",
-                "finalize_code_review_findings",
-                "detect_review_context_truncation",
-                "list_local_commits",
-                "get_local_commit_diff",
                 "handover_tool",
                 "request_user_clarification_tool",
                 "clarification_question",
@@ -546,13 +494,6 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "ci_linter": tools.CiLinter(metadata=expected_metadata),
         "create_plan": tools.CreatePlan(),
         "add_new_task": tools.AddNewTask(),
-        "ascp_create_scan": CreateAscpScan(metadata=expected_metadata),
-        "ascp_create_component": CreateAscpComponent(metadata=expected_metadata),
-        "ascp_create_security_context": CreateAscpSecurityContext(
-            metadata=expected_metadata
-        ),
-        "ascp_list_scans": ListAscpScans(metadata=expected_metadata),
-        "ascp_list_components": ListAscpComponents(metadata=expected_metadata),
         "remove_task": tools.RemoveTask(),
         "update_task_description": tools.UpdateTaskDescription(),
         "update_vulnerability_severity": tools.UpdateVulnerabilitySeverity(
@@ -682,19 +623,7 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "get_vulnerability_details": GetVulnerabilityDetails(
             metadata=expected_metadata
         ),
-        "evaluate_vuln_fp_status": EvaluateVulnerabilityFalsePositiveStatus(
-            metadata=expected_metadata
-        ),
-        "resolve_vulnerability_target_branch": ResolveVulnerabilityTargetBranch(
-            metadata=expected_metadata
-        ),
         "update_work_item": tools.UpdateWorkItem(metadata=expected_metadata),
-        "workplan_publish_tracks": tools.WorkplanPublishTracks(
-            metadata=expected_metadata
-        ),
-        "workplan_readiness_verdict": tools.WorkplanReadinessVerdict(
-            metadata=expected_metadata
-        ),
         "revert_to_detected_vulnerability": tools.RevertToDetectedVulnerability(
             metadata=expected_metadata
         ),
@@ -705,36 +634,18 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "list_work_items": tools.ListWorkItems(metadata=expected_metadata),
         "get_work_item_notes": tools.GetWorkItemNotes(metadata=expected_metadata),
         "get_work_item_statuses": tools.GetWorkItemStatuses(metadata=expected_metadata),
-        "post_duo_code_review": PostDuoCodeReview(metadata=expected_metadata),
-        "submit_merge_request_risk_assessment": SubmitMergeRequestRiskAssessment(
-            metadata=expected_metadata
-        ),
         "extract_lines_from_text": tools.ExtractLinesFromText(
-            metadata=expected_metadata
-        ),
-        "finalize_code_review_findings": FinalizeCodeReviewFindings(
-            metadata=expected_metadata
-        ),
-        "detect_review_context_truncation": DetectReviewContextTruncation(
             metadata=expected_metadata
         ),
         "get_glql_schema": tools.GetGlqlSchema(metadata=expected_metadata),
         "fetch_glql_schema": tools.FetchGlqlSchema(metadata=expected_metadata),
         "run_glql_query": tools.RunGLQLQuery(metadata=expected_metadata),
-        "list_local_commits": tools.ListLocalCommits(metadata=expected_metadata),
-        "get_local_commit_diff": tools.GetLocalCommitDiff(metadata=expected_metadata),
         "post_sast_fp_analysis_to_gitlab": PostSastFpAnalysisToGitlab(
-            metadata=expected_metadata
-        ),
-        "post_secret_fp_analysis_to_gitlab": PostSecretFpAnalysisToGitlab(
             metadata=expected_metadata
         ),
         "run_tests": tools.RunTests(metadata=expected_metadata),
         "bl_collect_and_flatten": tools.BlCollectAndFlatten(metadata=expected_metadata),
         "build_review_merge_request_context": BuildReviewMergeRequestContext(
-            metadata=expected_metadata
-        ),
-        "post_duo_code_review_findings": PostDuoCodeReviewFindings(
             metadata=expected_metadata
         ),
         "get_security_finding_details": GetSecurityFindingDetails(
@@ -745,13 +656,10 @@ def test_registry_initialization_initialises_tools_with_correct_attributes(
         "create_branch": CreateBranch(metadata=expected_metadata),
         "gitlab_api_get": GitLabApiGet(metadata=expected_metadata),
         "gitlab_graphql": GitLabGraphQL(metadata=expected_metadata),
-        "update_form_fields": UpdateFormFields(metadata=expected_metadata),
-        "update_form_permissions": UpdateFormPermissions(metadata=expected_metadata),
         "submit_mr_review": SubmitMrReview(metadata=expected_metadata),
         "list_mr_discussions": ListMrDiscussions(metadata=expected_metadata),
         "reply_to_discussion": ReplyToDiscussion(metadata=expected_metadata),
         "set_discussion_resolved": SetDiscussionResolved(metadata=expected_metadata),
-        "set_form_permissions": SetFormPermissions(metadata=expected_metadata),
     }
 
     assert registry._enabled_tools == expected_tools
@@ -1167,10 +1075,6 @@ def test_preapproved_tools_initialization(tool_metadata):
         "bl_dedup_findings",
         "bl_write_sast_report",
         "extract_lines_from_text",
-        "finalize_code_review_findings",
-        "detect_review_context_truncation",
-        "list_local_commits",
-        "get_local_commit_diff",
         "run_tests",
         "bl_discover_and_cluster",
     }
@@ -1298,10 +1202,6 @@ async def test_registry_configuration_with_preapproved_tools(
         "bl_dedup_findings",
         "bl_write_sast_report",
         "extract_lines_from_text",
-        "finalize_code_review_findings",
-        "detect_review_context_truncation",
-        "list_local_commits",
-        "get_local_commit_diff",
         "run_tests",
         "bl_discover_and_cluster",
     }
@@ -1627,6 +1527,15 @@ class TestUnavailableTools:
                 ["bl_write_sast_report", "edit_file"],
                 {"flow_restricted_tools": ["bl_write_sast_report"]},
                 id="flow_restricted",
+            ),
+            pytest.param(
+                # A saved catalog flow has no registry id, so it never gets a flow-internal tool
+                # no admin rule can reach.
+                {"enabled_tools": ["read_write_gitlab"], "registry_flow_id": None},
+                True,
+                ["post_secret_fp_analysis_to_gitlab", "create_issue"],
+                {"flow_restricted_tools": ["post_secret_fp_analysis_to_gitlab"]},
+                id="flow_internal_tool_in_catalog_flow",
             ),
             pytest.param(
                 # Inside bl_security the real cause is the privilege.
@@ -4169,6 +4078,73 @@ def test_allowed_flows_limit_a_tool_to_its_flows(
     assert ("some_flow_tool" in registry._enabled_tools) is allowed
     if not allowed:
         assert registry._unavailable_reason("some_flow_tool") == "flow_restricted"
+
+
+# Flow-internal tools no admin rule can name, and the only flows that may use them.
+# A catalog flow runs with no registry id, so it never gets them.
+_FLOW_INTERNAL_TOOLS = {
+    "post_duo_code_review": {"code_review"},
+    "post_duo_code_review_findings": {"code_review", "standard_code_review"},
+    "detect_review_context_truncation": {"standard_code_review"},
+    "finalize_code_review_findings": {"standard_code_review"},
+    "list_local_commits": {"standard_code_review"},
+    "get_local_commit_diff": {"standard_code_review"},
+    "submit_merge_request_risk_assessment": {"risk_assessment"},
+    "evaluate_vuln_fp_status": {"resolve_sast_vulnerability"},
+    "resolve_vulnerability_target_branch": {"resolve_sast_vulnerability"},
+    "post_secret_fp_analysis_to_gitlab": {"secrets_fp_detection"},
+    "set_form_permissions": {"duo_permissions_assistant"},
+    "update_form_permissions": {"duo_permissions_assistant"},
+    "update_form_fields": {"duo_permissions_assistant"},
+    "workplan_publish_tracks": {"workplan"},
+    "workplan_readiness_verdict": {"workplan"},
+    "ascp_create_scan": {"business_context_security_guidelines"},
+    "ascp_create_component": {"business_context_security_guidelines"},
+    "ascp_create_security_context": {"business_context_security_guidelines"},
+    "ascp_list_components": {"business_context_security_guidelines"},
+    "ascp_list_scans": {"business_context_security_guidelines"},
+}
+
+
+@pytest.mark.parametrize(("tool_name", "flows"), sorted(_FLOW_INTERNAL_TOOLS.items()))
+def test_flow_internal_tools_are_limited_to_their_flows(tool_name, flows):
+    assert tools_registry.allowed_flows_for_tool(tool_name) == frozenset(flows)
+
+
+def _registry_for_flow(monkeypatch, tool_metadata, registry_flow_id):
+    monkeypatch.setattr(tools_registry, "is_client_capable", lambda _caps: True)
+    return ToolsRegistry(
+        enabled_tools=list(_AGENT_PRIVILEGES),
+        preapproved_tools=[],
+        tool_metadata=tool_metadata,
+        registry_flow_id=registry_flow_id,
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "registry_flow_id"),
+    [
+        (tool_name, flow)
+        for tool_name, flows in sorted(_FLOW_INTERNAL_TOOLS.items())
+        for flow in sorted(flows)
+    ],
+)
+def test_flow_internal_tools_reach_their_flows(
+    monkeypatch, tool_metadata, tool_name, registry_flow_id
+):
+    registry = _registry_for_flow(monkeypatch, tool_metadata, registry_flow_id)
+
+    assert tool_name in registry._enabled_tools
+
+
+@pytest.mark.parametrize("tool_name", sorted(_FLOW_INTERNAL_TOOLS))
+def test_flow_internal_tools_are_restricted_without_a_registry_id(
+    monkeypatch, tool_metadata, tool_name
+):
+    registry = _registry_for_flow(monkeypatch, tool_metadata, None)
+
+    assert tool_name not in registry._enabled_tools
+    assert registry._unavailable_reason(tool_name) == "flow_restricted"
 
 
 @pytest.mark.asyncio

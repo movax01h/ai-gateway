@@ -143,6 +143,8 @@ class DuoBaseTool(BaseTool):
     # Flow Registry flow ids that may use this tool; ``None`` means any flow. Matched against the registry flow id,
     # which only the Flow Registry loader sets, so inline configs never match. Only applied to tools granted by an
     # agent privilege; the registry refuses to import if a default, no-op or capability-dependent tool sets it.
+    # Set it on a tool that only its own flow calls: no admin tool rule names such a tool, so without the limit any
+    # flow could call it ungoverned.
     allowed_flows: ClassVar[Optional[frozenset[str]]] = None
 
     @property
