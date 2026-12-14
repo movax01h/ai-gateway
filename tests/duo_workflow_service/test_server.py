@@ -878,6 +878,8 @@ async def test_list_tools_includes_feature_tools(mock_context, servicer):
         for tool_cls in tool_classes
         if issubclass(tool_cls, DuoBaseTool)
         and tool_cls.tool_version >= STABLE_VERSION_THRESHOLD
+        # A flow-restricted tool is not public.
+        and tool_cls.allowed_flows is None
     }
     assert feature_tool_names
 
@@ -885,6 +887,8 @@ async def test_list_tools_includes_feature_tools(mock_context, servicer):
 
     tool_names = {MessageToDict(tool)["function"]["name"] for tool in response.tools}
     assert feature_tool_names <= tool_names
+    # A feature tool locked to its flow stays out.
+    assert "post_secret_fp_analysis_to_gitlab" not in tool_names
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,9 @@ from duo_workflow_service.agent_platform.v1.catalog import (
     bind_catalog_items,
 )
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
+from duo_workflow_service.agent_platform.v1.flows.validation import (
+    _make_validation_tools_registry,
+)
 
 # The reference a flow declares, and repeats on the component that coordinates the
 # items. Spelled out rather than imported: it is the flow config's contract.
@@ -853,6 +856,30 @@ class TestCatalogItemValidation:
                 _include(),
                 _items({"name": "tester", "toolset": ["nope"]}),
             )
+
+    @pytest.mark.usefixtures("workspace_agents_flag")
+    def test_a_flow_limited_tool_is_dropped_even_in_its_own_flow(self):
+        """The lock is for the flow's own components, so the session's flow id does not matter.
+
+        Bound against a real registry in ``workplan``, which does enable the tool. It is dropped rather than the flow
+        failed, as the registry drops any unavailable tool.
+        """
+        tools_registry = _make_validation_tools_registry(registry_flow_id="workplan")
+        assert tools_registry.get("workplan_publish_tracks") is not None
+
+        expanded = bind_catalog_items(
+            _components(),
+            _include(),
+            _items(
+                {
+                    "name": "tester",
+                    "toolset": ["workplan_publish_tracks", "run_command"],
+                }
+            ),
+            tools_registry,
+        )
+
+        assert _by_name(expanded)[_catalog_name("tester")]["toolset"] == ["run_command"]
 
 
 class TestFeatureFlagGate:

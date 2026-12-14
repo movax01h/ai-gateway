@@ -1,5 +1,5 @@
 import json
-from typing import Any, Type
+from typing import Any, ClassVar, Optional, Type
 
 from langchain_core.tools import ToolException
 from pydantic import BaseModel, Field
@@ -24,6 +24,7 @@ class PostDuoCodeReview(DuoBaseTool):
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
 
     name: str = "post_duo_code_review"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset({"code_review"})
     description: str = (
         "Post a Duo Code Review to a merge request.\n"
         "Example: post_duo_code_review(project_id=123, merge_request_iid=45, "

@@ -52,6 +52,9 @@ class CreateAscpScan(DuoBaseTool):
 
     tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
     name: str = "ascp_create_scan"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"business_context_security_guidelines"}
+    )
     description: str = """
     Create a new ASCP scan for a project at a given commit.
 

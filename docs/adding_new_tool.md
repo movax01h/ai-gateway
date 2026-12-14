@@ -342,6 +342,8 @@ To limit a tool to some flows, set its `allowed_flows` class variable to the Flo
 lists a tool that sets it.
 A chat-partial flow loaded from the Flow Registry, such as `support_assistant`, runs with its registry ID, so it can use
 a tool limited to it. An inline config has no registry ID and never can.
+A workspace or AI Catalog agent never can either, even inside a flow the tool is limited to, because a customer
+wrote it.
 
 To make a tool opt-in per deployment, add an `is_deployed` classmethod that returns whether this deployment enabled it.
 Read the setting inside the method, not at import, as `SupportKbSearch.is_deployed` does with

@@ -1,4 +1,4 @@
-from typing import Any, Literal, Optional, Type
+from typing import Any, ClassVar, Literal, Optional, Type
 
 from langchain_core.tools import ToolException
 from pydantic import BaseModel, ConfigDict, Field
@@ -114,6 +114,9 @@ class CreateAscpSecurityContext(DuoBaseTool):
     """
 
     name: str = "ascp_create_security_context"
+    allowed_flows: ClassVar[Optional[frozenset[str]]] = frozenset(
+        {"business_context_security_guidelines"}
+    )
     description: str = """
     Create a new ASCP security context for a component within a given scan.
 
