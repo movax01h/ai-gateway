@@ -2030,6 +2030,16 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             # else: checkpoint["checkpoint"] already exists from old instance, use as-is
         return checkpoint
 
+    @property
+    def saved_a_checkpoint(self) -> bool:
+        """Whether this run saved a top-level checkpoint that GitLab stored or may hold.
+
+        Once it has, "latest" (a config that names no checkpoint) answers with the newest of them.
+        """
+        return self._newest_saved_checkpoint_id is not None or bool(
+            self._unconfirmed_carrying_saves
+        )
+
     async def _newest_checkpoint_gitlab_holds(self) -> tuple[Optional[str], Any]:
         """Return the ID of the newest checkpoint GitLab holds, with the checkpoint when it was read on the way."""
         for checkpoint_id in sorted(self._unconfirmed_carrying_saves, reverse=True):
@@ -2050,10 +2060,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         reads_saved_latest = (
             not checkpoint_id
             and checkpoint_ns == TOP_LEVEL_CHECKPOINT_NS
-            and (
-                self._newest_saved_checkpoint_id is not None
-                or bool(self._unconfirmed_carrying_saves)
-            )
+            and self.saved_a_checkpoint
         )
         held: Any = None
         if reads_saved_latest:

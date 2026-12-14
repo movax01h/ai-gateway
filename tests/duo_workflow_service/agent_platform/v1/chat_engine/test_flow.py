@@ -1174,6 +1174,68 @@ class TestAReconnectAfterAFailedRun:
         ]
         assert retry.client_events[-1][FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
 
+    @pytest.mark.asyncio
+    async def test_after_a_failed_pinned_run_it_goes_on_from_the_step_that_failed(
+        self, rails_class
+    ):
+        rails = rails_class()
+        session = ChatSession(rails, tools=True)
+        await session.request("created", "hello", respond=tool_then_done)
+        pinned = rails.stored()[-1]["thread_ts"]
+        # The second turn is pinned to the end of the first one, as a client retry is. The agent asks for a tool, the
+        # tool runs, and the next model call fails.
+        failed = await session.request(
+            "input_required",
+            "next",
+            respond=tool_after_each_user_message,
+            fail_on_call=2,
+            resume_checkpoint_ts=pinned,
+        )
+        assert isinstance(failed.last_error, RuntimeError)
+        last_of_the_run, error_entry = rails.stored()[-2:]
+        assert last_of_the_run["thread_ts"] != pinned
+        assert error_entry["metadata"]["source"] == "update"
+        # The error entry builds on what the run saved, not on the checkpoint the run was pinned to.
+        assert error_entry["parent_ts"] == last_of_the_run["thread_ts"]
+
+        retry = await session.request("failed", respond=tool_after_each_user_message)
+
+        assert retry.last_error is None
+        # The pinned turn's message and its tool result are still in the history the model reads.
+        assert retry.conversations() == [
+            ["hello", "", "ran ls", "done", "next", "", "ran ls"]
+        ]
+        assert retry.client_events[-1][FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+
+    @pytest.mark.asyncio
+    async def test_a_failed_run_pinned_to_an_earlier_checkpoint_stays_on_its_branch(
+        self, rails_class
+    ):
+        rails = rails_class()
+        session = ChatSession(rails, tools=True)
+        await session.request("created", "hello", respond=tool_then_done)
+        first_turn = rails.stored()
+        pinned = first_turn[0]["thread_ts"]
+        # Pinned to the session's first checkpoint, behind the first turn's tip, the run fails in its first model call.
+        failed = await session.request(
+            "input_required",
+            "next",
+            respond=tool_after_each_user_message,
+            fail_on_call=1,
+            resume_checkpoint_ts=pinned,
+        )
+        assert isinstance(failed.last_error, RuntimeError)
+        new = [row for row in rails.stored() if row not in first_turn]
+        *run_checkpoints, error_entry = new
+        assert run_checkpoints, (
+            "the run saved its input checkpoint before the model call failed"
+        )
+        assert error_entry["metadata"]["source"] == "update"
+        # The run forks from the pin, and its error entry builds on what it saved, never on the pin or the old tip.
+        assert run_checkpoints[0]["parent_ts"] == pinned
+        assert error_entry["parent_ts"] == run_checkpoints[-1]["thread_ts"]
+        assert all(row["parent_ts"] != first_turn[-1]["thread_ts"] for row in new)
+
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
 @pytest.mark.parametrize(
