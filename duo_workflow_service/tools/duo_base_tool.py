@@ -659,16 +659,13 @@ class DuoBaseTool(BaseTool):
             f"/api/v4/projects/{project_id}/{resource_type}/{resource_iid}/discussions"
         )
         try:
-            early_stop = is_feature_enabled(
-                FeatureFlag.DAP_DISCUSSION_LOOKUP_EARLY_STOP
-            )
             pages_read = 0
 
             def stop_when(page: list[Any]) -> bool:
                 # Called once per request, so it also counts the pages read.
                 nonlocal pages_read
                 pages_read += 1
-                return early_stop and any(
+                return any(
                     note.get("id") == note_id
                     for discussion in page
                     for note in discussion.get("notes", [])
@@ -689,7 +686,6 @@ class DuoBaseTool(BaseTool):
                 "Discussion lookup by note_id",
                 pages_read=pages_read,
                 found=discussion_id is not None,
-                early_stop=early_stop,
                 resource_type=resource_type,
                 note_id=note_id,
             )
