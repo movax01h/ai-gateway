@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain.tools import ToolException
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from structlog.testing import capture_logs
 
 from contract import contract_pb2
@@ -24,6 +25,8 @@ from duo_workflow_service.tools.filesystem import (  # Mkdir,
     DEFAULT_CONTEXT_EXCLUSIONS,
     DEFAULT_READ_FILE_LIMIT,
     DEFAULT_READ_FILE_OFFSET,
+    FILE_POLICY_NOTE,
+    GITIGNORED_FILE_NOTE,
     IMAGE_READ_CAPABILITY,
     TRUSTED_ABSOLUTE_PATH_SEGMENTS,
     EditFile,
@@ -3261,3 +3264,97 @@ class TestClientOwnsPathPolicy:
 
         assert "a.py" in result
         assert "key.pem" not in result
+
+    DESCRIPTION_SWAPS = [
+        (ReadFile, GITIGNORED_FILE_NOTE, FILE_POLICY_NOTE),
+        (ReadFileChunked, GITIGNORED_FILE_NOTE, FILE_POLICY_NOTE),
+        (ReadFiles, GITIGNORED_FILE_NOTE, FILE_POLICY_NOTE),
+        (WriteFile, GITIGNORED_FILE_NOTE, FILE_POLICY_NOTE),
+        (EditFile, GITIGNORED_FILE_NOTE, FILE_POLICY_NOTE),
+        (
+            FindFiles,
+            "- A pattern with `/` is matched from the repository root, and `*` does not cross `/`.\n    - `**`",
+            "Searches the workspace only. For other folders, use list_dir or grep with an absolute path.",
+        ),
+        (
+            FindFiles,
+            "Uses gitignore-style glob syntax and respects .gitignore rules:",
+            "Uses gitignore-style glob syntax:\n",
+        ),
+        (
+            Mkdir,
+            "The directory creation is restricted to the current working directory tree.",
+            "Paths may be absolute or relative to the workspace. Not every folder is reachable.",
+        ),
+        (
+            ListDir,
+            "Shows files and subdirectories relative to the repository root.",
+            "Shows files and subdirectories. Paths may be absolute or relative to the workspace.",
+        ),
+    ]
+
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class,old,new", DESCRIPTION_SWAPS)
+    def test_on_descriptions_are_swapped(self, tool_class, old, new):
+        description = tool_class().description
+
+        assert new in description
+        assert old not in description
+
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    def test_on_find_files_keeps_root_line(self):
+        description = FindFiles().description
+
+        assert (
+            "- A pattern with `/` is matched from the repository root, and `*` does not cross `/`."
+            in description
+        )
+
+    @pytest.mark.parametrize("tool_class,old,new", DESCRIPTION_SWAPS)
+    def test_off_descriptions_are_unchanged(self, tool_class, old, new):
+        description = tool_class().description
+
+        assert old in description
+        assert new not in description
+
+    FIELD_SWAPS: list[tuple[type, type, str, str, str]] = [
+        (
+            ListDir,
+            ListDirInput,
+            "directory",
+            "Directory path relative to the repository root",
+            "Directory path, absolute or relative to the workspace",
+        ),
+        (
+            Mkdir,
+            MkdirInput,
+            "directory_path",
+            "Must be within the current working directory tree.",
+            "May be absolute or relative to the workspace.",
+        ),
+    ]
+
+    @staticmethod
+    def _field_description(tool, field):
+        parameters = convert_to_openai_tool(tool)["function"]["parameters"]
+        return parameters["properties"][field]["description"]
+
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class,schema,field,old,new", FIELD_SWAPS)
+    def test_on_field_descriptions_are_swapped(
+        self, tool_class, schema, field, old, new
+    ):
+        description = self._field_description(tool_class(), field)
+
+        assert new in description
+        assert old not in description
+        assert old in schema.model_fields[field].description
+
+    @pytest.mark.parametrize("tool_class,schema,field,old,new", FIELD_SWAPS)
+    def test_off_field_descriptions_are_unchanged(
+        self, tool_class, schema, field, old, new
+    ):
+        description = self._field_description(tool_class(), field)
+
+        assert old in description
+        assert new not in description

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain_core.tools import ToolException
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.tools import filesystem, search_system
@@ -1214,3 +1215,46 @@ class TestGrepClientOwnsPathPolicy:
         assert "key.pem" not in result
         assert "src/a.py" in result
         assert search_system._HIDDEN_NOTE in result
+
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    def test_on_description_is_swapped(self, tool_class):
+        description = tool_class().description
+
+        assert "`search_directory` may be absolute or relative" in description
+        assert ".gitignore rules" not in description
+
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    def test_off_description_is_unchanged(self, tool_class):
+        description = tool_class().description
+
+        assert "respecting .gitignore rules" in description
+        assert "may be absolute" not in description
+
+    _FIELD_OLD = "The relative path of directory in which to search."
+    _FIELD_NEW = (
+        "The directory in which to search, absolute or relative to the workspace."
+    )
+
+    @staticmethod
+    def _search_directory_description(tool):
+        parameters = convert_to_openai_tool(tool)["function"]["parameters"]
+        return parameters["properties"]["search_directory"]["description"]
+
+    @pytest.mark.usefixtures("client_owns_path_policy")
+    @pytest.mark.parametrize(
+        "tool_class,schema", [(Grep, GrepInput), (GrepLiteral, GrepLiteralInput)]
+    )
+    def test_on_field_description_is_swapped(self, tool_class, schema):
+        description = self._search_directory_description(tool_class())
+
+        assert self._FIELD_NEW in description
+        assert self._FIELD_OLD not in description
+        assert self._FIELD_OLD in schema.model_fields["search_directory"].description
+
+    @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
+    def test_off_field_description_is_unchanged(self, tool_class):
+        description = self._search_directory_description(tool_class())
+
+        assert self._FIELD_OLD in description
+        assert self._FIELD_NEW not in description

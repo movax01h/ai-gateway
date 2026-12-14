@@ -25,6 +25,7 @@ from duo_workflow_service.entities.state import (
 from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.gitlab_api import Namespace, Project
 from duo_workflow_service.server import CONTAINER_APPLICATION_PACKAGES
+from duo_workflow_service.tools.filesystem import _swap_field_descriptions
 from duo_workflow_service.tracking.monitoring_context import (
     MonitoringContext,
     current_monitoring_context,
@@ -399,6 +400,17 @@ def isolate_monitoring_context():
     token = current_monitoring_context.set(MonitoringContext())
     yield
     current_monitoring_context.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def reset_swapped_field_descriptions_cache():
+    """Clear the process-wide cache of `args_schema` subclasses with swapped field descriptions.
+
+    Keeps a cached subclass built in one test (for example with a patched schema) out of the others.
+    """
+    _swap_field_descriptions.cache_clear()
+    yield
+    _swap_field_descriptions.cache_clear()
 
 
 @pytest.fixture(name="client_owns_path_policy")

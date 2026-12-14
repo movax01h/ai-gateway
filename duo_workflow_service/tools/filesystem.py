@@ -1,3 +1,5 @@
+import copy
+import functools
 import json
 import re
 import uuid
@@ -9,7 +11,7 @@ from urllib.parse import quote, unquote, urlsplit
 import gitmatch
 import structlog
 from langchain_core.tools.base import ToolException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, create_model, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from ai_gateway.models.v2._model_compat import current_model_supports_vision
@@ -359,6 +361,14 @@ def _strip_note_unless(tool: DuoBaseTool, note: str, enabled: bool) -> None:
         tool.description = tool.description.replace(note, "")
 
 
+FILE_POLICY_NOTE = (
+    "NOTE on file access:\n"
+    "- Paths may be absolute or relative to the workspace. Not every folder is reachable.\n"
+    "- If a call is denied, tell the user the reason and ask how to proceed.\n"
+    "    Do not work around a denial with `run_command`."
+)
+
+
 def validate_file_tool_path(
     file_path: str, allow_trusted_absolute: bool = False
 ) -> None:
@@ -383,7 +393,46 @@ def validate_file_tool_path(
     )
 
 
+def apply_client_path_policy_texts(
+    tool: DuoBaseTool,
+    *swaps: tuple[str, str],
+    field_swaps: Optional[dict[str, tuple[str, str]]] = None,
+) -> None:
+    """Swap text that describes DWS path checks, when the client owns path policy.
+
+    Args:
+        tool: The tool to update in place: its description, and its `args_schema` when that is a class.
+        *swaps: `(old, new)` pairs applied to the tool description, after the `GITIGNORED_FILE_NOTE` swap.
+        field_swaps: Field name to an `(old, new)` pair, applied to that field's description on a cached
+            subclass of `args_schema`.
+    """
+    if not client_owns_path_policy():
+        return
+    for old, new in ((GITIGNORED_FILE_NOTE, FILE_POLICY_NOTE), *swaps):
+        tool.description = tool.description.replace(old, new)
+    if field_swaps and isinstance(tool.args_schema, type):
+        tool.args_schema = _swap_field_descriptions(
+            tool.args_schema, tuple(sorted(field_swaps.items()))
+        )
+
+
+@functools.cache
+def _swap_field_descriptions(
+    schema: Type[BaseModel], swaps: tuple[tuple[str, tuple[str, str]], ...]
+) -> Type[BaseModel]:
+    """A subclass of `schema` with the same name whose named fields have swapped descriptions."""
+    fields: dict[str, Any] = {}
+    for name, (old, new) in swaps:
+        info = copy.copy(schema.model_fields[name])
+        info.description = (info.description or "").replace(old, new)
+        fields[name] = (info.annotation, info)
+    return create_model(
+        schema.__name__, __base__=schema, __module__=schema.__module__, **fields
+    )
+
+
 def _gate_read_file_notes(tool: DuoBaseTool, image_note: str) -> None:
+    apply_client_path_policy_texts(tool)
     _strip_note_unless(tool, image_note, _image_support_enabled())
     _strip_note_unless(
         tool, _READ_FILE_UPLOAD_NOTE, _upload_reads_enabled(tool.metadata)
@@ -976,6 +1025,7 @@ class ReadFiles(DuoBaseTool):
 
     @model_validator(mode="after")
     def _gate_image_support_description(self) -> "ReadFiles":
+        apply_client_path_policy_texts(self)
         _strip_note_unless(self, _READ_FILES_IMAGE_NOTE, _image_support_enabled())
         return self
 
@@ -1083,6 +1133,11 @@ class WriteFile(DuoBaseTool):
     handle_tool_error: bool = True
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
 
+    @model_validator(mode="after")
+    def _gate_client_path_policy_description(self) -> "WriteFile":
+        apply_client_path_policy_texts(self)
+        return self
+
     def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         return file_tool_calls(self.name, "write", [kwargs.get("file_path")])
 
@@ -1160,9 +1215,17 @@ class FindFilesInput(BaseModel):
     name_pattern: str = Field(description="The pattern to search for files.")
 
 
+_FIND_FILES_ROOT_LINE = "- A pattern with `/` is matched from the repository root, and `*` does not cross `/`."
+_FIND_FILES_GITIGNORE_LINE = (
+    "Uses gitignore-style glob syntax and respects .gitignore rules:"
+)
+_FIND_FILES_CLIENT_POLICY_GITIGNORE_LINE = "Uses gitignore-style glob syntax:"
+_FIND_FILES_SCOPE_LINE = "\n    - Searches the workspace only. For other folders, use list_dir or grep with an absolute path."
+
+
 class FindFiles(DuoBaseTool):
     name: str = "find_files"
-    description: str = """Find files by name patterns (equivalent to 'find' command).
+    description: str = f"""Find files by name patterns (equivalent to 'find' command).
 
     **Primary use cases:**
     - Discover codebase structure and locate files before searching inside them
@@ -1189,12 +1252,21 @@ class FindFiles(DuoBaseTool):
     - Searching text content within files (use grep instead)
     - Finding where functions/variables are used (use grep instead)
 
-    Uses gitignore-style glob syntax and respects .gitignore rules:
+    {_FIND_FILES_GITIGNORE_LINE}
     - A pattern without `/` matches file names at any depth.
     - A pattern with `/` is matched from the repository root, and `*` does not cross `/`.
     - `**` matches any number of directories.
     """
     args_schema: Type[BaseModel] = FindFilesInput
+
+    @model_validator(mode="after")
+    def _gate_client_path_policy_description(self) -> "FindFiles":
+        apply_client_path_policy_texts(
+            self,
+            (_FIND_FILES_ROOT_LINE, _FIND_FILES_ROOT_LINE + _FIND_FILES_SCOPE_LINE),
+            (_FIND_FILES_GITIGNORE_LINE, _FIND_FILES_CLIENT_POLICY_GITIGNORE_LINE),
+        )
+        return self
 
     async def _execute(
         self,
@@ -1235,13 +1307,35 @@ class MkdirInput(BaseModel):
     )
 
 
+_MKDIR_RESTRICTED_SENTENCE = (
+    "The directory creation is restricted to the current working directory tree."
+)
+_MKDIR_CLIENT_POLICY_SENTENCE = (
+    "Paths may be absolute or relative to the workspace. Not every folder is reachable."
+)
+
+
 class Mkdir(DuoBaseTool):
     name: str = "mkdir"
-    description: str = """Create a new directory using the mkdir command.
-    The directory creation is restricted to the current working directory tree."""
+    description: str = f"""Create a new directory using the mkdir command.
+    {_MKDIR_RESTRICTED_SENTENCE}"""
 
     args_schema: Type[BaseModel] = MkdirInput
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
+
+    @model_validator(mode="after")
+    def _gate_client_path_policy_description(self) -> "Mkdir":
+        apply_client_path_policy_texts(
+            self,
+            (_MKDIR_RESTRICTED_SENTENCE, _MKDIR_CLIENT_POLICY_SENTENCE),
+            field_swaps={
+                "directory_path": (
+                    "Must be within the current working directory tree.",
+                    "May be absolute or relative to the workspace.",
+                )
+            },
+        )
+        return self
 
     def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         path = as_directory(kwargs.get("directory_path"))
@@ -1314,6 +1408,11 @@ class EditFile(DuoBaseTool):
     handle_tool_error: bool = True
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
 
+    @model_validator(mode="after")
+    def _gate_client_path_policy_description(self) -> "EditFile":
+        apply_client_path_policy_texts(self)
+        return self
+
     def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         return file_tool_calls(self.name, "edit", [kwargs.get("file_path")])
 
@@ -1361,9 +1460,15 @@ class ListDirInput(BaseModel):
     directory: str = Field(description="Directory path relative to the repository root")
 
 
+_LIST_DIR_RELATIVE_SENTENCE = (
+    "Shows files and subdirectories relative to the repository root."
+)
+_LIST_DIR_CLIENT_POLICY_SENTENCE = "Shows files and subdirectories. Paths may be absolute or relative to the workspace."
+
+
 class ListDir(DuoBaseTool):
     name: str = "list_dir"
-    description: str = """List directory contents (equivalent to 'ls -la' command).
+    description: str = f"""List directory contents (equivalent to 'ls -la' command).
 
     **Primary use cases:**
     - See all files and subdirectories in a directory
@@ -1385,10 +1490,24 @@ class ListDir(DuoBaseTool):
     - Check if directory exists: list_dir(directory="tests/")
     - Explore subdirectory: list_dir(directory="config/")
 
-    Shows files and subdirectories relative to the repository root.
+    {_LIST_DIR_RELATIVE_SENTENCE}
     Use this instead of trying to run 'ls' commands.
     """
     args_schema: Type[BaseModel] = ListDirInput
+
+    @model_validator(mode="after")
+    def _gate_client_path_policy_description(self) -> "ListDir":
+        apply_client_path_policy_texts(
+            self,
+            (_LIST_DIR_RELATIVE_SENTENCE, _LIST_DIR_CLIENT_POLICY_SENTENCE),
+            field_swaps={
+                "directory": (
+                    "Directory path relative to the repository root",
+                    "Directory path, absolute or relative to the workspace",
+                )
+            },
+        )
+        return self
 
     def _tool_call_descriptions(self, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         path = as_directory(kwargs.get("directory"))
