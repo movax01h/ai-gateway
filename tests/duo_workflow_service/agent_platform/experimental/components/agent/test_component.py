@@ -1817,6 +1817,13 @@ class TestAgentComponentToolApprovalRouter:
         # pylint: disable=protected-access
         assert call_kwargs["ui_history"].log._ui_roles_as == MessageTypeEnum.USER
         assert call_kwargs["ui_history"].log._success_status is None
+
+        rejection_ui_history = call_kwargs["rejection_ui_history"]
+        assert rejection_ui_history.events == [
+            UILogEventsAgent.ON_TOOL_EXECUTION_FAILED
+        ]
+        assert rejection_ui_history.log._component_name == component_name
+        assert rejection_ui_history.log._ui_roles_as == MessageTypeEnum.TOOL
         # pylint: enable=protected-access
 
 

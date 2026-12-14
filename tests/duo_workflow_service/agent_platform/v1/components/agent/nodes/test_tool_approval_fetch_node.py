@@ -41,7 +41,11 @@ from duo_workflow_service.agent_platform.v1.ui_log import (
     UIHistory,
     default_ui_log_writer_class,
 )
-from duo_workflow_service.entities import MessageTypeEnum, WorkflowStatusEnum
+from duo_workflow_service.entities import (
+    MessageTypeEnum,
+    ToolStatus,
+    WorkflowStatusEnum,
+)
 from duo_workflow_service.errors.typing import InvalidRequestException
 from duo_workflow_service.policies.tool_call_policy import ToolCallVerdict
 from duo_workflow_service.tools.toolset import Toolset
@@ -84,6 +88,19 @@ def ui_history_fixture(component_name):
     )
 
 
+@pytest.fixture(name="rejection_ui_history")
+def rejection_ui_history_fixture(component_name):
+    """Build a real history, for the same reason as ``ui_history``."""
+    return UIHistory(
+        events=[UILogEventsAgent.ON_TOOL_EXECUTION_FAILED],
+        writer_class=default_ui_log_writer_class(
+            events_class=UILogEventsAgent,
+            ui_role_as="tool",
+            component_name=component_name,
+        ),
+    )
+
+
 @pytest.fixture(name="session_id_key")
 def session_id_key_fixture():
     """Fixture for a subsession-scoped session ID key, as a supervisor would pass."""
@@ -95,11 +112,14 @@ def session_id_key_fixture():
 
 
 @pytest.fixture(name="make_node")
-def make_node_fixture(conversation_history_key, status_key, ui_history):
+def make_node_fixture(
+    conversation_history_key, status_key, ui_history, rejection_ui_history
+):
     """Build a node, overriding only what a test cares about."""
 
     def _make(**kwargs):
         kwargs.setdefault("ui_history", ui_history)
+        kwargs.setdefault("rejection_ui_history", rejection_ui_history)
         return ToolApprovalFetchNode(
             name="test_agent#tool_approval_fetch",
             conversation_history_key=RuntimeIOKey(
@@ -277,6 +297,67 @@ class TestToolApprovalFetchNodeReject:
             assert result["status"] == WorkflowStatusEnum.EXECUTION.value
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event",
+        [
+            FlowEvent(event_type=FlowEventType.REJECT),
+            FlowEvent(event_type=FlowEventType.MODIFY, message="I meant 5 seconds"),
+            FlowEvent(event_type=FlowEventType.RESPONSE, message="I meant 5 seconds"),
+        ],
+        ids=["reject", "reject_with_feedback", "a_message_instead_of_a_decision"],
+    )
+    async def test_a_rejected_call_gets_an_outcome_in_the_chat_log(
+        self,
+        make_node,
+        session_id_key,
+        base_flow_state,
+        component_name,
+        mock_ai_message_with_tool_calls,
+        event,
+    ):
+        """Each rejected call is recorded as a failed tool entry under the call's id.
+
+        The request entry carries the same id, so a client settles the call with this entry, as it does with the result
+        of an approved call. Without it a client offers the rejected call again with the next approval.
+        """
+        state = {
+            **base_flow_state,
+            FlowStateKeys.CONVERSATION_HISTORY: {
+                component_name: [mock_ai_message_with_tool_calls]
+            },
+            "context": {
+                **base_flow_state.get("context", {}),
+                "supervisor": {"active_subsession": 2},
+            },
+        }
+
+        with patch(_INTERRUPT, return_value=event):
+            result = await make_node(session_id_key=session_id_key).run(state)
+
+        first, second = [
+            entry
+            for entry in result["ui_chat_log"]
+            if entry["message_type"] == MessageTypeEnum.TOOL
+        ]
+        assert first == {
+            "component_name": component_name,
+            "subsession_id": "2",
+            "message_type": MessageTypeEnum.TOOL,
+            "content": "test_tool was rejected by the user",
+            "status": ToolStatus.FAILURE,
+            "message_id": "call_123",
+            # No tool response: the rejection ToolMessage is worded for the model, not for the card.
+            "tool_info": {"name": "test_tool", "args": {"param": "value"}},
+            "additional_context": None,
+            "message_sub_type": "test_tool",
+            "correlation_id": None,
+            "timestamp": first["timestamp"],
+        }
+        assert second["message_id"] == "call_456"
+        assert second["content"] == "another_tool was rejected by the user"
+        assert second["status"] == ToolStatus.FAILURE
+
+    @pytest.mark.asyncio
     async def test_reject_with_no_tool_calls_raises_error(
         self, tool_approval_fetch_node, base_flow_state, component_name
     ):
@@ -373,7 +454,12 @@ class TestToolApprovalFetchNodeModify:
             # client-facing contract, and because the entry must stay
             # attributed: an untagged user bubble can land outside the
             # subsession it belongs to.
-            (entry,) = result["ui_chat_log"]
+            # The rejected calls' outcomes come first, so the feedback follows the calls it answers.
+            *rejections, entry = result["ui_chat_log"]
+            assert [rejection["message_id"] for rejection in rejections] == [
+                "call_123",
+                "call_456",
+            ]
             assert entry == {
                 "component_name": component_name,
                 "subsession_id": None,
@@ -435,7 +521,7 @@ class TestToolApprovalFetchNodeModify:
 
             result = await make_node(session_id_key=session_id_key).run(state)
 
-        (entry,) = result["ui_chat_log"]
+        *_, entry = result["ui_chat_log"]
         assert entry["subsession_id"] == expected_subsession_id
         assert entry["component_name"] == component_name
 
@@ -757,6 +843,43 @@ class TestToolApprovalFetchNodeTracking:
                 assert get_approval_source("call_456") == "user_explicit"
             finally:
                 approval_sources.set(None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event",
+        [
+            FlowEvent(event_type=FlowEventType.REJECT),
+            FlowEvent(event_type=FlowEventType.MODIFY, message="I meant 5 seconds"),
+        ],
+        ids=["reject", "reject_with_feedback"],
+    )
+    async def test_mixed_batch_says_only_the_requested_calls_were_rejected(
+        self,
+        tracking_fetch_node,
+        state_with_tool_calls,
+        component_name,
+        event,
+    ):
+        """A call that skipped approval is settled as cancelled: the user was never asked about it."""
+        state_with_tool_calls[FlowStateKeys.CONTEXT][component_name] = {
+            "tool_approval_requests": [{"id": "call_456", "name": "another_tool"}]
+        }
+
+        with patch(_INTERRUPT, return_value=event):
+            result = await tracking_fetch_node.run(state_with_tool_calls)
+
+        outcomes = {
+            entry["message_id"]: (entry["content"], entry["status"])
+            for entry in result["ui_chat_log"]
+            if entry["message_type"] == MessageTypeEnum.TOOL
+        }
+        assert outcomes == {
+            "call_123": (
+                "test_tool was cancelled because the user rejected another call",
+                ToolStatus.FAILURE,
+            ),
+            "call_456": ("another_tool was rejected by the user", ToolStatus.FAILURE),
+        }
 
     @pytest.mark.asyncio
     async def test_mixed_batch_loses_preapproved_attribution_across_real_resume(

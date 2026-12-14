@@ -32,6 +32,7 @@ from duo_workflow_service.agent_platform.v1.state import (
     FlowEvent,
     FlowEventType,
     FlowState,
+    FlowStateKeys,
     RuntimeIOKey,
     flow_event_of,
 )
@@ -41,6 +42,7 @@ from duo_workflow_service.agent_platform.v1.ui_log import (
     UIHistory,
 )
 from duo_workflow_service.entities import WorkflowStatusEnum
+from duo_workflow_service.entities.state import build_tool_info
 from duo_workflow_service.errors.typing import InvalidRequestException
 from duo_workflow_service.policies.tool_call_policy import (
     ToolCallVerdict,
@@ -62,10 +64,11 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
         instead of a decision, is taken as MODIFY. A MODIFY or RESPONSE without
         a message is an invalid request that leaves the approval pending.
     3. If approved: Continues to tool execution
-    4. If rejected: Adds rejection ToolMessages to conversation history
-    5. If modified: Adds rejection ToolMessages + user feedback HumanMessage,
-        and emits the user's feedback as a `ui_chat_log` entry so it is shown
-        in the session view.
+    4. If rejected: Adds rejection ToolMessages to conversation history, and
+        emits a failed tool entry for each call as its outcome.
+    5. If modified: Does what a rejection does, adds the user feedback
+        HumanMessage, and emits the user's feedback as a `ui_chat_log` entry
+        so it is shown in the session view.
     6. Stores approval decision in output_key for router
 
     Args:
@@ -75,6 +78,11 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
         approval_decision_key: RuntimeIOKey for storing approval decision
         ui_history: UI logging history for the user's feedback entry. Its events
             must include ``ON_TOOL_APPROVAL_FEEDBACK``, or the entry is dropped.
+        rejection_ui_history: UI logging history for the outcome of each rejected
+            call. Its events must include ``ON_TOOL_EXECUTION_FAILED``: a client
+            shows a call as waiting for approval until a tool entry with the
+            call's id follows its request, as one does when an approved call
+            runs, and offers a waiting call again with the next approval.
         session_id_key: IOKey resolving the active subsession ID, so the feedback
             is attributed to the subagent whose approval the user answered.
         tracker: Optional tool event tracker for approval-resolution events
@@ -96,6 +104,7 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
         status_key: RuntimeIOKey,
         approval_decision_key: RuntimeIOKey,
         ui_history: UIHistory[DefaultUILogWriter, UILogEventsAgent],
+        rejection_ui_history: UIHistory[DefaultUILogWriter, UILogEventsAgent],
         session_id_key: BaseIOKey = DEFAULT_SESSION_ID_KEY,
         tracker: ToolEventTracker | None = None,
         approval_requests_key: RuntimeIOKey | None = None,
@@ -112,6 +121,7 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
         self._status_key = status_key
         self._approval_decision_key = approval_decision_key
         self._ui_history = ui_history
+        self._rejection_ui_history = rejection_ui_history
         self._tracker = tracker
         self._approval_requests_key = approval_requests_key
         self._approval_skip_sources_key = approval_skip_sources_key
@@ -254,6 +264,34 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
             for tool_call in tool_calls
         ]
 
+    def _rejection_log_entries(
+        self, state: FlowState, history: list, tool_calls: list[ToolCall]
+    ) -> list[dict[str, Any]]:
+        """Record each rejected call's outcome as a failed tool entry, keyed on the call's id.
+
+        Every call of the batch gets one, as every call gets a rejection ``ToolMessage``: the client was shown a
+        request or a pending card for each, and only a tool entry with the same id settles it. A call that skipped
+        approval is settled as cancelled, because the user was never asked about it. The entry carries no tool
+        response: the rejection ``ToolMessage`` instructs the model, and a client would show it as the error.
+        """
+        session_id = self._session_id(state)
+        decided_ids = self._decided_tool_call_ids(state, history)
+        for tool_call in tool_calls:
+            self._rejection_ui_history.log.error(
+                (
+                    f"{tool_call['name']} was rejected by the user"
+                    if tool_call["id"] in decided_ids
+                    else f"{tool_call['name']} was cancelled because the user rejected another call"
+                ),
+                event=UILogEventsAgent.ON_TOOL_EXECUTION_FAILED,
+                message_id=tool_call["id"],
+                message_sub_type=tool_call["name"],
+                tool_info=build_tool_info(tool_call["name"], tool_call["args"]),
+                additional_context=None,
+                subsession_id=session_id,
+            )
+        return self._rejection_ui_history.pop_state_updates()[FlowStateKeys.UI_CHAT_LOG]
+
     def _skip_for_recovery(self, state: FlowState) -> dict[str, Any]:
         """Stop waiting for the approval, because the turn it belonged to is being recovered.
 
@@ -319,7 +357,6 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
             }
 
         if event["event_type"] == FlowEventType.REJECT:
-            # User rejected - UI resolves the approval box, no UI log needed
             last_message = existing_history[-1]
 
             if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
@@ -339,7 +376,14 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
                 WorkflowStatusEnum.EXECUTION, state
             )
             decision_dict = approval_decision_iokey.to_nested_dict(FlowEventType.REJECT)
-            return {**history_dict, **status_dict, **decision_dict}
+            return {
+                **history_dict,
+                **status_dict,
+                **decision_dict,
+                FlowStateKeys.UI_CHAT_LOG: self._rejection_log_entries(
+                    state, existing_history, last_message.tool_calls
+                ),
+            }
 
         if event["event_type"] in (FlowEventType.MODIFY, FlowEventType.RESPONSE):
             # User rejected with feedback, or sent a message instead of a
@@ -397,7 +441,12 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
                 **history_dict,
                 **status_dict,
                 **decision_dict,
-                **self._ui_history.pop_state_updates(),
+                FlowStateKeys.UI_CHAT_LOG: [
+                    *self._rejection_log_entries(
+                        state, existing_history, last_message.tool_calls
+                    ),
+                    *self._ui_history.pop_state_updates()[FlowStateKeys.UI_CHAT_LOG],
+                ],
             }
 
         # For any other event type, raise error

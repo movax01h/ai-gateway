@@ -190,6 +190,7 @@ class ChatSession:
         holds: Optional[dict[int, asyncio.Event]] = None,
         additional_context: Optional[list[AdditionalContext]] = None,
         approval: Optional[contract_pb2.Approval] = None,
+        resume_checkpoint_ts: Optional[str] = None,
     ) -> ChatRequest:
         """Run one request to its end.
 
@@ -205,6 +206,7 @@ class ChatSession:
             holds: The nth checkpoint save of the request waits for its event, on a `MailboxRails`.
             additional_context: The envelopes the request brings.
             approval: The user's decision on a tool approval, sent with the request.
+            resume_checkpoint_ts: The checkpoint the client pins the request to, as a retry from an earlier turn does.
         """
         model = ScriptedModel(
             responses=list(responses),
@@ -223,6 +225,7 @@ class ChatSession:
             SESSION,
             toolset=["run_command"] if self.tools else [],
             approval=approval,
+            resume_checkpoint_ts=resume_checkpoint_ts,
         )
         if self.approvals:
             flow._config.components[0]["require_tool_approval"] = True

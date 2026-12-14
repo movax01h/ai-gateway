@@ -3,6 +3,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from langchain_core.messages import content as lc_content
 
 
 @pytest.fixture(name="no_facilitator_key")
@@ -63,3 +64,13 @@ def anthropic_refusal_sse_fixture():
         return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
     return build
+
+
+@pytest.fixture(autouse=True)
+def clear_langchain_content_block_cache():
+    """Reset the patched langchain-core content block type cache between tests."""
+    if hasattr(lc_content._get_data_content_block_types, "cache_clear"):
+        lc_content._get_data_content_block_types.cache_clear()
+    yield
+    if hasattr(lc_content._get_data_content_block_types, "cache_clear"):
+        lc_content._get_data_content_block_types.cache_clear()

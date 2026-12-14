@@ -143,6 +143,29 @@ class MailboxRows:
     report_consumed: Callable[[RowsClaimedBy], None]
 
 
+def _config_for_the_error_entry(compiled_graph: Any, graph_config: Any) -> Any:
+    """The config the error entry of a failed run is saved with.
+
+    A run pinned to a checkpoint (``resume_checkpoint_ts``, or the boundary of a stopped turn) names it in
+    ``checkpoint_id``, and ``aupdate_state`` builds on the checkpoint the config names. Once the run has saved a
+    checkpoint of its own, the pin is dropped, so the entry builds on the newest checkpoint the run saved, as it does
+    for a run that is not pinned. A run that saved nothing keeps the pin, so its entry still goes on the branch the
+    run forked and never on the tip from before the run.
+    """
+    configurable = (graph_config or {}).get("configurable") or {}
+    checkpointer = getattr(compiled_graph, "checkpointer", None)
+    if (
+        not configurable.get("checkpoint_id")
+        or not isinstance(checkpointer, GitLabWorkflow)
+        or not checkpointer.saved_a_checkpoint
+    ):
+        return graph_config
+    unpinned = {
+        key: value for key, value in configurable.items() if key != "checkpoint_id"
+    }
+    return {**graph_config, "configurable": unpinned}
+
+
 async def persist_error_to_ui_chat_log(
     compiled_graph: Any,
     graph_config: Any,
@@ -215,7 +238,7 @@ async def persist_error_to_ui_chat_log(
         # because aupdate_state does not reliably apply the
         # _ui_chat_log_reducer after a graph failure.
         await compiled_graph.aupdate_state(
-            graph_config,
+            _config_for_the_error_entry(compiled_graph, graph_config),
             {"ui_chat_log": Overwrite(value=settled_logs + [error_log])},
         )
     except Exception as exc:

@@ -73,6 +73,7 @@ from duo_workflow_service.checkpointer.content_retention import (
     reduce_ui_chat_log_entry,
 )
 from duo_workflow_service.checkpointer.gitlab_workflow import (
+    GitLabWorkflow,
     WorkflowStatusEventEnum,
 )
 from duo_workflow_service.checkpointer.notifier import UserInterface
@@ -2131,6 +2132,56 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         content = state["ui_chat_log"].value[0]["content"]
         assert "secret internal detail" not in content
         assert "error" in content.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pinned", "saved_a_checkpoint", "checkpointer_is_gitlab", "expected_pin"),
+        [
+            ("cp-pinned", True, True, None),
+            ("cp-pinned", False, True, "cp-pinned"),
+            ("cp-pinned", True, False, "cp-pinned"),
+            (None, True, True, None),
+        ],
+        ids=[
+            "pinned run that saved: builds on what it saved",
+            "pinned run that saved nothing: stays on the pin",
+            "not a GitLab saver: config unchanged",
+            "unpinned run: config unchanged",
+        ],
+    )
+    async def test_handle_workflow_failure_unpins_a_run_that_saved(
+        self,
+        flow_instance,
+        pinned,
+        saved_a_checkpoint,
+        checkpointer_is_gitlab,
+        expected_pin,
+    ):
+        """A pinned run that saved a checkpoint stores its error entry on the newest one, not on the pin."""
+        notifier = MagicMock()
+        notifier.ui_chat_log = []
+        flow_instance.checkpoint_notifier = notifier
+
+        graph = AsyncMock()
+        graph.checkpointer = MagicMock(
+            spec=GitLabWorkflow if checkpointer_is_gitlab else None
+        )
+        graph.checkpointer.saved_a_checkpoint = saved_a_checkpoint
+        configurable = {"thread_id": "test-workflow-123", "checkpoint_ns": ""}
+        if pinned:
+            configurable["checkpoint_id"] = pinned
+        config = {"configurable": configurable, "recursion_limit": 50}
+
+        await flow_instance._handle_workflow_failure(
+            RuntimeError("boom"), graph, config
+        )
+
+        used = graph.aupdate_state.call_args[0][0]
+        assert used["configurable"].get("checkpoint_id") == expected_pin
+        assert used["configurable"]["thread_id"] == "test-workflow-123"
+        assert used["recursion_limit"] == 50
+        # The run's own config is left as it was.
+        assert config["configurable"].get("checkpoint_id") == pinned
 
     @pytest.mark.asyncio
     async def test_handle_workflow_failure_no_compiled_graph(self, flow_instance):
