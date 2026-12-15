@@ -19,6 +19,7 @@ from ai_gateway.async_dependency_resolver import (
 )
 from ai_gateway.config import get_config
 from ai_gateway.model_selection.boundary import RULE_MALFORMED
+from ai_gateway.tracking.errors import log_exception
 from lib.context import StarletteUser, get_current_user
 from lib.events import FeatureQualifiedNameStatic
 from lib.internal_events import InternalEventsClient
@@ -47,7 +48,11 @@ router = APIRouter()
 _RESERVED_CLAIMS = frozenset({"iss", "sub", "aud", "exp", "nbf", "iat", "jti"})
 
 
-@router.post("/user_access_token")
+@router.post(
+    "/user_access_token",
+    response_model=Token,
+    status_code=status.HTTP_200_OK,
+)
 @feature_category(GitLabFeatureCategory.CODE_SUGGESTIONS)
 @has_sufficient_usage_quota(
     feature_qualified_name=FeatureQualifiedNameStatic.CODE_SUGGESTIONS,
@@ -69,7 +74,7 @@ async def user_access_token(
     x_gitlab_model_boundary: Annotated[
         Optional[str], Header()
     ] = None,  # This is the value of MODEL_BOUNDARY_HEADER
-):
+) -> Token:
     unit_primitives = [
         GitLabUnitPrimitive.COMPLETE_CODE,
         GitLabUnitPrimitive.AI_GATEWAY_MODEL_PROVIDER_PROXY,
@@ -150,10 +155,11 @@ async def user_access_token(
             scopes=scopes,
             extra_claims=extra_claims,
         )
-    except Exception:
+    except Exception as e:
+        log_exception(e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to generate JWT",
-        )
+        ) from e
 
     return Token(token=token, expires_at=expires_at)

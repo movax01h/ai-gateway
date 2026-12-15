@@ -7,7 +7,7 @@ fresh saver, so nothing survives between requests but what GitLab keeps.
 
 import base64
 import json
-from typing import Any, Callable, Optional, cast
+from typing import Any, Awaitable, Callable, Optional, cast
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlparse
 
@@ -28,10 +28,11 @@ __all__ = [
     "SaverFactory",
     "gitlab_savers",
     "memory_savers",
+    "unentered_gitlab_workflow",
 ]
 
 # Makes the saver one request runs on.
-SaverFactory = Callable[[], BaseCheckpointSaver]
+SaverFactory = Callable[[], Awaitable[BaseCheckpointSaver]]
 
 
 class InMemoryRails:
@@ -166,23 +167,37 @@ class GraphQLTipRails(InMemoryRails):
         return config
 
 
+def unentered_gitlab_workflow(
+    rails: InMemoryRails, on_session_stopped: Optional[Callable[[], None]] = None
+) -> GitLabWorkflow:
+    """A `GitLabWorkflow` on `rails` that no request has entered yet, for a test that drives its lifecycle."""
+    return GitLabWorkflow(
+        client=cast(GitlabHttpClient, rails),
+        workflow_id="1",
+        workflow_type=MagicMock(),
+        workflow_config=cast(WorkflowConfig, rails.workflow_config()),
+        on_session_stopped=on_session_stopped,
+        internal_event_client=MagicMock(),
+        billing_event_service=MagicMock(),
+    )
+
+
 def gitlab_savers(
     rails: Optional[InMemoryRails] = None,
     on_session_stopped: Optional[Callable[[], None]] = None,
 ) -> SaverFactory:
-    """A fresh `GitLabWorkflow` per request, all on one in-memory GitLab, each told `on_session_stopped`."""
+    """A fresh `GitLabWorkflow` per request, all on one in-memory GitLab, each told `on_session_stopped`.
+
+    Each saver is entered and admitted, as DWS does before a request's graph runs, so the request may write. The
+    request is never ended: the tests read what it saved, not how it finished.
+    """
     served_by = rails or InMemoryRails()
 
-    def saver() -> BaseCheckpointSaver:
-        return GitLabWorkflow(
-            client=cast(GitlabHttpClient, served_by),
-            workflow_id="1",
-            workflow_type=MagicMock(),
-            workflow_config=cast(WorkflowConfig, served_by.workflow_config()),
-            on_session_stopped=on_session_stopped,
-            internal_event_client=MagicMock(),
-            billing_event_service=MagicMock(),
-        )
+    async def saver() -> BaseCheckpointSaver:
+        workflow = unentered_gitlab_workflow(served_by, on_session_stopped)
+        await workflow.__aenter__()
+        await workflow.admit()
+        return workflow
 
     return saver
 
@@ -190,4 +205,8 @@ def gitlab_savers(
 def memory_savers() -> SaverFactory:
     """LangGraph's `InMemorySaver`, which stores every task's writes."""
     saver = InMemorySaver()
-    return lambda: saver
+
+    async def same_saver() -> BaseCheckpointSaver:
+        return saver
+
+    return same_saver

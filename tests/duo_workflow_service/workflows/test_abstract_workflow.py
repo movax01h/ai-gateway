@@ -3533,6 +3533,60 @@ async def test_compile_and_run_graph_passes_the_resolved_context(
     assert graph.captured_context == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+@patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+async def test_the_run_is_admitted_once_its_entry_is_resolved_and_before_the_graph_streams(
+    mock_tools_registry, mock_gitlab_workflow, workflow
+):
+    """Rails hears the entry's status event only once the run is admitted, and before anything the graph saves."""
+    mock_tools_registry.return_value = MagicMock()
+    mock_checkpointer = _checkpointer(mock_gitlab_workflow)
+    happened: list[str] = []
+    mock_checkpointer.admit = AsyncMock(side_effect=lambda: happened.append("admit"))
+
+    async def resolve(**kwargs: Any) -> GraphInvocation:
+        happened.append("resolve")
+        return GraphInvocation(graph_input={}, graph_config=kwargs["graph_config"])
+
+    class RecordingGraph(ConfigCapturingGraph):
+        async def astream(self, *args, **kwargs):
+            happened.append("astream")
+            async for item in super().astream(*args, **kwargs):
+                yield item
+
+    workflow._compile = MagicMock(return_value=RecordingGraph())
+    workflow._resolve_graph_invocation = AsyncMock(side_effect=resolve)
+
+    await workflow._compile_and_run_graph("goal")
+
+    assert happened == ["resolve", "admit", "astream"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+@patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+async def test_a_refused_entry_is_never_admitted(
+    mock_tools_registry, mock_gitlab_workflow, workflow
+):
+    """The flow refused the entry, so Rails never hears its status event."""
+    mock_tools_registry.return_value = MagicMock()
+    mock_checkpointer = _checkpointer(mock_gitlab_workflow)
+    graph = ConfigCapturingGraph()
+    workflow._compile = MagicMock(return_value=graph)
+    workflow._resolve_graph_invocation = AsyncMock(
+        side_effect=InvalidRequestException("refused")
+    )
+
+    with pytest.raises(TraceableException):
+        await workflow._compile_and_run_graph("goal")
+
+    mock_checkpointer.admit.assert_not_awaited()
+    assert graph.captured_input == "UNSET"
+
+
 def _pinning_invocation_resolver() -> AsyncMock:
     """A ``_resolve_graph_invocation`` override that replaces the input and pins the run to a checkpoint."""
 

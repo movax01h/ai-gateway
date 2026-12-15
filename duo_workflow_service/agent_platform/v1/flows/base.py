@@ -89,6 +89,7 @@ from duo_workflow_service.errors.typing import (
     CheckpointFetchError,
     EnvelopeVersionMismatchException,
     InvalidRequestException,
+    RunNotAdmittedError,
     find_model_boundary_refusal,
 )
 from duo_workflow_service.gitlab.gitlab_service_context import GitLabServiceContext
@@ -179,7 +180,11 @@ async def persist_error_to_ui_chat_log(
     Appends a ``WORKFLOW_END`` / ``FAILURE`` log entry to *existing_logs* and
     writes the combined list to the graph checkpoint using ``Overwrite`` so
     that the reducer is bypassed entirely.  If ``aupdate_state`` raises, the
-    exception is caught and a warning is logged instead of propagating.
+    exception is caught and a warning is logged instead of propagating. A run
+    that was never admitted may not write to the session, so its
+    ``RunNotAdmittedError`` is logged at info level, and its error isn't
+    recorded in the session: Rails keeps the status the entry found, or the
+    run dropped the session to ``failed``.
 
     When *error* is or was caused by a model boundary refusal, the refusal's sentence is
     surfaced to the UI. When it is a :class:`NotifiableAgentException`, the safe ``ui_message``
@@ -190,7 +195,7 @@ async def persist_error_to_ui_chat_log(
         compiled_graph: The compiled LangGraph instance (must not be ``None``).
         graph_config: The graph configuration dict passed to ``aupdate_state``.
         existing_logs: The current ``ui_chat_log`` entries to preserve.
-        log: A structlog logger (or any object with a ``warning`` method).
+        log: A structlog logger (or any object with ``info`` and ``warning`` methods).
         workflow_id: The workflow identifier used in the warning log.
         error: The exception that caused the failure, used to extract a safe
             user-facing message when available.
@@ -240,6 +245,12 @@ async def persist_error_to_ui_chat_log(
         await compiled_graph.aupdate_state(
             _config_for_the_error_entry(compiled_graph, graph_config),
             {"ui_chat_log": Overwrite(value=settled_logs + [error_log])},
+        )
+    except RunNotAdmittedError:
+        # Expected, see `RunNotAdmittedError`: a run that was never admitted may not move the session's tip.
+        log.info(
+            "Error not persisted to ui_chat_log: the run was never admitted",
+            workflow_id=workflow_id,
         )
     except Exception as exc:
         log.warning(

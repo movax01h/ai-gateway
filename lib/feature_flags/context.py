@@ -60,6 +60,12 @@ class FeatureFlag(StrEnum):
     # https://gitlab.com/gitlab-org/gitlab/-/blob/master/ee/config/feature_flags/beta/duo_workflow_target_tool_governance.yml
     # Epic: https://gitlab.com/groups/gitlab-org/-/work_items/24114
     DUO_WORKFLOW_TARGET_TOOL_GOVERNANCE = "duo_workflow_target_tool_governance"
+    # Sends a session entry's status event to Rails once the flow admits the run, instead of on entry, so an entry
+    # the flow refuses leaves Rails as it found it, see GitLabWorkflow.admit. Off, the event is sent on entry as
+    # before. Definition and push: https://gitlab.com/gitlab-org/gitlab/-/merge_requests/277366
+    # Rollout: https://gitlab.com/gitlab-org/gitlab/-/work_items/644547
+    # Tracking: https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/4189
+    DAP_SEND_ENTRY_STATUS_ON_ADMISSION = "dap_send_entry_status_on_admission"
 
 
 def is_feature_enabled(feature_name: FeatureFlag | str) -> bool:
