@@ -1318,6 +1318,22 @@ class AbstractWorkflow(ABC):
                         resume_checkpoint_ts=resume_checkpoint_ts,
                     )
                     status_event = WorkflowStatusEventEnum.START
+                # A plain retry resumes from the latest checkpoint. When the session's
+                # first run ended before its first step was saved, that is the first
+                # input checkpoint, and resuming it with no input streams its empty
+                # state, so the first `values` event has no `status`. Start fresh here too.
+                elif (
+                    status_event == WorkflowStatusEventEnum.RETRY
+                    and not resume_checkpoint_ts
+                    and await self._latest_checkpoint_is_first_runs_input(
+                        checkpointer, graph_config
+                    )
+                ):
+                    self.log.info(
+                        "Latest checkpoint holds only the pending graph input; starting fresh",
+                        workflow_id=self._workflow_id,
+                    )
+                    status_event = WorkflowStatusEventEnum.START
 
                 await self._route_default_model(goal, status_event)
                 await self._prepare_compile()
@@ -1619,6 +1635,21 @@ class AbstractWorkflow(ABC):
         """
         metadata = checkpoint_tuple.metadata or {}
         return metadata.get("source") == CheckpointSourceEnum.INPUT
+
+    async def _latest_checkpoint_is_first_runs_input(
+        self, checkpointer: BaseCheckpointSaver, graph_config: RunnableConfig
+    ) -> bool:
+        """Whether an unpinned run would resume from the session's first input checkpoint, which holds no state yet.
+
+        A later run's input checkpoint carries the state its run started from, and a workflow that classifies its own
+        entry resumes it as it sees fit, so only one without any state is restarted.
+        """
+        latest_tuple = await checkpointer.aget_tuple(graph_config)
+        return (
+            latest_tuple is not None
+            and self._is_pre_run_input_checkpoint(latest_tuple)
+            and "status" not in latest_tuple.checkpoint.get("channel_values", {})
+        )
 
     async def _resolve_stop_recovery(
         self,
