@@ -119,18 +119,25 @@ def _rewrite_claimant(claimant_config: dict, agents: list[WorkspaceAgent]) -> di
     )
 
 
-def agent_template_prompt() -> InMemoryPromptConfig:
+def agent_template_prompt(*, renders_messages: bool) -> InMemoryPromptConfig:
     """Return the prompt every workspace agent item is built against.
 
     Shipped here rather than declared per flow: a flow includes items without writing anything for them,
     and every item of this kind is built the same way. Letting a flow override it is a later phase.
 
+    Args:
+        renders_messages: Whether the flow version declares its prompts with ``template``, which this prompt
+            follows.
+
     Returns:
         A fresh instance per call, so nothing accumulates across flows. The item's own prompt arrives as
         a value in ``item_prompt``, never spliced into the template source, so client text is data rather
-        than template code. ``goal`` is the task the coordinator delegates.
+        than template code. The task the coordinator delegates arrives as a message, or as ``goal`` in the
+        old format.
     """
-    return item_prompt_config(_PROMPT_ID, "Workspace Agent Template")
+    return item_prompt_config(
+        _PROMPT_ID, "Workspace Agent Template", renders_messages=renders_messages
+    )
 
 
 class WorkspaceAgentSource(CatalogSource):

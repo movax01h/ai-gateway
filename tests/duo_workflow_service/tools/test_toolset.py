@@ -1068,7 +1068,7 @@ class TestResolveToolArgs:
 _TOOL_CALLERS_WITHOUT_A_TOOLSET = {
     "duo_workflow_service/agents/run_tool_node.py",
     "duo_workflow_service/tools/testing.py",
-    "duo_workflow_service/tools/workplan_tracks.py",
+    "ai/features/plan/workplan/components/workplan_tracks.py",
 }
 
 # Any `.ainvoke(`, `.arun(` or `._arun(` call is taken as a tool run, except on

@@ -1,5 +1,4 @@
 from dependency_injector import containers, providers
-from py_grpc_prometheus.prometheus_client_interceptor import PromClientInterceptor
 
 from ai_gateway.integrations.container import ContainerIntegrations
 from ai_gateway.models.v2.container import ContainerModels as ContainerModelsV2
@@ -23,13 +22,6 @@ class ContainerPlatform(containers.DeclarativeContainer):
     """
 
     config = providers.Configuration(strict=True)
-
-    interceptor: providers.Singleton = providers.Singleton(
-        PromClientInterceptor,
-        enable_client_handling_time_histogram=True,
-        enable_client_stream_receive_time_histogram=True,
-        enable_client_stream_send_time_histogram=True,
-    )
 
     searches = providers.Container(
         ContainerSearches,

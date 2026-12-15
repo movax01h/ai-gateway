@@ -82,12 +82,14 @@ from duo_workflow_service.workflows.abstract_workflow import (
     ToolAccessPolicies,
     TraceableException,
     _first_party_untrusted_reason,
+    _flow_inputs,
     _token_issued_by_dws,
 )
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+    AdditionalContext,
 )
 from lib.context import agent_mode, client_capabilities, client_type, gitlab_version
 from lib.context.model import current_model_metadata_context
@@ -708,6 +710,7 @@ async def test_compile_and_run_graph(
         promotable_tools=[],
         first_party_tools={},
         on_approval_needed=OnApprovalNeeded.HALT,
+        flow_inputs={},
     )
 
 
@@ -3966,6 +3969,84 @@ async def test_compile_and_run_graph_starts_fresh_at_a_pre_run_input_checkpoint(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@pytest.mark.parametrize(
+    "metadata,channel_values,expected_status_event",
+    [
+        (
+            {"source": "input", "step": -1},
+            {"__start__": {"goal": "goal"}},
+            WorkflowStatusEventEnum.START,
+        ),
+        (
+            {"source": "input", "step": 4},
+            {"__start__": {}, "status": WorkflowStatusEnum.EXECUTION},
+            WorkflowStatusEventEnum.RETRY,
+        ),
+        (
+            {"source": "loop", "step": 2},
+            {"status": WorkflowStatusEnum.EXECUTION},
+            WorkflowStatusEventEnum.RETRY,
+        ),
+        (None, None, WorkflowStatusEventEnum.RETRY),
+    ],
+    ids=[
+        "first_runs_input_checkpoint",
+        "later_runs_input_checkpoint",
+        "loop_checkpoint",
+        "no_checkpoint",
+    ],
+)
+@patch(
+    "duo_workflow_service.workflows.abstract_workflow.get_event",
+    new_callable=AsyncMock,
+    return_value=None,
+)
+@patch("duo_workflow_service.workflows.abstract_workflow.GitLabWorkflow")
+@patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+async def test_compile_and_run_graph_retry_starts_fresh_at_a_latest_input_checkpoint(
+    mock_tools_registry,
+    mock_gitlab_workflow,
+    _mock_get_event,
+    user,
+    metadata,
+    channel_values,
+    expected_status_event,
+):
+    """A retry with no requested checkpoint resumes from the latest one.
+
+    When the session's first run was cut off before its first step was saved, the latest checkpoint is that run's input
+    checkpoint, which holds only the queued input. Resuming it with no input streams an empty state, so the retry starts
+    fresh instead. A later run's input checkpoint carries the state that run started from, so it is resumed as before,
+    like any checkpoint holding state.
+    """
+    mock_tools_registry.return_value = MagicMock()
+    mock_checkpointer = _checkpointer(mock_gitlab_workflow)
+    mock_checkpointer.initial_status_event = WorkflowStatusEventEnum.RETRY
+    latest_tuple = None
+    if metadata:
+        latest_tuple = _resume_checkpoint_tuple(metadata)
+        latest_tuple.checkpoint["channel_values"] = channel_values
+    mock_checkpointer.aget_tuple.return_value = latest_tuple
+
+    workflow = MockWorkflow(
+        "id",
+        {},
+        GLReportingEventContext.from_workflow_definition("software_development"),
+        user,
+    )
+    graph = ConfigCapturingGraph()
+    workflow._compile = MagicMock(return_value=graph)
+    workflow.get_graph_input = AsyncMock(return_value=None)
+
+    await workflow._compile_and_run_graph("goal")
+
+    assert workflow.get_graph_input.await_args.args[1] == expected_status_event
+    # Nothing was requested, so the run is not pinned and continues the latest lineage.
+    assert "checkpoint_id" not in graph.captured_config["configurable"]
+
+
 @pytest.mark.parametrize(
     ("issuer", "expected"),
     [
@@ -6312,3 +6393,38 @@ class TestAbstractWorkflowModelBoundary:
             await workflow._compile_and_run_graph("hi")
 
         assert _abstract_reply(notifier) == GENERIC_WORKFLOW_ERROR_MESSAGE
+
+
+@pytest.mark.parametrize(
+    ("additional_context", "expected"),
+    [
+        pytest.param(None, {}, id="none"),
+        pytest.param(
+            [
+                AdditionalContext(
+                    category="agent_platform_standard_context",
+                    content=json.dumps({"service_account_name": "sr-bot"}),
+                ),
+                # Other envelopes can carry user text and are not tool inputs.
+                AdditionalContext(category="file", content='{"a": 1}'),
+                AdditionalContext(
+                    category="agent_platform_trigger_context",
+                    content=json.dumps({"triggering_conversation": "remove other-bot"}),
+                ),
+                AdditionalContext(
+                    category="agent_platform_standard_context", content=None
+                ),
+                AdditionalContext(
+                    category="agent_platform_standard_context", content="{not json"
+                ),
+                AdditionalContext(
+                    category="agent_platform_standard_context", content="[1]"
+                ),
+            ],
+            {"agent_platform_standard_context": {"service_account_name": "sr-bot"}},
+            id="only-standard-context-json-object",
+        ),
+    ],
+)
+def test_flow_inputs_parses_only_standard_context(additional_context, expected):
+    assert _flow_inputs(additional_context) == expected

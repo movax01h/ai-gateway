@@ -6,8 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 from langchain_core.tools import ToolException
 
-from duo_workflow_service.gitlab.executor_http_client import GitLabGraphQLError
-from duo_workflow_service.tools.workplan_tracks import (
+from ai.features.plan.workplan.components.workplan_tracks import (
     WorkplanPublishTracks,
     WorkplanPublishTracksInput,
     WorkplanTrack,
@@ -16,6 +15,7 @@ from duo_workflow_service.tools.workplan_tracks import (
     _outcome_note,
     plan_tracks,
 )
+from duo_workflow_service.gitlab.executor_http_client import GitLabGraphQLError
 
 PARENT_URL = "https://gitlab.com/group/project/-/work_items/43"
 PARENT_ID = "gid://gitlab/WorkItem/900"
@@ -607,7 +607,7 @@ class FakeGitLab:
 def agent_plan_supported_fixture():
     with (
         patch(
-            "duo_workflow_service.tools.workplan_tracks.supports_agent_plan_widget",
+            "ai.features.plan.workplan.components.workplan_tracks.supports_agent_plan_widget",
             return_value=True,
         ),
         patch(
@@ -959,7 +959,7 @@ class TestPublish:
     async def test_without_the_workplan_widget_creates_nothing(self):
         fake = FakeGitLab()
         with patch(
-            "duo_workflow_service.tools.workplan_tracks.supports_agent_plan_widget",
+            "ai.features.plan.workplan.components.workplan_tracks.supports_agent_plan_widget",
             return_value=False,
         ):
             result = await _run(fake, SERVERS)

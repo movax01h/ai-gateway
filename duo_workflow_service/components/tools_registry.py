@@ -79,6 +79,9 @@ class ToolMetadata(TypedDict):
     granted_privileges: NotRequired[frozenset[str]]
     web_search_blocked_domains: NotRequired[list[str]]
     can_ask_user: NotRequired[bool]
+    # The flow's own standard-context inputs, which the workflow parses from the additional context Rails sent.
+    # A tool reads a value here instead of taking it from the model, so the model cannot choose it.
+    flow_inputs: NotRequired[Mapping[str, Mapping[str, Any]]]
     session_files: NotRequired[SessionFiles]
 
 
@@ -270,8 +273,6 @@ _AGENT_PRIVILEGES: dict[str, list[Type[BaseTool]]] = {
         tools.LinkVulnerabilityToIssue,
         tools.LinkVulnerabilityToMergeRequest,
         tools.UpdateWorkItem,
-        tools.WorkplanPublishTracks,
-        tools.WorkplanReadinessVerdict,
         tools.RevertToDetectedVulnerability,
         tools.CreateVulnerabilityIssue,
         SubmitMrReview,
@@ -686,6 +687,7 @@ class ToolsRegistry:
         first_party_tools: Optional[Mapping[str, FirstPartyVerdict]] = None,
         promoted_tools: Optional[list[str]] = None,
         promotable_tools: Optional[list[str]] = None,
+        flow_inputs: Optional[Mapping[str, Mapping[str, Any]]] = None,
         session_files: Optional[SessionFiles] = None,
         on_approval_needed: Optional[OnApprovalNeeded] = None,
     ):
@@ -722,6 +724,7 @@ class ToolsRegistry:
                 "web_search_denied_domains", []
             ),
             can_ask_user=on_approval_needed is OnApprovalNeeded.ASK,
+            flow_inputs=flow_inputs or {},
         )
         if session_files is not None:
             tool_metadata["session_files"] = session_files

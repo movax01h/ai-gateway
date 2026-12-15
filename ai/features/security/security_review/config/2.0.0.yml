@@ -159,6 +159,7 @@ components:
           fold_inline_into_summary_when_public: true
           inline_findings_title: "**Security Findings** (internal only — this project is public)"
           summary_internal: true
+          note_when_clean: true
     ui_log_events:
       - "on_agent_reasoning"
       - "on_tool_execution_success"

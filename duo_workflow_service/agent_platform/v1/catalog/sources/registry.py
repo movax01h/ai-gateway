@@ -41,15 +41,22 @@ SOURCES: Mapping[tuple[CatalogItemSource, CatalogItemType], CatalogSource] = {
 }
 
 
-def default_prompts() -> list[InMemoryPromptConfig]:
+def default_prompts(*, renders_messages: bool) -> list[InMemoryPromptConfig]:
     """Return the prompts the platform ships for included items.
+
+    Args:
+        renders_messages: Whether the flow version declares its prompts with ``template``. These are written in
+            the format the flow uses, so an item is delegated to the way the flow's own components are.
 
     Returns:
         The prompts sources ship for their items. Registered for every flow, so a flow includes items
         without declaring anything for them. Listed here rather than asked of each source, because only
         a source that builds components needs one.
     """
-    return [agent_template_prompt(), ai_catalog_agent_prompt()]
+    return [
+        agent_template_prompt(renders_messages=renders_messages),
+        ai_catalog_agent_prompt(renders_messages=renders_messages),
+    ]
 
 
 def _supported() -> list[str]:

@@ -180,7 +180,11 @@ class ChatAnthropic(_LChatAnthropic):
         coerce_content_to_string: bool,
         block_start_event: RawMessageStreamEvent | None = None,
     ) -> tuple[AIMessageChunk | None, RawMessageStreamEvent | None]:
-        """Keep a refusal's ``stop_details``, which the parent drops from ``message_delta``."""
+        """Keep a refusal's ``stop_details`` and the message id.
+
+        The parent drops ``stop_details`` from ``message_delta`` and keeps only ``model_name`` from ``message_start``,
+        so both are copied into the chunk's ``response_metadata`` here.
+        """
         chunk, block_start_event = super()._make_message_chunk_from_anthropic_event(
             event,
             stream_usage=stream_usage,
@@ -194,6 +198,9 @@ class ChatAnthropic(_LChatAnthropic):
         )
         if chunk is not None and stop_details is not None:
             chunk.response_metadata["stop_details"] = stop_details.model_dump()
+        if chunk is not None and event.type == "message_start":
+            # The parent keeps only `model_name`, so the message id would be lost.
+            chunk.response_metadata["id"] = event.message.id
         return chunk, block_start_event
 
     @override

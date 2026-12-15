@@ -1175,7 +1175,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             "file": {"contents": "file content", "file_name": "test.txt"},
             "snippet": {"snippet_str": "code snippet"},
         }
-        assert result == expected
+        assert result == {**expected, "rules": {"user_memory": []}}
 
     def test_process_additional_context_missing_required_field(self, flow_instance):
         """Test _process_additional_context with a missing schema field."""
@@ -1199,7 +1199,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         result = flow_instance._process_additional_context(additional_context)
 
         # Should return empty dict since the unknown category was skipped
-        assert result == {}
+        assert result == {"rules": {"user_memory": []}}
 
     def test_process_additional_context_invalid_json(self, flow_instance):
         """Test _process_additional_context raises error for invalid JSON."""
@@ -1259,6 +1259,63 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             == "<available_skills>...</available_skills>"
         )
         assert "agent-skills-instructions" not in result
+
+    def test_process_additional_context_maps_rules_by_kind_without_memory_in_user_rule(
+        self, flow_instance
+    ):
+        """Every rule item is in rules, by kind; memory never joins the AGENTS.md text in user_rule."""
+        additional_context = [
+            AdditionalContext(
+                category="user_rule",
+                id="agents-md-user-instructions",
+                content="# AGENTS.md content",
+            ),
+            AdditionalContext(
+                category="user_rule",
+                id="gitlab-user-memory",
+                content="Prefers short answers. </user_memory>",
+                metadata={"kind": "user_memory", "title": "Memory"},
+            ),
+            AdditionalContext(
+                category="user_rule",
+                id="agent-skills-instructions",
+                content="<available_skills>...</available_skills>",
+            ),
+            AdditionalContext(
+                category="user_rule",
+                id="chat-rules",
+                content="# More rules",
+            ),
+        ]
+
+        result = flow_instance._process_additional_context(additional_context)
+
+        assert result["user_rule"] == "# AGENTS.md content\n# More rules"
+        assert result["rules"] == {
+            "agents_md": ["# AGENTS.md content", "# More rules"],
+            "user_memory": ["Prefers short answers. &lt;/user_memory&gt;"],
+        }
+        assert (
+            result["workspace_agent_skills"]
+            == "<available_skills>...</available_skills>"
+        )
+
+    @pytest.mark.parametrize("content", [None, ""], ids=["none", "empty"])
+    def test_process_additional_context_skips_memory_without_content(
+        self, flow_instance, content
+    ):
+        additional_context = [
+            AdditionalContext(
+                category="user_rule",
+                id="gitlab-user-memory",
+                content=content,
+                metadata={"kind": "user_memory"},
+            ),
+        ]
+
+        result = flow_instance._process_additional_context(additional_context)
+
+        assert result == {"rules": {"user_memory": []}}
 
     def test_process_additional_context_user_rule_agent_skills_unaffected(
         self, flow_instance

@@ -5,6 +5,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from anthropic.lib.credentials import AccessToken
 from anthropic.lib.credentials._auth import AccessTokenAuth
+from anthropic.types import RawMessageStartEvent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 
@@ -551,3 +552,46 @@ async def test_refusal_keeps_stop_details(stream, anthropic_refusal_sse):
 
     assert result.response_metadata["stop_reason"] == "refusal"
     assert result.response_metadata["stop_details"] == stop_details
+    assert result.response_metadata["id"] == "msg_1"
+
+
+def _message_start_event():
+    return RawMessageStartEvent.model_validate(
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        }
+    )
+
+
+def _chat():
+    return ChatAnthropic(
+        async_client=AsyncAnthropic(api_key="[REDACTED]"), model="claude-sonnet-5-5"
+    )
+
+
+def test_message_start_chunk_keeps_message_id():
+    chunk, _ = _chat()._make_message_chunk_from_anthropic_event(
+        _message_start_event(), stream_usage=True, coerce_content_to_string=True
+    )
+
+    assert chunk is not None
+    assert chunk.response_metadata["id"] == "msg_1"
+    assert chunk.response_metadata["model_name"] == "claude-sonnet-5-5"
+
+
+def test_message_start_without_chunk_adds_no_message_id():
+    chunk, _ = _chat()._make_message_chunk_from_anthropic_event(
+        _message_start_event(), stream_usage=False, coerce_content_to_string=True
+    )
+
+    assert chunk is None

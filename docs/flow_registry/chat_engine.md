@@ -142,6 +142,7 @@ Fencing that is tracked in
 | Mid-turn, running | message, approval or rejection | REJECT | An error that asks the user to retry first. No message is dropped, and a decision has nothing paused to answer |
 | Pending `__interrupt__` writes | message | RESUME | A resume with no value, the message through the run's inbox as an answer. See [What crosses the line inbound](#what-crosses-the-line-inbound) |
 | Mid-turn at rest, waiting, running or failed | reconnect, no message | RETRY | Replay from the tip, unchanged. A client can offer it as `/retry` |
+| The first turn's input checkpoint, left at the tip by a first turn that ended before its first step was saved | message or reconnect, running or failed | START | New invocation, as for no checkpoints. Replaying the checkpoint would run nothing, because LangGraph doesn't replay the input it queues. A reconnect delivers the queued mailbox rows, and without the mailbox it has no message and is rejected |
 | Any checkpoint pinned by `resume_checkpoint_ts` | message | TURN | New invocation from the pinned checkpoint, the message through the run's inbox. LangGraph writes the fork checkpoint |
 | Any checkpoint pinned by `resume_checkpoint_ts` | approval, rejection or reconnect | REJECT | Nothing waits on a pinned checkpoint, so it takes a new message only |
 | Boundary, nothing pending | approval or rejection | REJECT | Stale event, structured error |
@@ -275,8 +276,6 @@ Limits:
   ([ai-assist#4185](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/4185)).
 - A queued row that can't be delivered stops every entry of the session until GitLab removes it. The gateway logs the
   row's ID, without its text.
-- A session whose only checkpoint is the first turn's input checkpoint takes no reconnect, with or without the
-  mailbox. The row stays queued.
 - A recovery turn whose run ends before the agent claims its row leaves the tip at RECOVERING. A reconnect there still
   asks for a new message, so the row stays queued and goes with the next message. On the mailbox that dispatch row
   could become RECOVER_TURN, as the comment on it in `dispatch.py` says, which isn't done yet.

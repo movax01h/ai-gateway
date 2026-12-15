@@ -27,6 +27,7 @@ from ai_gateway.models.v2._model_compat import model_supports_vision
 from ai_gateway.prompts import Prompt
 from ai_gateway.prompts.config.template import INBOUND_MESSAGES_VARIABLE
 from ai_gateway.response_schemas.base import BaseAgentOutput
+from ai_gateway.structured_logging import can_log_request_data
 from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
     InboxItem,
@@ -1189,8 +1190,28 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
 
     def _refusal_error(self, completion: AIMessage) -> ModelRefusalError:
         category = self._refusal_category(completion)
+        metadata = completion.response_metadata
+        stop_details = metadata.get("stop_details")
+        details = stop_details if isinstance(stop_details, dict) else {}
+        explanation = details.get("explanation")
         log.warning(
-            "Model refused to answer", agent=self.name, refusal_category=category
+            "Model refused to answer",
+            agent=self.name,
+            refusal_category=category,
+            refusal_stop_details_present=bool(details),
+            stop_reason=metadata.get("stop_reason"),
+            model_name=metadata.get("model_name"),
+            message_id=metadata.get("id"),
+            # The explanation may quote the request, so it is logged only where request data may be logged.
+            **(
+                {
+                    "refusal_explanation": explanation[:200]
+                    if isinstance(explanation, str)
+                    else None
+                }
+                if can_log_request_data()
+                else {}
+            ),
         )
         return ModelRefusalError(
             internal_detail=f"The model refused (refusal category: {category}) for agent {self.name}"

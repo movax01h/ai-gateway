@@ -49,11 +49,13 @@ def run_from_args():
 
 def encode_dangerous_tags(
     response: ToolResponse,
+    tags: Optional[dict[str, str]] = None,
 ) -> ToolResponse:
     """Recursively encode dangerous HTML tags in the response.
 
     Args:
         response: The response data to encode
+        tags: Tag names mapped to their replacements. Defaults to ``DANGEROUS_TAGS``.
 
     Returns:
         Response with encoded dangerous tags, compatible with ToolMessage.content
@@ -69,7 +71,7 @@ def encode_dangerous_tags(
             # Return non-string types (int, float, bool, None, etc.) as-is
             return data
 
-        for tag_name, replacement in DANGEROUS_TAGS.items():
+        for tag_name, replacement in (DANGEROUS_TAGS if tags is None else tags).items():
             data = re.sub(
                 rf"<\s*(/?)\s*{re.escape(tag_name)}\s*>",
                 f"&lt;\\1{replacement}&gt;",
