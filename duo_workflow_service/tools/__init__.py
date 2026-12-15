@@ -51,8 +51,6 @@ from .vulnerabilities import *
 from .web_search import *
 from .wiki import *
 from .work_item import *
-from .workplan_readiness import *
-from .workplan_tracks import *
 
 # Tools that live in their feature package under ai/features/ (see
 # docs/module_boundaries.md). Resolve the old attribute access lazily to
@@ -74,6 +72,10 @@ _MOVED_TOOLS = {
     "PostSuggestedReviewers": "ai.features.review.recommend_reviewers.components",
     "PostSuggestedReviewersInput": "ai.features.review.recommend_reviewers.components",
     "SuggestedReviewerInput": "ai.features.review.recommend_reviewers.components",
+    "WorkplanPublishTracks": "ai.features.plan.workplan.components",
+    "WorkplanPublishTracksInput": "ai.features.plan.workplan.components",
+    "WorkplanReadinessVerdict": "ai.features.plan.workplan.components",
+    "WorkplanReadinessVerdictInput": "ai.features.plan.workplan.components",
 }
 
 

@@ -1,12 +1,12 @@
 import pytest
 from langchain_core.tools import ToolException
 
-from duo_workflow_service.policies.target_tool_governance import governs
-from duo_workflow_service.tools.workplan_readiness import (
+from ai.features.plan.workplan.components.workplan_readiness import (
     WorkplanReadinessVerdict,
     WorkplanReadinessVerdictInput,
     has_revised_plan,
 )
+from duo_workflow_service.policies.target_tool_governance import governs
 
 EVIDENCE = "`app/models/user.rb` has no `archived_at` column"
 DEFECT = {

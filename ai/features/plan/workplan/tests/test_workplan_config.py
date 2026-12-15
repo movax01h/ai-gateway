@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from ai_gateway import response_schemas
 from ai_gateway.prompts.base import jinja2_formatter
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.tools.work_item import CreateWorkItemNoteInput
@@ -24,7 +23,7 @@ AGENT_COMPONENT_NAMES = ["research", "planner"]
 
 def shipped_versions() -> list[str]:
     """Every version shipped for the flow, taken from the config filenames."""
-    config_dir = FlowConfig.DIRECTORY_PATH / "workplan"
+    config_dir = Path(__file__).resolve().parents[1] / "config"
     return sorted(path.stem for path in config_dir.glob("*.yml"))
 
 
@@ -192,7 +191,7 @@ class TestWorkplanQuestionToolingIsAvailable:
         assert self.REQUIRED_TOOLS <= declared
 
 
-SCHEMA_DEFINITIONS = Path(response_schemas.__file__).parent / "definitions"
+SCHEMA_DEFINITIONS = Path(__file__).resolve().parents[1] / "schemas"
 
 
 def _component(config: FlowConfig, component_name: str) -> dict:

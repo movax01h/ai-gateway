@@ -21,6 +21,7 @@ HEADER_TEXT = """# Dependencies for Duo Workflow Service. Extended tests are run
     - ai/features/code/tool_approval_decision/**/*
     - ai/features/code/tool_approval_review/**/*
     - ai/features/pipeline/fix_pipeline/**/*
+    - ai/features/plan/workplan/**/*
 """
 # editorconfig-checker-enable
 
