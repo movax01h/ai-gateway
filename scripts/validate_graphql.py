@@ -37,7 +37,7 @@ def get_graphql_directories() -> list[Path]:
     """Return list of directories to validate."""
     return [
         Path("duo_workflow_service/graphql_queries/tools_queries"),
-        # Add more directories here in the future
+        *sorted(Path("ai/features").glob("*/*/components/queries")),
     ]
 
 

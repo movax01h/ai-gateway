@@ -26,7 +26,7 @@ verify-pricing-multipliers = "scripts.verify_pricing_multipliers:main"
 [tool.poetry.dependencies]
 fastapi = "^0.165.0"
 dependency-injector = "^4.41.0"
-uvicorn = {version = "^0.54.0", extras = ["standard"]}
+uvicorn = {version = "^0.56.0", extras = ["standard"]}
 requests = "^2.32.3"
 numpy = "^2.2.3"
 python-dotenv = "^1.0.1"
@@ -38,7 +38,6 @@ prometheus-fastapi-instrumentator = "^8.0.2"
 python-jose = { extras = ["cryptography"], version = "^3.3.0" }
 starlette-context = "^0.5.0"
 google-cloud-profiler = "^4.1.0"
-py-grpc-prometheus = "^0.8.0"
 tiktoken = "^0.14.0"
 tree-sitter = "^0.27.0"
 transformers = "^5.24.1"

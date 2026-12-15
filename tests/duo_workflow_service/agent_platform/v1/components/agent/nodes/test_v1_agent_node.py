@@ -1900,6 +1900,98 @@ class TestAgentNodeTruncation:
         ] == expected_categories
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("response_metadata", "can_log", "expected"),
+        [
+            (
+                {
+                    "stop_reason": "refusal",
+                    "stop_details": {"category": "cyber", "explanation": "e" * 300},
+                    "model_name": "claude-x",
+                    "id": "msg_1",
+                },
+                True,
+                {
+                    "refusal_category": "cyber",
+                    "refusal_stop_details_present": True,
+                    "refusal_explanation": "e" * 200,
+                    "stop_reason": "refusal",
+                    "model_name": "claude-x",
+                    "message_id": "msg_1",
+                },
+            ),
+            (
+                {"stop_reason": "refusal", "stop_details": {"category": "cyber"}},
+                True,
+                {
+                    "refusal_category": "cyber",
+                    "refusal_stop_details_present": True,
+                    "refusal_explanation": None,
+                },
+            ),
+            (
+                {"stop_reason": "refusal"},
+                True,
+                {
+                    "refusal_category": "unknown",
+                    "refusal_stop_details_present": False,
+                    "refusal_explanation": None,
+                    "message_id": None,
+                },
+            ),
+            (
+                {
+                    "stop_reason": "refusal",
+                    "stop_details": {"category": "cyber", "explanation": "secret"},
+                    "id": "msg_1",
+                },
+                False,
+                {
+                    "refusal_category": "cyber",
+                    "refusal_stop_details_present": True,
+                    "message_id": "msg_1",
+                },
+            ),
+        ],
+        ids=[
+            "full_details",
+            "no_explanation",
+            "no_details",
+            "request_data_not_loggable",
+        ],
+    )
+    async def test_run_refusal_logs_details(
+        self,
+        mock_ai_message,
+        mock_prompt,
+        agent_node,
+        base_flow_state,
+        response_metadata,
+        can_log,
+        expected,
+    ):
+        refused = copy.copy(mock_ai_message)
+        refused.response_metadata = response_metadata
+        refused.tool_calls = []
+        mock_prompt.ainvoke = AsyncMock(return_value=refused)
+
+        with (
+            patch(
+                "duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node.log"
+            ) as mock_log,
+            patch(
+                "duo_workflow_service.agent_platform.v1.components.agent.nodes.agent_node.can_log_request_data",
+                return_value=can_log,
+            ),
+        ):
+            with pytest.raises(ModelRefusalError):
+                await agent_node.run(base_flow_state)
+
+        logged = mock_log.warning.call_args.kwargs
+        assert {k: logged[k] for k in expected} == expected
+        assert ("refusal_explanation" in logged) == can_log
+
+    @pytest.mark.asyncio
     async def test_run_raises_agent_stuck_error_after_max_truncation_retries(
         self,
         mock_ai_message,

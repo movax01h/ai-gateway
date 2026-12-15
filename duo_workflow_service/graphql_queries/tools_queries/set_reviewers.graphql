@@ -1,6 +1,6 @@
-# Append reviewers to a merge request without removing existing ones.
-# operationMode APPEND unions the given usernames with the merge request's live
-# reviewers server-side, so the assignment is atomic and never drops reviewers.
+# Change a merge request's reviewers server-side in one atomic call.
+# operationMode APPEND unions the given usernames with the live reviewers and
+# REMOVE drops only the given usernames, so neither touches other reviewers.
 #
 # Only `errors` is selected. The payload's `mergeRequest` field does not opt into
 # the ai_workflows scope the flow's token carries, so it always resolves to null

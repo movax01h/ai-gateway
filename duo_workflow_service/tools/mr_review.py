@@ -8,8 +8,14 @@ from typing import Any, Literal, Optional, Type
 import structlog
 from langchain_core.tools import ToolException
 from pydantic import BaseModel, Field, PrivateAttr
+from pydantic.json_schema import SkipJsonSchema
 
+from duo_workflow_service.gitlab.resource_resolver import resolve_identifier_to_path
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
+from duo_workflow_service.tools.queries.merge_requests import SET_REVIEWERS_MUTATION
+from duo_workflow_service.tools.version_compatibility import (
+    supports_set_reviewers_mutation,
+)
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -323,6 +329,9 @@ class SubmitMrReviewInput(BaseModel):
             "Defaults to a neutral heading if not provided."
         ),
     )
+    # Set via tool_options in the flow config. SkipJsonSchema keeps it out of the model-facing
+    # tool definition; Toolset.resolve_tool_args applies pinned options before execution.
+    note_when_clean: SkipJsonSchema[bool] = False
 
 
 class SubmitMrReview(DuoBaseTool):
@@ -348,6 +357,9 @@ class SubmitMrReview(DuoBaseTool):
         "summary on public projects when they must not be disclosed publicly.\n"
         "Give each comment a target_code (the verbatim text of the line it refers to) so it "
         "anchors to the correct line even if new_line is slightly off.\n"
+        "When the flow enables it, a call with a summary but no comments and no verdict "
+        "sets `reviewed` without a review note, posts the summary as a standalone note, "
+        "and asks GitLab to remove the flow's own bot as reviewer when possible.\n"
         "Example: submit_mr_review(project_id=123, merge_request_iid=45, "
         'comments=[{"file": "app.py", "new_line": 10, '
         '"target_code": "    user = User.find(params[:id])", "body": "Issue here"}], '
@@ -365,6 +377,7 @@ class SubmitMrReview(DuoBaseTool):
         summary_internal: bool = False,
         fold_inline_into_summary_when_public: bool = False,
         inline_findings_title: Optional[str] = None,
+        note_when_clean: bool = False,
         **kwargs: Any,
     ) -> str:
         logger.info(
@@ -389,6 +402,20 @@ class SubmitMrReview(DuoBaseTool):
                     "Failed to parse comment", comment=str(c)[:200], error=str(e)
                 )
                 raise
+
+        # Toolset.resolve_tool_args merges flow-pinned options into the arguments before execution.
+        # With nothing to act on, set `reviewed` without a review note (it clears any earlier
+        # requested-changes block), post the summary as a plain note, and ask GitLab to remove
+        # the flow's own bot as reviewer when possible, so the MR is no longer returned to its author.
+        if (
+            note_when_clean is True
+            and summary
+            and not parsed_comments
+            and verdict is None
+        ):
+            return await self._post_clean_run_note(
+                project_id, merge_request_iid, summary, summary_internal
+            )
 
         # Optional R11-style guard: only when the caller opts in do we look up project
         # visibility and fold inline comments into an internal summary on public projects.
@@ -739,6 +766,135 @@ class SubmitMrReview(DuoBaseTool):
     def _fix_newlines(text: str) -> str:
         """Fix literal \\n sequences that LLMs sometimes produce instead of actual newlines."""
         return text.replace("\\n", "\n")
+
+    async def _post_clean_run_note(
+        self,
+        project_id: int,
+        merge_request_iid: int,
+        summary: str,
+        summary_internal: bool,
+    ) -> str:
+        """Post a plain note and ask GitLab to remove the flow's own bot as reviewer when possible.
+
+        It first submits `reviewed` with no note, as a clean review always did: that clears
+        any earlier requested-changes merge block, which removing the reviewer would not.
+        The reviewer to remove is the flow's own service account, read from the flow inputs
+        and never from the model or the note's author, which GitLab may set to the human who
+        started the session.
+        """
+        await self._bulk_publish(
+            project_id,
+            merge_request_iid,
+            draft_note_ids=[],
+            verdict="reviewed",
+            summary=None,
+            summary_internal=summary_internal,
+        )
+        response = await self.gitlab_client.apost(
+            path=f"/api/v4/projects/{project_id}/merge_requests/{merge_request_iid}/notes",
+            body=json.dumps(
+                {"body": self._fix_newlines(summary), "internal": summary_internal}
+            ),
+            parse_json=False,
+        )
+        self._process_http_response("post summary note", response, logger)
+
+        outcome = "kept as reviewer with verdict: reviewed"
+        if supports_set_reviewers_mutation():
+            try:
+                username = await self._own_reviewer_username(
+                    project_id, merge_request_iid
+                )
+                if username and await self._remove_reviewer(
+                    project_id, merge_request_iid, username
+                ):
+                    # "requested": the mutation can succeed without changing anything
+                    # (e.g. missing permission), so no errors is not proof of removal.
+                    outcome = f"requested removal of {username} from reviewers"
+            except Exception as e:
+                logger.warning(
+                    "Reviewer removal failed",
+                    project_id=project_id,
+                    merge_request_iid=merge_request_iid,
+                    error=str(e),
+                )
+
+        kind = "internal" if summary_internal else "public"
+        return json.dumps(
+            {
+                "status": "success",
+                "message": f"Clean review on MR !{merge_request_iid}: "
+                f"{kind} summary note posted, {outcome}",
+            }
+        )
+
+    def _flow_service_account_name(self) -> Optional[str]:
+        """The flow's `service_account_name` input, or None when the flow did not receive one."""
+        flow_inputs = (self.metadata or {}).get("flow_inputs") or {}
+        name = (flow_inputs.get("agent_platform_standard_context") or {}).get(
+            "service_account_name"
+        )
+        return name if isinstance(name, str) and name else None
+
+    async def _own_reviewer_username(
+        self, project_id: int, merge_request_iid: int
+    ) -> Optional[str]:
+        """Return the flow's service account when it is safe to remove it from the reviewers, otherwise None.
+
+        Safe means the account is a current reviewer of the MR and the users API marks it as a bot, so this never
+        removes a human whatever the flow input holds.
+        """
+        username = self._flow_service_account_name()
+        if not username:
+            return None
+
+        mr_data = await self._fetch_mr_data(project_id, merge_request_iid)
+        reviewer = next(
+            (
+                r
+                for r in mr_data.get("reviewers") or []
+                if (r.get("username") or "").casefold() == username.casefold()
+                and r.get("id") is not None
+            ),
+            None,
+        )
+        if reviewer is None:
+            return None
+
+        # Only `GET /users/:id` returns `bot`; the list endpoint omits it for non-admin callers.
+        response = await self.gitlab_client.aget(
+            f"/api/v4/users/{reviewer['id']}", parse_json=False
+        )
+        user = json.loads(self._process_http_response("fetch user", response, logger))
+        return username if user.get("bot") is True else None
+
+    async def _remove_reviewer(
+        self, project_id: int, merge_request_iid: int, username: str
+    ) -> bool:
+        project_path = await resolve_identifier_to_path(
+            self.gitlab_client, str(project_id), "project"
+        )
+        result = await self.gitlab_client.graphql(
+            SET_REVIEWERS_MUTATION,
+            {
+                "input": {
+                    "projectPath": project_path,
+                    "iid": str(merge_request_iid),
+                    "reviewerUsernames": [username],
+                    "operationMode": "REMOVE",
+                }
+            },
+        )
+        payload = (result or {}).get("mergeRequestSetReviewers")
+        if payload is None or payload.get("errors"):
+            logger.warning(
+                "Reviewer removal failed",
+                project_id=project_id,
+                merge_request_iid=merge_request_iid,
+                response=str(result)[:200],
+            )
+            return False
+        return True
 
     async def _bulk_publish(
         self,

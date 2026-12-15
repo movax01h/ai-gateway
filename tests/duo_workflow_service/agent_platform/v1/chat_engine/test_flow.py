@@ -22,6 +22,7 @@ from duo_workflow_service.agent_platform.core.inbox import (
     Question,
     TaskId,
 )
+from duo_workflow_service.agent_platform.v1.catalog import WorkspaceAgent
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
 from duo_workflow_service.agent_platform.v1.chat_engine.dispatch import (
     LEGACY_SESSION_MESSAGE,
@@ -37,6 +38,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_approval
     ToolApprovalFetchNode,
 )
 from duo_workflow_service.agent_platform.v1.components.base import BaseComponent
+from duo_workflow_service.agent_platform.v1.components.supervisor.delegate_task import (
+    DelegateTask,
+)
 from duo_workflow_service.agent_platform.v1.flows.base import Flow
 from duo_workflow_service.agent_platform.v1.flows.flow_config import (
     FlowConfig,
@@ -68,10 +72,12 @@ from duo_workflow_service.workflows.type_definitions import (
 )
 from lib.context import client_capabilities, gitlab_version
 from lib.events import GLReportingEventContext
+from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from tests.duo_workflow_service.agent_platform.v1.chat_engine.chat_session import (
     ChatRequest,
     ChatSession,
     Killed,
+    ScriptedModel,
     tool_after_each_user_message,
     tool_then_done,
 )
@@ -1120,6 +1126,93 @@ class TestDeveloperFourTurnContext:
             flow._notices([flow._message("hi")])
 
 
+@pytest.fixture(
+    name="supervisor",
+    params=[
+        pytest.param(set(), id="sequential"),
+        pytest.param({FeatureFlag.DAP_PARALLEL_SUBAGENTS.value}, id="parallel"),
+    ],
+)
+def supervisor_fixture(request):
+    """Run a test on each supervisor the flow's agent is promoted to, with workspace agents on."""
+    token = current_feature_flag_context.set(
+        current_feature_flag_context.get()
+        | {FeatureFlag.DAP_WORKSPACE_AGENTS.value}
+        | request.param
+    )
+    yield
+    current_feature_flag_context.reset(token)
+
+
+def _stored_histories(saver: MemorySaver) -> list[list[str]]:
+    """Every history a checkpoint of the session holds, wherever the supervisor keeps its subagent's."""
+    return [
+        [message.text for message in history]
+        for checkpoint in saver.list(None)
+        for history in checkpoint.checkpoint["channel_values"]
+        .get(FlowStateKeys.CONVERSATION_HISTORY, {})
+        .values()
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_duo_workflow_service_container", "supervisor")
+async def test_a_workspace_agent_takes_its_delegation_as_a_message():
+    """The prompt the platform ships for the agent follows the flow's format, so it has no ``goal`` to render.
+
+    The delegation is a message: rendered once, read after the agent's own prompt, and kept in its history.
+    """
+    delegation = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "id": "delegate-1",
+                "name": DelegateTask.tool_title,
+                "args": {
+                    "subagent_name": "workspace/agents/tester",
+                    "description": "Run the tests",
+                    "prompt": "Run the unit tests.",
+                },
+            }
+        ],
+    )
+    model = ScriptedModel(
+        responses=[
+            delegation,
+            AIMessage(content="They pass."),
+            AIMessage(content="The tests pass."),
+        ]
+    )
+    flow = template_chat_flow(
+        model,
+        _SESSION,
+        workspace_agents=[
+            WorkspaceAgent(name="tester", description="Runs tests.", prompt="Be terse.")
+        ],
+    )
+    saver = MemorySaver()
+    compiled = chat_graph(flow).compile(checkpointer=saver)
+
+    with capture_logs() as logs:
+        _, state = await _turn(
+            flow, compiled, WorkflowStatusEventEnum.START, "Do the tests pass?"
+        )
+
+    # The agent claimed the delegation from the run's inbox, under its call's ID, and didn't read it from its goal.
+    assert [
+        log["message_ids"]
+        for log in logs
+        if log["event"] == "Claimed messages from the run's inbox"
+        and log["agent"] == "workspace/agents/tester#agent"
+    ] == [["delegate-1"]]
+
+    _, agent_call, _ = model.calls
+    assert agent_call[0].text == "Be terse."
+    assert model.conversation(1) == ["Run the unit tests."]
+    assert ["Run the unit tests.", "They pass."] in _stored_histories(saver)
+    assert state[FlowStateKeys.STATUS] == WorkflowStatusEnum.IDLE
+
+
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
 @pytest.mark.parametrize(
     "rails_class",
@@ -1569,12 +1662,13 @@ class TestAGatewayThatDiesLeavesTheMessageQueued:
         _delivered_once(session, rails, _FIRST, message)
 
     @pytest.mark.asyncio
-    async def test_killed_with_only_the_input_checkpoint_stored_the_message_stays_queued(
-        self, rails
+    @pytest.mark.parametrize(
+        "goal", ["", _FIRST], ids=["a reconnect", "a retry with the message"]
+    )
+    async def test_killed_with_only_the_input_checkpoint_stored_the_retry_starts_the_session(
+        self, rails, goal
     ):
-        """A session whose only checkpoint is the first turn's input checkpoint takes no reconnect today, with or
-        without the mailbox: one with no message fails, and one with the message is rejected as a turn in progress.
-        So this only says what the mailbox owes here: the message is not consumed and not lost."""
+        """The input checkpoint holds no turn, and replaying it runs nothing, so the retry starts the session."""
         message = rails.queue(_FIRST)
         session = ChatSession(rails, tools=True)
 
@@ -1585,8 +1679,13 @@ class TestAGatewayThatDiesLeavesTheMessageQueued:
 
         assert [stored["metadata"]["source"] for stored in rails.stored()] == ["input"]
         assert rails.status_of(message) == "queued"
-        assert rails.consumed_message_ids_sent() == []
-        assert rails.violations == []
+
+        retry = await session.request("running", goal, respond=tool_then_done)
+
+        assert retry.last_error is None
+        assert retry.conversations()[0] == [_FIRST]
+        assert retry.user_entries() == [_FIRST]
+        _delivered_once(session, rails, _FIRST, message)
 
 
 def _hands_back(
@@ -2007,6 +2106,27 @@ class TestWithoutTheMailboxNothingChanges:
         assert retry.conversations() == [[_FIRST, "", "ran ls"]]
         assert retry.user_entries() == [_FIRST]
         assert rails.status_events == ["start", "drop", "retry", "require_input"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("never_listed_or_named")
+    async def test_killed_with_only_the_input_checkpoint_stored_a_retry_with_the_goal_starts_the_session(
+        self, rails
+    ):
+        session = ChatSession(rails, tools=True)
+        save, moment = sorted(_ONLY_THE_INPUT_CHECKPOINT_IS_STORED)[0]
+        await session.request(
+            "created", _FIRST, respond=tool_then_done, faults={save: moment}
+        )
+
+        reconnect = await session.request("running", respond=tool_then_done)
+        retry = await session.request("running", _FIRST, respond=tool_then_done)
+
+        # Without the mailbox nothing but the goal holds the message, so a reconnect has none to start with.
+        assert isinstance(reconnect.last_error, EntryRejectedException)
+        assert reconnect.conversations() == []
+        assert retry.last_error is None
+        assert retry.conversations() == [[_FIRST], [_FIRST, "", "ran ls"]]
+        assert retry.user_entries() == [_FIRST]
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("mailbox")

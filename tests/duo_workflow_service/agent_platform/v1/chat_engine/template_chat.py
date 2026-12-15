@@ -12,6 +12,13 @@ from ai_gateway.prompts.config import ModelClassProvider
 from ai_gateway.prompts.feature_roots import discover_feature_prompts
 from ai_gateway.prompts.in_memory_registry import InMemoryPromptRegistry
 from ai_gateway.prompts.registry import LocalPromptRegistry
+from duo_workflow_service.agent_platform.v1.catalog import (
+    CatalogItems,
+    WorkspaceAgent,
+)
+from duo_workflow_service.agent_platform.v1.catalog.sources.reference import (
+    CatalogItemRef,
+)
 from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
 from duo_workflow_service.agent_platform.v1.flows.flow_config import PartialFlowConfig
 from duo_workflow_service.agent_platform.v1.flows.graph_builder import FlowGraph
@@ -63,6 +70,7 @@ def template_chat_flow(
     workflow_id: str,
     toolset: Sequence[str] = (),
     config_path: Path = _CONFIG,
+    workspace_agents: Sequence[WorkspaceAgent] = (),
     **kwargs: Any,
 ) -> ChatFlow:
     """``ChatFlow`` as the registry builds it for a version on the ``template`` format, answering with ``model``.
@@ -72,6 +80,7 @@ def template_chat_flow(
         workflow_id: The session's ID.
         toolset: The tools the agent may call. With none, a turn is one step of the agent.
         config_path: The version file to build the flow from, as the registry loads ``developer/4.0.0``.
+        workspace_agents: The agents the request carries. With any, the flow includes them as the agent's subagents.
         **kwargs: Passed on to ``ChatFlow``.
     """
     discover_feature_prompts()
@@ -79,6 +88,11 @@ def template_chat_flow(
         config_path, "developer", "4.0.0"
     )
     partial_config.components[0]["toolset"] = list(toolset)
+    if workspace_agents:
+        include = {"source": "workspace", "item_type": "agent_template", "item_id": "*"}
+        partial_config.components[0]["subagents"] = [include]
+        partial_config.include = [CatalogItemRef.model_validate(include)]
+        kwargs["catalog_items"] = CatalogItems(workspace_agents=list(workspace_agents))
     config = partial_config.to_config()
     flow = ChatFlow(
         config=config,
@@ -103,10 +117,9 @@ def template_chat_flow(
         **kwargs,
     )
     registry = cast(InMemoryPromptRegistry, flow._flow_prompt_registry)
-    for prompt in config.prompts or []:
-        registry.register_prompt(
-            prompt.prompt_id, prompt.to_prompt_data() | {"model": _model_config()}
-        )
+    # Every prompt the flow registered: its own, and the ones the platform ships for included items.
+    for prompt_id, prompt_data in list(registry._raw_prompt_data.items()):
+        registry.register_prompt(prompt_id, prompt_data | {"model": _model_config()})
     # What a run fetches before its graph compiles.
     flow._project = None
     flow._namespace = None

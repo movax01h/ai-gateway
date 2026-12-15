@@ -145,6 +145,11 @@ class ChatFlow(Flow):
         plain input drops the input that checkpoint still queues. A TURN from an input checkpoint that holds no turn
         starts the session. That is the first turn's, pinned or left at the tip by a first turn that ended before its
         first step was saved, so the message brings the session's initial state with it.
+
+        A retry there starts the session too: replaying that checkpoint streams its empty state and runs nothing, because
+        LangGraph doesn't replay the input it queues. A retry that carries the message comes as START, because the parent
+        restarts an unpinned retry at the first input checkpoint, and takes the shortcut above. One with no message
+        delivers the queued mailbox rows, and without the mailbox it is rejected as a blank message.
         """
         event = EntryEvent.from_request(
             has_user_content=bool(goal),
@@ -173,6 +178,10 @@ class ChatFlow(Flow):
         match dispatch.mode:
             case EntryMode.REJECT:
                 raise EntryRejectedException(dispatch.reason)
+            case EntryMode.RETRY if _starts_session(tip, snapshot):
+                return await self._enter_with(
+                    goal, self._first_message_state, graph_config, compiled_graph
+                )
             case EntryMode.RESUME | EntryMode.RETRY:
                 return await super()._resolve_graph_invocation(
                     compiled_graph=compiled_graph,

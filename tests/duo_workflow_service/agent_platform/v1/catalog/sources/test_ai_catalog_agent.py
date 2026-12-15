@@ -2,6 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from ai_gateway.prompts.config.base import is_legacy_prompt
 from duo_workflow_service.agent_platform.v1.catalog.errors import (
     CatalogItemConfigError,
     CatalogItemsError,
@@ -76,7 +77,17 @@ def test_it_is_not_flag_gated():
 
 
 def test_the_shipped_prompt_is_named_after_the_source_and_kind():
-    assert ai_catalog_agent_prompt().prompt_id == "ai-catalog_agent_prompt"
+    assert (
+        ai_catalog_agent_prompt(renders_messages=False).prompt_id
+        == "ai-catalog_agent_prompt"
+    )
+
+
+@pytest.mark.parametrize("renders_messages", [True, False])
+def test_the_shipped_prompt_is_written_in_the_format_it_is_asked_for(renders_messages):
+    prompt = ai_catalog_agent_prompt(renders_messages=renders_messages)
+
+    assert is_legacy_prompt(prompt) is not renders_messages
 
 
 class TestValidateRef:

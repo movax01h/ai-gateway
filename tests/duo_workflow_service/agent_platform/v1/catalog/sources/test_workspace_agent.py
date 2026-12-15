@@ -1,5 +1,6 @@
 import pytest
 
+from ai_gateway.prompts.config.base import is_legacy_prompt
 from duo_workflow_service.agent_platform.v1.catalog.errors import (
     CatalogItemConfigError,
 )
@@ -19,7 +20,13 @@ _PROMPT_ID = "workspace_agent_template_prompt"
 class TestTheShippedPrompt:
     def test_it_is_named_after_the_source_and_kind(self):
         """Derived from the source and kind, so two sources including the same kind never share one."""
-        assert agent_template_prompt().prompt_id == _PROMPT_ID
+        assert agent_template_prompt(renders_messages=False).prompt_id == _PROMPT_ID
+
+    @pytest.mark.parametrize("renders_messages", [True, False])
+    def test_it_is_written_in_the_format_it_is_asked_for(self, renders_messages):
+        prompt = agent_template_prompt(renders_messages=renders_messages)
+
+        assert is_legacy_prompt(prompt) is not renders_messages
 
 
 class TestWhatTheSourceOffers:

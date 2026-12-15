@@ -14,8 +14,8 @@ components:
       - from: "context:project_http_url_to_repo"
         as: "project_url"
         optional: true
-      - from: "context:inputs.user_rule"
-        as: "agents_dot_md"
+      - from: "context:inputs.rules"
+        as: "rules"
         optional: true
       - from: "context:inputs.workspace_agent_skills"
         as: "workspace_agent_skills"
@@ -97,6 +97,6 @@ prompts:
           - Use `glab` for GitLab operations (it's authenticated for this instance).
           {%- endblock %}
         - |
-          {% include 'developer/common/session_context/1.0.0.jinja' %}
+          {% include 'developer/common/session_context/1.1.0.jinja' %}
       user: |
         {{ goal }}

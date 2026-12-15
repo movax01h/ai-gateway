@@ -49,7 +49,11 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import END, StateGraph
 from pydantic import ValidationError
 
-from ai_gateway import response_schemas
+from ai.features.plan.workplan.components import workplan_readiness
+from ai.features.plan.workplan.components.workplan_readiness import (
+    WorkplanReadinessVerdict,
+)
+from ai.features.plan.workplan.components.workplan_tracks import WorkplanPublishTracks
 from ai_gateway.config import ConfigModelLimits
 from ai_gateway.prompts.base import jinja2_formatter
 from ai_gateway.prompts.registry import LocalPromptRegistry
@@ -70,12 +74,9 @@ from duo_workflow_service.agent_platform.v1.state.base import (
     get_vars_from_state,
 )
 from duo_workflow_service.entities.state import WorkflowStatusEnum
-from duo_workflow_service.tools import workplan_readiness
 from duo_workflow_service.tools.toolset import Toolset
 from duo_workflow_service.tools.work_item import CreateWorkItemNote, UpdateWorkItem
 from duo_workflow_service.tools.work_items.base_tool import WorkItemBaseTool
-from duo_workflow_service.tools.workplan_readiness import WorkplanReadinessVerdict
-from duo_workflow_service.tools.workplan_tracks import WorkplanPublishTracks
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventsClient
 
@@ -179,7 +180,7 @@ def _system(config: FlowConfig, prompt_id: str) -> str:
 def _schema(component: dict) -> dict:
     """The registered schema file a component's `response_schema_version` names."""
     version = component["response_schema_version"].removeprefix("^")
-    definitions = Path(response_schemas.__file__).parent / "definitions"
+    definitions = Path(__file__).resolve().parents[1] / "schemas"
     path = definitions / component["response_schema_id"] / "base" / f"{version}.json"
     return json.loads(path.read_text(encoding="utf-8"))
 

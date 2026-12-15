@@ -2,6 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from ai_gateway.prompts.config.base import is_legacy_prompt
 from duo_workflow_service.agent_platform.v1.catalog.binding import bind_catalog_items
 from duo_workflow_service.agent_platform.v1.catalog.errors import (
     CatalogItemConfigError,
@@ -20,6 +21,23 @@ from duo_workflow_service.agent_platform.v1.catalog.sources.reference import (
 from duo_workflow_service.agent_platform.v1.catalog.sources.workspace_agent import (
     WorkspaceAgentSource,
 )
+
+
+class TestDefaultPrompts:
+    @pytest.mark.parametrize("renders_messages", [True, False])
+    def test_every_prompt_is_written_in_the_format_the_flow_uses(
+        self, renders_messages
+    ):
+        """One format per flow version, the prompts the platform ships for its items included."""
+        prompts = registry.default_prompts(renders_messages=renders_messages)
+
+        assert [prompt.prompt_id for prompt in prompts] == [
+            "workspace_agent_template_prompt",
+            "ai-catalog_agent_prompt",
+        ]
+        assert {is_legacy_prompt(prompt) for prompt in prompts} == {
+            not renders_messages
+        }
 
 
 class TestSourceFor:

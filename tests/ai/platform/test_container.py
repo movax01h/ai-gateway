@@ -8,7 +8,6 @@ PLATFORM_PROVIDERS = {
     "billing_event",
     "config",
     "integrations",
-    "interceptor",
     "internal_event",
     "pkg_models_v2",
     "pkg_prompts",

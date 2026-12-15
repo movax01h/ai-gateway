@@ -5,7 +5,17 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Literal, NoReturn, Optional, get_args
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Literal,
+    Mapping,
+    NoReturn,
+    Optional,
+    Sequence,
+    get_args,
+)
 from uuid import uuid4
 
 import structlog
@@ -179,6 +189,31 @@ _KNOWN_AGENT_MODES = frozenset(
         contract_pb2.AGENT_MODE_AUTO,
     }
 )
+
+
+_STANDARD_CONTEXT_CATEGORY = "agent_platform_standard_context"
+
+
+def _flow_inputs(
+    additional_context: Optional[Sequence[AdditionalContext]],
+) -> dict[str, Mapping[str, Any]]:
+    """Parse only the flow's standard-context envelope into ``{category: content}``.
+
+    Other envelopes can carry user text, such as the triggering comment, and no tool needs them. An envelope whose
+    content is not a JSON object is skipped. When a category arrives in several versions, the last one wins: tools read
+    stable keys, so they need no version negotiation.
+    """
+    inputs: dict[str, Mapping[str, Any]] = {}
+    for item in additional_context or []:
+        if item.category != _STANDARD_CONTEXT_CATEGORY or not item.content:
+            continue
+        try:
+            content = json.loads(item.content)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(content, dict):
+            inputs[item.category] = content
+    return inputs
 
 
 def _claim_requests_ceiling(raw: Any) -> bool:
@@ -1235,6 +1270,7 @@ class AbstractWorkflow(ABC):
                     registry_flow_id=self._registry_flow_id(),
                     first_party_tools=self._first_party_tools,
                     on_approval_needed=self._on_approval_needed(),
+                    flow_inputs=_flow_inputs(self._additional_context),
                 )
             )
 
@@ -1316,6 +1352,22 @@ class AbstractWorkflow(ABC):
                         "Resume checkpoint holds only the pending graph input; starting fresh",
                         workflow_id=self._workflow_id,
                         resume_checkpoint_ts=resume_checkpoint_ts,
+                    )
+                    status_event = WorkflowStatusEventEnum.START
+                # A plain retry resumes from the latest checkpoint. When the session's
+                # first run ended before its first step was saved, that is the first
+                # input checkpoint, and resuming it with no input streams its empty
+                # state, so the first `values` event has no `status`. Start fresh here too.
+                elif (
+                    status_event == WorkflowStatusEventEnum.RETRY
+                    and not resume_checkpoint_ts
+                    and await self._latest_checkpoint_is_first_runs_input(
+                        checkpointer, graph_config
+                    )
+                ):
+                    self.log.info(
+                        "Latest checkpoint holds only the pending graph input; starting fresh",
+                        workflow_id=self._workflow_id,
                     )
                     status_event = WorkflowStatusEventEnum.START
 
@@ -1619,6 +1671,21 @@ class AbstractWorkflow(ABC):
         """
         metadata = checkpoint_tuple.metadata or {}
         return metadata.get("source") == CheckpointSourceEnum.INPUT
+
+    async def _latest_checkpoint_is_first_runs_input(
+        self, checkpointer: BaseCheckpointSaver, graph_config: RunnableConfig
+    ) -> bool:
+        """Whether an unpinned run would resume from the session's first input checkpoint, which holds no state yet.
+
+        A later run's input checkpoint carries the state its run started from, and a workflow that classifies its own
+        entry resumes it as it sees fit, so only one without any state is restarted.
+        """
+        latest_tuple = await checkpointer.aget_tuple(graph_config)
+        return (
+            latest_tuple is not None
+            and self._is_pre_run_input_checkpoint(latest_tuple)
+            and "status" not in latest_tuple.checkpoint.get("channel_values", {})
+        )
 
     async def _resolve_stop_recovery(
         self,
