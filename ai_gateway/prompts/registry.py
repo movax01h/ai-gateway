@@ -17,7 +17,7 @@ from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.prompts.base import BasePromptRegistry, Prompt, TemplateNotFoundError
 from ai_gateway.prompts.bind_tools_cache import BindToolsCacheProtocol
 from ai_gateway.prompts.completion import completion_prompt_template_factory
-from ai_gateway.prompts.config import ModelClassProvider, ModelConfig, PromptConfig
+from ai_gateway.prompts.config import ModelClassProvider, PromptConfig
 from ai_gateway.prompts.decision import decision_prompt_template_factory
 from ai_gateway.prompts.embedding import embedding_prompt_template_factory
 from ai_gateway.prompts.feature_roots import (
@@ -580,25 +580,6 @@ class LocalPromptRegistry(BasePromptRegistry):
         parts = path.split(".")
         module = importlib.import_module(".".join(parts[:-1]))
         return getattr(module, parts[-1])
-
-    @classmethod
-    def _parse_base_model(cls, file_name: Path) -> ModelConfig:
-        """Parses a YAML file and converts its content to a ModelConfig object.
-
-        This method reads the specified YAML file, extracts the configuration
-        parameters, and constructs a ModelConfig object. It handles the
-        conversion of YAML data types to appropriate Python types.
-
-        Args:
-            file_name (Path): A Path object pointing to the YAML file to be parsed.
-
-        Returns:
-            ModelConfig: An instance of ModelConfig containing the
-            parsed configuration data.
-        """
-
-        with open(file_name, "r") as fp:
-            return ModelConfig(**yaml.safe_load(fp))
 
     @classmethod
     def _process_version_file(cls, version_file: Path) -> PromptConfig:

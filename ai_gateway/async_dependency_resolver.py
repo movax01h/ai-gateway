@@ -101,22 +101,11 @@ async def get_unified_event_service():
     return get_container_application().internal_event.unified_event_service()
 
 
-async def get_billing_event_client():
-    return get_container_application().billing_event.client()
-
-
 @inject
 async def get_token_authority(
     token_authority=Provide["self_signed_jwt.token_authority"],
 ):
     return token_authority
-
-
-@inject
-async def get_glgo_authority(
-    glgo_authority=Provide["self_signed_jwt.glgo_authority"],
-):
-    return glgo_authority
 
 
 @inject
