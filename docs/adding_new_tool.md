@@ -340,6 +340,10 @@ _AGENT_PRIVILEGES: dict[str, list[Type[BaseTool]]] = {
 To limit a tool to some flows, set its `allowed_flows` class variable to the Flow Registry flow ids that can use it.
 `None`, the default, means any flow. The limit applies only to tools granted by an agent privilege, and ListTools never
 lists a tool that sets it.
+A tool granted by an agent privilege must either set `allowed_flows`, or be cataloged and mapped in `gitlab-org/gitlab`
+first and then added to `RAILS_GOVERNED_TOOL_NAMES` in `duo_workflow_service/components/governed_tool_names.py`, the
+tools an administrator can govern in GitLab. `test_every_privilege_tool_is_governed_or_locked` fails otherwise, and
+`check-governed-tool-names` fails a merge request that adds a name before `gitlab-org/gitlab` governs it.
 A chat-partial flow loaded from the Flow Registry, such as `support_assistant`, runs with its registry ID, so it can use
 a tool limited to it. An inline config has no registry ID and never can.
 A workspace or AI Catalog agent never can either, even inside a flow the tool is limited to, because a customer
