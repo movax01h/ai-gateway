@@ -82,12 +82,14 @@ from duo_workflow_service.workflows.abstract_workflow import (
     ToolAccessPolicies,
     TraceableException,
     _first_party_untrusted_reason,
+    _flow_inputs,
     _token_issued_by_dws,
 )
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+    AdditionalContext,
 )
 from lib.context import agent_mode, client_capabilities, client_type, gitlab_version
 from lib.context.model import current_model_metadata_context
@@ -708,6 +710,7 @@ async def test_compile_and_run_graph(
         promotable_tools=[],
         first_party_tools={},
         on_approval_needed=OnApprovalNeeded.HALT,
+        flow_inputs={},
     )
 
 
@@ -6258,3 +6261,38 @@ class TestAbstractWorkflowModelBoundary:
             await workflow._compile_and_run_graph("hi")
 
         assert _abstract_reply(notifier) == GENERIC_WORKFLOW_ERROR_MESSAGE
+
+
+@pytest.mark.parametrize(
+    ("additional_context", "expected"),
+    [
+        pytest.param(None, {}, id="none"),
+        pytest.param(
+            [
+                AdditionalContext(
+                    category="agent_platform_standard_context",
+                    content=json.dumps({"service_account_name": "sr-bot"}),
+                ),
+                # Other envelopes can carry user text and are not tool inputs.
+                AdditionalContext(category="file", content='{"a": 1}'),
+                AdditionalContext(
+                    category="agent_platform_trigger_context",
+                    content=json.dumps({"triggering_conversation": "remove other-bot"}),
+                ),
+                AdditionalContext(
+                    category="agent_platform_standard_context", content=None
+                ),
+                AdditionalContext(
+                    category="agent_platform_standard_context", content="{not json"
+                ),
+                AdditionalContext(
+                    category="agent_platform_standard_context", content="[1]"
+                ),
+            ],
+            {"agent_platform_standard_context": {"service_account_name": "sr-bot"}},
+            id="only-standard-context-json-object",
+        ),
+    ],
+)
+def test_flow_inputs_parses_only_standard_context(additional_context, expected):
+    assert _flow_inputs(additional_context) == expected
