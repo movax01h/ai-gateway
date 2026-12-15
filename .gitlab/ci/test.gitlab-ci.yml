@@ -329,3 +329,22 @@ tests:litellm-params:
   script:
     - poetry run pip show litellm | grep -E '^(Name|Version)'
     - make test-litellm-params
+
+# Compares the governed tool name snapshot with the gitlab-org/gitlab tool rules registry on gitlab-org/gitlab master.
+# It blocks a merge request that changes the snapshot or the script. It also runs in the daily schedule, where it can't
+# fail the pipeline or hold back the nightly images, to catch changes made in gitlab-org/gitlab.
+# See scripts/check_governed_tool_names.py.
+check-governed-tool-names:
+  extends: .poetry
+  stage: test
+  needs: []
+  script:
+    - test "$CI" = "true" -a -d .venv || poetry install
+    - poetry run python scripts/check_governed_tool_names.py
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - duo_workflow_service/components/governed_tool_names.py
+        - scripts/check_governed_tool_names.py
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "ingest"
+      allow_failure: true
