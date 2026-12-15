@@ -1,9 +1,12 @@
 # pylint: disable=file-naming-for-tests,line-too-long
 from unittest.mock import Mock, patch
 
+import pytest
+
 from duo_workflow_service.security.prompt_security import (
     PromptSecurity,
     SecurityException,
+    encode_dangerous_tags,
 )
 
 
@@ -731,3 +734,16 @@ class TestSecurityLogging:
                 error="unexpected failure",
                 error_type="RuntimeError",
             )
+
+
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        (None, "&lt;system&gt; <memory>"),
+        ({}, "<system> <memory>"),
+        ({"memory": "memory"}, "<system> &lt;memory&gt;"),
+    ],
+    ids=["default tags", "no tags", "given tags only"],
+)
+def test_encode_dangerous_tags_encodes_the_given_tags(tags, expected):
+    assert encode_dangerous_tags("<system> <memory>", tags=tags) == expected

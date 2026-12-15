@@ -19,7 +19,7 @@ components:
   - name: "developer_agent"
     type: AgentComponent
     prompt_id: "developer_agent_prompt"
-    prompt_version: "^1.0.0"
+    prompt_version: "^2.0.0"
     require_tool_approval: true
     max_cycles: 2800
     subagents:
@@ -36,8 +36,8 @@ components:
       - from: "context:project_http_url_to_repo"
         as: "project_url"
         optional: true
-      - from: "context:inputs.user_rule"
-        as: "agents_dot_md"
+      - from: "context:inputs.rules"
+        as: "rules"
         optional: true
       - from: "context:inputs.workspace_agent_skills"
         as: "workspace_agent_skills"
