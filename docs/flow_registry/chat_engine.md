@@ -88,9 +88,11 @@ flowchart LR
 
 ## Where a turn begins
 
-`ChatFlow` classifies every entry in `_resolve_graph_invocation`, after the checkpointer has sent the entry's status
-event. It reads the checkpoint the entry continues from first, and takes a signal from Rails only where the checkpoint
-says nothing. A status Rails reports can be stale, so it is the last resort. In order:
+`ChatFlow` classifies every entry in `_resolve_graph_invocation`. With the `dap_send_entry_status_on_admission`
+feature flag, the checkpointer sends the entry's status event after that, once the run is admitted. Without the flag, it
+has already sent the event on entry. To classify, `ChatFlow` reads the checkpoint the entry continues from first, and
+takes a signal from Rails only where the checkpoint says nothing. A status Rails reports can be stale, so it is the last
+resort. In order:
 
 1. **No checkpoint** starts the session.
 1. **A channel only `chat.Workflow` declares** is a legacy session.
@@ -148,8 +150,12 @@ Fencing that is tracked in
 
 Dispatch doesn't change the wire event. Every flow, `ChatFlow` included, keeps the checkpointer's
 `rails_status_dispatch`, which sends the event Rails accepts from its current status. TURN, RECOVER_TURN and RESUME
-project to the same wire events as before, so clients need no change. A REJECT raises an `InvalidRequestException`, so `GitLabWorkflow` skips
-the `drop` and reconciles Rails back to the status the tip declares.
+project to the same wire events as before, so clients need no change. With the `dap_send_entry_status_on_admission`
+feature flag, the checkpointer sends that event only once dispatch admits the run, right before the graph runs
+(`GitLabWorkflow.admit`). A REJECT raises an `InvalidRequestException` before then, so Rails never hears the entry and
+stays at the status it had: a stopped session stays `stopped`, and its next message still reads as a turn that is over.
+Without the flag, the event is sent on entry, and a REJECT makes `GitLabWorkflow` skip the `drop` and reconcile Rails
+back to the status the tip declares.
 
 ## What crosses the line inbound
 

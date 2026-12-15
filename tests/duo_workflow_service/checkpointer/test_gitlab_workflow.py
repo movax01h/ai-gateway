@@ -20,6 +20,7 @@ from unittest.mock import ANY, AsyncMock, Mock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import pytest_asyncio
 from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import ToolException
@@ -56,6 +57,7 @@ from duo_workflow_service.agent_platform.core.inbox.message import (
 from duo_workflow_service.audit_events.event_types import SessionEndedEvent
 from duo_workflow_service.checkpointer.gitlab_workflow import (
     MAX_NESTED_INCREMENTAL_BASELINES,
+    PROPERTY_MAX_LENGTH,
     TOP_LEVEL_CHECKPOINT_NS,
     GitLabWorkflow,
     WorkflowStatusEventEnum,
@@ -80,6 +82,7 @@ from duo_workflow_service.errors.typing import (
     CheckpointSaveError,
     InvalidRequestException,
     NotifiableException,
+    RunNotAdmittedError,
     UnrecoverableWorkflowException,
     WorkflowAlreadyFinishedException,
 )
@@ -95,6 +98,7 @@ from duo_workflow_service.interceptors.authentication_interceptor import current
 from duo_workflow_service.json_encoder.encoder import CustomEncoder
 from duo_workflow_service.status_projection import IDLE_STATUS_EVENT_CAPABILITY
 from duo_workflow_service.status_updater.gitlab_status_updater import (
+    ForbiddenStatusEvent,
     SessionAlreadyStopped,
     UnsupportedStatusEvent,
 )
@@ -107,6 +111,7 @@ from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+    BOUNDARY_TOKEN_EXPIRED_DROP_REASON,
     OUTGOING_MESSAGE_TOO_LARGE,
 )
 from lib.billing_events import BillingEvent, ExecutionEnvironment
@@ -123,6 +128,7 @@ from lib.context.tool_loop import (
     record_tool_calls,
     tool_loop_stats,
 )
+from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 from lib.internal_events import InternalEventAdditionalProperties
 from lib.internal_events.event_enum import EventEnum, EventLabelEnum, EventPropertyEnum
 from tests.duo_workflow_service.checkpointer.in_memory_rails import (
@@ -131,6 +137,7 @@ from tests.duo_workflow_service.checkpointer.in_memory_rails import (
     SaverFactory,
     gitlab_savers,
     memory_savers,
+    unentered_gitlab_workflow,
 )
 from tests.duo_workflow_service.checkpointer.mailbox_rails import (
     FAIL,
@@ -195,7 +202,10 @@ def config_fixture() -> CustomRunnableConfig:
 
 @pytest.fixture(name="http_client")
 def http_client_fixture():
-    return AsyncMock()
+    client = AsyncMock()
+    # Rails accepts a status event unless a test says otherwise.
+    client.apatch.return_value = GitLabHttpResponse(status_code=200, body={})
+    return client
 
 
 @pytest.fixture(name="mock_user")
@@ -279,6 +289,13 @@ def incremental_checkpoints_only_capable_fixture():
     yield
     client_capabilities.reset(capabilities_token)
     gitlab_version.reset(version_token)
+
+
+async def _admitted(workflow: GitLabWorkflow) -> GitLabWorkflow:
+    """Enter `workflow` and admit its run, as `AbstractWorkflow` does before the graph runs, so the run may write."""
+    await workflow.__aenter__()
+    await workflow.admit()
+    return workflow
 
 
 @pytest.fixture(name="gitlab_workflow")
@@ -2199,6 +2216,7 @@ async def test_alist(gitlab_workflow, http_client, workflow_id):
 async def test_aput(
     gitlab_workflow, http_client, checkpoint_data, checkpoint_metadata, workflow_id
 ):
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     checkpoint = checkpoint_data[0]["checkpoint"]
     checkpoint["channel_values"]["status"] = WorkflowStatusEnum.COMPLETED
@@ -2235,6 +2253,7 @@ async def test_aput_drops_nul_characters(
     gitlab_workflow, http_client, checkpoint_data, checkpoint_metadata
 ):
     # PostgreSQL `jsonb` cannot store NUL, so GitLab would reject the checkpoint.
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     checkpoint = checkpoint_data[0]["checkpoint"]
     checkpoint["channel_values"]["command_output"] = "Exit code: 0\n\x1b]633;C\x07\x00"
@@ -2262,6 +2281,7 @@ def _checkpoint_saved_kwargs(logger):
 async def test_aput_logs_full_checkpoint_strategy(
     gitlab_workflow, http_client, checkpoint_data, checkpoint_metadata
 ):
+    await _admitted(gitlab_workflow)
     gitlab_workflow._logger = Mock()
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
@@ -2281,6 +2301,7 @@ async def test_aput_logs_full_checkpoint_strategy(
 async def test_aput_logs_incremental_checkpoint_strategy(
     gitlab_workflow, http_client, checkpoint_data, checkpoint_metadata
 ):
+    await _admitted(gitlab_workflow)
     gitlab_workflow._logger = Mock()
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
@@ -2305,6 +2326,7 @@ async def test_aput_includes_model_metadata_json_when_context_is_set(
     model_metadata,
 ):
     """Test that aput() includes model_metadata_json in the HTTP POST payload when the context is set."""
+    await _admitted(gitlab_workflow)
     current_model_metadata_context.set(model_metadata)
 
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
@@ -2338,6 +2360,7 @@ async def test_aput_excludes_api_key_from_model_metadata_json(
     """api_key must never be persisted: GitLab Rails stores this JSON verbatim and later
     echoes it back as a gRPC header for provider-stickiness replay, so it must not carry a
     live secret."""
+    await _admitted(gitlab_workflow)
     current_model_metadata_context.set(
         model_metadata.model_copy(update={"api_key": "super-secret-key"})
     )
@@ -2366,6 +2389,7 @@ async def test_aput_omits_model_metadata_json_when_context_is_not_set(
     checkpoint_metadata,
 ):
     """Test that aput() does not include model_metadata_json in the HTTP POST payload when the context is not set."""
+    await _admitted(gitlab_workflow)
     # Ensure context is not set (default)
     current_model_metadata_context.set(None)
 
@@ -2394,6 +2418,7 @@ async def test_aput_includes_flow_metadata_json_for_registry_flow(
     checkpoint_metadata,
 ):
     """Registry flows carry a resolved flow_version, so flow_metadata_json is included in the payload."""
+    await _admitted(gitlab_workflow)
     current_monitoring_context.set(
         MonitoringContext(
             flow_version="2.1.0",
@@ -2434,6 +2459,7 @@ async def test_aput_includes_flow_metadata_json_for_inline_catalog_flow(
     checkpoint_metadata,
 ):
     """Inline AI catalog flows carry no resolved flow_version, but must still persist flow_metadata_json."""
+    await _admitted(gitlab_workflow)
     current_monitoring_context.set(
         MonitoringContext(
             schema_version="experimental",
@@ -2469,6 +2495,7 @@ async def test_aput_omits_flow_metadata_json_when_no_flow_identity(
     checkpoint_metadata,
 ):
     """Legacy flows carry no flow identity fields, so flow_metadata_json is omitted from the payload."""
+    await _admitted(gitlab_workflow)
     current_monitoring_context.set(MonitoringContext())
 
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
@@ -2580,6 +2607,8 @@ async def test_workflow_status_events(
     status,
     expected_event,
 ):
+    await _admitted(gitlab_workflow)
+    http_client.apatch.reset_mock()  # The entry's status event, not this write's.
     config: RunnableConfig = {
         "configurable": {"checkpoint_id": "test-id", "thread_id": workflow_id}
     }
@@ -2675,6 +2704,7 @@ async def test_offline_mode(http_client, workflow_id, workflow_type, workflow_co
 
 @pytest.mark.asyncio
 async def test_aput_writes_without_interrupt(gitlab_workflow, http_client):
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "id", "thread_id": "thread_id"}}
     writes: Sequence[tuple[str, Any]] = []
 
@@ -2685,6 +2715,7 @@ async def test_aput_writes_without_interrupt(gitlab_workflow, http_client):
 
 @pytest.mark.asyncio
 async def test_aput_writes_with_interrupt(gitlab_workflow, http_client):
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "id", "thread_id": "123"}}
     writes = [("__interrupt__", "some value")]
 
@@ -2756,6 +2787,7 @@ async def test_aput_writes_defers_status_until_checkpoint_saved(
 
     Each is parked until its flush point.
     """
+    await _admitted(gitlab_workflow)
     gitlab_workflow._status_handler = AsyncMock()
     config: RunnableConfig = {
         "configurable": {"checkpoint_id": "test-id", "thread_id": workflow_id}
@@ -2804,6 +2836,7 @@ async def test_aput_releases_only_the_deferred_status_for_its_own_checkpoint(
     expected_fires,
 ):
     """A checkpoint save releases exactly the awaiting statuses parked against the checkpoint id it builds on."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     gitlab_workflow._status_handler = status_handler
     gitlab_workflow._deferred_statuses = {
@@ -2834,6 +2867,7 @@ async def test_aput_keeps_deferred_awaiting_status_when_save_fails(
     gitlab_workflow, http_client, checkpoint_data, checkpoint_metadata
 ):
     """A failed checkpoint save must not flip Rails to an awaiting status the checkpoint cannot back."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     gitlab_workflow._status_handler = status_handler
     gitlab_workflow._deferred_statuses = {
@@ -2862,6 +2896,7 @@ async def test_aput_propagates_status_patch_failure_and_keeps_the_status_parked(
 ):
     """The checkpoint saved but the status PATCH failed: the error propagates (the flush is not guarded), and the
     status stays parked so the completion backstop can retry it."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     status_handler.update_workflow_status.side_effect = RuntimeError("rails down")
     gitlab_workflow._status_handler = status_handler
@@ -3298,8 +3333,8 @@ def status_handler_fixture() -> AsyncMock:
     return AsyncMock()
 
 
-@pytest.fixture(name="billing_workflow")
-def billing_workflow_fixture(
+@pytest_asyncio.fixture(name="billing_workflow")
+async def billing_workflow_fixture(
     gitlab_workflow: GitLabWorkflow,
     status_handler: AsyncMock,
     internal_event_client: Mock,
@@ -3307,11 +3342,20 @@ def billing_workflow_fixture(
     mock_user,
     mock_llm_operations,  # pylint: disable=unused-argument  # billing needs LLM operations in context
 ) -> GitLabWorkflow:
-    """A ``GitLabWorkflow`` that emits real billing events, with a mocked status handler."""
+    """An admitted ``GitLabWorkflow`` that emits real billing events, with a mocked status handler.
+
+    The test observes how the run ends. Entering the run resets its LLM operations, so the ones that
+    ``mock_llm_operations`` recorded are put back as the operations of the run, and the mocks forget the entry.
+    """
     current_user.set(mock_user)
     gitlab_workflow._internal_event_client = internal_event_client
     gitlab_workflow._billing_event_service = billing_event_service
     gitlab_workflow._status_handler = status_handler
+    operations = llm_operations.get()
+    await _admitted(gitlab_workflow)
+    llm_operations.set(operations)
+    status_handler.reset_mock()
+    internal_event_client.reset_mock()
     return gitlab_workflow
 
 
@@ -3740,6 +3784,7 @@ async def test_aexit_at_token_expiry_logs_at_info_and_tracks_no_abort(
     """An expiry is an expected stop: no error log, not tracked as aborted or as a user cancel."""
     gitlab_workflow._internal_event_client = internal_event_client
     gitlab_workflow._status_handler = AsyncMock()
+    await _admitted(gitlab_workflow)
 
     with (
         patch(
@@ -4187,6 +4232,7 @@ async def test_handle_completion_exception_exit_without_exit_status_drops(
 async def test_aexit_clean_exit_propagates_completion_error(gitlab_workflow):
     """On a clean exit there is no original exception to preserve, so a completion failure must surface rather than
     silently leaving Rails out of sync."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     status_handler.get_workflow_status.side_effect = RuntimeError("status fetch failed")
     gitlab_workflow._status_handler = status_handler
@@ -4199,6 +4245,7 @@ async def test_aexit_clean_exit_propagates_completion_error(gitlab_workflow):
 async def test_aexit_exception_exit_swallows_completion_error(gitlab_workflow):
     """On a failure exit the completion error must not replace the original teardown exception: __aexit__ returns
     without raising (so the original propagates) after the DROP transition."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     status_handler.get_workflow_status.side_effect = RuntimeError("status fetch failed")
     gitlab_workflow._status_handler = status_handler
@@ -4209,7 +4256,7 @@ async def test_aexit_exception_exit_swallows_completion_error(gitlab_workflow):
         ) as mock_log_exception,
         # The mock replaces _update_workflow_status_safely entirely, so
         # _update_workflow_status never runs and _last_status_event stays
-        # None.  That None reflects this test double, not the real failure
+        # the entry's START.  That reflects this test double, not the real failure
         # path: production _update_workflow_status caches the event before
         # the Rails call, so a failed DROP update still leaves DROP cached
         # (DROP is not billable, so completion still looks up Rails).  The
@@ -4228,7 +4275,7 @@ async def test_aexit_exception_exit_swallows_completion_error(gitlab_workflow):
 
     assert not suppressed
     mock_update_safely.assert_awaited_once_with(WorkflowStatusEventEnum.DROP)
-    assert gitlab_workflow._last_status_event is None
+    assert gitlab_workflow._last_status_event == WorkflowStatusEventEnum.START
     status_handler.get_workflow_status.assert_awaited_once_with(
         workflow_id=gitlab_workflow._workflow_id
     )
@@ -4266,6 +4313,7 @@ async def test_aexit_teardown_error_branch_swallows_completion_error(gitlab_work
 async def test_aexit_clean_success_fires_deferred_finish(gitlab_workflow, workflow_id):
     """A clean completion (no teardown exception) fires the deferred FINISH via the online-mode completion branch, not
     the teardown-error path."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     status_handler.get_workflow_status.return_value = "finished"
     gitlab_workflow._status_handler = status_handler
@@ -4338,6 +4386,7 @@ async def test_aexit_pending_finish_oversized_save_fails_loudly(
 ):
     """An oversized terminal checkpoint save must not be suppressed by the pending-finish branch: the workflow is
     dropped, no FINISH fires, no completion is tracked, and the exception propagates (see !6528)."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     gitlab_workflow._status_handler = status_handler
     gitlab_workflow._deferred_statuses = {
@@ -4417,6 +4466,7 @@ async def test_aexit_drops_when_answer_checkpoint_save_failed(
 ):
     """A pending FINISH must not suppress a CheckpointSaveError: with FINISH deferred, the failed save IS the answer
     checkpoint, so the session drops instead of finishing without its answer (issue 627533)."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     gitlab_workflow._status_handler = status_handler
     gitlab_workflow._internal_event_client = internal_event_client
@@ -4731,6 +4781,7 @@ async def test_aput_sets_orbit_called_when_orbit_tool_present(
     gitlab_workflow, http_client, checkpoint_metadata
 ):
     """Test that aput sets _orbit_called when checkpoint contains orbit tool calls."""
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     checkpoint = {
         "id": "new-id",
@@ -4753,6 +4804,7 @@ async def test_aput_does_not_reset_orbit_called_once_set(
     gitlab_workflow, http_client, checkpoint_metadata
 ):
     """Test that _orbit_called stays True once set, even if subsequent checkpoints have no orbit tools."""
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
 
@@ -5499,6 +5551,7 @@ async def test_aexit_fires_tool_loop_summary_once_on_terminal_failures(
     threaded into `_track_workflow_completion`, which both widens the gate and keeps the emission single: the earlier
     `__aexit__`-side call doubled up whenever the status was terminal too (user stop).
     """
+    await _admitted(gitlab_workflow)
     gitlab_workflow._internal_event_client = internal_event_client
     status_handler = AsyncMock()
     status_handler.get_workflow_status.return_value = rails_status
@@ -5571,6 +5624,7 @@ async def test_aexit_fires_tool_loop_summary_exactly_once_on_clean_exit(
     internal_event_client,
 ):
     """The clean path emits via _track_workflow_completion; __aexit__ must not double up."""
+    await _admitted(gitlab_workflow)
     status_handler = AsyncMock()
     status_handler.get_workflow_status.return_value = "finished"
     gitlab_workflow._status_handler = status_handler
@@ -5652,6 +5706,7 @@ async def test_aexit_calls_handle_completion_after_terminal_exception(
 ):
     """_handle_completion must be called even when __aexit__ receives a terminal exception (DROP or STOP path), so that
     billing and tracking always fire on workflow exit regardless of how the session ended."""
+    await _admitted(gitlab_workflow)
     gitlab_workflow._status_handler = AsyncMock()
 
     with patch.object(
@@ -6155,6 +6210,7 @@ async def test_aput_sends_full_checkpoint_and_channel_blobs(
 
     Rails stores both; reads still use the embedded channel_values.
     """
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     checkpoint = checkpoint_data[0]["checkpoint"]
     checkpoint["channel_values"]["messages"] = ["msg1", "msg2"]
@@ -6202,6 +6258,7 @@ async def test_aput_sends_checkpoint_skeleton_when_instance_keeps_headers_only(
 
     The blobs are the sole source of state; the skeleton is what the header stores.
     """
+    await _admitted(gitlab_workflow)
     gitlab_workflow._logger = Mock()
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     checkpoint = checkpoint_data[0]["checkpoint"]
@@ -6254,6 +6311,7 @@ async def test_aput_channel_keys_hold_live_membership_not_versions_or_blobs(
     two fields describes membership: channel_versions keeps a consumed channel after
     its value is gone, and a step blobs only the channels that changed.
     """
+    await _admitted(gitlab_workflow)
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
     first = checkpoint_data[0]["checkpoint"]
     first["channel_values"]["messages"] = ["msg1"]
@@ -6317,6 +6375,7 @@ async def test_aput_keeps_full_checkpoint_when_workflow_is_not_incremental(
     checkpoint_metadata,
 ):
     """The capability alone changes nothing: a workflow with no blobs would lose its state."""
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     checkpoint = checkpoint_data[0]["checkpoint"]
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
@@ -6344,6 +6403,7 @@ async def test_aput_accumulates_list_deltas_across_calls(
 ):
     """Aput tracks previous channel values between calls so each blob contains only the items appended since the
     previous checkpoint."""
+    await _admitted(gitlab_workflow)
 
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
 
@@ -6389,6 +6449,7 @@ async def test_aput_increments_thread_id_on_compaction(
     checkpoint_metadata,
 ):
     """thread_id stays 0 for conversation steps and increments to 1 at a compaction."""
+    await _admitted(gitlab_workflow)
     checkpoint = checkpoint_data[0]["checkpoint"]
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
 
@@ -6440,6 +6501,7 @@ async def test_aput_compaction_reseeds_all_channels_as_full_snapshot(
     'compaction' snapshot, even a channel that did not change in the compacting step, so
     the new group reconstructs without the previous group or the checkpoint header
     (issue 605653)."""
+    await _admitted(gitlab_workflow)
 
     checkpoint = checkpoint_data[0]["checkpoint"]
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
@@ -6505,6 +6567,7 @@ async def test_aput_non_history_rewrite_stays_in_group(
     after,
 ):
     """A rewrite outside the history channels sends only that channel's compaction blob and keeps current_thread."""
+    await _admitted(gitlab_workflow)
     checkpoint = checkpoint_data[0]["checkpoint"]
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
 
@@ -6548,6 +6611,7 @@ async def test_aput_approval_step_keeps_history_deltas(
 
     The history channels keep their deltas, so readers that skip later dict snapshots still see the appended message.
     """
+    await _admitted(gitlab_workflow)
     checkpoint = checkpoint_data[0]["checkpoint"]
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
     channels = (
@@ -6618,6 +6682,7 @@ async def _chat_log_blobs_at_group_start(
 
     Returns the ui_chat_log blobs of each save, in payload order.
     """
+    await _admitted(gitlab_workflow)
 
     def chat_log_blobs() -> list[dict[str, Any]]:
         body = json.loads(http_client.apost.call_args[1]["body"])
@@ -6733,6 +6798,7 @@ async def test_aput_resets_cache_on_stale_checkpoint_id(
     checkpoint_metadata,
 ):
     """When parent checkpoint_id doesn't match the cached id, cache is reset and a warning is logged."""
+    await _admitted(gitlab_workflow)
 
     checkpoint = checkpoint_data[0]["checkpoint"]
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
@@ -6778,6 +6844,7 @@ async def test_aput_raises_on_failed_post(
     checkpoint_metadata,
 ):
     """A rejected checkpoint POST raises so LangGraph stops instead of building on an unsaved checkpoint."""
+    await _admitted(gitlab_workflow)
     http_client.apost.return_value = GitLabHttpResponse(
         status_code=413, body={"message": "Payload too large"}
     )
@@ -6816,6 +6883,7 @@ async def test_aput_failed_post_log_level(
 ):
     """Failures caused by the user's or session's state are warnings; failures that point at our payload or at GitLab
     stay errors."""
+    await _admitted(gitlab_workflow)
     http_client.apost.return_value = GitLabHttpResponse(
         status_code=status_code, body=body
     )
@@ -6854,6 +6922,7 @@ async def test_aput_failed_post_access_denied_only_on_401_and_403(
 ):
     """Only a lost-access refusal raises CheckpointAccessDeniedError, which ends a fan-out; anything else may be
     transient and stays a plain CheckpointSaveError."""
+    await _admitted(gitlab_workflow)
     http_client.apost.return_value = GitLabHttpResponse(
         status_code=status_code, body={"message": f"{status_code}"}
     )
@@ -6881,6 +6950,7 @@ async def test_aput_failed_post_does_not_advance_delta_baseline(
 ):
     """The delta baseline moves only for checkpoints the server accepted; a failed POST must not make later blobs deltas
     against a checkpoint that was never saved (issue 627533)."""
+    await _admitted(gitlab_workflow)
     checkpoint = checkpoint_data[0]["checkpoint"]
 
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
@@ -6921,6 +6991,7 @@ async def test_aput_failed_post_at_group_boundary_keeps_state(
 ):
     """A failed POST on a compaction (group start) must not bump current_thread or reset the delta baseline; both move
     only with checkpoints the server accepted."""
+    await _admitted(gitlab_workflow)
     checkpoint = checkpoint_data[0]["checkpoint"]
 
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
@@ -6967,6 +7038,7 @@ async def test_aput_after_failed_post_reanchors_via_stale_cache_guard(
 ):
     """A write parented on an unsaved checkpoint mismatches the un-advanced baseline, trips the stale-cache guard, and
     re-anchors the chain as a full-rewrite group."""
+    await _admitted(gitlab_workflow)
 
     checkpoint = checkpoint_data[0]["checkpoint"]
 
@@ -7026,6 +7098,7 @@ async def test_aput_after_a_failed_post_writes_every_channel_and_not_only_the_ch
     ADR-003 section 4 lets a due mailbox message ride the next ``loop`` save after a failed one. That is safe only
     because this save holds the state the failed one carried, so this guards the ack as well as the delta chain.
     """
+    await _admitted(gitlab_workflow)
     checkpoint = checkpoint_data[0]["checkpoint"]
     values = checkpoint["channel_values"]
 
@@ -7079,6 +7152,7 @@ async def test_aput_omits_channel_blobs_when_incremental_disabled(
     checkpoint_metadata,
 ):
     """Rails instances that don't declare incremental_checkpoints must not receive channel_blobs."""
+    await _admitted(gitlab_workflow)
     config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
     checkpoint = checkpoint_data[0]["checkpoint"]
     checkpoint["channel_values"]["messages"] = ["msg1", "msg2"]
@@ -7243,6 +7317,7 @@ async def test_aput_after_hydration_chains_delta_without_stale_cache_reset(
     checkpoint_metadata,
 ):
     """End-to-end: simulate a restart by hydrating then writing — must reuse server thread, no current_thread bump."""
+    await _admitted(gitlab_workflow)
 
     compressed_checkpoint_data[0]["current_thread"] = 2
     http_client.aget.return_value = GitLabHttpResponse(
@@ -8297,6 +8372,7 @@ async def test_aexit_session_stopped_mid_run_ends_as_stopped(
 ):
     """A status event Rails rejects mid-run because it stopped the session ends the session as stopped, not dropped, and
     the exception propagates so the server can end the RPC."""
+    await _admitted(gitlab_workflow)
     gitlab_workflow._deferred_statuses = dict(deferred_statuses)
     error = SessionAlreadyStopped(WorkflowStatusEventEnum.REQUIRE_INPUT, {})
 
@@ -8691,6 +8767,7 @@ async def test_aput_sends_checkpoint_ns_only_for_nested_lineages(
 ):
     """Rails treats a blank checkpoint_ns as the top-level lineage, so omitting it keeps the common path's payload
     identical to what pre-checkpoint_ns instances accept."""
+    await _admitted(gitlab_workflow)
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
     configurable: dict[str, Any] = {"checkpoint_id": "parent-checkpoint"}
     if checkpoint_ns is not None:
@@ -8719,6 +8796,7 @@ async def test_aput_keeps_delta_cache_separate_per_checkpoint_ns(
 ):
     """Interleaved writes from two lineages each delta against their own previous checkpoint; deltaing against each
     other would look like a stale cache and force a full rewrite on every switch."""
+    await _admitted(gitlab_workflow)
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
 
     async def put(checkpoint_id, parent_id, checkpoint_ns, messages):
@@ -8819,6 +8897,8 @@ async def test_aput_writes_ignores_session_ending_status_from_a_nested_lineage(
 ):
     """A nested run writes the same top-level `status` channel as the flow, so its terminal node would otherwise end the
     session the user is still in — with subagents delegated in parallel, the first one to finish would."""
+    await _admitted(gitlab_workflow)
+    http_client.apatch.reset_mock()  # The entry's status event, not this write's.
     config: RunnableConfig = {
         "configurable": {
             "checkpoint_id": "test-id",
@@ -8843,6 +8923,8 @@ async def test_aput_writes_reports_a_blocked_session_from_a_nested_lineage(
 
     Like every status it is deferred until the backing checkpoint saves.
     """
+    await _admitted(gitlab_workflow)
+    http_client.apatch.reset_mock()  # The entry's status event, not this write's.
     http_client.apatch.return_value = GitLabHttpResponse(status_code=200, body={})
     config: RunnableConfig = {
         "configurable": {
@@ -8884,6 +8966,8 @@ async def test_aput_writes_defers_an_awaiting_status_from_a_nested_lineage(
 ):
     """A nested lineage's awaiting status is not suppressed, but like the top level it waits for the checkpoint carrying
     the request to be saved."""
+    await _admitted(gitlab_workflow)
+    http_client.apatch.reset_mock()  # The entry's status event, not this write's.
     config: RunnableConfig = {
         "configurable": {
             "checkpoint_id": "test-id",
@@ -8912,6 +8996,7 @@ async def test_aput_writes_ends_the_session_for_the_top_level_lineage(
     gitlab_workflow, workflow_id, configurable_ns
 ):
     """The flow's own lineage is the blank namespace, and older callers omit it entirely; both still end the session."""
+    await _admitted(gitlab_workflow)
     config: RunnableConfig = {
         "configurable": {
             "checkpoint_id": "test-id",
@@ -9044,12 +9129,12 @@ class _RequestsOnOneGraph:
         self._savers = savers
 
     async def request(self, graph_input: Any) -> dict[str, Any]:
-        compiled = self._graph.compile(checkpointer=self._savers())
+        compiled = self._graph.compile(checkpointer=await self._savers())
         return await compiled.ainvoke(graph_input, self._CONFIG)
 
     async def waiting(self) -> dict[str, str]:
         """The ID of each interrupt that still waits, by the question it asks."""
-        compiled = self._graph.compile(checkpointer=self._savers())
+        compiled = self._graph.compile(checkpointer=await self._savers())
         snapshot = await compiled.aget_state(self._CONFIG)
         return {pending.value: pending.id for pending in snapshot.interrupts}
 
@@ -9324,10 +9409,10 @@ class TestTheLatestCheckpointOfARunThatSaved:
         rails = rails_class()
         graph = _two_steps()
         for _ in range(runs_before):
-            await graph.compile(checkpointer=gitlab_savers(rails)()).ainvoke(
+            await graph.compile(checkpointer=await gitlab_savers(rails)()).ainvoke(
                 {"trail": []}, self._CONFIG
             )
-        failed = graph.compile(checkpointer=gitlab_savers(rails)())
+        failed = graph.compile(checkpointer=await gitlab_savers(rails)())
         with pytest.raises(RuntimeError, match="The second step failed"):
             await failed.ainvoke({"fail": True}, self._CONFIG)
         last_of_the_run = rails.stored()[-1]
@@ -9348,7 +9433,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
     async def test_the_latest_is_the_newest_checkpoint_whichever_save_finishes_last(
         self,
     ):
-        saver = gitlab_savers(InMemoryRails())()
+        saver = await gitlab_savers(InMemoryRails())()
         older, newer = self._save(trail=["older"]), self._save(trail=["newer"])
         await saver.aput(*newer)
         await saver.aput(*older)
@@ -9361,7 +9446,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
     @pytest.mark.asyncio
     async def test_a_save_that_gitlab_refused_is_not_the_latest(self):
         rails = InMemoryRails()
-        saver = gitlab_savers(rails)()
+        saver = await gitlab_savers(rails)()
         stored = self._save(trail=["stored"])
         await saver.aput(*stored)
         with (
@@ -9381,7 +9466,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
 
     @pytest.mark.asyncio
     async def test_a_checkpoint_of_a_nested_run_is_not_the_latest_of_the_flow(self):
-        saver = gitlab_savers(InMemoryRails())()
+        saver = await gitlab_savers(InMemoryRails())()
         of_the_flow = self._save(trail=["flow"])
         await saver.aput(*of_the_flow)
 
@@ -9396,7 +9481,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
     async def test_a_nested_run_that_saved_first_leaves_the_flow_with_no_latest_checkpoint(
         self,
     ):
-        saver = gitlab_savers()()
+        saver = await gitlab_savers()()
 
         await saver.aput(*self._save(_NESTED_CHECKPOINT_NS, trail=["nested"]))
 
@@ -9406,7 +9491,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
     async def test_a_nested_run_is_not_answered_with_the_checkpoint_the_flow_saved(
         self,
     ):
-        saver = gitlab_savers()()
+        saver = await gitlab_savers()()
         await saver.aput(*self._save(trail=["flow"]))
 
         latest_of_the_nested_run = await saver.aget_tuple(
@@ -9419,7 +9504,9 @@ class TestTheLatestCheckpointOfARunThatSaved:
     async def test_the_latest_checkpoint_comes_with_the_interrupt_the_run_stored_for_it(
         self,
     ):
-        paused = _two_steps().compile(checkpointer=gitlab_savers(InMemoryRails())())
+        paused = _two_steps().compile(
+            checkpointer=await gitlab_savers(InMemoryRails())()
+        )
         await paused.ainvoke({"ask": True}, self._CONFIG)
 
         snapshot = await paused.aget_state(self._CONFIG)
@@ -9430,7 +9517,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
     async def test_the_latest_checkpoint_is_the_one_gitlab_stored_and_not_the_object_that_was_saved(
         self,
     ):
-        saver = gitlab_savers(InMemoryRails())()
+        saver = await gitlab_savers(InMemoryRails())()
         save = self._save(trail=["stored"])
         await saver.aput(*save)
 
@@ -9452,6 +9539,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
         compressed_checkpoint_data,
     ):
         """Every new session has incremental checkpoints, so this is the read that GitLab.com serves."""
+        await _admitted(gitlab_workflow)
         checkpoint = checkpoint_data[0]["checkpoint"]
         http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
         await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
@@ -9478,6 +9566,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
         checkpoint_data,
         checkpoint_metadata,
     ):
+        await _admitted(gitlab_workflow)
         checkpoint = checkpoint_data[0]["checkpoint"]
         http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
         await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
@@ -9490,6 +9579,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
         self, gitlab_workflow: GitLabWorkflow, http_client: Mock, checkpoint: Checkpoint
     ) -> None:
         """A loop save that names a row, whose POST fails, so GitLab may or may not hold it."""
+        await _admitted(gitlab_workflow)
         parent_id = empty_checkpoint()["id"]
         parent: RunnableConfig = {
             "configurable": {
@@ -9546,6 +9636,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
         checkpoint_metadata,
         compressed_checkpoint_data,
     ):
+        await _admitted(gitlab_workflow)
         saved = checkpoint_data[0]["checkpoint"]
         http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
         await gitlab_workflow.aput(self._CONFIG, saved, checkpoint_metadata, {})
@@ -9574,6 +9665,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
     async def test_a_save_with_no_answer_that_gitlab_lacks_is_looked_for_on_the_newest_page_only(
         self, gitlab_workflow, http_client, checkpoint_metadata
     ):
+        await _admitted(gitlab_workflow)
         saved = empty_checkpoint()
         http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
         await gitlab_workflow.aput(self._CONFIG, saved, checkpoint_metadata, {})
@@ -9607,6 +9699,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
     async def test_with_incremental_checkpoints_a_newer_stored_save_replaces_an_older_save_with_no_answer(
         self, incremental_enabled, gitlab_workflow, http_client, checkpoint_data
     ):
+        await _admitted(gitlab_workflow)
         older = empty_checkpoint()
         await self._a_save_that_names_a_row_and_gets_no_answer(
             gitlab_workflow, http_client, older
@@ -9651,6 +9744,7 @@ class TestTheLatestCheckpointOfARunThatSaved:
     async def test_a_saved_latest_that_the_listing_does_not_have_raises(
         self, gitlab_workflow, http_client, checkpoint_data, checkpoint_metadata
     ):
+        await _admitted(gitlab_workflow)
         checkpoint = checkpoint_data[0]["checkpoint"]
         http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
         await gitlab_workflow.aput(self._CONFIG, checkpoint, checkpoint_metadata, {})
@@ -9759,7 +9853,7 @@ class _RequestsWithAMailbox:
         self.saver: Any = None
         self.compiled: Any = None
 
-    def prepare(
+    async def prepare(
         self,
         *,
         report_rows: bool = True,
@@ -9767,7 +9861,7 @@ class _RequestsWithAMailbox:
     ) -> RunInbox:
         """Make the saver and the inbox of the next request, and tell the saver which rows each task claimed."""
         self.rails.begin_request()
-        self.saver = gitlab_savers(self.rails, on_session_stopped)()
+        self.saver = await gitlab_savers(self.rails, on_session_stopped)()
         self.compiled = self._graph.compile(checkpointer=self.saver)
         inbox = RunInbox()
         for row in self.rails.queued():
@@ -9792,7 +9886,7 @@ class _RequestsWithAMailbox:
         **run: Any,
     ) -> dict[str, Any]:
         if inbox is None:
-            inbox = self.prepare()
+            inbox = await self.prepare()
         self.rails.begin_request(faults, holds)
         return await self.compiled.ainvoke(
             graph_input, self._CONFIG, context=inbox, **run
@@ -9862,7 +9956,7 @@ class TestASaveNamesTheMailboxMessagesItsCheckpointHolds:
         on_session_stopped = Mock()
         await flow.request(
             {"notes": []},
-            inbox=flow.prepare(
+            inbox=await flow.prepare(
                 report_rows=False, on_session_stopped=on_session_stopped
             ),
         )
@@ -9941,7 +10035,7 @@ class TestASaveNamesTheMailboxMessagesItsCheckpointHolds:
         message = mailbox_rails.queue(_MESSAGE)
         flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
         on_session_stopped = Mock()
-        inbox = flow.prepare(on_session_stopped=on_session_stopped)
+        inbox = await flow.prepare(on_session_stopped=on_session_stopped)
         post = mailbox_rails.apost
         calls = 0
 
@@ -9967,7 +10061,7 @@ class TestASaveNamesTheMailboxMessagesItsCheckpointHolds:
     ):
         message = mailbox_rails.queue(_MESSAGE)
         flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
-        inbox = flow.prepare()
+        inbox = await flow.prepare()
         monkeypatch.setattr(
             flow.saver,
             "_flush_deferred_statuses",
@@ -10070,7 +10164,7 @@ class TestWhatTheMailboxLedgerRestsOn:
     ):
         mailbox_rails.queue(_MESSAGE)
         flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
-        inbox = flow.prepare()
+        inbox = await flow.prepare()
         put_writes = flow.saver.aput_writes
 
         async def yields_first(*args: Any, **kwargs: Any) -> None:
@@ -10219,7 +10313,7 @@ class TestASaveThatGitLabRefuses:
             assert run is not None
             run.cancel(AIO_CANCEL_STOP_WORKFLOW_REQUEST)
 
-        inbox = flow.prepare(on_session_stopped=on_session_stopped)
+        inbox = await flow.prepare(on_session_stopped=on_session_stopped)
         # The stop comes after the run listed the message and before the save that names it.
         rails.hand_back(message)
         run = asyncio.ensure_future(flow.request({"notes": []}, inbox=inbox))
@@ -10270,7 +10364,9 @@ class TestASaveThatGitLabRefuses:
         self, mailbox_rails: MailboxRails, monkeypatch: pytest.MonkeyPatch
     ):
         on_session_stopped = Mock()
-        saver = cast(GitLabWorkflow, gitlab_savers(mailbox_rails, on_session_stopped)())
+        saver = cast(
+            GitLabWorkflow, await gitlab_savers(mailbox_rails, on_session_stopped)()
+        )
         monkeypatch.setattr(
             mailbox_rails,
             "apost",
@@ -10289,7 +10385,7 @@ class TestASaveThatGitLabRefuses:
     ):
         message = mailbox_rails.queue(_MESSAGE)
         flow = _RequestsWithAMailbox(_claims_and_renders(), mailbox_rails)
-        inbox = flow.prepare()
+        inbox = await flow.prepare()
         mailbox_rails.hand_back(message)
 
         with pytest.raises(CheckpointRefusedError):
@@ -10326,6 +10422,7 @@ async def test_a_refusal_during_the_run_tracks_the_rule_and_no_path_or_model(
     """A refusal that ends a run part way is tracked as a failure by its rule: never the level's path nor the model."""
     gitlab_workflow._internal_event_client = internal_event_client
     gitlab_workflow._status_handler = AsyncMock()
+    await _admitted(gitlab_workflow)
 
     await gitlab_workflow.__aexit__(TraceableException, TraceableException(inner), None)
 
@@ -10379,11 +10476,11 @@ class TestWhatTheTipOfAStoppedTurnHolds:
         """A turn that stopped before its first node left this at the tip, with the turn's input still queued."""
         rails = rails_class()
         queued = {"status": "execution", "ui_chat_log": ["the stopped message"]}
-        await gitlab_savers(rails)().aput(
+        await (await gitlab_savers(rails)()).aput(
             *self._save("input", status="idle", __start__=queued)
         )
 
-        tip = await gitlab_savers(rails)().aget_tuple(self._CONFIG)
+        tip = await (await gitlab_savers(rails)()).aget_tuple(self._CONFIG)
 
         assert tip is not None
         assert tip.metadata["source"] == "input"
@@ -10400,15 +10497,15 @@ class TestWhatTheTipOfAStoppedTurnHolds:
     ):
         """A recovery's status is a write until its first step is saved, so the tip still holds the stopped status."""
         rails = rails_class()
-        saved = await gitlab_savers(rails)().aput(
+        saved = await (await gitlab_savers(rails)()).aput(
             *self._save("loop", status="execution")
         )
 
-        await gitlab_savers(rails)().aput_writes(
+        await (await gitlab_savers(rails)()).aput_writes(
             saved, [("status", WorkflowStatusEnum.RECOVERY.value)], "task-1"
         )
 
-        tip = await gitlab_savers(rails)().aget_tuple(self._CONFIG)
+        tip = await (await gitlab_savers(rails)()).aget_tuple(self._CONFIG)
         assert tip is not None
         assert not tip.pending_writes
         assert tip.checkpoint["channel_values"]["status"] == "execution"
@@ -10554,6 +10651,7 @@ class TestRestoreTheStatusAResumeFound:
     async def test_a_clean_exit_restores_it_only_if_a_step_paused_again_in_the_request(
         self, gitlab_workflow, internal_event_client, paused_again: bool
     ):
+        await _admitted(gitlab_workflow)
         gitlab_workflow._internal_event_client = internal_event_client
         update_status = await self._found(
             gitlab_workflow, WorkflowStatusEnum.TOOL_CALL_APPROVAL_REQUIRED
@@ -10622,12 +10720,12 @@ class TestRestoreTheStatusAResumeFound:
         config: RunnableConfig = {"configurable": {"thread_id": "1"}}
         rails = rails_class()
         savers = gitlab_savers(rails)
-        await _a_flow_whose_subagent_waits(savers()).ainvoke(
+        await _a_flow_whose_subagent_waits(await savers()).ainvoke(
             {}, config, context=RunInbox()
         )
         sent_before = len(rails.status_events)
 
-        later_request = cast(GitLabWorkflow, savers())
+        later_request = unentered_gitlab_workflow(rails)
         later_request._workflow_config["workflow_status"] = (
             "tool_call_approval_required"
         )
@@ -10641,3 +10739,531 @@ class TestRestoreTheStatusAResumeFound:
             "resume",
             "require_tool_call_approval",
         ]
+
+
+_DROP = WorkflowStatusEventEnum.DROP.value
+_STOP = WorkflowStatusEventEnum.STOP.value
+# A run that never started is a rejection, so a failure or a cancellation before admission is tracked as one.
+_REJECT = EventEnum.WORKFLOW_REJECT.value
+
+
+class _OneNodeState(TypedDict):
+    done: bool
+
+
+class TestTheEntryStatusIsSentOnceTheRunIsAdmitted:
+    """With ``dap_send_entry_status_on_admission``, Rails hears an entry's status event only once the flow admits the
+    run (``GitLabWorkflow.admit``).
+
+    An entry the flow refuses, or a run that ends before it is admitted, leaves Rails as it found it.
+    """
+
+    @pytest.fixture(autouse=True, name="flag_on")
+    def flag_on_fixture(self):
+        current_feature_flag_context.set(
+            {FeatureFlag.DAP_SEND_ENTRY_STATUS_ON_ADMISSION.value}
+        )
+
+    @pytest.fixture(name="stopped_session")
+    def stopped_session_fixture(
+        self,
+        http_client,
+        workflow_id,
+        workflow_type,
+        workflow_config,
+        internal_event_client,
+    ) -> GitLabWorkflow:
+        """A session the user stopped, so the entry is a stop-recovery, which Rails records as a ``retry``."""
+        workflow_config["workflow_status"] = "stopped"
+        workflow_config["first_checkpoint"] = {"checkpoint": "{}"}
+        http_client.apatch.return_value = GitLabHttpResponse(status_code=200, body={})
+        session = GitLabWorkflow(
+            http_client, workflow_id, workflow_type, workflow_config
+        )
+        session._internal_event_client = internal_event_client
+        session._status_handler = AsyncMock()
+        return session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "enabled_flags,sent_on_entry",
+        [
+            ({FeatureFlag.DAP_SEND_ENTRY_STATUS_ON_ADMISSION.value}, []),
+            (set(), [WorkflowStatusEventEnum.RETRY.value]),
+        ],
+        ids=["sent_on_admission", "sent_on_entry"],
+    )
+    async def test_the_entry_event_is_sent_and_tracked_once(
+        self,
+        stopped_session,
+        workflow_id,
+        internal_event_client,
+        enabled_flags,
+        sent_on_entry,
+    ):
+        """Rails hears the entry once: on admission with the flag, and on entry without it, as before the flag."""
+        current_feature_flag_context.set(enabled_flags)
+        update_status = stopped_session._status_handler.update_workflow_status
+
+        async with stopped_session:
+            assert [c.args[1] for c in update_status.await_args_list] == sent_on_entry
+
+            await stopped_session.admit()
+            await stopped_session.admit()
+
+            update_status.assert_awaited_once_with(
+                workflow_id, WorkflowStatusEventEnum.RETRY.value
+            )
+            assert [
+                c.kwargs["event_name"]
+                for c in internal_event_client.track_event.call_args_list
+            ] == [EventEnum.WORKFLOW_RETRY.value]
+
+    @staticmethod
+    async def _save(session, checkpoint_data, checkpoint_metadata) -> None:
+        config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
+        await session.aput(
+            config,
+            checkpoint_data[0]["checkpoint"],
+            checkpoint_metadata,
+            ChannelVersions(),
+        )
+
+    @staticmethod
+    async def _write(session) -> None:
+        config = {"configurable": {"checkpoint_id": "parent-checkpoint"}}
+        await session.aput_writes(
+            config, [("status", WorkflowStatusEnum.EXECUTION.value)], "task-1"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_run_writes_to_the_session_only_once_it_is_admitted(
+        self, stopped_session, http_client, checkpoint_data, checkpoint_metadata
+    ):
+        """Rails hasn't heard the entry of a run that wasn't admitted, so the run may not move the session's tip."""
+        http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+
+        async with stopped_session:
+            with pytest.raises(RunNotAdmittedError):
+                await self._save(stopped_session, checkpoint_data, checkpoint_metadata)
+            with pytest.raises(RunNotAdmittedError):
+                await self._write(stopped_session)
+            http_client.apost.assert_not_awaited()
+
+            await stopped_session.admit()
+            await self._save(stopped_session, checkpoint_data, checkpoint_metadata)
+
+        http_client.apost.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_state_update_of_a_run_that_was_never_admitted_stores_nothing(self):
+        """A failure handler writes the error through ``aupdate_state``, which LangGraph saves with ``aput``."""
+        rails = InMemoryRails()
+        config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+
+        def one_node_graph(saver: BaseCheckpointSaver) -> Any:
+            graph = StateGraph(_OneNodeState)
+            graph.add_node("step", lambda _: {"done": True})
+            graph.add_edge(START, "step")
+            graph.add_edge("step", END)
+            return graph.compile(checkpointer=saver)
+
+        current_feature_flag_context.set(set())
+        async with unentered_gitlab_workflow(rails) as saver:
+            await one_node_graph(saver).ainvoke({"done": False}, config)
+        stored = rails.stored()
+
+        current_feature_flag_context.set(
+            {FeatureFlag.DAP_SEND_ENTRY_STATUS_ON_ADMISSION.value}
+        )
+        async with unentered_gitlab_workflow(rails) as saver:
+            with pytest.raises(RunNotAdmittedError):
+                await one_node_graph(saver).aupdate_state(config, {"done": False})
+
+        assert rails.stored() == stored
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error,tracked,sent",
+        [
+            (
+                UnsupportedStatusEvent("refused by Rails"),
+                [EventEnum.WORKFLOW_REJECT.value],
+                [WorkflowStatusEventEnum.RETRY.value],
+            ),
+            (
+                ForbiddenStatusEvent("forbidden by Rails", "retry"),
+                [EventEnum.WORKFLOW_REJECT.value],
+                [WorkflowStatusEventEnum.RETRY.value],
+            ),
+            (
+                SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
+                [],
+                [WorkflowStatusEventEnum.RETRY.value],
+            ),
+            (
+                RuntimeError("Failed to update workflow with 'retry' status: 503"),
+                [_REJECT],
+                [WorkflowStatusEventEnum.RETRY.value, _DROP],
+            ),
+            (
+                CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
+                [_REJECT],
+                [WorkflowStatusEventEnum.RETRY.value, _STOP],
+            ),
+        ],
+        ids=[
+            "rails_refused_the_transition",
+            "rails_forbade_the_transition",
+            "rails_already_stopped_the_session",
+            "the_send_failed",
+            "the_user_stopped_during_the_send",
+        ],
+    )
+    async def test_a_failed_admission_drops_the_session_only_when_rails_may_have_recorded_the_event(
+        self, stopped_session, workflow_id, internal_event_client, error, tracked, sent
+    ):
+        """A Rails refusal is a definite answer, so nothing more is sent.
+
+        Any other failure to send doesn't prove that Rails missed the event, so a best-effort DROP follows, as on entry.
+        """
+        stopped_session._status_handler.update_workflow_status.side_effect = [
+            error,
+            None,
+        ]
+
+        with pytest.raises(type(error)):
+            async with stopped_session:
+                await stopped_session.admit()
+
+        assert (
+            stopped_session._status_handler.update_workflow_status.await_args_list
+            == [call(workflow_id, event) for event in sent]
+        )
+        assert [
+            tracked_call.kwargs["event_name"]
+            for tracked_call in internal_event_client.track_event.call_args_list
+        ] == tracked
+
+    @staticmethod
+    async def _end_before_admission(
+        session: GitLabWorkflow, error: Optional[BaseException]
+    ) -> None:
+        """Enter `session` and end it with `error`, or cleanly with None, before the flow admits the run."""
+        if error is None:
+            async with session:
+                return
+        with pytest.raises(type(error)):
+            async with session:
+                raise error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "workflow_status,error,sent,tracked",
+        [
+            ("stopped", None, [], []),
+            ("stopped", InvalidRequestException("refused"), [], []),
+            ("stopped", RuntimeError("compile failed"), [], [_REJECT]),
+            (
+                "stopped",
+                CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
+                [],
+                [_REJECT],
+            ),
+            ("failed", CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST), [], [_REJECT]),
+            ("stopped", CancelledError(), [], [_REJECT]),
+            ("input_required", RuntimeError("fetch"), [], [_REJECT]),
+            ("created", ValueError("bad JSON"), [_DROP], [_REJECT]),
+            ("running", RuntimeError("fetch"), [_DROP], [_REJECT]),
+            ("created", InvalidRequestException("refused"), [], []),
+            ("running", InvalidRequestException("refused"), [], []),
+            (
+                "created",
+                CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
+                [_STOP],
+                [_REJECT],
+            ),
+            (
+                "running",
+                CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
+                [_STOP],
+                [_REJECT],
+            ),
+            (
+                "input_required",
+                CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
+                [_STOP],
+                [_REJECT],
+            ),
+            (
+                "idle",
+                CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST),
+                [_STOP],
+                [_REJECT],
+            ),
+            (
+                "input_required",
+                CancelledError(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST),
+                [],
+                [_REJECT],
+            ),
+            (
+                "created",
+                CancelledError(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST),
+                [_DROP],
+                [_REJECT],
+            ),
+            (
+                "running",
+                CancelledError("Client-side streaming has been closed."),
+                [_DROP],
+                [_REJECT],
+            ),
+        ],
+        ids=[
+            "the_run_ended",
+            "the_flow_refused_the_entry",
+            "the_run_failed",
+            "the_user_stopped_the_run",
+            "the_user_stopped_a_failed_session",
+            "the_run_was_cancelled",
+            "a_reply_failed",
+            "a_first_entry_failed",
+            "a_reconnect_failed",
+            "the_flow_refused_a_first_entry",
+            "the_flow_refused_a_reconnect",
+            "the_user_stopped_a_first_entry",
+            "the_user_stopped_a_reconnect",
+            "the_user_stopped_a_reply",
+            "the_user_stopped_a_new_turn",
+            "the_infrastructure_stopped_a_reply",
+            "the_infrastructure_stopped_a_first_entry",
+            "the_client_left_a_reconnect",
+        ],
+    )
+    async def test_a_run_that_ends_before_it_is_admitted_sends_a_user_stop_and_cleans_up_a_session_that_waits_on_a_run(
+        self,
+        http_client,
+        workflow_id,
+        workflow_type,
+        workflow_config,
+        internal_event_client,
+        workflow_status,
+        error,
+        sent,
+        tracked,
+    ):
+        """Nothing ran, so Rails is left as the entry found it: no reconcile, and no status event but two.
+
+        Rails hears about a user stop only if DWS sends it, so a stop is sent from every status Rails takes one from.
+        Only a run clears `created` and `running`, so any other failure or cancellation drops a session that Rails
+        holds in either. A reconnect isn't guaranteed, so it would otherwise wait for the stuck-session cleanup. Every
+        ending but a refused entry is tracked as a rejection.
+        """
+        workflow_config["workflow_status"] = workflow_status
+        workflow_config["first_checkpoint"] = (
+            None if workflow_status == "created" else {"checkpoint": "{}"}
+        )
+        session = GitLabWorkflow(
+            http_client, workflow_id, workflow_type, workflow_config
+        )
+        session._internal_event_client = internal_event_client
+        session._status_handler = AsyncMock()
+
+        await self._end_before_admission(session, error)
+
+        assert [
+            c.args[1]
+            for c in session._status_handler.update_workflow_status.await_args_list
+        ] == sent
+        session._status_handler.get_workflow_status.assert_not_awaited()
+        assert [
+            c.kwargs["event_name"]
+            for c in internal_event_client.track_event.call_args_list
+        ] == tracked
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cancel_message,drop_kwargs",
+        [
+            (
+                AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
+                {"drop_reason": BOUNDARY_TOKEN_EXPIRED_DROP_REASON},
+            ),
+            (AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST, {}),
+        ],
+        ids=["the_boundary_token_expired", "the_infrastructure_stopped"],
+    )
+    async def test_a_drop_on_a_cancellation_before_admission_keeps_the_token_expiry_reason(
+        self, stopped_session, workflow_id, cancel_message, drop_kwargs
+    ):
+        """Rails shows the cause of a drop, so a token that expired before admission names it, as after admission."""
+        stopped_session._workflow_config["workflow_status"] = "running"
+
+        await self._end_before_admission(
+            stopped_session, CancelledError(cancel_message)
+        )
+
+        update = stopped_session._status_handler.update_workflow_status
+        update.assert_awaited_once_with(workflow_id, _DROP, **drop_kwargs)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cancel_message,made_a_call,billed",
+        [
+            (AIO_CANCEL_STOP_WORKFLOW_REQUEST, True, True),
+            (AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST, True, True),
+            (AIO_CANCEL_STOP_WORKFLOW_REQUEST, False, False),
+            (AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST, False, False),
+            (AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED, True, False),
+        ],
+        ids=[
+            "a_user_stop_after_a_call",
+            "an_infrastructure_stop_after_a_call",
+            "a_user_stop_with_no_call",
+            "an_infrastructure_stop_with_no_call",
+            "a_token_expiry_after_a_call",
+        ],
+    )
+    async def test_a_stop_before_admission_bills_the_calls_the_run_already_made(
+        self,
+        stopped_session,
+        billing_event_service,
+        billing_event_client,
+        mock_user,
+        mock_llm_operations,
+        cancel_message,
+        made_a_call,
+        billed,
+    ):
+        """Model routing makes an LLM call before admission, and a stop bills the calls a run made, as it does after."""
+        current_user.set(mock_user)
+        stopped_session._billing_event_service = billing_event_service
+
+        with pytest.raises(CancelledError):
+            async with stopped_session:
+                # Entering the run reset its operations, so the call routing made is recorded inside it.
+                llm_operations.set(mock_llm_operations if made_a_call else [])
+                raise CancelledError(cancel_message)
+
+        # record_emitted fires on every billing attempt, so it also catches an empty attempt for a run with no call.
+        assert billing_event_client.record_emitted.called is billed
+        assert billing_event_client.send_billing_event.called is billed
+
+    @pytest.mark.asyncio
+    async def test_a_failure_before_admission_is_a_rejection_that_keeps_its_reason(
+        self, stopped_session, workflow_id, internal_event_client
+    ):
+        """No start was tracked for the run, so it isn't a failure, but the reason stays to investigate a spike."""
+        error = RuntimeError("catalog fetch failed")
+
+        await self._end_before_admission(stopped_session, error)
+
+        tracked = internal_event_client.track_event.call_args.kwargs
+        assert tracked["event_name"] == _REJECT
+        properties = tracked["additional_properties"]
+        assert properties.label == EventLabelEnum.WORKFLOW_REJECT_LABEL.value
+        assert properties.property == repr(error)
+        assert properties.value == workflow_id
+        assert properties.extra["error_type"] == "RuntimeError"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error,reason",
+        [
+            (
+                RuntimeError("x" * (PROPERTY_MAX_LENGTH + 100)),
+                repr(RuntimeError("x" * (PROPERTY_MAX_LENGTH + 100)))[
+                    :PROPERTY_MAX_LENGTH
+                ],
+            ),
+            (
+                CancelledError(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST),
+                repr(CancelledError(AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST)),
+            ),
+            (_LEAK_REFUSAL, "boundary.model"),
+            (_notifiable_refusal(), "boundary.model"),
+        ],
+        ids=[
+            "a_failure_with_a_long_message",
+            "an_infrastructure_stop",
+            "a_model_boundary_refusal",
+            "a_notified_model_boundary_refusal",
+        ],
+    )
+    async def test_a_rejection_before_admission_keeps_a_reason_safe_to_track(
+        self, stopped_session, internal_event_client, error, reason
+    ):
+        """The reason is truncated, and a model boundary refusal is tracked by its rule alone, as after admission.
+
+        A cancellation keeps its cancel message, which tells a user stop from an infrastructure stop.
+        """
+        await self._end_before_admission(stopped_session, error)
+
+        properties = internal_event_client.track_event.call_args.kwargs[
+            "additional_properties"
+        ]
+        assert properties.property == reason
+        assert properties.extra["error_type"] == type(error).__name__
+        assert "acme" not in repr(properties)
+        assert "Claude Haiku" not in repr(properties)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "drop_error",
+        [
+            SessionAlreadyStopped(WorkflowStatusEventEnum.DROP, "already stopped"),
+            RuntimeError("503 from Rails"),
+        ],
+        ids=["already_stopped", "rails_error"],
+    )
+    async def test_a_failed_pre_admission_drop_does_not_mask_the_failure(
+        self,
+        http_client,
+        workflow_id,
+        workflow_type,
+        workflow_config,
+        internal_event_client,
+        drop_error,
+    ):
+        """If the best-effort `drop` doesn't land, the run still ends with its own failure."""
+        http_client.apatch.return_value = GitLabHttpResponse(status_code=200, body={})
+        session = GitLabWorkflow(
+            http_client, workflow_id, workflow_type, workflow_config
+        )
+        session._internal_event_client = internal_event_client
+        session._status_handler = AsyncMock()
+        session._status_handler.update_workflow_status = AsyncMock(
+            side_effect=drop_error
+        )
+
+        with pytest.raises(ValueError, match="bad input JSON"):
+            async with session:
+                raise ValueError("bad input JSON")
+
+        session._status_handler.update_workflow_status.assert_awaited_once_with(
+            workflow_id, WorkflowStatusEventEnum.DROP.value
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error,audit_status",
+        [
+            (None, "success"),
+            (InvalidRequestException("refused"), "failure"),
+            (CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST), "stopped"),
+        ],
+    )
+    async def test_a_run_that_ends_before_it_is_admitted_closes_its_audit_session(
+        self, stopped_session, error, audit_status
+    ):
+        """The run config opened the audit session, so it is closed whether or not the run was admitted."""
+        collector = Mock()
+        with patch(
+            "duo_workflow_service.checkpointer.gitlab_workflow.get_audit_collector",
+            return_value=collector,
+        ):
+            await self._end_before_admission(stopped_session, error)
+
+        collector.capture.assert_called_once()
+        assert collector.capture.call_args.args[0].status == audit_status

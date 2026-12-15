@@ -1328,7 +1328,8 @@ class AbstractWorkflow(ABC):
                 compiled_graph = await asyncio.to_thread(
                     self._compile, goal, tools_registry, checkpointer
                 )
-                invocation = await self._resolve_graph_invocation(
+                invocation = await self._admitted_invocation(
+                    checkpointer,
                     compiled_graph=compiled_graph,
                     # A flow derives its limit from the graph, so it is known only after compile.
                     graph_config={
@@ -1665,6 +1666,20 @@ class AbstractWorkflow(ABC):
                 self._internal_event_client,
                 source_type=self._workflow_config.get("source_type"),
             )
+
+    async def _admitted_invocation(
+        self, checkpointer: BaseCheckpointSaver, **resolve_kwargs: Any
+    ) -> GraphInvocation:
+        """Resolve how the graph is invoked, then admit the run, so Rails hears the entry's status event only now.
+
+        An entry the flow refuses raises while it is resolved, so it is never admitted and Rails is left as it was. The
+        offline saver has nothing to send. Without ``dap_send_entry_status_on_admission`` the checkpointer admitted the
+        run on entry, and this sends nothing.
+        """
+        invocation = await self._resolve_graph_invocation(**resolve_kwargs)
+        if admit := getattr(checkpointer, "admit", None):
+            await admit()
+        return invocation
 
     async def _resolve_graph_invocation(
         self,

@@ -8735,14 +8735,23 @@ async def test_execute_workflow_denies_checkpoint_resume_on_restricted_model(
     """
     http_client = AsyncMock()
     http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+    http_client.apatch.return_value = GitLabHttpResponse(status_code=200, body={})
     checkpointer = GitLabWorkflow(
         http_client,
         "123",
         MagicMock(),
-        {"incremental_checkpoints_enabled": False},
+        {
+            "incremental_checkpoints_enabled": False,
+            "archived": False,
+            "workflow_status": "created",
+            "first_checkpoint": None,
+        },
         internal_event_client=MagicMock(),
         billing_event_service=MagicMock(),
     )
+    # The run that saved the checkpoint was admitted, as `AbstractWorkflow` admits it before the graph runs.
+    await checkpointer.__aenter__()
+    await checkpointer.admit()
     token = current_model_metadata_context.set(
         ModelMetadata(
             provider="gitlab",

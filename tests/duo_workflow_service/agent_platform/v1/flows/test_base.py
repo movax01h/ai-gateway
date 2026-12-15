@@ -88,6 +88,7 @@ from duo_workflow_service.errors.typing import (
     CheckpointFetchError,
     EnvelopeVersionMismatchException,
     InvalidRequestException,
+    RunNotAdmittedError,
 )
 from duo_workflow_service.gitlab.gitlab_api import Namespace
 from duo_workflow_service.gitlab.gitlab_instance_info_service import GitLabInstanceInfo
@@ -2211,6 +2212,28 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         )
 
     @pytest.mark.asyncio
+    async def test_handle_workflow_failure_of_a_run_that_was_never_admitted_logs_no_warning(
+        self, flow_instance
+    ):
+        """The checkpointer refuses the write of a run that was never admitted, which is expected, not a failed save."""
+        notifier = MagicMock()
+        notifier.ui_chat_log = []
+        flow_instance.checkpoint_notifier = notifier
+
+        graph = AsyncMock()
+        graph.aupdate_state.side_effect = RunNotAdmittedError("never admitted")
+
+        flow_instance.log = MagicMock()
+
+        await flow_instance._handle_workflow_failure(RuntimeError("boom"), graph, {})
+
+        flow_instance.log.warning.assert_not_called()
+        flow_instance.log.info.assert_called_once_with(
+            "Error not persisted to ui_chat_log: the run was never admitted",
+            workflow_id="test-workflow-123",
+        )
+
+    @pytest.mark.asyncio
     async def test_handle_workflow_failure_notifiable_agent_exception_surfaces_ui_message(
         self, flow_instance
     ):
@@ -3189,6 +3212,8 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             WorkflowStatusEventEnum.STOP_RECOVERY
         )
         non_gitlab_checkpointer.aget_tuple = AsyncMock(return_value=None)
+        # Like `MemorySaver`, it has no entry status event to send once the run is admitted.
+        del non_gitlab_checkpointer.admit
         mock_gitlab_workflow = AsyncMock()
         mock_gitlab_workflow.__aenter__ = AsyncMock(
             return_value=non_gitlab_checkpointer
