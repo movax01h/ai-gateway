@@ -172,18 +172,6 @@ See the [service overview dashboard](https://dashboards.gitlab.net/d/runway-serv
 
 Note that while the runway pods are running in the `gitlab-runway-production` GCP project, all Vertex API calls target the `gitlab-ai-framework-prod` GCP project for isolation purposes. This project is managed [through terraform](https://ops.gitlab.net/gitlab-com/gl-infra/config-mgmt/-/tree/main/environments/ai-framework-prod?ref_type=heads). Monitoring for those calls is provided through [stackdriver-exporter](https://gitlab.com/gitlab-com/gl-infra/k8s-workloads/gitlab-helmfiles/-/tree/master/releases/stackdriver-exporter/ai-framework?ref_type=heads).
 
-### For staging-ref
-
-For [staging-ref](https://staging-ref.gitlab.com/) environment, the deployment is powered by [Runway](https://about.gitlab.com/handbook/engineering/infrastructure/platforms/tools/runway/), and is named as `ai-gateway-custom`.
-
-The deployment for staging-ref differs from other production environments in both its nature and configuration. This deployment specifically powers Code Suggestions and Duo Chat when using Custom Models, and may use a different set of secret variables compared to other production deployments. The Group Custom Models team (`#g_custom_models` on Slack) is responsible for managing changes to deployments in this environment and maintains ownership of it.
-
-Important MRs:
-
-- [Enabling runway deployments for Custom Models as `ai-gateway-custom`](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/merge_requests/1407)
-- [Using the `ai-gateway-custom`'s URL as the AI Gateway endpoint for staging-ref](https://gitlab.com/gitlab-org/quality/gitlab-environment-toolkit-configs/staging-ref/-/merge_requests/190)
-- [Add `ai-gateway-custom` to Runway Provisioner](https://gitlab.com/gitlab-com/gl-infra/platform/runway/provisioner/-/merge_requests/399)
-
 For more information and assistance, please check out:
 
 - [Runway - Handbook](https://about.gitlab.com/handbook/engineering/infrastructure/platforms/tools/runway/).

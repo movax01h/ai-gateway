@@ -100,8 +100,6 @@ Exceptions:
 - Duo Workflow Service on EKS staging reads `gitlab-ai-framework-dev` but uses the production fallback value from
   `default-values.yaml`. When you bump that value, make sure the data store also exists in
   `gitlab-ai-framework-dev`, or override the value in `.runway/duo-workflow-svc-eks/eks-service-staging.yaml`.
-- `ai-gateway-custom` runs the self-hosted image with `AIGW_CUSTOM_MODELS__ENABLED=true`. It searches a local SQLite
-  index instead of Vertex AI Search, so it does not use the fallback version.
 
 ### Run locally
 
