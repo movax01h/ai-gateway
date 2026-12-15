@@ -1722,6 +1722,20 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         schema = flow._flow_schema_registry.get("verdict", "")
         assert "approved" in schema.model_fields
 
+    def test_an_old_format_flow_registers_item_prompts_that_render_the_goal(
+        self, flow_instance
+    ):
+        """A flow on the old format gets no inbox, so the prompts shipped for its items still render `goal`."""
+        registered = flow_instance._flow_prompt_registry._raw_prompt_data
+
+        assert {
+            registered[prompt_id]["prompt_template"]["user"]
+            for prompt_id in (
+                "workspace_agent_template_prompt",
+                "ai-catalog_agent_prompt",
+            )
+        } == {"{{ goal }}"}
+
     def test_registry_flow_id_comes_from_the_registry_load(
         self, flow_instance, sample_flow_config
     ):

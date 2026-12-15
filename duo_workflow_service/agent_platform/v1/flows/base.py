@@ -339,8 +339,11 @@ class Flow(AbstractWorkflow):
         # Prompts the platform ships for catalog items, registered for every flow so a
         # flow includes items without declaring anything for them. Registered after the
         # flow's own, so one of these cannot be shadowed; overriding them is a later
-        # phase.
-        for catalog_prompt in default_prompts():
+        # phase. Written in the flow's own format, so an item on a `template` flow gets
+        # its delegation as a message.
+        for catalog_prompt in default_prompts(
+            renders_messages=self._delivers_through_inbox()
+        ):
             prompt_registry.register_prompt(
                 prompt_id=catalog_prompt.prompt_id,
                 prompt_data=catalog_prompt.to_prompt_data(),

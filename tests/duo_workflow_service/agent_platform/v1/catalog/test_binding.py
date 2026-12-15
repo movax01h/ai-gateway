@@ -563,7 +563,7 @@ class TestBindCatalogItems:
         subagent = _by_name(expanded)[_catalog_name("tester")]
 
         assert subagent["inputs"] == [
-            {"from": "context:goal", "as": "goal"},
+            {"from": "context:goal", "as": "goal", "optional": True},
             {"from": "You are a specialist.", "as": "item_prompt", "literal": True},
         ]
 

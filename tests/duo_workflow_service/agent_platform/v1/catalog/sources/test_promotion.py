@@ -1,5 +1,6 @@
 import pytest
 
+from ai_gateway.prompts.config.base import is_legacy_prompt
 from duo_workflow_service.agent_platform.v1.catalog.sources.promotion import (
     ITEM_PROMPT_VARIABLE,
     AgentComponentTemplate,
@@ -35,10 +36,11 @@ class TestTheDefaultTemplate:
         """A subagent reads nothing else from state; its own prompt is injected per item.
 
         Declared even though ``bind_to_supervisor`` later swaps it, because prompt-variable coverage is
-        checked at construction.
+        checked at construction. Optional, because only the old prompt format renders it: a prompt on ``template``
+        gets the delegation as a message.
         """
         assert AgentComponentTemplate.default(_PROMPT_ID).inputs == [
-            {"from": "context:goal", "as": "goal"}
+            {"from": "context:goal", "as": "goal", "optional": True}
         ]
 
     def test_it_leaves_tool_approval_to_the_claimant(self):
@@ -237,14 +239,33 @@ class TestSynthesizedAgentConfig:
 
 class TestItemPromptConfig:
     def test_each_call_returns_a_fresh_prompt(self):
-        first = item_prompt_config(_PROMPT_ID, "Workspace Agent")
+        first = item_prompt_config(
+            _PROMPT_ID, "Workspace Agent", renders_messages=False
+        )
 
-        assert item_prompt_config(_PROMPT_ID, "Workspace Agent") is not first
+        assert (
+            item_prompt_config(_PROMPT_ID, "Workspace Agent", renders_messages=False)
+            is not first
+        )
 
     def test_it_reads_the_item_prompt_and_the_goal(self):
-        prompt = item_prompt_config(_PROMPT_ID, "Workspace Agent")
+        prompt = item_prompt_config(
+            _PROMPT_ID, "Workspace Agent", renders_messages=False
+        )
 
         assert prompt.prompt_id == _PROMPT_ID
         assert prompt.name == "Workspace Agent"
         assert ITEM_PROMPT_VARIABLE in prompt.prompt_template["system"]
         assert "goal" in prompt.prompt_template["user"]
+
+    def test_a_prompt_that_renders_messages_reads_the_item_prompt_and_no_goal(self):
+        """The delegation reaches it as a message, which the platform's default ``message`` block renders."""
+        prompt = item_prompt_config(
+            _PROMPT_ID, "Workspace Agent", renders_messages=True
+        )
+
+        assert prompt.prompt_id == _PROMPT_ID
+        assert prompt.name == "Workspace Agent"
+        assert not is_legacy_prompt(prompt)
+        assert prompt.template.system_texts == (f"{{{{ {ITEM_PROMPT_VARIABLE} }}}}",)
+        assert prompt.template.message is None
