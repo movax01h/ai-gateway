@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from gitlab_cloud_connector import CloudConnectorUser, CompositeProvider, UserClaims
 from jose import jwt
 from jose.backends.base import Key
+from structlog.testing import capture_logs
 
 from ai_gateway.api.v1 import api_router
 from ai_gateway.config import get_config
@@ -692,18 +693,25 @@ class TestUserAccessTokenJwtGenerationFailed:
         }
 
     def test_user_access_token_jwt_generation_failed(self, mock_client: TestClient):
-        response = mock_client.post(
-            "/code/user_access_token",
-            headers={
-                "X-Gitlab-Global-User-Id": GLOBAL_USER_ID,
-                "Authorization": "Bearer 12345",
-                "X-Gitlab-Authentication-Type": "oidc",
-                "X-Gitlab-Instance-Id": "1234",
-                "X-Gitlab-Realm": "self-managed",
-            },
-        )
+        with capture_logs() as cap_logs:
+            response = mock_client.post(
+                "/code/user_access_token",
+                headers={
+                    "X-Gitlab-Global-User-Id": GLOBAL_USER_ID,
+                    "Authorization": "Bearer 12345",
+                    "X-Gitlab-Authentication-Type": "oidc",
+                    "X-Gitlab-Instance-Id": "1234",
+                    "X-Gitlab-Realm": "self-managed",
+                },
+            )
         assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
         assert response.json()["detail"] == "Failed to generate JWT"
+        assert any(
+            entry.get("log_level") == "error"
+            and entry.get("exception_class") is not None
+            and entry.get("backtrace")
+            for entry in cap_logs
+        )
 
 
 class TestSaasExtraClaims:
