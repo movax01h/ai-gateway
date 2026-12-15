@@ -99,7 +99,7 @@ The two projects are connected in both directions, and the directions work diffe
    - Run it once per branch. A second fork tag before the sync desyncs the patch numbers from canonical.
    - The job only appears when the `AIGW_TAGGING_ACCESS_TOKEN` variable is set. It is a project variable in both canonical and the fork, so the fork does not inherit it from canonical. If the job is missing, check that the fork still has the variable. If the variable is protected, the fork must also protect `stable-*` branches, or the job never appears.
 
-1. **Confirm the fix is deployed.** In the post-merge pipeline of the `main` MR in the fork, check that `[ai-gateway]`, `[duo-workflow-svc]` and `[ai-gateway-custom]` in the `runway_production` stage succeeded. **Do not continue until all three are green.**
+1. **Confirm the fix is deployed.** In the post-merge pipeline of the `main` MR in the fork, check that `[ai-gateway]` and `[duo-workflow-svc]` in the `runway_production` stage succeeded. **Do not continue until both are green.**
 
    Canonical commits that merge during the embargo reach the fork by themselves. A scheduled merge-train job copies them into the fork's `main` every hour and starts the pipeline that deploys them. You don't activate or pause anything; see [How canonical and the fork stay in sync](#how-canonical-and-the-fork-stay-in-sync).
 
