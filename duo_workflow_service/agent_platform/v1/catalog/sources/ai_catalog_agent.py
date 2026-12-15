@@ -84,9 +84,16 @@ def _validate_agent(agent: AiCatalogAgent, request: BindRequest) -> None:
         ) from exc
 
 
-def ai_catalog_agent_prompt() -> InMemoryPromptConfig:
-    """Return the prompt every AI Catalog agent item is built against."""
-    return item_prompt_config(_PROMPT_ID, "AI Catalog Agent")
+def ai_catalog_agent_prompt(*, renders_messages: bool) -> InMemoryPromptConfig:
+    """Return the prompt every AI Catalog agent item is built against.
+
+    Args:
+        renders_messages: Whether the flow version declares its prompts with ``template``, which this prompt
+            follows.
+    """
+    return item_prompt_config(
+        _PROMPT_ID, "AI Catalog Agent", renders_messages=renders_messages
+    )
 
 
 class AiCatalogAgentSource(CatalogSource):

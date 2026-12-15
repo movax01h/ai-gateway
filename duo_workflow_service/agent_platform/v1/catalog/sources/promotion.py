@@ -7,6 +7,7 @@ from gitlab_cloud_connector import GitLabUnitPrimitive
 from pydantic import BaseModel, ConfigDict
 
 from ai_gateway.prompts.config.base import InMemoryPromptConfig, PromptParams
+from ai_gateway.prompts.config.template import Template
 from duo_workflow_service.agent_platform.v1.components.agent.component import (
     AgentComponent,
 )
@@ -94,7 +95,9 @@ class AgentComponentTemplate(BaseModel):
             {
                 "type": AgentComponent.__name__,
                 "prompt_id": prompt_id,
-                "inputs": [{"from": "context:goal", "as": "goal"}],
+                # Optional, because no item prompt on `template` renders it. The agent still reads it there for a
+                # delegation lost with its run, and its approval request for the classifier.
+                "inputs": [{"from": "context:goal", "as": "goal", "optional": True}],
                 "ui_log_events": [
                     "on_agent_reasoning",
                     "on_tool_execution_success",
@@ -184,24 +187,31 @@ def synthesized_agent_config(
     return config
 
 
-def item_prompt_config(prompt_id: str, name: str) -> InMemoryPromptConfig:
+def item_prompt_config(
+    prompt_id: str, name: str, *, renders_messages: bool
+) -> InMemoryPromptConfig:
     """Return the prompt a source's agent items are built against.
 
     Args:
         prompt_id: The id the source's template names.
         name: The prompt's display name.
+        renders_messages: Whether the flow version the items join declares its prompts with ``template``. A flow
+            version uses one format, so the prompt its items are built against follows it.
 
     Returns:
-        A fresh instance per call. The item's own prompt arrives as the ``item_prompt`` value, and ``goal`` is the
-        task the coordinator delegates.
+        A fresh instance per call. The item's own prompt arrives as the ``item_prompt`` value. The task the
+        coordinator delegates reaches a ``template`` prompt as a message, which the default ``message`` block
+        renders, and the old format as ``goal``.
     """
+    system = f"{{{{ {ITEM_PROMPT_VARIABLE} }}}}"
+
     return InMemoryPromptConfig(
         prompt_id=prompt_id,
         name=name,
         unit_primitives=[GitLabUnitPrimitive.DUO_AGENT_PLATFORM],
-        prompt_template={
-            "system": f"{{{{ {ITEM_PROMPT_VARIABLE} }}}}",
-            "user": "{{ goal }}",
-        },
+        prompt_template=(
+            None if renders_messages else {"system": system, "user": "{{ goal }}"}
+        ),
+        template=Template(system=system) if renders_messages else None,
         params=PromptParams(timeout=120),
     )
