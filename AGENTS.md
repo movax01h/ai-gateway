@@ -543,11 +543,12 @@ docs: update AGENTS.md with architecture details
 MR titles follow the same `<type>(<scope>): <subject>` format, for example
 `fix(auth): resolve JWT signature validation`. MR titles are linted in CI
 (`lint:commit` job runs commitlint against `$CI_MERGE_REQUEST_TITLE`) with the
-same rules as commit messages, including a 100-character header limit. When a
-job log shows commitlint failing on an input you never committed (e.g.
-`input: Draft: fix(...)` with `type-case`/`type-enum` errors), it is linting
-the MR title, not your commits: fix the title (mark the MR ready) and re-run
-the pipeline — no code change helps.
+same rules as commit messages, including a 100-character header limit. The job
+removes a draft prefix (`Draft:`, `[Draft]` or `(Draft)`) before it lints the
+title, so a failure fails the pipeline on draft MRs as well as ready ones. If
+the job log shows commitlint failing on a message that is not one of your
+commits, that message is the MR title. Edit the title, then run a new pipeline,
+because editing the title does not start one.
 
 ### Pre-commit Checklist
 
