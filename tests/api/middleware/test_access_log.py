@@ -48,6 +48,7 @@ async def test_middleware_logs_request(access_log_middleware):
             "type": "http",
             "method": "GET",
             "path": "/api/endpoint",
+            "raw_path": b"/api/endpoint",
             "query_string": b"",
             "http_version": "1.1",
             "headers": [
@@ -81,6 +82,7 @@ async def test_middleware_handles_exception(access_log_middleware):
             "type": "http",
             "method": "GET",
             "path": "/api/endpoint",
+            "raw_path": b"/api/endpoint",
             "query_string": b"",
             "http_version": "1.1",
             "headers": [],
@@ -112,6 +114,7 @@ async def test_middleware_adds_process_time_header(access_log_middleware):
             "type": "http",
             "method": "GET",
             "path": "/api/endpoint",
+            "raw_path": b"/api/endpoint",
             "query_string": b"",
             "http_version": "1.1",
             "headers": [],
