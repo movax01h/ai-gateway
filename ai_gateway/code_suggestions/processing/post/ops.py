@@ -240,7 +240,7 @@ async def fix_end_block_errors(
     completion_lookup = completion
 
     # See if suffix exists in completion
-    if completion_lookup.find(suffix_first_line) == -1:
+    if _rfind_suffix_line(completion_lookup, suffix_first_line, prefix) == -1:
         # Return the original copy of the completion.
         return completion
 
@@ -264,7 +264,11 @@ async def fix_end_block_errors(
         # Start at last suffix existing in completion, trim everything after
         # and see if it improves errors
         least_error_count = 9999
-        while (last_suffix_pos := completion_lookup.rfind(suffix_first_line)) != -1:
+        while (
+            last_suffix_pos := _rfind_suffix_line(
+                completion_lookup, suffix_first_line, prefix
+            )
+        ) != -1:
             completion_lookup = completion_lookup[:last_suffix_pos].rstrip()
 
             # Check if there are any new errors when inserting the code suggestion
@@ -293,6 +297,37 @@ async def fix_end_block_errors(
         log.warning(f"Failed to parse code: {e}")
 
     return completion
+
+
+def _rfind_suffix_line(completion: str, suffix_line: str, prefix: str) -> int:
+    """Return the last position where the completion repeats the suffix line, or -1.
+
+    A match does not count when only whitespace comes before it on its line, because it is then inside a deeper
+    indentation. Thus "        }" does not match inside the "            }" of a nested block. A match always counts
+    when the suffix line starts with a newline, because the newline then starts the matched line.
+
+    When the cursor is not at the start of a line, the suffix line closes the block of the cursor's line. A match that
+    is alone on its line then counts when it is indented less than the cursor's line, or the same when code comes before
+    the cursor. Another post-processor can cut the completion at that closing line first.
+    """
+    cursor_line = prefix[prefix.rfind("\n") + 1 :]
+    cursor_indent = len(cursor_line) - len(cursor_line.lstrip())
+    max_indent = cursor_indent if cursor_line.strip() else cursor_indent - 1
+
+    end = len(completion)
+    while (pos := completion.rfind(suffix_line, 0, end)) != -1:
+        line_head = completion[completion.rfind("\n", 0, pos) + 1 : pos]
+        line_tail = completion[pos + len(suffix_line) :].split("\n", 1)[0]
+        if (
+            line_head == ""
+            or line_head.strip()
+            or suffix_line[0] in "\r\n"
+            or (len(line_head) <= max_indent and not line_tail.strip())
+        ):
+            return pos
+        end = pos + len(suffix_line) - 1
+
+    return -1
 
 
 async def fix_truncation(

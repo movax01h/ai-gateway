@@ -57,29 +57,3 @@ async def ack_event(
         path=f"/api/v4/ai/duo_workflows/workflows/{workflow_id}/events/{event['id']}",
         body=json.dumps({"event_status": "delivered"}),
     )
-
-
-async def post_event(
-    gitlab_client: GitlabHttpClient, workflow_id, event_type, message: str
-) -> WorkflowEvent:
-    response = await gitlab_client.apost(
-        path=f"/api/v4/ai/duo_workflows/workflows/{workflow_id}/events",
-        parse_json=True,
-        body=json.dumps(
-            {
-                "event_type": event_type,
-                "message": message,
-            }
-        ),
-    )
-
-    if not response.is_success():
-        logger.error(
-            "Failed to post event",
-            workflow_id=workflow_id,
-            event_type=event_type,
-            status_code=response.status_code,
-            response_body=response.body,
-        )
-
-    return response.body

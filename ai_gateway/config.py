@@ -374,11 +374,6 @@ class ConfigDecision(BaseModel):
     )
 
 
-class ConfigAbuseDetection(BaseModel):
-    enabled: bool = False
-    sampling_rate: float = 0.1  # 1/10 of requests are sampled
-
-
 class ConfigCustomersDot(BaseModel):
     api_user: Optional[str] = None
     api_token: Optional[str] = None

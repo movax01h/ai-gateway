@@ -3,7 +3,6 @@ import functools
 import json
 import re
 import uuid
-from enum import IntEnum
 from textwrap import dedent
 from typing import Any, ClassVar, List, NamedTuple, Optional, Type
 from urllib.parse import quote, unquote, urlsplit
@@ -1201,14 +1200,6 @@ class WriteFile(DuoBaseTool):
             msg += FileExclusionPolicy.format_user_exclusion_message([args.file_path])
 
         return msg
-
-
-class FilesScopeEnum(IntEnum):
-    ALL = 0
-    TRACKED = 1
-    UNTRACKED = 2
-    MODIFIED = 3
-    DELETED = 4
 
 
 class FindFilesInput(BaseModel):

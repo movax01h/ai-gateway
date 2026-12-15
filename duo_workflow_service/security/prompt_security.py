@@ -141,20 +141,6 @@ def strip_hidden_unicode_tags(
     return _apply_recursively(response, _strip_unicode_tags)
 
 
-def apply_security_unicode_only(
-    response: ToolResponse,
-) -> ToolResponse:
-    """Dedicated function to test Unicode tag stripping only.
-
-    Args:
-        response: The response data to process
-
-    Returns:
-        Response with only Unicode tag stripping applied
-    """
-    return strip_hidden_unicode_tags(response)
-
-
 class PromptSecurity:
     """Security class with configurable security functions."""
 
