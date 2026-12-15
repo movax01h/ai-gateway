@@ -755,7 +755,6 @@ Model configuration in `ai_gateway/model_selection/models.yml`:
 
 - **Production**: `https://cloud.gitlab.com/ai` (via Cloudflare) → `https://ai-gateway.runway.gitlab.net`
 - **Staging**: Automatic deployment on merge to `main`
-- **Staging-ref**: Custom models environment (`ai-gateway-custom`)
 - **Monitoring**: [Service overview dashboard](https://dashboards.gitlab.net/d/ai-gateway-main/ai-gateway-overview)
 
 ### Internal Events
