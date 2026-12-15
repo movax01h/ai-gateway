@@ -1,10 +1,10 @@
 """What the nodes of an agent component share: who they are, whose history they read, and what they do on a recovery.
 
-A turn that stopped or failed is recovered with ``status = RECOVERY``, and every node but the one that can end the
-recovery steps aside until it does: the tool node runs no tool, the approval nodes ask for nothing, and a final response
-doesn't finish a turn nobody has answered. The agent node is the one that can end it, because it claims the message
-that recovers the turn. So the base decides when a node steps aside, in one place, and each node says what stepping
-aside means for it.
+A turn that stopped, failed or lost its run is recovered with ``status = RECOVERY``, and every node but the one that
+can end the recovery steps aside until it does: the tool node runs no tool, the approval nodes ask for nothing, and a
+final response doesn't finish a turn nobody has answered. The agent node is the one that can end it, because it claims
+the message that recovers the turn. So the base decides when a node steps aside, in one place, and each node says what
+stepping aside means for it.
 """
 
 from abc import ABC, abstractmethod

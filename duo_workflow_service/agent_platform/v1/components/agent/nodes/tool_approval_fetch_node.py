@@ -295,11 +295,11 @@ class ToolApprovalFetchNode(BaseAgentComponentNode):
     def _skip_for_recovery(self, state: FlowState) -> dict[str, Any]:
         """Stop waiting for the approval, because the turn it belonged to is being recovered.
 
-        The turn stopped or failed, and the entry continued it from where it ended with ``status = RECOVERY``. A stop
-        ends what a turn waited for: the message is not the approval's answer, and a decision that arrives later has
-        nothing to answer. So the node does not pause, and takes the reject route to the agent: no tool runs. It adds no
-        rejection result, because the agent that claims the message closes each open call as interrupted when it renders
-        its history.
+        The turn stopped, failed or lost its run, and the entry continued it from where it ended with
+        ``status = RECOVERY``. A stop ends what a turn waited for: the message is not the approval's answer, and a
+        decision that arrives later has nothing to answer. So the node does not pause, and takes the reject route to the
+        agent: no tool runs. It adds no rejection result, because the agent that claims the message closes each open
+        call as interrupted when it renders its history.
 
         The status stays ``RECOVERY``. Only the agent that claims the message ends a recovery, and a subagent's agent
         node reads the status to leave the message to its supervisor, so ``EXECUTION`` set here would have it call the

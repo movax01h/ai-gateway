@@ -365,7 +365,7 @@ class InternalDirective(Directive):
 
 
 class Recovery(InternalDirective):
-    """Says that the user's message beside it recovers a turn which stopped or failed.
+    """Says that the user's message beside it recovers a turn which stopped, failed or lost its run.
 
     The flow's ``recovery`` status says the same to every node that reads state. This is for the one that can't: a
     parallel supervisor's dispatched run gets the state its ``Send`` carried, saved before the stop. It is claimed with
