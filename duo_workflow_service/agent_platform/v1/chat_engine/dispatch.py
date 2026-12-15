@@ -109,9 +109,9 @@ class EntryMode(StrEnum):
     """How a session entry is classified: the ``Mode`` column of the dispatch table.
 
     RESUME and RETRY hand the entry to ``Flow``'s own resume and retry paths. RECOVER_TURN recovers a turn that
-    stopped or failed: the nodes the tip still had to run run again, with the user's message in the run's inbox for
-    them to find. It differs from TURN, which is plain graph input that drops those nodes and starts at the entry
-    point, because that point is the right place only for a graph with one agent.
+    stopped, failed or lost its run: the nodes the tip still had to run run again, with the user's message in the run's
+    inbox for them to find. It differs from TURN, which is plain graph input that drops those nodes and starts at the
+    entry point, because that point is the right place only for a graph with one agent.
     """
 
     START = "start"
@@ -212,9 +212,6 @@ _AWAITING_MESSAGE = "The session is waiting for your next message."
 _PIN_NEEDS_MESSAGE = (
     "A pinned checkpoint takes a new message, not an approval or a reconnect."
 )
-_RETRY_FIRST = (
-    "The last turn hasn't finished. Retry it before sending a new message or decision."
-)
 
 # The dispatch table of ``docs/flow_registry/chat_engine.md``, "Where a turn
 # begins": tip state and client event in, mode out. A string is a REJECT with
@@ -229,8 +226,10 @@ _DISPATCH_TABLE: Final[dict[tuple[TipState, EntryEventKind], EntryMode | str]] =
     (TipState.WAITING, EntryEventKind.MESSAGE): EntryMode.RESUME,
     (TipState.WAITING, EntryEventKind.DECISION): EntryMode.RESUME,
     (TipState.WAITING, EntryEventKind.RECONNECT): EntryMode.RETRY,
-    (TipState.RUNNING, EntryEventKind.MESSAGE): _RETRY_FIRST,
-    (TipState.RUNNING, EntryEventKind.DECISION): _RETRY_FIRST,
+    # Workhorse's lock keeps an entry out while a run streams, so the run of a turn that reads as running is gone. Its
+    # tip goes on as after a stop, and from the pre-run input checkpoint the message starts the turn instead.
+    (TipState.RUNNING, EntryEventKind.MESSAGE): EntryMode.RECOVER_TURN,
+    (TipState.RUNNING, EntryEventKind.DECISION): _STALE_DECISION,
     (TipState.RUNNING, EntryEventKind.RECONNECT): EntryMode.RETRY,
     (TipState.STOPPED, EntryEventKind.MESSAGE): EntryMode.RECOVER_TURN,
     (TipState.STOPPED, EntryEventKind.DECISION): _STALE_DECISION,
@@ -260,14 +259,16 @@ def classify_entry(
 ) -> EntryDispatch:
     """Classify a session entry from the checkpoint it continues from and the client event.
 
-    A message or a decision on a turn in progress is rejected with a reason that asks for a retry first: the message
-    isn't dropped, and the decision has nothing paused to answer. A retry is an entry with no message, which replays the
-    turn through ``Flow``'s retry.
+    A message on a turn in progress recovers the turn, as after a stop. Workhorse holds the session's lock while a
+    run streams, so an entry that reaches dispatch finds no live run, and a turn Rails still reports running is one
+    whose run ended without telling it, such as one cut off with its connection. A decision there has nothing paused
+    to answer, and a reconnect replays the turn through ``Flow``'s retry.
 
-    A turn that stopped or failed is over where it ended, so a message recovers the turn from there: what the
-    tip still had to run runs again, and the message is the turn's input. A stop also ends whatever the turn waited
-    for: a decision is stale, and nothing is left to replay. A failed turn still replays on a reconnect. A recovery
-    that ended before an agent claimed its message takes a message as well, whatever Rails reports, and nothing else.
+    A turn that stopped, failed or lost its run is over where it ended, so a message recovers the turn from there:
+    what the tip still had to run runs again, and the message is the turn's input. A stop also ends whatever the
+    turn waited for: a decision is stale, and nothing is left to replay. A failed turn still replays on a reconnect. A
+    recovery that ended before an agent claimed its message takes a message as well, whatever Rails reports, and nothing
+    else.
 
     A pinned checkpoint is never waiting and never where a turn ended, because nothing is live there. It takes a
     message only, as a TURN that forks from it: a decision or a reconnect on it is rejected. A legacy session is

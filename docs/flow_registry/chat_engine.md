@@ -121,8 +121,10 @@ status is a projection of the tip, reconciled toward it.
 Dispatch doesn't ask whether a run is live. Workhorse takes a lock on the session when a run starts and releases it once
 the stream to DWS closes, so an entry while a run streams is refused before it reaches dispatch (`409`, or the
 WebSocket close `1013`, `Failed to acquire lock on workflow`). That is why a tip that holds `recovery` takes a message
-whatever Rails reports: a recovery that died with its connection, a killed pod or Workhorse going away, leaves Rails
-`running`, and following Rails would hold the session until the stuck-session cleanup fails it. The lock isn't a
+whatever Rails reports, and why a message on a turn Rails reports `running` recovers it: a run that died with its
+connection, a killed pod or Workhorse going away, leaves Rails `running`, and following Rails would hold the session
+until the stuck-session cleanup fails it
+([ai-assist#4227](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/4227)). The lock isn't a
 guarantee. It fails open when Redis errors, it isn't taken when locking isn't configured, and a run whose stop isn't
 acknowledged can outlive it. Then two runs can share the session, as a reconnect on a `running` session already can.
 Fencing that is tracked in
@@ -133,13 +135,12 @@ Fencing that is tracked in
 | No checkpoints | message | START | New invocation, the message through the run's inbox |
 | Boundary: `END` reached, `IDLE`, nothing pending | message | TURN | New invocation from the tip, the message through the run's inbox |
 | Pending `__interrupt__` writes | approval or rejection | RESUME | A resume with no value, the decision through the run's inbox as an answer |
-| Stopped or failed mid-turn | message | RECOVER_TURN | Continue the tip: what it still had to run runs again, with the message in the run's inbox and the engine's recovery beside it. See [Recovery](#recovery) |
-| Stopped or failed mid-turn | approval or rejection | REJECT | Stale event, structured error. A stop ends what the turn waited for, and a failure leaves nothing paused to answer |
+| Stopped, failed or running mid-turn | message | RECOVER_TURN | Continue the tip: what it still had to run runs again, with the message in the run's inbox and the engine's recovery beside it. See [Recovery](#recovery). A running turn's run is gone, because the Workhorse lock keeps an entry out while a run streams. From LangGraph's pre-run input checkpoint the message starts the turn, because that run ran nothing |
+| Stopped, failed or running mid-turn | approval or rejection | REJECT | Stale event, structured error. A stop ends what the turn waited for, and a failure or a run that is gone leaves nothing paused to answer |
 | Stopped mid-turn | reconnect, no message | REJECT | An error that says the session waits for the next message |
 | Recovery under way: `recovery` in the checkpoint, whatever Rails reports | message | RECOVER_TURN | Continue the tip, as after a stop. See [Recovery](#recovery) |
 | Recovery under way | approval or rejection | REJECT | Stale event, structured error. The recovery ended what the turn waited for |
 | Recovery under way | reconnect, no message | REJECT | An error that says the session waits for the next message. The message the recovery was for lived only in its run's inbox, so a replay would recover the turn without it. Becomes RECOVER_TURN once the Rails mailbox delivers, because the message is then still waiting |
-| Mid-turn, running | message, approval or rejection | REJECT | An error that asks the user to retry first. No message is dropped, and a decision has nothing paused to answer |
 | Pending `__interrupt__` writes | message | RESUME | A resume with no value, the message through the run's inbox as an answer. See [What crosses the line inbound](#what-crosses-the-line-inbound) |
 | Mid-turn at rest, waiting, running or failed | reconnect, no message | RETRY | Replay from the tip, unchanged. A client can offer it as `/retry` |
 | The first turn's input checkpoint, left at the tip by a first turn that ended before its first step was saved | message or reconnect, running or failed | START | New invocation, as for no checkpoints. Replaying the checkpoint would run nothing, because LangGraph doesn't replay the input it queues. A reconnect delivers the queued mailbox rows, and without the mailbox it has no message and is rejected |
@@ -293,22 +294,22 @@ message. A platform directive such as `/compact` is typed as a directive, and no
 The engine also issues directives of its own, which no client can send
 ([ADR-002](decisions/adr-002-the-engine-shapes-user-input-into-typed-messages.md) §1). An internal directive goes into
 the run's inbox beside a message, a component acts on it, and no model reads it. The first is a recovery. It tells a
-parallel supervisor's dispatch node that the message beside it recovers a turn that stopped or failed, because that
-node runs on the state its `Send` carried and can't read the flow's `recovery` status. The node starts no subagent
-while one waits. The engine issues it with a recovery (see [Recovery](#recovery)).
+parallel supervisor's dispatch node that the message beside it recovers a turn that stopped, failed or lost its run,
+because that node runs on the state its `Send` carried and can't read the flow's `recovery` status. The node starts no
+subagent while one waits. The engine issues it with a recovery (see [Recovery](#recovery)).
 
 Rendering commands are templated by the client. The IDE webviews template the four flagship commands before the
 cutover. The directive invocation surface belongs to the commands track.
 
 ## Recovery
 
-Rolling forward is the only recovery strategy the chat engine supports. A turn that stopped or failed is over where it
-ended, and the next message recovers it from the tip. Nothing walks back through the checkpoints, no checkpoint is
-pinned, and nothing leaves the transcript, so there is no cancelled turn to tell the model about, and the engine writes
-no `cancelled_turn`. Legacy `chat.Workflow` recovers the same way.
+Rolling forward is the only recovery strategy the chat engine supports. A turn that stopped, failed or lost its run is
+over where it ended, and the next message recovers it from the tip. Nothing walks back through the checkpoints, no
+checkpoint is pinned, and nothing leaves the transcript, so there is no cancelled turn to tell the model about, and the
+engine writes no `cancelled_turn`. Legacy `chat.Workflow` recovers the same way.
 
 `ChatFlow` overrides `Flow`'s stop recovery to leave the session at the tip. A message on a session Rails reports
-`stopped` or `failed` enters as a RECOVER_TURN. The graph input is a `Command`, so LangGraph keeps what the tip still
+`stopped`, `failed` or `running` mid-turn enters as a RECOVER_TURN. The graph input is a `Command`, so LangGraph keeps what the tip still
 had to run and runs it again, in the component the turn was in. A TURN would drop those tasks and start at the entry
 point. That is the right place only for a graph with one agent: in a flow of several agents it restarts at
 the first one, and a stop in the reviewer would run the architect again.
@@ -382,8 +383,10 @@ model's window and a note that it was interrupted.
 
 A stopped session takes a message only. A failed session also takes a reconnect with no message, which replays the
 failed step through `Flow`'s retry. A client can offer it as `/retry`, and the engine adds no directive for it. A
-message while Rails still reports the turn running is rejected with an error that asks the user to retry first, so no
-message is dropped silently.
+message while Rails still reports the turn running recovers it as well. The Workhorse lock keeps an entry out while a
+run streams (see [Where a turn begins](#where-a-turn-begins)), so a turn that reads as running lost its run without
+telling Rails, for example when its connection dropped. A decision there is stale, and a reconnect replays the turn
+through `Flow`'s retry, as it does after a failure.
 
 A client-requested fork is not recovery. Manual retry pins an earlier checkpoint through `resume_checkpoint_ts`, and
 the message enters as a TURN from there. A TURN is plain graph input, so LangGraph treats the pinned checkpoint as

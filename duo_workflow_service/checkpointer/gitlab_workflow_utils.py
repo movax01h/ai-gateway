@@ -110,8 +110,8 @@ def decode_gitlab_checkpoint_payload(
 
 
 # Statuses that are shown as RUNNING and never sent to Rails as a status event. RECOVERY is the engine's own marker that a
-# stopped or failed turn is being continued: Rails already says running, and an event from it would move the session
-# before the node that decides what the turn does next has run.
+# turn that stopped, failed or lost its run is being continued: Rails already says running, and an event from it
+# would move the session before the node that decides what the turn does next has run.
 NOOP_WORKFLOW_STATUSES = [
     WorkflowStatusEnum.APPROVAL_ERROR,
     WorkflowStatusEnum.RECOVERY,

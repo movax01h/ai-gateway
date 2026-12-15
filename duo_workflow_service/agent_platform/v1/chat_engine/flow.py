@@ -74,8 +74,8 @@ class ChatFlow(Flow):
     boundary and nothing else: where a turn ends (the graph builder), where it
     begins (entry classification once the graph is compiled), and how a user
     message is delivered when it crosses. What waits inside a turn is ``Flow``'s.
-    A turn that stopped or failed is over where it ended, and the session rolls
-    forward: the next message starts a turn from the tip.
+    A turn that stopped, failed or lost its run is over where it ended, and the
+    session rolls forward: the next message starts a turn from the tip.
     The registry routes a chat-partial version here when its prompts declare
     the ``template`` format, and fills the flow-level fields the builder needs;
     the chat-surface defaults are ``AgentComponent``'s own under the
@@ -137,9 +137,9 @@ class ChatFlow(Flow):
         else goes through the table. The parent restarts a pinned input checkpoint as START so its input applies
         once, and the table takes its message as a pinned TURN.
 
-        A turn that stopped or failed is recovered: the nodes the tip still had to run run again, with the message in
-        the run's inbox. The entry applies the message's context and transcript entry as one update, and no node is
-        named, so a flow of many components resumes at the one the turn was in.
+        A turn that stopped, failed or lost its run is recovered: the nodes the tip still had to run run again, with the
+        message in the run's inbox. The entry applies the message's context and transcript entry as one update, and no
+        node is named, so a flow of many components resumes at the one the turn was in.
 
         A recovery from LangGraph's pre-run input checkpoint is a TURN: the turn stopped before its first node, and
         plain input drops the input that checkpoint still queues. A TURN from an input checkpoint that holds no turn
@@ -232,7 +232,7 @@ class ChatFlow(Flow):
         snapshot: StateSnapshot,
         compiled_graph: Any,
     ) -> GraphInvocation:
-        """Recover a turn that stopped or failed: continue the tip, with the engine's ``Recovery`` beside the message.
+        """Recover a turn that stopped, failed or lost its run: continue the tip, with ``Recovery`` beside the message.
 
         A turn that stopped before its first node left LangGraph's pre-run input checkpoint at the tip, so it ran
         nothing and there is nothing to continue: the message starts a turn there. A ``Command`` would be wrong, because
@@ -388,7 +388,7 @@ class ChatFlow(Flow):
         }
 
     def _recovery_input(self, goal: str, delivered: Sequence[str]) -> Command:
-        """A message recovering a turn that stopped or failed, as one update to the state the tip holds.
+        """A message recovering a turn that stopped, failed or lost its run, as one update to the state the tip holds.
 
         Not graph input: input makes LangGraph drop what the tip still had to run, and a `Command` leaves it. The
         update is written before any node runs, as a pending write on the tip, and reaches a checkpoint's stored state

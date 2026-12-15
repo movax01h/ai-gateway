@@ -218,8 +218,8 @@ class ToolNode(BaseAgentComponentNode):
     def _skip_for_recovery(self, state: FlowState) -> dict:
         """Run none of the calls, because the user interrupted them and the turn is being recovered.
 
-        The turn these calls belong to stopped or failed, and the entry continued it from where it ended with
-        ``status = RECOVERY``. A tool that ran now would act on what the user just stepped in to stop, so the node
+        The turn these calls belong to stopped, failed or lost its run, and the entry continued it from where it ended
+        with ``status = RECOVERY``. A tool that ran now would act on what the user just stepped in to stop, so the node
         answers nothing and leaves the history as it is: the agent that claims the message closes each open
         call as interrupted when it renders its history, so the model reads the calls as unanswered and then the
         message.

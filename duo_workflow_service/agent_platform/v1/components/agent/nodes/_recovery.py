@@ -1,4 +1,4 @@
-"""How an agent's nodes know that a turn which stopped or failed is being recovered.
+"""How an agent's nodes know that a turn which stopped, failed or lost its run is being recovered.
 
 The engine writes ``status = RECOVERY`` when the user's next message arrives, and the nodes that would act on what the
 user interrupted yield while it holds: the tool node runs no tool, the approval nodes don't ask, and a subagent hands
@@ -55,7 +55,7 @@ RECOVERED_STATUS = WorkflowStatusEnum.EXECUTION
 
 
 def is_recovering(state: FlowState) -> bool:
-    """Whether the engine is recovering a turn that stopped or failed, and nothing has claimed the message yet.
+    """Whether the engine is recovering a turn that stopped, failed or lost its run, and nothing claimed the message.
 
     Args:
         state: The flow state the node runs on.
