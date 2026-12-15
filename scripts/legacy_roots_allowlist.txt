@@ -179,9 +179,6 @@ ai_gateway/prompts/definitions/workflow/planner/base
 ai_gateway/prompts/definitions/workflow/planner/system
 ai_gateway/prompts/definitions/workflow/planner/user
 ai_gateway/prompts/definitions/workflow/user
-ai_gateway/prompts/definitions/workplan/partials/asking_a_question
-ai_gateway/prompts/definitions/workplan/partials/requesting_context
-ai_gateway/prompts/definitions/workplan/partials/resolving_ambiguity
 duo_workflow_service/agent_platform/v1/flows/configs
 duo_workflow_service/agent_platform/v1/flows/configs/agentic_chat
 duo_workflow_service/agent_platform/v1/flows/configs/flow_creator
@@ -189,4 +186,3 @@ duo_workflow_service/agent_platform/v1/flows/configs/gitlab_duo_mention_assistan
 duo_workflow_service/agent_platform/v1/flows/configs/resolve_dependency_bump
 duo_workflow_service/agent_platform/v1/flows/configs/software_development
 duo_workflow_service/agent_platform/v1/flows/configs/support_assistant
-duo_workflow_service/agent_platform/v1/flows/configs/workplan

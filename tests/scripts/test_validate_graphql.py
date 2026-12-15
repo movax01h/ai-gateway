@@ -1,6 +1,8 @@
 """Tests for GraphQL validation script."""
 
-from scripts.validate_graphql import validate_graphql_syntax
+from pathlib import Path
+
+from scripts.validate_graphql import get_graphql_directories, validate_graphql_syntax
 
 
 class TestValidateGraphQL:
@@ -179,3 +181,11 @@ class TestValidateGraphQL:
         errors = validate_graphql_syntax(invalid_mutation)
         assert len(errors) > 0
         assert any("Expected" in error or "Syntax Error" in error for error in errors)
+
+
+def test_feature_query_directories_are_validated(monkeypatch):
+    monkeypatch.chdir(Path(__file__).parents[2])
+
+    assert Path("ai/features/plan/workplan/components/queries") in (
+        get_graphql_directories()
+    )

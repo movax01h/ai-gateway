@@ -35,6 +35,7 @@ from duo_workflow_service.agent_platform.v1.catalog import (
 )
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.components.tools_registry import ToolsRegistry
+from lib.feature_flags.context import FeatureFlag
 
 FLOW_NAME = "workplan"
 FLOW_VERSION = "1.2.0"
@@ -175,6 +176,11 @@ class TestWorkplanV120WorkspaceAgents:
 class TestWorkplanV120BindsWorkspaceAgents:
     """Items bind to research, and only to research."""
 
+    @pytest.fixture(autouse=True)
+    def workspace_agents_flag(self, enable_feature_flags):
+        with enable_feature_flags(FeatureFlag.DAP_WORKSPACE_AGENTS):
+            yield
+
     @staticmethod
     def _bind(agents: list[WorkspaceAgent]) -> dict[str, dict]:
         config = _config()
@@ -190,7 +196,6 @@ class TestWorkplanV120BindsWorkspaceAgents:
     def _has_agents_flag(component: dict) -> list[dict]:
         return [i for i in component["inputs"] if i["as"] == "has_workspace_agents"]
 
-    @pytest.mark.usefixtures("workspace_agents_flag")
     def test_items_become_subagents_of_research(self):
         bound = self._bind(
             [
@@ -212,7 +217,6 @@ class TestWorkplanV120BindsWorkspaceAgents:
         ]
         assert [f["from"] for f in self._has_agents_flag(bound["research"])] == ["true"]
 
-    @pytest.mark.usefixtures("workspace_agents_flag")
     def test_planner_never_gets_subagents(self):
         bound = self._bind(
             [WorkspaceAgent(name="tester", description="Runs tests.", prompt="x")]
@@ -220,7 +224,6 @@ class TestWorkplanV120BindsWorkspaceAgents:
         assert "subagents" not in bound["planner"]
         assert not self._has_agents_flag(bound["planner"])
 
-    @pytest.mark.usefixtures("workspace_agents_flag")
     def test_research_stays_a_plain_agent_without_items(self):
         bound = self._bind([])
 
