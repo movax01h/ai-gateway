@@ -5492,23 +5492,6 @@ files = [
 ]
 
 [[package]]
-name = "py-grpc-prometheus"
-version = "0.8.0"
-description = "Python gRPC Prometheus Interceptors"
-optional = false
-python-versions = "*"
-groups = ["main"]
-files = [
-    {file = "py_grpc_prometheus-0.8.0-py3-none-any.whl", hash = "sha256:358d3418e85a1967cccca51090ef6c204bc3fcc0ace7bf7704cbc0d9a2b4edc7"},
-    {file = "py_grpc_prometheus-0.8.0.tar.gz", hash = "sha256:364311dc88aaf4e74f8664e7f2bb8471f1822fd082e0aac174f72d35213bba6a"},
-]
-
-[package.dependencies]
-grpcio = ">=1.10.0"
-prometheus-client = ">=0.3.0"
-setuptools = ">=39.0.1"
-
-[[package]]
 name = "pyasn1"
 version = "0.6.4"
 description = "Pure-Python implementation of ASN.1 types and DER/BER/CER codecs (X.208)"
@@ -8730,4 +8713,4 @@ cffi = ["cffi (>=1.11)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12.0,<3.13.0"
-content-hash = "08779d75e47432f6ed3e09f180c2420cc56a704ae58ce9bb203b5b8e75e0553e"
+content-hash = "43c573b132d9b302283343fb5030df9f47c3f7d618e98b8240c02983403d5091"
