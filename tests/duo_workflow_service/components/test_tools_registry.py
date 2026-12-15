@@ -765,6 +765,39 @@ async def test_registry_configuration(gl_http_client, mcp_tools, project_mock):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("flow_inputs", "expected"),
+    [
+        pytest.param(None, {}, id="none"),
+        pytest.param(
+            {"agent_platform_standard_context": {"service_account_name": "sr-bot"}},
+            {"agent_platform_standard_context": {"service_account_name": "sr-bot"}},
+            id="mapping",
+        ),
+    ],
+)
+async def test_configure_passes_flow_inputs_to_tool_metadata(
+    gl_http_client, project_mock, flow_inputs, expected
+):
+    """Tools read flow inputs from their metadata, never from the model."""
+    registry = await ToolsRegistry.configure(
+        workflow_config={
+            "workflow_id": "test_workflow",
+            "agent_privileges_names": ["use_git"],
+            "gitlab_host": "gitlab.example.com",
+        },
+        gl_http_client=gl_http_client,
+        outbox=_outbox,
+        project=project_mock,
+        flow_inputs=flow_inputs,
+    )
+
+    assert (
+        registry._enabled_tools["run_git_command"].metadata["flow_inputs"] == expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "config_value, expected",
     [(["code_review/v1"], ["code_review/v1"]), (None, None)],
 )

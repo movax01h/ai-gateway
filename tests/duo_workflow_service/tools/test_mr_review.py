@@ -2,7 +2,7 @@
 
 # pylint: disable=redefined-outer-name,too-many-lines
 import json
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from langchain_core.tools import ToolException
@@ -21,6 +21,7 @@ from duo_workflow_service.tools.mr_review import (
     match_comment_to_diff_line,
     parse_diff_lines,
 )
+from duo_workflow_service.tools.toolset import Toolset
 
 
 @pytest.fixture(name="gitlab_client_mock")
@@ -1591,6 +1592,420 @@ class TestFormatDisplayMessage:
 
         assert "!45" in message
         assert "123" in message
+
+
+# --- Tests for the clean-run standalone note (gitlab-org/gitlab#641697) ---
+
+MR_REVIEW_MODULE = "duo_workflow_service.tools.mr_review"
+
+
+def _note_response():
+    return GitLabHttpResponse(status_code=201, body=json.dumps({"id": 1}))
+
+
+def _json_response(body):
+    return GitLabHttpResponse(status_code=200, body=json.dumps(body))
+
+
+def _flow_inputs(name="sr-bot"):
+    return {"agent_platform_standard_context": {"service_account_name": name}}
+
+
+class TestSubmitMrReviewCleanRun:
+    @pytest.fixture(autouse=True)
+    def _patch_removal_deps(self):
+        with (
+            patch(
+                f"{MR_REVIEW_MODULE}.supports_set_reviewers_mutation",
+                return_value=True,
+            ) as supported,
+            patch(
+                f"{MR_REVIEW_MODULE}.resolve_identifier_to_path",
+                new=AsyncMock(return_value="group/project"),
+            ),
+        ):
+            self.supported = supported
+            yield
+
+    @pytest.fixture(name="flow_metadata")
+    def flow_metadata_fixture(self, metadata):
+        return {**metadata, "flow_inputs": _flow_inputs()}
+
+    @pytest.fixture(name="client")
+    def client_fixture(self, gitlab_client_mock):
+        gitlab_client_mock.apost = AsyncMock(
+            side_effect=[GitLabHttpResponse(status_code=204, body=""), _note_response()]
+        )
+        # The MR lists the bot as a reviewer, and the users API marks it as a bot.
+        gitlab_client_mock.aget = AsyncMock(
+            side_effect=[
+                _json_response({"reviewers": [{"id": 7, "username": "sr-bot"}]}),
+                _json_response({"id": 7, "username": "sr-bot", "bot": True}),
+            ]
+        )
+        gitlab_client_mock.graphql = AsyncMock(
+            return_value={"mergeRequestSetReviewers": {"errors": []}}
+        )
+        return gitlab_client_mock
+
+    @staticmethod
+    async def _clean_run(metadata, pin_note_when_clean=True, **kwargs):
+        args = {
+            "project_id": 123,
+            "merge_request_iid": 45,
+            "comments": [],
+            "summary": "No findings",
+            "summary_internal": True,
+            "note_when_clean": True,
+        }
+        args.update(kwargs)
+        tool = SubmitMrReview(metadata=metadata)
+        tool_options = (
+            {tool.name: {"note_when_clean": pin_note_when_clean}}
+            if pin_note_when_clean is not None
+            else {}
+        )
+        toolset = Toolset(
+            pre_approved=set(),
+            all_tools={tool.name: tool},
+            tool_options=tool_options,
+        )
+        resolved_args = toolset.resolve_tool_args(tool.name, args)
+        return json.loads(await tool._execute(**resolved_args))
+
+    @pytest.mark.asyncio
+    async def test_clears_state_posts_note_and_removes_the_flow_service_account(
+        self, flow_metadata, client
+    ):
+        result = await self._clean_run(flow_metadata)
+
+        publish_call, note_call = client.apost.call_args_list
+        # `reviewed` first: it clears an earlier requested-changes merge block.
+        assert publish_call.kwargs["path"].endswith("/draft_notes/bulk_publish")
+        assert json.loads(publish_call.kwargs["body"]) == {
+            "ids": [],
+            "reviewer_state": "reviewed",
+        }
+        assert note_call.kwargs["path"].endswith("/merge_requests/45/notes")
+        assert json.loads(note_call.kwargs["body"]) == {
+            "body": "No findings",
+            "internal": True,
+        }
+        assert client.graphql.call_args.args[1]["input"] == {
+            "projectPath": "group/project",
+            "iid": "45",
+            "reviewerUsernames": ["sr-bot"],
+            "operationMode": "REMOVE",
+        }
+        mr_call, user_call = client.aget.call_args_list
+        assert mr_call.args[0].endswith("/projects/123/merge_requests/45")
+        assert user_call.args[0] == "/api/v4/users/7"
+        assert "requested removal of sr-bot" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_failed_publish_posts_no_note(self, metadata, client):
+        client.apost = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=500, body="error")
+        )
+
+        with pytest.raises(ToolException):
+            await self._clean_run(metadata)
+
+        (call,) = client.apost.call_args_list
+        assert call.kwargs["path"].endswith("/draft_notes/bulk_publish")
+        client.graphql.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_failed_note_removes_no_reviewer(self, flow_metadata, client):
+        """`reviewed` is already set, so a failed note must leave the reviewers alone."""
+        client.apost = AsyncMock(
+            side_effect=[
+                GitLabHttpResponse(status_code=204, body=""),
+                GitLabHttpResponse(status_code=500, body="error"),
+            ]
+        )
+
+        with pytest.raises(ToolException):
+            await self._clean_run(flow_metadata)
+
+        assert len(client.apost.call_args_list) == 2
+        client.aget.assert_not_called()
+        client.graphql.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pin_note_when_clean", "note_when_clean"),
+        [
+            pytest.param(True, False, id="pinned-on-overrides-model-off"),
+            pytest.param(None, True, id="model-value-without-pinned-option"),
+        ],
+    )
+    async def test_resolved_note_when_clean_takes_clean_path(
+        self, metadata, client, pin_note_when_clean, note_when_clean
+    ):
+        client.apost = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=200, body="{}")
+        )
+
+        await self._clean_run(
+            metadata,
+            pin_note_when_clean=pin_note_when_clean,
+            note_when_clean=note_when_clean,
+        )
+
+        publish_call, note_call = client.apost.call_args_list
+        assert json.loads(publish_call.kwargs["body"]) == {
+            "ids": [],
+            "reviewer_state": "reviewed",
+        }
+        assert note_call.kwargs["path"].endswith("/merge_requests/45/notes")
+        client.graphql.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pin_note_when_clean", "note_when_clean"),
+        [
+            pytest.param(False, True, id="pinned-off-overrides-model-on"),
+            pytest.param(None, False, id="unpinned-off"),
+        ],
+    )
+    async def test_resolved_note_when_clean_off_submits_normal_review(
+        self, metadata, client, pin_note_when_clean, note_when_clean
+    ):
+        client.apost = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=200, body="{}")
+        )
+
+        await self._clean_run(
+            metadata,
+            pin_note_when_clean=pin_note_when_clean,
+            note_when_clean=note_when_clean,
+        )
+
+        (call,) = client.apost.call_args_list
+        assert call.kwargs["path"].endswith("/draft_notes/bulk_publish")
+        assert json.loads(call.kwargs["body"])["note"] == "No findings"
+        client.graphql.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("flow_inputs", "aget_responses", "expected_aget_calls"),
+        [
+            pytest.param(None, [], 0, id="no-flow-inputs"),
+            pytest.param({}, [], 0, id="empty-flow-inputs"),
+            pytest.param(
+                {"agent_platform_standard_context": {}},
+                [],
+                0,
+                id="no-service-account",
+            ),
+            pytest.param(_flow_inputs(""), [], 0, id="blank-service-account"),
+            pytest.param(_flow_inputs(None), [], 0, id="non-string-service-account"),
+            pytest.param(
+                _flow_inputs(),
+                [_json_response({"reviewers": [{"username": "someone-else"}]})],
+                1,
+                id="not-a-reviewer",
+            ),
+            pytest.param(
+                _flow_inputs(),
+                [_json_response({"reviewers": None})],
+                1,
+                id="no-reviewers",
+            ),
+            pytest.param(
+                _flow_inputs(),
+                [
+                    _json_response({"reviewers": [{"id": 7, "username": "sr-bot"}]}),
+                    _json_response({"id": 7, "username": "sr-bot", "bot": False}),
+                ],
+                2,
+                id="human-account",
+            ),
+            pytest.param(
+                _flow_inputs(),
+                [
+                    _json_response({"reviewers": [{"id": 7, "username": "sr-bot"}]}),
+                    _json_response({"id": 7, "username": "sr-bot", "bot": "false"}),
+                ],
+                2,
+                id="bot-flag-is-not-a-boolean",
+            ),
+            pytest.param(
+                _flow_inputs(),
+                [
+                    _json_response({"reviewers": [{"id": 7, "username": "sr-bot"}]}),
+                    _json_response({"id": 7, "username": "sr-bot"}),
+                ],
+                2,
+                id="bot-flag-missing",
+            ),
+            pytest.param(
+                _flow_inputs(),
+                [_json_response({"reviewers": [{"username": "sr-bot"}]})],
+                1,
+                id="reviewer-without-id",
+            ),
+            pytest.param(
+                _flow_inputs(),
+                [
+                    _json_response({"reviewers": [{"id": 7, "username": "sr-bot"}]}),
+                    GitLabHttpResponse(status_code=500, body="error"),
+                ],
+                2,
+                id="users-api-fails",
+            ),
+        ],
+    )
+    async def test_removes_nobody_unless_the_service_account_is_a_reviewing_bot(
+        self, metadata, client, flow_inputs, aget_responses, expected_aget_calls
+    ):
+        """Only a bot service account that still reviews the MR is removed; otherwise `reviewed` stays."""
+        client.aget = AsyncMock(side_effect=aget_responses)
+        if flow_inputs is not None:
+            metadata = {**metadata, "flow_inputs": flow_inputs}
+
+        result = await self._clean_run(metadata)
+
+        assert client.aget.call_count == expected_aget_calls
+        client.graphql.assert_not_called()
+        assert result["status"] == "success"
+        assert "kept as reviewer with verdict: reviewed" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_removes_only_the_service_account_among_bot_reviewers(
+        self, flow_metadata, client
+    ):
+        client.aget = AsyncMock(
+            side_effect=[
+                _json_response(
+                    {
+                        "reviewers": [
+                            {"id": 9, "username": "other-bot"},
+                            {"id": 7, "username": "sr-bot"},
+                        ]
+                    }
+                ),
+                _json_response({"id": 7, "username": "sr-bot", "bot": True}),
+            ]
+        )
+
+        await self._clean_run(flow_metadata)
+
+        assert client.aget.call_count == 2
+        _, user_call = client.aget.call_args_list
+        assert user_call.args[0] == "/api/v4/users/7"
+        (graphql_call,) = client.graphql.call_args_list
+        mutation_input = graphql_call.args[1]["input"]
+        assert mutation_input["reviewerUsernames"] == ["sr-bot"]
+        assert mutation_input["operationMode"] == "REMOVE"
+
+    @pytest.mark.asyncio
+    async def test_reviewer_match_ignores_case(self, flow_metadata, client):
+        client.aget = AsyncMock(
+            side_effect=[
+                _json_response({"reviewers": [{"id": 7, "username": "SR-Bot"}, {}]}),
+                _json_response({"id": 7, "username": "SR-bot", "bot": True}),
+            ]
+        )
+
+        await self._clean_run(flow_metadata)
+
+        assert client.graphql.call_args.args[1]["input"]["reviewerUsernames"] == [
+            "sr-bot"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_old_gitlab_keeps_the_reviewer(self, flow_metadata, client):
+        self.supported.return_value = False
+
+        result = await self._clean_run(flow_metadata)
+
+        client.aget.assert_not_called()
+        client.graphql.assert_not_called()
+        assert "kept as reviewer with verdict: reviewed" in result["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "graphql",
+        [
+            AsyncMock(
+                return_value={"mergeRequestSetReviewers": {"errors": ["forbidden"]}}
+            ),
+            AsyncMock(return_value={}),
+            AsyncMock(side_effect=RuntimeError("boom")),
+        ],
+    )
+    async def test_failed_removal_keeps_the_reviewer(
+        self, flow_metadata, client, graphql
+    ):
+        client.graphql = graphql
+
+        result = await self._clean_run(flow_metadata)
+
+        assert result["status"] == "success"
+        assert "kept as reviewer with verdict: reviewed" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_verdict_without_comments_still_submits_review(
+        self, metadata, client
+    ):
+        """Medium/low findings left in prior threads keep the `reviewed` review."""
+        client.apost = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=200, body="{}")
+        )
+
+        await self._clean_run(metadata, verdict="reviewed")
+
+        (call,) = client.apost.call_args_list
+        assert call.kwargs["path"].endswith("/draft_notes/bulk_publish")
+        assert json.loads(call.kwargs["body"])["note"] == "No findings"
+        client.graphql.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_summary_submits_a_review_as_before(self, metadata, client):
+        client.apost = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=200, body="{}")
+        )
+
+        await self._clean_run(metadata, summary=None)
+
+        (call,) = client.apost.call_args_list
+        assert call.kwargs["path"].endswith("/draft_notes/bulk_publish")
+        client.graphql.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_comments_without_verdict_still_submit_review(
+        self, metadata, client, mr_data
+    ):
+        client.aget = AsyncMock(
+            side_effect=[
+                GitLabHttpResponse(status_code=200, body=json.dumps(mr_data)),
+                GitLabHttpResponse(status_code=200, body=json.dumps([])),
+            ]
+        )
+        client.apost = AsyncMock(
+            return_value=GitLabHttpResponse(status_code=200, body="{}")
+        )
+
+        await self._clean_run(
+            metadata, comments=[{"file": "app.py", "new_line": 10, "body": "x"}]
+        )
+
+        paths = [c.kwargs["path"] for c in client.apost.call_args_list]
+        assert not any(p.endswith("/merge_requests/45/notes") for p in paths)
+        client.graphql.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_note_body_fixes_literal_newlines(self, metadata, client):
+        await self._clean_run(metadata, summary="a\\nb")
+
+        note_call = client.apost.call_args_list[1]
+        assert json.loads(note_call.kwargs["body"])["body"] == "a\nb"
+
+    def test_flag_is_hidden_from_the_model(self, metadata):
+        schema = SubmitMrReview(metadata=metadata).tool_call_schema.model_json_schema()
+        assert "note_when_clean" not in schema["properties"]
 
 
 def _bulk_publish_note(gitlab_client_mock) -> str:

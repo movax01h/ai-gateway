@@ -5,7 +5,17 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Literal, NoReturn, Optional, get_args
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Literal,
+    Mapping,
+    NoReturn,
+    Optional,
+    Sequence,
+    get_args,
+)
 from uuid import uuid4
 
 import structlog
@@ -179,6 +189,31 @@ _KNOWN_AGENT_MODES = frozenset(
         contract_pb2.AGENT_MODE_AUTO,
     }
 )
+
+
+_STANDARD_CONTEXT_CATEGORY = "agent_platform_standard_context"
+
+
+def _flow_inputs(
+    additional_context: Optional[Sequence[AdditionalContext]],
+) -> dict[str, Mapping[str, Any]]:
+    """Parse only the flow's standard-context envelope into ``{category: content}``.
+
+    Other envelopes can carry user text, such as the triggering comment, and no tool needs them. An envelope whose
+    content is not a JSON object is skipped. When a category arrives in several versions, the last one wins: tools read
+    stable keys, so they need no version negotiation.
+    """
+    inputs: dict[str, Mapping[str, Any]] = {}
+    for item in additional_context or []:
+        if item.category != _STANDARD_CONTEXT_CATEGORY or not item.content:
+            continue
+        try:
+            content = json.loads(item.content)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(content, dict):
+            inputs[item.category] = content
+    return inputs
 
 
 def _claim_requests_ceiling(raw: Any) -> bool:
@@ -1235,6 +1270,7 @@ class AbstractWorkflow(ABC):
                     registry_flow_id=self._registry_flow_id(),
                     first_party_tools=self._first_party_tools,
                     on_approval_needed=self._on_approval_needed(),
+                    flow_inputs=_flow_inputs(self._additional_context),
                 )
             )
 

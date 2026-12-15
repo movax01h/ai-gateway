@@ -5,10 +5,14 @@ tool options, input declarations, routing) rather than on ``FlowConfig`` machine
 generic ``FlowConfig`` behavior is covered in ``test_flow_config.py``.
 """
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
+from ai_gateway.config import ConfigModelLimits
+from ai_gateway.prompts import feature_roots
+from ai_gateway.prompts.base import jinja_env
+from ai_gateway.prompts.registry import LocalPromptRegistry
 from duo_workflow_service.agent_platform.v1.flows import flow_config
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.tools.mr_review import SubmitMrReviewInput
@@ -39,6 +43,7 @@ class TestSecurityReviewToolOptions:
             "**Security Findings** (internal only — this project is public)"
         ),
         "summary_internal": True,
+        "note_when_clean": True,
     }
 
     @staticmethod
@@ -67,6 +72,34 @@ class TestSecurityReviewToolOptions:
         options = self._submit_mr_review_options(config)
         valid_fields = set(SubmitMrReviewInput.model_fields.keys())
         assert set(options).issubset(valid_fields)
+
+
+@pytest.fixture(name="prompt_registry")
+def prompt_registry_fixture():
+    # from_local_yaml registers feature prompt roots globally; restore them so later
+    # tests on the same worker never see these roots.
+    with patch.dict(feature_roots._FEATURE_PROMPT_ROOTS):
+        yield LocalPromptRegistry.from_local_yaml(
+            prompt_template_factories={},
+            model_factories={},
+            internal_event_client=Mock(),
+            model_limits=ConfigModelLimits(),
+        )
+
+
+class TestSecurityReviewValidatePrompt:
+    def test_clean_run_instruction_omits_verdict(self, prompt_registry):
+        resolved = prompt_registry._resolve_version(
+            "security_review_validate", [], "^1.0.0"
+        )
+        assert resolved is not None
+        template = resolved[1].legacy_prompt_template["system"]
+        assert isinstance(template, str)
+
+        system = jinja_env.from_string(template).render(
+            project_id=123, merge_request_iid=45, service_account_name="sr-bot"
+        )
+        assert "pass `comments=[]` and omit `verdict`" in system
 
 
 @pytest.mark.parametrize("version", VERSIONS)
