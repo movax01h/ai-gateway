@@ -524,7 +524,6 @@ _MAX_CODE_BLOCK_TRIM_PERCENT = 0.1
 
 class ProgramLanguage:
     def __init__(self, lang_id: LanguageId):
-        self._lang_id = lang_id
         self._lang_def = _LANG_ID_TO_LANG_DEF.get(lang_id)
 
     def __getattr__(self, name):

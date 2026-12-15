@@ -74,16 +74,6 @@ class VulnerabilityReportType(StrEnum):
     GENERIC = "GENERIC"
 
 
-class FpDetectionStatus(StrEnum):
-    """Valid FP detection status values."""
-
-    NOT_STARTED = "NOT_STARTED"
-    IN_PROGRESS = "IN_PROGRESS"
-    DETECTED_AS_FP = "DETECTED_AS_FP"
-    DETECTED_AS_NOT_FP = "DETECTED_AS_NOT_FP"
-    FAILED = "FAILED"
-
-
 class VulnerabilityState(StrEnum):
     """Valid vulnerability states."""
 

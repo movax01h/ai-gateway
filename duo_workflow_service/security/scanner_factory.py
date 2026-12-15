@@ -139,9 +139,6 @@ def create_scanner(scanner_type: Optional[str] = None) -> PromptScanner:
         return DefaultScanner()
 
 
-# Singleton instance for the default scanner
-_default_scanner_instance: Optional[PromptScanner] = None
-
 # Singleton instance for the Hidden Layer scanner
 _hiddenlayer_scanner_instance = None
 
@@ -221,28 +218,6 @@ async def _fire_and_forget_scan(text: str) -> None:
     Logs threats but allows content through.
     """
     await _execute_scan(text, mode="log_only")
-
-
-def get_scanner() -> PromptScanner:
-    """Get or create the global scanner instance.
-
-    This function maintains a singleton scanner instance based on the
-    PROMPT_SCANNER environment variable. The scanner is created lazily
-    on first access.
-
-    Returns:
-        PromptScanner instance.
-
-    Examples:
-        >>> scanner = get_scanner()
-        >>> result = scanner.scan("user input text")
-    """
-    global _default_scanner_instance
-
-    if _default_scanner_instance is None:
-        _default_scanner_instance = create_scanner()
-
-    return _default_scanner_instance
 
 
 def _schedule_fire_and_forget_scan(response: Union[str, dict, list, Any]) -> None:

@@ -1,7 +1,6 @@
 import inspect
 from enum import StrEnum
 from functools import partial
-from inspect import iscoroutinefunction
 from typing import Any, Awaitable, Callable, NewType, Optional, Union, override
 
 from dependency_injector.providers import Factory
@@ -201,9 +200,6 @@ class PostProcessor(PostProcessorBase):
             )
 
         return processed_completion
-
-    def _is_async(self, func):
-        return iscoroutinefunction(func)
 
 
 def create_post_processor_for_model_metadata(
