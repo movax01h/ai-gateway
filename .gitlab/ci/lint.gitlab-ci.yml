@@ -176,10 +176,11 @@ lint:commit:
   script:
     - npx commitlint --from="$CI_MERGE_REQUEST_DIFF_BASE_SHA" --help-url
     - echo "Verifying Merge request title formatting"
-    - echo "$CI_MERGE_REQUEST_TITLE" | npx commitlint
+    # A draft title starts with "Draft:", "[Draft]" or "(Draft)", and commitlint
+    # reads that prefix as an invalid type. Remove it, so the job lints the
+    # title as it will be when the merge request is ready.
+    - echo "$CI_MERGE_REQUEST_TITLE" | sed -E 's/^[[:space:]]*(\[draft\]|\(draft\)|draft:)[[:space:]]*//I' | npx commitlint
   rules:
-    - if: '$CI_MERGE_REQUEST_DIFF_BASE_SHA && $CI_MERGE_REQUEST_DRAFT == "true"'
-      allow_failure: true
     - if: "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
 
 lint:prompt_diff_comment:
