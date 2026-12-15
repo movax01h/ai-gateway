@@ -1662,12 +1662,13 @@ class TestAGatewayThatDiesLeavesTheMessageQueued:
         _delivered_once(session, rails, _FIRST, message)
 
     @pytest.mark.asyncio
-    async def test_killed_with_only_the_input_checkpoint_stored_the_message_stays_queued(
-        self, rails
+    @pytest.mark.parametrize(
+        "goal", ["", _FIRST], ids=["a reconnect", "a retry with the message"]
+    )
+    async def test_killed_with_only_the_input_checkpoint_stored_the_retry_starts_the_session(
+        self, rails, goal
     ):
-        """A session whose only checkpoint is the first turn's input checkpoint takes no reconnect today, with or
-        without the mailbox: one with no message fails, and one with the message is rejected as a turn in progress.
-        So this only says what the mailbox owes here: the message is not consumed and not lost."""
+        """The input checkpoint holds no turn, and replaying it runs nothing, so the retry starts the session."""
         message = rails.queue(_FIRST)
         session = ChatSession(rails, tools=True)
 
@@ -1678,8 +1679,13 @@ class TestAGatewayThatDiesLeavesTheMessageQueued:
 
         assert [stored["metadata"]["source"] for stored in rails.stored()] == ["input"]
         assert rails.status_of(message) == "queued"
-        assert rails.consumed_message_ids_sent() == []
-        assert rails.violations == []
+
+        retry = await session.request("running", goal, respond=tool_then_done)
+
+        assert retry.last_error is None
+        assert retry.conversations()[0] == [_FIRST]
+        assert retry.user_entries() == [_FIRST]
+        _delivered_once(session, rails, _FIRST, message)
 
 
 def _hands_back(
@@ -2100,6 +2106,27 @@ class TestWithoutTheMailboxNothingChanges:
         assert retry.conversations() == [[_FIRST, "", "ran ls"]]
         assert retry.user_entries() == [_FIRST]
         assert rails.status_events == ["start", "drop", "retry", "require_input"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("never_listed_or_named")
+    async def test_killed_with_only_the_input_checkpoint_stored_a_retry_with_the_goal_starts_the_session(
+        self, rails
+    ):
+        session = ChatSession(rails, tools=True)
+        save, moment = sorted(_ONLY_THE_INPUT_CHECKPOINT_IS_STORED)[0]
+        await session.request(
+            "created", _FIRST, respond=tool_then_done, faults={save: moment}
+        )
+
+        reconnect = await session.request("running", respond=tool_then_done)
+        retry = await session.request("running", _FIRST, respond=tool_then_done)
+
+        # Without the mailbox nothing but the goal holds the message, so a reconnect has none to start with.
+        assert isinstance(reconnect.last_error, EntryRejectedException)
+        assert reconnect.conversations() == []
+        assert retry.last_error is None
+        assert retry.conversations() == [[_FIRST], [_FIRST, "", "ran ls"]]
+        assert retry.user_entries() == [_FIRST]
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("mailbox")
