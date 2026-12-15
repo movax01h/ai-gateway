@@ -276,3 +276,98 @@ async def test_fix_end_block_errors_trims_at_first_suffix_line_with_leading_whit
     )
 
     assert actual_completion == "        b()\n        c()"
+
+
+@pytest.mark.asyncio
+async def test_fix_end_block_errors_keeps_closing_brace_of_nested_block():
+    prefix = (
+        "class A {\n"
+        "    int sum(int[] xs) {\n"
+        "        int total = 0;\n"
+        "        for (int x : xs) {\n"
+    )
+    completion = "            if (x > 0) {\n                total += x;\n            }"
+    suffix = "        }\n        return total;\n    }\n}\n"
+
+    actual_completion = await fix_end_block_errors(
+        prefix, completion, suffix, lang_id=LanguageId.JAVA
+    )
+
+    assert actual_completion == completion
+
+
+@pytest.mark.parametrize(
+    ("prefix", "completion", "suffix", "lang_id", "expected_completion"),
+    [
+        # a repeat after code on the same line still counts
+        ("foo(\n", "  a,\n  b);", ");\n", LanguageId.JS, "  a,\n  b"),
+        # a deeper match is skipped, and an earlier repeat is cut
+        (
+            "function f() {\n  if (a) {\n",
+            "    b();\n  }\n  if (c) {\n    d();\n    }",
+            "  }\n}\n",
+            LanguageId.JS,
+            "    b();",
+        ),
+        # a repeat of the closing line of the cursor's block, cursor after code
+        (
+            "class A {\n    void f(int x) {\n        if (x > 0) {",
+            "\n            x++;\n        }",
+            "}\n    }\n}\n",
+            LanguageId.JAVA,
+            "\n            x++;",
+        ),
+        (
+            "def f():\n    x = foo(",
+            "\n        a,\n        b,\n    )",
+            ")\n    return x\n",
+            LanguageId.PYTHON,
+            "\n        a,\n        b,",
+        ),
+        # a closing line with code after it is not a repeat, cursor after code
+        (
+            "class A {\n    void f(int x) {\n        if (x > 0) {",
+            "\n            x++;\n        } else {\n            x--;\n        ",
+            "}\n    }\n}\n",
+            LanguageId.JAVA,
+            "\n            x++;\n        } else {\n            x--;\n        ",
+        ),
+        # a repeat indented less than the cursor, cursor after indentation
+        (
+            "class A {\n    void f() {\n        int x = 1;\n        ",
+            "x++;\n    }",
+            "}\n}\n",
+            LanguageId.JAVA,
+            "x++;",
+        ),
+        # a nested closing line at the cursor's indentation, cursor after indentation
+        (
+            "class A {\n    void f(int x) {\n        ",
+            "if (x > 0) {\n            x++;\n        }",
+            "}\n}\n",
+            LanguageId.JAVA,
+            "if (x > 0) {\n            x++;\n        }",
+        ),
+        # a suffix line that starts with a newline matches after a blank line
+        (
+            "def print_hello\n\t",
+            "puts 'hello'\n\t\nend",
+            "\nend",
+            LanguageId.RUBY,
+            "puts 'hello'",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_fix_end_block_errors_matches_suffix_line_by_indentation(
+    prefix: str,
+    completion: str,
+    suffix: str,
+    lang_id: LanguageId,
+    expected_completion: str,
+):
+    actual_completion = await fix_end_block_errors(
+        prefix, completion, suffix, lang_id=lang_id
+    )
+
+    assert actual_completion == expected_completion
