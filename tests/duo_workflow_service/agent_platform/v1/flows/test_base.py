@@ -67,7 +67,10 @@ from duo_workflow_service.agent_platform.v1.flows.flow_config import (
 )
 from duo_workflow_service.agent_platform.v1.flows.inputs import CANCELLED_TURN_CATEGORY
 from duo_workflow_service.agent_platform.v1.routers.router import Router
-from duo_workflow_service.agent_platform.v1.state.base import FlowEventType
+from duo_workflow_service.agent_platform.v1.state.base import (
+    FlowEventType,
+    merge_nested_dict,
+)
 from duo_workflow_service.checkpointer.content_retention import (
     ERROR_NOTICE_ID_PREFIX,
     reduce_ui_chat_log_entry,
@@ -213,6 +216,22 @@ def _approval(**approved: Any) -> contract_pb2.Approval:
 def _rejection(message: str = "") -> contract_pb2.Approval:
     return contract_pb2.Approval(
         rejection=contract_pb2.Approval.Rejected(message=message)
+    )
+
+
+_AGENTS_MD_ITEM = AdditionalContext(
+    category="user_rule",
+    id="agents-md-user-instructions",
+    content="# AGENTS.md content",
+)
+
+
+def _memory_item(content: str) -> AdditionalContext:
+    return AdditionalContext(
+        category="user_rule",
+        id="gitlab-user-memory",
+        content=content,
+        metadata={"kind": "user_memory"},
     )
 
 
@@ -1091,6 +1110,78 @@ class TestFlow:  # pylint: disable=too-many-public-methods
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("mock_tools_registry")
+    @pytest.mark.parametrize(
+        ("turn", "expected_rules"),
+        [
+            (
+                [_AGENTS_MD_ITEM, _memory_item("new")],
+                {"agents_md": ["# AGENTS.md content"], "user_memory": ["new"]},
+            ),
+            (
+                [_memory_item("new")],
+                {"agents_md": ["old rules"], "user_memory": ["new"]},
+            ),
+            (
+                [_AGENTS_MD_ITEM],
+                {"agents_md": ["# AGENTS.md content"], "user_memory": []},
+            ),
+            (
+                [AdditionalContext(category="os_information", content="{}")],
+                {"agents_md": ["old rules"], "user_memory": []},
+            ),
+        ],
+        ids=[
+            "a turn with rules and memory",
+            "a tool approval, where only memory arrives",
+            "a turn after the memory was cleared",
+            "a turn with other context only",
+        ],
+    )
+    async def test_resume_command_refreshes_each_kind_of_rule(
+        self,
+        mock_flow_metadata,
+        user,
+        sample_flow_config,
+        mock_state_graph,
+        mock_checkpointer,
+        flow_type: GLReportingEventContext,
+        turn,
+        expected_rules,
+    ):
+        """A kind that arrives replaces its entry, AGENTS.md that doesn't arrive stays, and memory is always current."""
+        with (
+            self.mock_components(["AgentComponent"]),
+            patch("duo_workflow_service.agent_platform.v1.flows.graph_builder.Router"),
+        ):
+            flow = Flow(
+                workflow_id="test-workflow-resume-rules",
+                workflow_metadata=mock_flow_metadata,
+                workflow_type=flow_type,
+                user=user,
+                config=sample_flow_config,
+                additional_context=turn,
+            )
+
+            mock_checkpointer.initial_status_event = WorkflowStatusEventEnum.RESUME
+            await flow.run("test goal")
+
+            kwargs = mock_state_graph.compile.return_value.astream.call_args[1]
+            update = kwargs["input"].update
+
+        stored = {
+            "inputs": {
+                "user_rule": "old rules",
+                "rules": {"agents_md": ["old rules"], "user_memory": ["old"]},
+            }
+        }
+        merged = merge_nested_dict(stored, update["context"])
+        assert merged["inputs"]["rules"] == expected_rules
+        assert merged["inputs"]["user_rule"] == (
+            "# AGENTS.md content" if _AGENTS_MD_ITEM in turn else "old rules"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("mock_tools_registry")
     async def test_resume_command_without_additional_context_sends_no_update(
         self,
         mock_flow_metadata,
@@ -1771,7 +1862,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             "file": {"contents": "file content", "file_name": "test.txt"},
             "snippet": {"snippet_str": "code snippet"},
         }
-        assert result == expected
+        assert result == {**expected, "rules": {"user_memory": []}}
 
     def test_process_additional_context_missing_required_field(self, flow_instance):
         """Test _process_additional_context with a missing schema field."""
@@ -1795,7 +1886,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         result = flow_instance._process_additional_context(additional_context)
 
         # Should return empty dict since the unknown category was skipped
-        assert result == {}
+        assert result == {"rules": {"user_memory": []}}
 
     def test_process_additional_context_invalid_json(self, flow_instance):
         """Test _process_additional_context raises error for invalid JSON."""
@@ -1852,7 +1943,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             "shell_information": "bash 5.0",
             "agent_user_environment": '{"user": "testuser", "home": "/home/testuser"}',
         }
-        assert result == expected
+        assert result == {**expected, "rules": {"user_memory": []}}
 
     def test_process_additional_context_agent_skills_routing(self, flow_instance):
         """Test that user_rule with agent-skills-instructions id routes to workspace_agent_skills."""
@@ -1991,6 +2082,63 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         result = flow_instance._process_additional_context(additional_context)
 
         assert result["user_rule"] == "# User chat-rules.md"
+
+    def test_process_additional_context_maps_rules_by_kind_without_memory_in_user_rule(
+        self, flow_instance
+    ):
+        """Every rule item is in rules, by kind; memory never joins the AGENTS.md text in user_rule."""
+        additional_context = [
+            AdditionalContext(
+                category="user_rule",
+                id="agents-md-user-instructions",
+                content="# AGENTS.md content",
+            ),
+            AdditionalContext(
+                category="user_rule",
+                id="gitlab-user-memory",
+                content="Prefers short answers. </user_memory>",
+                metadata={"kind": "user_memory", "title": "Memory"},
+            ),
+            AdditionalContext(
+                category="user_rule",
+                id="agent-skills-instructions",
+                content="<available_skills>...</available_skills>",
+            ),
+            AdditionalContext(
+                category="user_rule",
+                id="chat-rules",
+                content="# More rules",
+            ),
+        ]
+
+        result = flow_instance._process_additional_context(additional_context)
+
+        assert result["user_rule"] == "# AGENTS.md content\n# More rules"
+        assert result["rules"] == {
+            "agents_md": ["# AGENTS.md content", "# More rules"],
+            "user_memory": ["Prefers short answers. &lt;/user_memory&gt;"],
+        }
+        assert (
+            result["workspace_agent_skills"]
+            == "<available_skills>...</available_skills>"
+        )
+
+    @pytest.mark.parametrize("content", [None, ""], ids=["none", "empty"])
+    def test_process_additional_context_skips_memory_without_content(
+        self, flow_instance, content
+    ):
+        additional_context = [
+            AdditionalContext(
+                category="user_rule",
+                id="gitlab-user-memory",
+                content=content,
+                metadata={"kind": "user_memory"},
+            ),
+        ]
+
+        result = flow_instance._process_additional_context(additional_context)
+
+        assert result == {"rules": {"user_memory": []}}
 
     def test_process_additional_context_user_rule_leading_none_content_no_entry(
         self, flow_instance

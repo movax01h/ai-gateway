@@ -77,6 +77,7 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
 from duo_workflow_service.client_capabilities import is_client_capable
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.agent_user_environment import _AGENT_SKILLS_ID
+from duo_workflow_service.entities.rules import build_rules, is_memory, rule_kind
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     ToolStatus,
@@ -726,15 +727,19 @@ class Flow(AbstractWorkflow):
 
         # Group non-executor envelopes by category, handling executor context inline.
         grouped: dict[str, list[AdditionalContext]] = {}
+        rule_items: list[AdditionalContext] = []
         for item in additional_context:
             if (
                 item.category in _EXECUTOR_CONTEXT
             ):  # This category is passed in from the executor
+                if rule_kind(item):
+                    rule_items.append(item)
                 if item.id == _AGENT_SKILLS_ID:
                     processed_additional_context["workspace_agent_skills"] = (
                         item.content
                     )
-                else:
+                elif not is_memory(item):
+                    # Memory is only in `rules`, so it never joins the AGENTS.md text.
                     existing = processed_additional_context.get(item.category)
                     if existing and item.content:
                         processed_additional_context[item.category] = (
@@ -752,6 +757,11 @@ class Flow(AbstractWorkflow):
                 continue
 
             grouped.setdefault(item.category, []).append(item)
+
+        # Set on every request that carries context, so memory the user cleared is gone; see `build_rules`. A
+        # request without context changes nothing, so it still resumes or retries the run as it is.
+        if additional_context:
+            processed_additional_context["rules"] = build_rules(rule_items)
 
         for category, envelopes in grouped.items():
             schema = jsonschemas_by_category.get(category)

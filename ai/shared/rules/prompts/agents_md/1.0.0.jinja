@@ -1,0 +1,6 @@
+{#- All agents_md rules in one AGENTS.md block, rendered as agents_dot_md/base/1.0.0.jinja renders user_rule. #}
+{%- if rules and rules.agents_md %}
+<AGENTS.md>
+    {{ rules.agents_md | join('\n') }}
+</AGENTS.md>
+{% endif %}

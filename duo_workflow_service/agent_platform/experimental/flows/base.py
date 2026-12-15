@@ -58,6 +58,7 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
 )
 from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.agent_user_environment import _AGENT_SKILLS_ID
+from duo_workflow_service.entities.rules import build_rules, is_memory, rule_kind
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     ToolStatus,
@@ -211,18 +212,22 @@ class Flow(AbstractWorkflow):
     def _process_additional_context(
         self, additional_context: list[AdditionalContext]
     ) -> Dict:
-        processed_additional_context = {}
+        processed_additional_context: Dict[str, Any] = {}
+        rule_items: list[AdditionalContext] = []
 
         jsonschemas_by_category = self._config.input_json_schemas_by_category()
         for item in additional_context:
             if (
                 item.category in _EXECUTOR_CONTEXT
             ):  # This category is passed in from the executor
+                if rule_kind(item):
+                    rule_items.append(item)
                 if item.id == _AGENT_SKILLS_ID:
                     processed_additional_context["workspace_agent_skills"] = (
                         item.content
                     )
-                else:
+                elif not is_memory(item):
+                    # Memory is only in `rules`, so it never joins the AGENTS.md text.
                     existing = processed_additional_context.get(item.category)
                     if existing and item.content:
                         processed_additional_context[item.category] = (
@@ -254,6 +259,11 @@ class Flow(AbstractWorkflow):
                 )
             except json.JSONDecodeError as e:
                 raise ValueError(f"Invalid JSON in input item, {e}")
+
+        # Set on every request that carries context, so memory the user cleared is gone; see `build_rules`. A
+        # request without context changes nothing, so it still resumes or retries the run as it is.
+        if additional_context:
+            processed_additional_context["rules"] = build_rules(rule_items)
 
         return processed_additional_context
 

@@ -29,9 +29,9 @@ _CODE_FEATURES = _ROOT / "ai" / "features" / "code"
 
 
 def _base_prompt_system() -> list[str]:
-    """``developer_agent_prompt`` as resolved by the interactive flows (``^1.0.0``)."""
+    """``developer_agent_prompt`` as resolved by the interactive flows (``^2.0.0``)."""
     base_dir = _CODE_FEATURES / "developer_agent_prompt" / "prompts" / "base"
-    version = resolve_version([p.stem for p in base_dir.glob("*.yml")], "^1.0.0")
+    version = resolve_version([p.stem for p in base_dir.glob("*.yml")], "^2.0.0")
     base = yaml.safe_load((base_dir / f"{version}.yml").read_text())
     return base["prompt_template"]["system"]
 
@@ -99,6 +99,7 @@ _SESSIONS = [
         "primary_branch": "master",
         "agent_user_environment": '{"shell_name":"zsh","cwd":"/Users/alice/src/gitlab"}',
         "agents_dot_md": "Run bin/rspec for tests.",
+        "rules": {"agents_md": ["Run bin/rspec for tests."], "user_memory": []},
         "workspace_agent_skills": "<location>/Users/alice/.gitlab/duo/skills/use-glab/SKILL.md</location>",
     },
     {
@@ -108,6 +109,7 @@ _SESSIONS = [
         "primary_branch": "main",
         "agent_user_environment": '{"shell_name":"bash","cwd":"/home/bob/cli"}',
         "agents_dot_md": "Use make test.",
+        "rules": {"agents_md": ["Use make test."], "user_memory": []},
         "workspace_agent_skills": "<location>/home/bob/.gitlab/duo/skills/use-glab/SKILL.md</location>",
     },
 ]
@@ -130,8 +132,14 @@ def test_instructions_are_identical_across_sessions(system, plan_enabled: bool) 
     assert instructions[0] == instructions[1]
     for session, context in zip(_SESSIONS, session_context):
         for value in session.values():
-            assert str(value) not in instructions[0]
-            assert str(value) in context
+            texts = (
+                [text for kind in value.values() for text in kind]
+                if isinstance(value, dict)
+                else [value]
+            )
+            for text in map(str, texts):
+                assert text not in instructions[0]
+                assert text in context
 
 
 @pytest.mark.parametrize(

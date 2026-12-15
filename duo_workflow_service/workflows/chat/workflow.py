@@ -19,6 +19,7 @@ from structlog import get_logger
 
 from ai_gateway.container import ContainerApplication
 from ai_gateway.prompts.base import PromptSandboxedEnvironment as _JinjaEnv
+from ai_gateway.prompts.base import jinja_env
 from ai_gateway.prompts.registry import LocalPromptRegistry
 from contract import contract_pb2
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
@@ -51,6 +52,7 @@ from duo_workflow_service.entities.attachments import (
     with_attachment_references,
 )
 from duo_workflow_service.entities.message_ingestion import assemble_user_message
+from duo_workflow_service.entities.rules import is_memory, sanitize_memory
 from duo_workflow_service.entities.state import (
     MAX_TOOL_CALLS_PER_USER_MESSAGE,
     ApprovalStateRejection,
@@ -137,6 +139,32 @@ def _resolve_additional_context_vars(
                 template_vars[var_name] = None
 
     return template_vars
+
+
+_MEMORY_TEMPLATE = "rules/user_memory/1.0.0.jinja"
+
+
+def _render_memory_items(
+    additional_context: Optional[list[AdditionalContext]],
+) -> Optional[list[AdditionalContext]]:
+    """Replace each memory item's content with its rendered ``<user_memory>`` block.
+
+    The chat prompt renders every item raw into the user message, so the memory needs its wrapper and sanitizing
+    here. ``id`` and ``metadata`` stay, so the web chat chip keeps its label.
+    """
+    if not additional_context or not any(map(is_memory, additional_context)):
+        return additional_context
+
+    # The prompt registry, which the container builds before this workflow, has registered ai/shared/.
+    template = jinja_env.get_template(_MEMORY_TEMPLATE)
+    rendered = []
+    for item in additional_context:
+        if is_memory(item) and item.content:
+            memory = sanitize_memory(item.content)
+            content = template.render(rules={"user_memory": [memory]}).strip()
+            item = item.model_copy(update={"content": content})
+        rendered.append(item)
+    return rendered
 
 
 class Routes(StrEnum):
@@ -348,7 +376,9 @@ class Workflow(AbstractWorkflow):
         # parsed: a malformed one is the case that most needs removing, since Rails
         # cannot serialise the category and a persisted one breaks reading the session
         # back.
-        self._additional_context = strip_command_context(self._additional_context)
+        self._additional_context = _render_memory_items(
+            strip_command_context(self._additional_context)
+        )
 
     @override
     def _registry_flow_id(self) -> Optional[str]:
