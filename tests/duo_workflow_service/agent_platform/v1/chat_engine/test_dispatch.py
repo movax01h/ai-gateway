@@ -329,23 +329,37 @@ def test_classify_entry_rejects(tip, event, reason):
     assert reason in dispatch.reason
 
 
-@pytest.mark.parametrize("event", [MESSAGE, DECISION], ids=["message", "decision"])
+@pytest.mark.parametrize(
+    "tip",
+    [IN_TURN, _tip("chat_agent#tools"), INPUT_CHECKPOINT],
+    ids=["at_an_approval", "while_a_tool_ran", "a_run_that_never_started"],
+)
+def test_a_message_on_a_running_turn_recovers_it(tip):
+    """Workhorse's lock keeps an entry out while a run streams, so the turn's run is gone.
+
+    Rails still reports it running when the run ended without telling it, as a dropped connection does.
+    """
+    dispatch = classify_entry(
+        tip, MESSAGE, waiting_on_user=False, rails_status="running"
+    )
+
+    assert dispatch == EntryDispatch(EntryMode.RECOVER_TURN, TipState.RUNNING)
+
+
 @pytest.mark.parametrize(
     "tip",
     [IN_TURN, INPUT_CHECKPOINT],
     ids=["a_turn_in_progress", "a_run_that_never_started"],
 )
-def test_a_running_turn_asks_for_a_retry_first(tip, event):
-    """A message isn't dropped, and a decision has nothing paused to answer.
-
-    A retry is an entry with no message, which replays the turn through ``Flow``'s retry.
-    """
-    dispatch = classify_entry(tip, event, waiting_on_user=False, rails_status="running")
-
-    assert dispatch == EntryDispatch(
-        EntryMode.REJECT, TipState.RUNNING, dispatch.reason
+def test_a_decision_on_a_running_turn_is_stale(tip):
+    """The run that would have asked is gone, so nothing paused waits for the answer."""
+    dispatch = classify_entry(
+        tip, DECISION, waiting_on_user=False, rails_status="running"
     )
-    assert "Retry it before sending a new message or decision" in dispatch.reason
+
+    assert dispatch.mode is EntryMode.REJECT
+    assert dispatch.tip_state is TipState.RUNNING
+    assert "decision is stale" in dispatch.reason
 
 
 @pytest.mark.parametrize(

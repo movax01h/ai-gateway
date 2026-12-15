@@ -101,11 +101,11 @@ An internal directive isn't an input. No client sends one, and it lives only in 
 never stored, so it is never a mailbox row. What a client sends or a checkpoint holds loads only as one of the four
 kinds of input above, so no data can become one. The view a template reads leaves it out (ADR-004 §6).
 
-The first is `recovery`. The engine puts it beside the user's message when that message recovers a turn that stopped
-or failed. The flow's `recovery` status says the same to every node that reads state, but a parallel supervisor's
-dispatched run reads the state its `Send` carried, saved before the stop. Its dispatch node reads the inbox instead,
-and starts no subagent while a `recovery` waits there. The agent that claims the message claims the `recovery` with it,
-so it is pending exactly as long as the recovery.
+The first is `recovery`. The engine puts it beside the user's message when that message recovers a turn that stopped,
+failed or lost its run. The flow's `recovery` status says the same to every node that reads state, but a parallel
+supervisor's dispatched run reads the state its `Send` carried, saved before the turn ended or lost its run. Its
+dispatch node reads the inbox instead, and starts no subagent while a `recovery` waits there. The agent that claims
+the message claims the `recovery` with it, so it is pending exactly as long as the recovery.
 
 In code, `Directive` is the family and is never built itself. `UserDirective` is the user's kind, and
 `InternalDirective` the engine's, with `Recovery` the first of its kinds.
@@ -185,10 +185,11 @@ engine never couples to them. Bytes never sit in a row or in state.
 
 ### 7. A stopped turn stays in history, so the engine writes no `cancelled_turn`
 
-Rolling forward is the only recovery strategy the engine supports. A turn that stopped or failed is over where it ended,
-and the next message recovers it from the tip (see [Recovery](../chat_engine.md#recovery)). Nothing the turn did is
-discarded: its messages and its renders stay in history, and the model reads an unfinished tool call as interrupted.
-So there is no cancelled transcript to carry, and the engine writes nothing to `context:inputs.cancelled_turn`.
+Rolling forward is the only recovery strategy the engine supports. A turn that stopped, failed or lost its run is over
+where it ended, and the next message recovers it from the tip (see [Recovery](../chat_engine.md#recovery)). Nothing
+the turn did is discarded: its messages and its renders stay in history, and the model reads an unfinished tool call as
+interrupted. So there is no cancelled transcript to carry, and the engine writes nothing to
+`context:inputs.cancelled_turn`.
 
 ### 8. Fields are additive only
 

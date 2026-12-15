@@ -534,21 +534,16 @@ class TestEntryClassification:
         assert invocation.graph_input is None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "approval,goal",
-        [(None, "next"), (_APPROVED, "")],
-        ids=["a_message", "a_decision"],
-    )
-    async def test_a_running_turn_asks_for_a_retry_first(
-        self, user, enter, workflow_config, approval, goal
+    async def test_a_decision_on_a_running_turn_is_stale(
+        self, user, enter, workflow_config
     ):
-        """A message isn't dropped, and a decision has nothing paused to answer."""
+        """The run that would have asked is gone, so nothing paused waits for the answer."""
         workflow_config["workflow_status"] = "running"
         graph = _stand_in_graph("chat_agent#tool_approval_fetch")
-        flow = _chat_flow(user, approval=approval)
+        flow = _chat_flow(user, approval=_APPROVED)
 
-        assert await enter(flow, graph, WorkflowStatusEventEnum.RETRY, goal) is None
-        assert "Retry it before sending a new message" in _rejection(flow)
+        assert await enter(flow, graph, WorkflowStatusEventEnum.RETRY, "") is None
+        assert "decision is stale" in _rejection(flow)
 
     @pytest.mark.asyncio
     async def test_a_pinned_checkpoint_takes_a_message_as_plain_input(
@@ -638,8 +633,9 @@ class TestEntryClassification:
         [
             (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
             (WorkflowStatusEventEnum.RETRY, "failed"),
+            (WorkflowStatusEventEnum.RETRY, "running"),
         ],
-        ids=["after_a_stop", "after_a_failure"],
+        ids=["after_a_stop", "after_a_failure", "after_its_run_was_lost"],
     )
     @pytest.mark.parametrize(
         "graph",
@@ -692,8 +688,9 @@ class TestEntryClassification:
         [
             (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
             (WorkflowStatusEventEnum.RETRY, "failed"),
+            (WorkflowStatusEventEnum.RETRY, "running"),
         ],
-        ids=["after_a_stop", "after_a_failure"],
+        ids=["after_a_stop", "after_a_failure", "after_its_run_was_lost"],
     )
     async def test_a_message_after_a_turn_ended_before_its_first_node_starts_a_turn(
         self, user, enter, workflow_config, status_event, rails_status
@@ -758,8 +755,9 @@ class TestEntryClassification:
         [
             (WorkflowStatusEventEnum.STOP_RECOVERY, "stopped"),
             (WorkflowStatusEventEnum.RETRY, "failed"),
+            (WorkflowStatusEventEnum.RETRY, "running"),
         ],
-        ids=["after_a_stop", "after_a_failure"],
+        ids=["after_a_stop", "after_a_failure", "after_its_run_was_lost"],
     )
     async def test_a_message_after_the_first_turn_never_ran_starts_the_session(
         self, user, enter, workflow_config, status_event, rails_status
@@ -1688,6 +1686,107 @@ class TestAGatewayThatDiesLeavesTheMessageQueued:
         _delivered_once(session, rails, _FIRST, message)
 
 
+# The saves of a later tool turn whose cut-off leaves the turn mid-way: the agent, the approval request, the tool, the
+# agent again and the final response still have to run. The run of the save after them, the final response's, already
+# answered, and a roll forward from there ends the turn with the message unread, after a stop or a failure as well.
+_A_TURN_CUT_OFF_MIDWAY = (2, 3, 4, 5, 6)
+# The saves before which the next node is the tool, or its approval: the call reads as interrupted.
+_A_TOOL_CALL_LEFT_OPEN = (3, 4)
+_INTERRUPTED_CALL = "Tool execution was interrupted and no result is available. Please decide how to proceed."
+
+
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
+class TestAMessageAfterTheRunWasCutOff:
+    """A run cut off with its connection leaves GitLab reporting the session running (ai-assist#4227).
+
+    The Workhorse lock keeps a request out while a run streams, so the next message finds no live run, and it rolls the
+    turn forward from where the run was cut off, as after a stop.
+    """
+
+    @pytest.fixture(name="rails")
+    def rails_fixture(self, rails_on_either_tip: MailboxRails) -> MailboxRails:
+        return rails_on_either_tip
+
+    @staticmethod
+    async def _cut_off_in_a_later_turn(rails: MailboxRails, save: int) -> ChatSession:
+        session = ChatSession(rails, tools=True)
+        await session.request("created", _FIRST, respond=tool_then_done)
+        cut_off = await session.request(
+            "input_required",
+            _SECOND,
+            respond=tool_after_each_user_message,
+            faults={save: DIE_AFTER},
+        )
+        assert isinstance(cut_off.last_error, asyncio.CancelledError)
+        return session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save", _A_TURN_CUT_OFF_MIDWAY)
+    async def test_the_message_rolls_the_turn_forward(self, rails, save):
+        session = await self._cut_off_in_a_later_turn(rails, save)
+
+        request = await session.request(
+            "running", "go on", respond=tool_after_each_user_message
+        )
+
+        assert request.last_error is None
+        assert request.conversations()[0][-1] == "go on"
+        assert max(session.times_read("go on")) == 1
+        assert request.user_entries() == [_FIRST, _SECOND, "go on"]
+        assert request.client_events[-1][FlowStateKeys.STATUS] == (
+            WorkflowStatusEnum.IDLE
+        )
+        assert rails.status_events[-2:] == ["retry", "require_input"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save", _A_TOOL_CALL_LEFT_OPEN)
+    async def test_the_call_the_cut_off_left_open_is_closed_as_interrupted(
+        self, rails, save
+    ):
+        """The tool doesn't run before the message, so the call reads as interrupted."""
+        session = await self._cut_off_in_a_later_turn(rails, save)
+
+        request = await session.request(
+            "running", "go on", respond=tool_after_each_user_message
+        )
+
+        assert request.last_error is None
+        assert request.conversations()[0][-3:] == ["", _INTERRUPTED_CALL, "go on"]
+
+    @pytest.mark.asyncio
+    async def test_cut_off_before_the_first_step_the_message_starts_the_turn(
+        self, rails
+    ):
+        """The tip is the turn's pre-run input checkpoint, so the cut-off run ran nothing to roll forward."""
+        session = await self._cut_off_in_a_later_turn(rails, save=1)
+        assert rails.stored()[-1]["metadata"]["source"] == "input"
+
+        request = await session.request(
+            "running", "go on", respond=tool_after_each_user_message
+        )
+
+        assert request.last_error is None
+        # Without the mailbox the message the cut-off run was started with lived only in its request.
+        assert request.conversations()[0] == [_FIRST, "", "ran ls", "done", "go on"]
+        assert request.client_events[-1][FlowStateKeys.STATUS] == (
+            WorkflowStatusEnum.IDLE
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_decision_is_stale(self, rails):
+        session = await self._cut_off_in_a_later_turn(rails, save=4)
+        stored = len(rails.stored())
+
+        request = await session.request(
+            "running", respond=tool_after_each_user_message, approval=_APPROVED
+        )
+
+        assert isinstance(request.last_error, EntryRejectedException)
+        assert "decision is stale" in str(request.last_error)
+        assert request.conversations() == []
+        assert len(rails.stored()) == stored
+
+
 def _hands_back(
     rails: MailboxRails, message_id: str, then: Optional[Callable[[], None]] = None
 ) -> Callable[[int], None]:
@@ -2262,12 +2361,12 @@ class TestEachKindOfEntryOnTheMailbox:
     ):
         rails = MailboxRails()
         rails.queue(_FIRST)
-        flow = self._flow(user, rails)
+        flow = self._flow(user, rails, approval=_APPROVED)
         graph = _stand_in_graph("chat_agent#tool_approval_fetch")
 
-        assert await enter(flow, graph, WorkflowStatusEventEnum.RETRY, "next") is None
+        assert await enter(flow, graph, WorkflowStatusEventEnum.RETRY, "") is None
 
-        assert "Retry it before sending a new message" in _rejection(flow)
+        assert "decision is stale" in _rejection(flow)
         assert rails.list_calls() == 0
 
 
