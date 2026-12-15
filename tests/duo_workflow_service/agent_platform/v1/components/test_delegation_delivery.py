@@ -190,7 +190,8 @@ class _Flow:
 
         with capture_logs() as logs:
             try:
-                return await self._graph.compile(checkpointer=self._savers()).ainvoke(
+                checkpointer = await self._savers()
+                return await self._graph.compile(checkpointer=checkpointer).ainvoke(
                     graph_input,
                     _CONFIG,
                     context=inbox,
@@ -208,7 +209,7 @@ class _Flow:
     async def answers(self, reply: Reply) -> tuple[Any, ...]:
         """The answers `reply` makes to the questions the run waits on."""
         waiting = await waiting_questions(
-            self._graph.compile(checkpointer=self._savers()), _CONFIG
+            self._graph.compile(checkpointer=await self._savers()), _CONFIG
         )
         answers = answers_to(reply, waiting)
         assert not isinstance(answers, InvalidInput)

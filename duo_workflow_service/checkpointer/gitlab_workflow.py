@@ -79,6 +79,7 @@ from duo_workflow_service.errors.typing import (
     CheckpointRefusedError,
     CheckpointSaveError,
     InvalidRequestException,
+    RunNotAdmittedError,
     UnrecoverableWorkflowException,
     WorkflowAlreadyFinishedException,
     find_model_boundary_refusal,
@@ -130,10 +131,12 @@ from lib.context import (
     init_orbit_counters,
     init_tool_loop_counters,
     is_orbit_tool,
+    llm_operations,
 )
 from lib.context.approval_sources import init_approval_sources
 from lib.context.tool_executions import get_tool_executions, init_tool_executions
 from lib.events import GLReportingEventContext
+from lib.feature_flags.context import FeatureFlag, is_feature_enabled
 from lib.internal_events import InternalEventAdditionalProperties, InternalEventsClient
 from lib.internal_events.event_enum import EventEnum, EventLabelEnum, EventPropertyEnum
 
@@ -241,6 +244,55 @@ def _flush_point_for(status: WorkflowStatusEventEnum) -> _FlushPoint:
 # the rest as a backstop. The single source of truth for both sending the
 # completion PATCHes and predicting the status they leave cached for billing.
 _COMPLETION_FLUSH_POINTS = (_FlushPoint.ON_COMPLETION, _FlushPoint.ON_NEXT_CHECKPOINT)
+
+# The statuses Rails reports while a run is coming (`created`) or under way (`running`). Nothing but a run clears them,
+# so an entry that fails before it is admitted drops the session instead of leaving it (see `_exit_without_admission`).
+_RAILS_STATUSES_THAT_WAIT_ON_A_RUN = frozenset({"CREATED", "RUNNING"})
+
+# The statuses Rails takes a `stop` from (`event :stop` in `Ai::DuoWorkflows::Workflow`): all but the ones a session
+# ends in. A user stop before admission is sent from any of them (see `_exit_without_admission`).
+_RAILS_STATUSES_THAT_TAKE_A_STOP = frozenset(
+    {
+        "CREATED",
+        "RUNNING",
+        "PAUSED",
+        "INPUT_REQUIRED",
+        "PLAN_APPROVAL_REQUIRED",
+        "TOOL_CALL_APPROVAL_REQUIRED",
+        "IDLE",
+    }
+)
+
+# The session type an entry's status event starts. A stop-recovery is sent to Rails as a `retry`.
+_SESSION_TYPE_BY_ENTRY_EVENT: dict[WorkflowStatusEventEnum, SessionTypeEnum] = {
+    WorkflowStatusEventEnum.START: SessionTypeEnum.START,
+    WorkflowStatusEventEnum.RETRY: SessionTypeEnum.RETRY,
+    WorkflowStatusEventEnum.RESUME: SessionTypeEnum.RESUME,
+    WorkflowStatusEventEnum.STOP_RECOVERY: SessionTypeEnum.RETRY,
+}
+
+# What an admitted entry is tracked as, by its status event. A stop-recovery is recorded in Rails as a `retry`, so it
+# reuses the RETRY tracking labels: still an accurate description of what Rails recorded.
+_ENTRY_EVENT_TRACKING: dict[
+    WorkflowStatusEventEnum, tuple[EventLabelEnum, EventEnum]
+] = {
+    WorkflowStatusEventEnum.START: (
+        EventLabelEnum.WORKFLOW_START_LABEL,
+        EventEnum.WORKFLOW_START,
+    ),
+    WorkflowStatusEventEnum.RETRY: (
+        EventLabelEnum.WORKFLOW_RESUME_LABEL,
+        EventEnum.WORKFLOW_RETRY,
+    ),
+    WorkflowStatusEventEnum.RESUME: (
+        EventLabelEnum.WORKFLOW_RESUME_LABEL,
+        EventEnum.WORKFLOW_RESUME,
+    ),
+    WorkflowStatusEventEnum.STOP_RECOVERY: (
+        EventLabelEnum.WORKFLOW_RESUME_LABEL,
+        EventEnum.WORKFLOW_RETRY,
+    ),
+}
 
 
 def _requested_checkpoint_ns(config: RunnableConfig) -> str:
@@ -528,6 +580,12 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         # The last status event passed to `_update_workflow_status`, cached
         # untranslated: `rails_status_event` maps it to what Rails receives.
         self._last_status_event: Optional[WorkflowStatusEventEnum] = None
+        # Whether the run waits for the flow to admit it (see `admit`). Until then it may not write to the session
+        # (`RunNotAdmittedError`), and it ends as a run that never ran (`_exit_without_admission`).
+        self._awaiting_admission = True
+        # Whether sending the entry's status event failed without Rails refusing it, so Rails may have recorded it.
+        self._entry_send_failed = False
+        self._initial_event_property: Optional[EventPropertyEnum] = None
         self.serde = CheckpointSerializer()
         # Delta state per checkpoint namespace, in least-recently-used order: one
         # checkpointer serves the top-level graph and every nested run it dispatches.
@@ -721,46 +779,19 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             config: RunnableConfig = {"configurable": {}}
             (
                 self.initial_status_event,
-                event_property,
+                self._initial_event_property,
             ) = await self._get_initial_status_event(config)
-            await self._update_workflow_status(self.initial_status_event)
+            # The session type labels a failure before the run is admitted too.
+            if session_type := _SESSION_TYPE_BY_ENTRY_EVENT.get(
+                self.initial_status_event
+            ):
+                session_type_context.set(session_type.value)
 
-            if self.initial_status_event == WorkflowStatusEventEnum.START:
-                label = EventLabelEnum.WORKFLOW_START_LABEL
-                event_name = EventEnum.WORKFLOW_START
-                session_type_context.set(SessionTypeEnum.START.value)
-            elif self.initial_status_event == WorkflowStatusEventEnum.RETRY:
-                label = EventLabelEnum.WORKFLOW_RESUME_LABEL
-                event_name = EventEnum.WORKFLOW_RETRY
-                session_type_context.set(SessionTypeEnum.RETRY.value)
-            elif self.initial_status_event == WorkflowStatusEventEnum.RESUME:
-                label = EventLabelEnum.WORKFLOW_RESUME_LABEL
-                event_name = EventEnum.WORKFLOW_RESUME
-                session_type_context.set(SessionTypeEnum.RESUME.value)
-            elif self.initial_status_event == WorkflowStatusEventEnum.STOP_RECOVERY:
-                # A stop-recovery is recorded in Rails as a `retry`, so reuse the
-                # RETRY tracking labels — still an accurate description of what
-                # Rails recorded.
-                label = EventLabelEnum.WORKFLOW_RESUME_LABEL
-                event_name = EventEnum.WORKFLOW_RETRY
-                session_type_context.set(SessionTypeEnum.RETRY.value)
-            else:
-                # no event to track
-                return self
-
-            additional_properties = InternalEventAdditionalProperties(
-                label=label.value,
-                property=event_property.value,
-                value=self._workflow_id,
-            )
-            self._track_internal_event(
-                event_name=event_name,
-                additional_properties=additional_properties,
-            )
-
-            collector = get_audit_collector()
-            if collector:
-                self._session_start_time = time.monotonic()
+            # With the flag on, the event is sent once the run is admitted (`admit`), so an entry the flow refuses
+            # leaves Rails as it found it. Off, Rails hears the entry now, as before, and `admit` has nothing left to
+            # send.
+            if not is_feature_enabled(FeatureFlag.DAP_SEND_ENTRY_STATUS_ON_ADMISSION):
+                await self.admit()
 
             return self
         except WorkflowAlreadyFinishedException as e:
@@ -788,16 +819,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             ForbiddenStatusEvent,
             UnrecoverableWorkflowException,
         ) as e:
-            reject_properties = InternalEventAdditionalProperties(
-                label=EventLabelEnum.WORKFLOW_REJECT_LABEL.value,
-                property=repr(e),
-                value=self._workflow_id,
-            )
-            log_exception(e, extra={"additional_properties": str(reject_properties)})
-            self._track_internal_event(
-                event_name=EventEnum.WORKFLOW_REJECT,
-                additional_properties=reject_properties,
-            )
+            self._track_rejected_entry(e)
             raise e
         except Exception as e:
             failure_properties = InternalEventAdditionalProperties(
@@ -824,6 +846,63 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 )
 
             raise
+
+    async def admit(self) -> None:
+        """Send the entry's status event, once the flow has admitted the run and before the graph runs.
+
+        The event is chosen on entry, but a flow can still refuse the entry after that, for example a chat turn that
+        the dispatch table rejects. Sending it only now keeps Rails where it was for a refused entry, instead of
+        moving it and reconciling it back. Rails can still refuse the transition itself, which rejects the entry as it
+        did on entry.
+
+        Without ``dap_send_entry_status_on_admission``, ``__aenter__`` admits every run on entry, as before, so the call
+        before the graph runs has nothing left to send.
+
+        Any other failure to send the event, such as a 5xx or an executor timeout, doesn't prove that Rails missed it,
+        so the run's exit sends a best-effort ``drop``, as on entry.
+
+        Until the run is admitted it may not write to the session: ``aput`` and ``aput_writes`` raise
+        ``RunNotAdmittedError``.
+
+        Raises:
+            UnsupportedStatusEvent: Rails refused the transition. The caller tracks the rejection.
+            ForbiddenStatusEvent: Rails refused the transition for this user. The caller tracks the rejection.
+        """
+        if not self._awaiting_admission:
+            return
+
+        event = self.initial_status_event
+        try:
+            await self._update_workflow_status(event)
+        except (UnsupportedStatusEvent, ForbiddenStatusEvent):
+            raise
+        except BaseException:
+            # A cancellation too: the send may have reached Rails before the run was cancelled.
+            self._entry_send_failed = True
+            raise
+        self._awaiting_admission = False
+
+        if (
+            tracked := _ENTRY_EVENT_TRACKING.get(event)
+        ) and self._initial_event_property:
+            label, event_name = tracked
+            self._track_internal_event(
+                event_name=event_name,
+                additional_properties=InternalEventAdditionalProperties(
+                    label=label.value,
+                    property=self._initial_event_property.value,
+                    value=self._workflow_id,
+                ),
+            )
+            if get_audit_collector():
+                self._session_start_time = time.monotonic()
+
+    def _refuse_a_write_before_admission(self) -> None:
+        """Refuse a write from a run that the flow hasn't admitted, see ``RunNotAdmittedError``."""
+        if self._awaiting_admission:
+            raise RunNotAdmittedError(
+                "The run was never admitted, so it may not write to the session."
+            )
 
     async def _get_initial_status_event(
         self,
@@ -1035,7 +1114,12 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             # cancellation -- re-raise it after finishing.
             return not isinstance(exc_value, asyncio.exceptions.CancelledError)
 
+        # Closes the session the run config opened, also for a run that was never admitted.
         self._capture_audit_session_ended(exc_type, exc_value)
+
+        # Offline, the run writes to a `MemorySaver` and there is no Rails status to leave as found.
+        if self._awaiting_admission and not self._offline_mode:
+            return await self._exit_without_admission(exc_type, exc_value)
 
         # In case of exception in async context manager,
         # update status to DROP, track failure event,
@@ -1049,7 +1133,8 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             # INPUT_REQUIRED) and the server layer maps it to INVALID_ARGUMENT.
             # See gitlab-org/gitlab#602799.
             if isinstance(exc_value, InvalidRequestException):
-                # The resume/retry event sent in __aenter__ may have advanced the
+                # The resume/retry event sent when the run was admitted (in
+                # __aenter__ without dap_send_entry_status_on_admission) may have advanced the
                 # Rails workflow state (e.g. input_required → running) before the
                 # graph inspected and rejected the invalid input.  Reconcile Rails
                 # back to whatever the latest checkpoint declares as the true pause
@@ -1212,6 +1297,156 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         return CheckpointRefusedError(
             "Checkpoint refused: a mailbox message it names was handed back."
         )
+
+    def _rails_status_at_entry(self) -> str:
+        """The status Rails reported at entry, upper-cased."""
+        # `.get`: this runs in `__aexit__`, where a `KeyError` would replace the run's own exception.
+        return str(self._workflow_config.get("workflow_status", "")).upper()
+
+    def _rails_waits_on_a_run(self) -> bool:
+        """Whether Rails reported a status at entry that says a run is coming or under way."""
+        return self._rails_status_at_entry() in _RAILS_STATUSES_THAT_WAIT_ON_A_RUN
+
+    def _rails_takes_a_stop(self) -> bool:
+        """Whether Rails reported a status at entry that it takes a ``stop`` from."""
+        return self._rails_status_at_entry() in _RAILS_STATUSES_THAT_TAKE_A_STOP
+
+    def _track_rejected_entry(self, error: Exception) -> None:
+        """Log and track an entry that Rails, or the session's state, refused."""
+        reject_properties = InternalEventAdditionalProperties(
+            label=EventLabelEnum.WORKFLOW_REJECT_LABEL.value,
+            property=repr(error)[:PROPERTY_MAX_LENGTH],
+            value=self._workflow_id,
+        )
+        log_exception(error, extra={"additional_properties": str(reject_properties)})
+        self._track_internal_event(
+            event_name=EventEnum.WORKFLOW_REJECT,
+            additional_properties=reject_properties,
+        )
+
+    def _track_rejection_before_admission(
+        self, error: BaseException
+    ) -> InternalEventAdditionalProperties:
+        """Track a run that ended before it was admitted as a rejection that keeps its reason, and return the event's
+        properties.
+
+        A rejection, not a failure or an abort: the run never started, so no start was tracked for it, and an end
+        without a start would skew the rates. The reason stays in the event's property and error type. A model boundary
+        refusal is tracked by its rule alone, as after admission: its sentence names the level that refused, a group or
+        project path, and the model.
+        """
+        refusal = find_model_boundary_refusal(error)
+        reject_properties = InternalEventAdditionalProperties(
+            label=EventLabelEnum.WORKFLOW_REJECT_LABEL.value,
+            property=refusal.rule if refusal else repr(error)[:PROPERTY_MAX_LENGTH],
+            value=self._workflow_id,
+            error_type=type(error).__name__,
+        )
+        self._track_internal_event(
+            event_name=EventEnum.WORKFLOW_REJECT,
+            additional_properties=reject_properties,
+        )
+        return reject_properties
+
+    async def _exit_without_admission(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_value: Optional[BaseException],
+    ) -> bool:
+        """End a run that was never admitted, leaving Rails as found but for a user stop or a status that claims a run.
+
+        Nothing ran, so no entry status event is reconciled. Rails is left as the entry found it, with two exceptions.
+        A user stop sends a best-effort ``stop`` whenever Rails takes one, since Rails hears about a stop from the CLI
+        only if DWS sends it. A failure or any other cancellation sends a best-effort ``drop`` to clean up a status that
+        claims a run: after a failed send of the entry's status event (Rails may have recorded it anyway), or when the
+        entry found the session ``created`` or ``running``. A failure or a cancellation is tracked as a rejection that
+        keeps its reason: the run never started, so no start was tracked for it. An entry the flow refused is an
+        ``InvalidRequestException``, which the server answers ``INVALID_ARGUMENT``. A transition Rails refused is
+        tracked as a rejection, as on entry, and a session Rails already stopped is left ``stopped``. Every error
+        propagates. A stop, a user's or an infrastructure's, bills the LLM calls the run already made, such as the one
+        that routes the model, as it does after admission; a run that made none emits no billing event.
+        """
+        if exc_type is None or exc_value is None:
+            self._logger.info(
+                "Run ended before it was admitted; Rails status left as found",
+                workflow_id=self._workflow_id,
+            )
+            return False
+
+        if isinstance(exc_value, asyncio.exceptions.CancelledError):
+            self._logger.info(
+                "Run cancelled before it was admitted",
+                workflow_id=self._workflow_id,
+                reason=str(exc_value),
+            )
+            # The cancel message in the property tells a user stop from an infrastructure stop or a client that left.
+            self._track_rejection_before_admission(exc_value)
+            stop_kind = self._stop_kind(exc_value)
+            if stop_kind in (
+                AIO_CANCEL_STOP_WORKFLOW_REQUEST,
+                AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+            ):
+                # Model routing runs before admission and makes an LLM call, which a stop bills as it does after
+                # admission. A run that made no call has nothing to bill.
+                if llm_operations.get():
+                    self._track_billing_event()
+            if stop_kind == AIO_CANCEL_STOP_WORKFLOW_REQUEST:
+                # The user asked to stop, which is a different question from whether the status claims a run: the
+                # stop is sent from a paused or idle session too, so the client and Rails both show it stopped.
+                if self._entry_send_failed or self._rails_takes_a_stop():
+                    await self._update_workflow_status_safely(
+                        WorkflowStatusEventEnum.STOP
+                    )
+            elif self._entry_send_failed or self._rails_waits_on_a_run():
+                # Any other cancellation, an infrastructure stop included, cleans up a status that claims a run.
+                # Nothing ran, so a reconnect has nothing to resume and replays from `failed`. A boundary token that
+                # expired keeps the reason Rails shows as the cause, as on the admitted path.
+                await self._update_workflow_status_safely(
+                    WorkflowStatusEventEnum.DROP,
+                    (
+                        BOUNDARY_TOKEN_EXPIRED_DROP_REASON
+                        if cancel_message(exc_value)
+                        == AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED
+                        else None
+                    ),
+                )
+            return False
+
+        if isinstance(exc_value, InvalidRequestException):
+            self._logger.info(
+                "Entry refused before the run was admitted; Rails status left as found",
+                workflow_id=self._workflow_id,
+                reason=str(exc_value),
+            )
+            return False
+
+        if isinstance(exc_value, SessionAlreadyStopped):
+            # Not a rejection, as on entry: Rails stopped the session before the run reached it.
+            self._logger.info(
+                "Session already stopped; ending the run without executing the graph",
+                workflow_id=self._workflow_id,
+                status_event=exc_value.status_event,
+            )
+            return False
+
+        if isinstance(exc_value, (UnsupportedStatusEvent, ForbiddenStatusEvent)):
+            # Rails refused the entry's own transition when the run was admitted.
+            self._track_rejected_entry(exc_value)
+            return False
+
+        reject_properties = self._track_rejection_before_admission(exc_value)
+        log_exception(
+            exc_value, extra={"additional_properties": str(reject_properties)}
+        )
+
+        if self._entry_send_failed or self._rails_waits_on_a_run():
+            # Either Rails may have recorded the entry's event, which would leave it `running` with no run behind it,
+            # or Rails reported a status that only a run clears: `created` for a first entry, `running` for a reconnect
+            # after an infrastructure stop. Nothing retries a background flow, so the session is dropped instead of
+            # waiting for `CleanStuckWorkflowsService`. Rails allows `drop` from both, and neither can leave a stopped
+            # or failed session `running`.
+            await self._update_workflow_status_safely(WorkflowStatusEventEnum.DROP)
+        return False
 
     def _defer_status(
         self,
@@ -1811,7 +2046,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
 
         After an ``InvalidRequestException`` the session status in Rails may have
         been advanced (e.g. ``input_required`` → ``running``) by the ``resume``/
-        ``retry`` event sent in ``__aenter__``, while the LangGraph checkpoint still
+        ``retry`` event sent when the run was admitted, while the LangGraph checkpoint still
         reflects the true pause boundary (e.g. ``INPUT_REQUIRED``).  This method
         treats the checkpoint as the single source of truth and — when Rails disagrees
         — drives it back to the status the checkpoint declares.
@@ -2337,6 +2572,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
         configurable = config.get("configurable", {})
+        self._refuse_a_write_before_admission()
         checkpoint_ns = _requested_checkpoint_ns(config)
 
         if not self._orbit_called:
@@ -2581,6 +2817,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         task_path: str = "",
         # We are ignoring this parameter for now since we don't care for the order the pending writes are fetched in
     ) -> None:
+        self._refuse_a_write_before_admission()
         configurable = config.get("configurable", {})
         checkpoint_ns = _requested_checkpoint_ns(config)
 

@@ -134,6 +134,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         mock_checkpointer = Mock()
         mock_checkpointer.initial_status_event = WorkflowStatusEventEnum.START
         mock_checkpointer.aget_tuple = AsyncMock(return_value=None)
+        mock_checkpointer.admit = AsyncMock()
         mock_gitlab_workflow = AsyncMock()
         mock_gitlab_workflow.__aenter__ = AsyncMock(return_value=mock_checkpointer)
         mock_gitlab_workflow.__aexit__ = AsyncMock(return_value=None)
@@ -1064,6 +1065,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         prefix = "duo_workflow_service.workflows.abstract_workflow"
         checkpointer = Mock(initial_status_event=WorkflowStatusEventEnum.START)
         checkpointer.aget_tuple = AsyncMock(return_value=None)
+        checkpointer.admit = AsyncMock()
         with (
             patch(
                 "duo_workflow_service.agent_platform.experimental.flows.base.load_component_class",

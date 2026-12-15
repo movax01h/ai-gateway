@@ -359,9 +359,9 @@ class TestWaitingQuestions:
     ):
         """GraphQL hands a request the newest checkpoint without its pending writes, which hold the question."""
         savers = gitlab_savers(rails_class())
-        await _request(_gated_graph(APPROVAL_A, saver=savers()), {})
+        await _request(_gated_graph(APPROVAL_A, saver=await savers()), {})
 
-        later_request = _gated_graph(APPROVAL_A, saver=savers())
+        later_request = _gated_graph(APPROVAL_A, saver=await savers())
 
         assert await waiting_questions(later_request, CONFIG) == (APPROVAL_A,)
 

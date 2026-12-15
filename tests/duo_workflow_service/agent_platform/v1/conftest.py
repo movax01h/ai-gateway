@@ -75,6 +75,7 @@ def mock_checkpointer_fixture():
     mock_checkpointer = Mock(spec=GitLabWorkflow)
     mock_checkpointer.initial_status_event = WorkflowStatusEventEnum.START
     mock_checkpointer.aget_tuple = AsyncMock(return_value=None)
+    mock_checkpointer.admit = AsyncMock()
     mock_gitlab_workflow = AsyncMock()
     mock_gitlab_workflow.__aenter__ = AsyncMock(return_value=mock_checkpointer)
     mock_gitlab_workflow.__aexit__ = AsyncMock(return_value=None)

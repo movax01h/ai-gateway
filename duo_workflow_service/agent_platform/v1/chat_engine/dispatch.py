@@ -28,10 +28,11 @@ LEGACY_SESSION_MESSAGE = (
 class EntryRejectedException(InvalidRequestException):
     """A session entry the dispatch table rejects.
 
-    Raised after the graph is compiled, so the checkpointer has already sent Rails the entry's status event. The
-    ``InvalidRequestException`` base is what ``GitLabWorkflow.__aexit__`` handles without a ``drop``: it reconciles
-    Rails back to the status the tip declares, and the server answers ``INVALID_ARGUMENT`` with the reason. The
-    session is left as it was and takes its next entry.
+    Raised after the graph is compiled. With ``dap_send_entry_status_on_admission`` the checkpointer has not sent Rails
+    the entry's status event yet, so Rails stays at the status it had. Without the flag it sent the event on entry, and
+    ``GitLabWorkflow.__aexit__`` reconciles Rails back to the status the tip declares. Either way the
+    ``InvalidRequestException`` base is handled without a ``drop``, and the server answers ``INVALID_ARGUMENT`` with the
+    reason. The session is left as it was and takes its next entry.
     """
 
 

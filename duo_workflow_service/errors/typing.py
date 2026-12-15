@@ -162,6 +162,18 @@ class CheckpointRefusedError(CheckpointSaveError):
     """
 
 
+class RunNotAdmittedError(Exception):
+    """Raised when a run that the flow never admitted tries to write to the session.
+
+    With ``dap_send_entry_status_on_admission``, Rails hears an entry only once the flow admits its run
+    (``GitLabWorkflow.admit``). A write before then would move the checkpoint tip while Rails kept its status, and the
+    next entry would be classified from a tip that Rails doesn't know about, so ``GitLabWorkflow`` refuses it.
+
+    Only ``persist_error_to_ui_chat_log`` expects this error, for the failure of a run that ended before it was
+    admitted. Anywhere else it is a bug, and it must fail loudly.
+    """
+
+
 class EnvelopeVersionMismatchException(Exception):
     """Raised when an additional context envelope version does not satisfy the flow's constraint.
 
