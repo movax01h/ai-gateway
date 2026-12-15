@@ -58,6 +58,7 @@ from duo_workflow_service.errors.typing import (
     InvalidRequestException,
     ModelBoundaryRejectedError,
     NotifiableException,
+    ToolApprovalUnavailableError,
     WorkflowAlreadyFinishedException,
     WorkflowTokenRejectedError,
 )
@@ -3133,6 +3134,32 @@ async def test_compile_and_run_graph_notifiable_agent_exception_handling(
     assert state["ui_chat_log"][0]["content"] == "Safe message for user"
     assert secret not in state["ui_chat_log"][0]["content"]
     assert state["ui_chat_log"][0]["status"] == ToolStatus.FAILURE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            ToolApprovalUnavailableError(["run_command"]), id="notifiable_agent"
+        ),
+        pytest.param(NotifiableException("Not available here"), id="notifiable"),
+    ],
+)
+async def test_handle_compile_and_run_exception_keeps_a_notifiable_error_without_cause(
+    workflow, error
+):
+    """A notifiable error raised without a cause is the error itself.
+
+    The server maps the RPC status from last_error, and ends a run whose last_error is None as UNKNOWN.
+    """
+    workflow.checkpoint_notifier = AsyncMock()
+
+    with pytest.raises(TraceableException):
+        await workflow._handle_compile_and_run_exception(error, MagicMock(), {})
+
+    assert workflow.last_error is error
+    assert not workflow.successful_execution()
 
 
 @pytest.mark.asyncio

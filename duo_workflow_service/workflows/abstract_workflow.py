@@ -1452,7 +1452,12 @@ class AbstractWorkflow(ABC):
         is_already_finished = isinstance(e, WorkflowAlreadyFinishedException)
         is_already_stopped = isinstance(e, SessionAlreadyStopped)
 
-        self.last_error = e.__cause__ if (is_notifiable or is_notifiable_agent) else e
+        # A notifiable error raised with `from` stands for its cause. One raised without a
+        # cause, such as ToolApprovalUnavailableError, is the error itself: the server maps
+        # the RPC status from last_error, and a run that failed without one ends as UNKNOWN.
+        self.last_error = (
+            (e.__cause__ or e) if (is_notifiable or is_notifiable_agent) else e
+        )
         if stopped_by_gitlab:
             # The server answers from this, so a later infrastructure stop must not make it a resumable end.
             self.last_error = asyncio.CancelledError(AIO_CANCEL_STOP_WORKFLOW_REQUEST)

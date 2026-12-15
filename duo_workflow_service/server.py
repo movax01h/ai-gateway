@@ -79,6 +79,7 @@ from duo_workflow_service.errors.typing import (
     InvalidRequestException,
     InvalidWorkflowIdException,
     ModelBoundaryRejectedError,
+    ToolApprovalUnavailableError,
     WorkflowAlreadyFinishedException,
     WorkflowTokenRejectedError,
     find_model_boundary_refusal,
@@ -260,6 +261,10 @@ CATALOG_REFUSAL_DETAILS = "The AI Catalog items for this flow are not available"
 # malformed body) is a server fault. Its message embeds GitLab's raw response body, so
 # the details are static like the refusal branch and the body stays in the server log.
 CATALOG_FETCH_FAILED_DETAILS = "The AI Catalog items for this flow could not be loaded"
+# Static, so the tool names stay in the logs.
+TOOL_APPROVAL_UNAVAILABLE_DETAILS = (
+    "A tool needs approval and this session cannot ask for it"
+)
 FETCHED_FLOW_BINDING_DETAILS = (
     "fetch_flow_config requires a plain workflow ID and a workflow token bound to it"
 )
@@ -1542,6 +1547,11 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 # refusal branch; the body stays in the server log, never the gRPC status.
                 context.set_code(grpc.StatusCode.INTERNAL)
                 context.set_details(CATALOG_FETCH_FAILED_DETAILS)
+            elif isinstance(workflow.last_error, ToolApprovalUnavailableError):
+                # The flow ran in a session that can't ask anyone for approval, so this is
+                # the caller's setup rather than a service fault.
+                context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                context.set_details(TOOL_APPROVAL_UNAVAILABLE_DETAILS)
             elif boundary_refusal := find_model_boundary_refusal(workflow.last_error):
                 # A model the run reached later, such as one a flow's configuration names. A run refused before it
                 # started is a WorkflowTokenRejectedError, answered above and logged where it was refused.
