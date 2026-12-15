@@ -15,6 +15,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import re2
 import structlog
 
 from duo_workflow_service.bl_security.discovery_patterns import (
@@ -645,7 +646,9 @@ def cap_scoped_units(units: List[dict], max_units: int) -> List[dict]:
 #   * a pattern matching the whole tree is dropped;
 #   * a glob with `[`, `]`, `?` or a backslash is dropped: a malformed character
 #     class can fail the whole listing call, and no path convention needs one;
-#   * an anchor pattern that does not compile is dropped individually.
+#   * anchor patterns run on RE2, so a match is linear in the path length
+#     whatever the pattern; one RE2 does not compile (a look-around, a
+#     backreference) is dropped individually.
 # Every miss yields an empty list.
 MAX_EXTRA_GLOBS: int = 40
 MAX_EXTRA_ANCHOR_PATTERNS: int = 40
@@ -670,7 +673,48 @@ _ANCHOR_RE_LITERAL = re.compile(r"[A-Za-z0-9_]")
 
 _UNSAFE_GLOB_CHARS = "[]?" + chr(92)
 
+_RE2_OPTIONS = re2.Options()
+_RE2_OPTIONS.log_errors = False  # a dropped pattern is logged below, not on stderr
+
+# `cap_extra_anchor_files` hands back an exact-path pattern of escaped literals.
 _RE_TYPE = type(re.compile(""))
+
+# Python's end-of-string `\Z` is `\z` in RE2; an escaped backslash before `Z` is left alone.
+_PY_END_OF_STRING = re.compile(r"(?<!\\)((?:\\\\)*)\\Z")
+
+
+class TunerPattern:
+    """One tuner-written entry-point pattern, matched with RE2.
+
+    Args:
+        pattern: The tuner's regex; Python's end-of-string anchor is translated to RE2's.
+
+    Raises:
+        re2.error: RE2 does not compile the pattern.
+        UnicodeEncodeError: The pattern holds a lone surrogate.
+    """
+
+    __slots__ = ("_set", "pattern")
+
+    def __init__(self, pattern: str) -> None:
+        self.pattern = pattern
+        self._set = re2.Set.SearchSet(_RE2_OPTIONS)
+        translated = _PY_END_OF_STRING.sub(r"\1\\z", pattern)
+        try:
+            self._set.Add(translated)
+        except re2.error:
+            # `Set.Add` does not say why; `re2.compile` raises with RE2's own message.
+            re2.compile(translated, options=_RE2_OPTIONS)
+            raise
+        self._set.Compile()
+
+    def search(self, path: str) -> bool:
+        """Whether the pattern matches anywhere in ``path``, like ``re.search`` but returning a bool.
+
+        Unlike ``re``, ``$`` matches only at the very end of the path, not before a final newline.
+        """
+        # surrogatepass: a path with a lone surrogate is matched, not raised on.
+        return self._set.Match(path.encode("utf-8", "surrogatepass")) is not None
 
 
 # How many tuner items are echoed to the log, and how much of each.
@@ -682,13 +726,18 @@ _LOG_ITEM_CHARS = 200
 _SILENT = structlog.ReturnLogger()
 
 
+def _loggable(text: str) -> str:
+    """``text`` with unencodable characters (lone surrogates) escaped, so writing the log line cannot fail."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _log_dropped(kind: str, item: Any, reason: str, logger: Any = _log) -> None:
     """Log one tuner item that validation discarded, with the list it came from."""
     logger.info(
         "bl_discover extra pattern dropped",
         list=kind,
         reason=reason,
-        item=str(item)[:_LOG_ITEM_CHARS],
+        item=_loggable(str(item)[:_LOG_ITEM_CHARS]),
     )
 
 
@@ -712,7 +761,7 @@ def _extra_items(value: Optional[Any], json_key: str, logger: Any = _log) -> Lis
         "bl_discover tuner answer",
         list=json_key,
         count=len(value),
-        items=[str(v)[:_LOG_ITEM_CHARS] for v in value[:_LOG_ITEM_LIMIT]],
+        items=[_loggable(str(v)[:_LOG_ITEM_CHARS]) for v in value[:_LOG_ITEM_LIMIT]],
     )
     out: List[str] = []
     for item in value:
@@ -790,8 +839,8 @@ def resolve_extra_globs(value: Optional[Any], *, log: bool = True) -> List[str]:
 
 def resolve_extra_anchor_patterns(
     value: Optional[Any], *, log: bool = True
-) -> List[Any]:
-    """The additional entry-point path patterns, compiled; unioned onto ``ANCHOR_RES`` by the caller.
+) -> List[TunerPattern | re.Pattern]:
+    """The additional entry-point path patterns, compiled with RE2; unioned onto ``ANCHOR_RES`` by the caller.
 
     Args:
         value: A list of regex strings, an object whose ``anchor_patterns`` key holds one, or already-compiled
@@ -799,15 +848,15 @@ def resolve_extra_anchor_patterns(
         log: ``False`` to resolve without emitting the ``bl_discover`` log events.
 
     Returns:
-        The compiled patterns; one that does not compile is dropped on its own. ``[]`` when the input is unrecognized
-        or over ``MAX_EXTRA_ANCHOR_PATTERNS``.
+        The compiled ``TunerPattern``s; one RE2 does not compile is dropped on its own. ``[]`` when the input is
+        unrecognized or over ``MAX_EXTRA_ANCHOR_PATTERNS``.
     """
     # A tuple is what a caller hands back after resolving: even an empty one is already resolved, and must not log
     # the tuner answer a second time. An empty list is still a raw answer, so it falls through to be logged.
     if (
         isinstance(value, (list, tuple))
         and (value or isinstance(value, tuple))
-        and all(isinstance(v, _RE_TYPE) for v in value)
+        and all(isinstance(v, (TunerPattern, _RE_TYPE)) for v in value)
     ):
         return list(value)
     logger = _log if log else _SILENT
@@ -823,7 +872,7 @@ def resolve_extra_anchor_patterns(
             cap=MAX_EXTRA_ANCHOR_PATTERNS,
         )
         return []
-    out: List[Any] = []
+    out: List[TunerPattern | re.Pattern] = []
     seen = set()
     for pattern in items:
         if pattern in seen:
@@ -837,14 +886,14 @@ def resolve_extra_anchor_patterns(
             _log_dropped("anchor_patterns", pattern, "all_wildcard", logger)
             continue
         try:
-            out.append(re.compile(pattern))
-        except re.error as e:
+            out.append(TunerPattern(pattern))
+        except (re2.error, UnicodeEncodeError) as e:
             logger.info(
                 "bl_discover extra anchor pattern does not compile -- dropped",
                 list="anchor_patterns",
                 reason="regex_compile_error",
-                pattern=pattern,
-                err=str(e),
+                pattern=_loggable(pattern),
+                err=_loggable(str(e)),
             )
     return out
 
