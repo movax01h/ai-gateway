@@ -91,6 +91,7 @@ from duo_workflow_service.errors.typing import (
     InvalidRequestException,
     InvalidWorkflowIdException,
     ModelBoundaryRejectedError,
+    ToolApprovalUnavailableError,
     WorkflowAlreadyFinishedException,
     WorkflowTokenRejectedError,
 )
@@ -130,6 +131,7 @@ from duo_workflow_service.server import (
     DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_S,
     DEFAULT_SHUTDOWN_KILL_DEADLINE_S,
     FETCHED_FLOW_BINDING_DETAILS,
+    TOOL_APPROVAL_UNAVAILABLE_DETAILS,
     WORKFLOW_TASK_NAME_PREFIX,
     DuoWorkflowService,
     _cancel_as_infra_stop,
@@ -1759,6 +1761,14 @@ def _cyclic_error() -> BaseException:
             grpc.StatusCode.INTERNAL,
             "The session's messages could not be read from GitLab. Try again.",
         ),
+        (
+            # The flow ran where no one can approve a tool call: not a service fault.
+            ToolApprovalUnavailableError(["run_command", "create_issue"]),
+            False,
+            None,
+            grpc.StatusCode.FAILED_PRECONDITION,
+            TOOL_APPROVAL_UNAVAILABLE_DETAILS,
+        ),
     ],
 )
 @patch("duo_workflow_service.server.current_monitoring_context")
@@ -1814,6 +1824,9 @@ async def test_execute_workflow_status_codes(
         assert actual_detail == CATALOG_FETCH_FAILED_DETAILS
         assert "upstream down" not in actual_detail
         assert "got list" not in actual_detail
+    # The tool names stay in the logs.
+    if expected_detail_prefix == TOOL_APPROVAL_UNAVAILABLE_DETAILS:
+        assert actual_detail == TOOL_APPROVAL_UNAVAILABLE_DETAILS
 
 
 async def _run_with_stream_token_expiring_in(
