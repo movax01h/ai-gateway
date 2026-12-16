@@ -384,6 +384,15 @@ VALID_KEY_SET = _key_set(_jwk(KEY_A, "kid-a"))
             ),
             id="key-does-not-load",
         ),
+        *(
+            pytest.param(
+                FakeResponse(
+                    200, _key_set({**_jwk(KEY_A, "kid-a"), member: 3_000_000_000})
+                ),
+                id=f"huge-int-{member}",
+            )
+            for member in ["n", "e", "d", "p", "q", "dp", "dq", "qi"]
+        ),
         pytest.param(FakeResponse(500), id="server-error"),
         pytest.param(
             FakeResponse(200, b" " * (tri._MAX_KEYS_RESPONSE_BYTES + 1)), id="oversized"
@@ -414,6 +423,16 @@ def test_accepts_up_to_max_keys():
     transport = FakeTransport({url: FakeResponse(200, body)})
     cache = IssuerKeyCache(url, transport=transport, clock=Clock())
     assert cache.key_for("kid-a")
+
+
+def test_validate_key_set_rejects_integer_private_member():
+    key_set = {"keys": [{**_jwk(KEY_A, "kid-a"), "d": 3_000_000_000}]}
+    with (
+        patch.object(tri.jwk, "construct") as construct,
+        pytest.raises(tri.KeyFetchError, match=r"unusable key at keys\[0\]"),
+    ):
+        tri._validate_key_set(key_set)
+    construct.assert_not_called()
 
 
 def test_slow_drip_key_response_is_cut_off_at_the_overall_deadline():
@@ -774,3 +793,271 @@ def test_proof_key_rejects_unreadable_header():
     token = ".".join([header, real[1], real[2]])
     issuer = tri.trusted_restricted_issuers()[TENANT_A]
     assert _verifier(FakeTransport())._proof_key(token, issuer) is None
+
+
+# Inline keys
+
+INLINE_KEY_A = _jwk(KEY_A, "kid-a")
+
+
+def _inline_config(jwks: object, **entry: object) -> str:
+    return json.dumps(
+        {
+            TENANT_A: {"uid": UID_A, "flows": ["bl_security"], "jwks": jwks, **entry},
+            TENANT_B: {"uid": UID_B, "flows": ["bl_security"]},
+        }
+    )
+
+
+INLINE_CONFIG = _inline_config({"keys": [INLINE_KEY_A]})
+
+
+def test_parses_inline_keys():
+    issuers = parse_trusted_restricted_issuers(INLINE_CONFIG)
+
+    keys = issuers[TENANT_A].keys
+    assert dict(keys) == {"kid-a": INLINE_KEY_A}
+    assert issuers[TENANT_B].keys is None
+    with pytest.raises(TypeError):
+        keys["kid-b"] = INLINE_KEY_A
+
+
+def test_issuers_with_inline_keys_compare_and_hash():
+    first = parse_trusted_restricted_issuers(INLINE_CONFIG)[TENANT_A]
+    second = parse_trusted_restricted_issuers(INLINE_CONFIG + " ")[TENANT_A]
+
+    assert first is not second
+    assert first == second
+    assert hash(first) == hash(second)
+    assert first != tri.TrustedIssuer(
+        issuer=TENANT_A, uid=UID_A, flows=frozenset({"bl_security"})
+    )
+
+
+def test_inline_keys_are_copies():
+    key = dict(INLINE_KEY_A)
+    keys, reason = tri._inline_keys({"keys": [key]})
+
+    assert reason == ""
+    key["kid"] = "changed"
+    assert keys["kid-a"]["kid"] == "kid-a"
+
+
+@pytest.mark.parametrize(
+    "jwks,reason",
+    [
+        pytest.param([], "jwks invalid: unexpected key set shape", id="list"),
+        pytest.param("keys", "jwks invalid: unexpected key set shape", id="string"),
+        pytest.param({}, "jwks invalid: unexpected key set shape", id="no-keys"),
+        pytest.param(
+            {"keys": []}, "jwks invalid: unexpected key set shape", id="empty-keys"
+        ),
+        pytest.param(
+            {"keys": [_jwk(KEY_A, f"kid-{i}") for i in range(tri._MAX_KEYS + 1)]},
+            "jwks invalid: unexpected key set shape",
+            id="too-many-keys",
+        ),
+        pytest.param(
+            {"keys": [INLINE_KEY_A, _jwk(KEY_B, "kid-a")]},
+            "jwks invalid: unusable key at keys[1]",
+            id="duplicate-kid",
+        ),
+        pytest.param(
+            {"keys": [{**INLINE_KEY_A, "kty": "EC"}]},
+            "jwks invalid: unusable key at keys[0]",
+            id="not-rsa",
+        ),
+        pytest.param(
+            {"keys": [{**INLINE_KEY_A, "alg": "RS512"}]},
+            "jwks invalid: unusable key at keys[0]",
+            id="wrong-alg",
+        ),
+        pytest.param(
+            {"keys": [{**INLINE_KEY_A, "use": "enc"}]},
+            "jwks invalid: unusable key at keys[0]",
+            id="wrong-use",
+        ),
+        pytest.param(
+            {"keys": [{**INLINE_KEY_A, "n": "AQAB!"}]},
+            "jwks invalid: key does not load at keys[0]",
+            id="does-not-load",
+        ),
+        pytest.param(
+            {"keys": [{k: v for k, v in INLINE_KEY_A.items() if k != "n"}]},
+            "jwks invalid: key does not load at keys[0]",
+            id="no-modulus",
+        ),
+        pytest.param(
+            {"keys": [{**INLINE_KEY_A, "n": 123}]},
+            "jwks invalid: unusable key at keys[0]",
+            id="int-modulus",
+        ),
+        pytest.param(
+            {"keys": [{**INLINE_KEY_A, "n": 3_000_000_000}]},
+            "jwks invalid: unusable key at keys[0]",
+            id="huge-int-modulus",
+        ),
+        pytest.param(
+            {"keys": [{**INLINE_KEY_A, "e": 3_000_000_000}]},
+            "jwks invalid: unusable key at keys[0]",
+            id="huge-int-exponent",
+        ),
+        pytest.param(
+            {"keys": [{**INLINE_KEY_A, "n": "x" * 5}]},
+            "jwks invalid: key does not load at keys[0]",
+            id="bad-base64",
+        ),
+        pytest.param(
+            {"keys": ["kid-a"]},
+            "jwks invalid: key is not an object at keys[0]",
+            id="key-not-an-object",
+        ),
+        *(
+            pytest.param(
+                {"keys": [{**INLINE_KEY_A, member: "AQAB"}]},
+                "jwks has private key material",
+                id=f"private-{member}",
+            )
+            for member in ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
+        ),
+    ],
+)
+def test_rejects_invalid_inline_keys_only(jwks, reason):
+    with patch.object(tri, "log") as log:
+        issuers = parse_trusted_restricted_issuers(_inline_config(jwks))
+    assert list(issuers) == [TENANT_B]
+    log.error.assert_called_once_with(
+        "Rejected trusted restricted-flow issuer entry", issuer=TENANT_A, reason=reason
+    )
+
+
+def test_rejects_inline_keys_repeating_a_key():
+    key = json.dumps(INLINE_KEY_A)
+    raw = (
+        f'{{"{TENANT_A}": {{"uid": "{UID_A}", "flows": ["x"], '
+        f'"jwks": {{"keys": [{key}], "keys": [{key}]}}}}}}'
+    )
+    with patch.object(tri, "log") as log:
+        assert not parse_trusted_restricted_issuers(raw)
+    log.error.assert_called_once_with(
+        "Rejected trusted restricted-flow issuer entry",
+        issuer=TENANT_A,
+        reason="jwks invalid: unexpected key set shape",
+    )
+
+
+def test_inline_keys_with_unknown_member_are_bad_shape():
+    raw = _inline_config({"keys": [INLINE_KEY_A]}, realm="saas")
+    with patch.object(tri, "log") as log:
+        assert list(parse_trusted_restricted_issuers(raw)) == [TENANT_B]
+    log.error.assert_called_once_with(
+        "Rejected trusted restricted-flow issuer entry",
+        issuer=TENANT_A,
+        reason="bad shape",
+    )
+
+
+@pytest.fixture(name="inline_env")
+def inline_env_fixture():
+    with patch.dict(os.environ, {TRUSTED_RESTRICTED_ISSUERS_ENV: INLINE_CONFIG}):
+        yield
+
+
+@pytest.mark.usefixtures("inline_env")
+def test_inline_kid_verifies_without_fetching():
+    transport = FakeTransport()
+    verifier = _verifier(transport)
+
+    proof = verifier.verify_proof(_proof())
+
+    assert proof is not None
+    assert proof.issuer.issuer == TENANT_A
+    assert transport.calls == []
+
+
+@pytest.mark.usefixtures("inline_env")
+def test_unknown_inline_kid_falls_back_to_one_fetch():
+    url = TENANT_A + tri._KEYS_PATH
+    transport = FakeTransport(
+        {url: FakeResponse(200, _key_set(_jwk(KEY_B, "kid-new")))}
+    )
+    verifier = _verifier(transport)
+
+    assert verifier.verify_proof(_proof(key=KEY_B, kid="kid-new")) is not None
+    assert [str(r.url) for r in transport.calls] == [url]
+
+
+@pytest.mark.usefixtures("inline_env")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(httpx.ConnectError("refused"), id="refused"),
+        pytest.param(FakeResponse(403), id="forbidden"),
+    ],
+)
+def test_failed_fallback_fetch_rejects_only_the_unknown_kid(failure):
+    transport = FakeTransport({TENANT_A + tri._KEYS_PATH: failure})
+    verifier = _verifier(transport)
+
+    assert verifier.verify_proof(_proof(key=KEY_B, kid="kid-new")) is None
+    assert len(transport.calls) == 1
+    assert verifier.verify_proof(_proof()) is not None
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.usefixtures("inline_env")
+def test_fallback_fetch_keeps_the_refetch_interval():
+    transport = FakeTransport()
+    clock = Clock()
+    verifier = _verifier(transport, clock)
+
+    assert verifier.verify_proof(_proof(kid="kid-new")) is None
+    assert len(transport.calls) == 1
+    assert verifier.verify_proof(_proof(kid="kid-other")) is None
+    assert len(transport.calls) == 1  # inside the interval: no refetch
+
+    clock.now += tri._REFETCH_INTERVAL_SECONDS
+    assert verifier.verify_proof(_proof(kid="kid-other")) is None
+    assert len(transport.calls) == 2
+
+
+@pytest.mark.usefixtures("inline_env")
+def test_inline_and_fetched_issuers_side_by_side():
+    transport = FakeTransport()
+    verifier = _verifier(transport)
+
+    assert verifier.verify_proof(_proof()) is not None
+    assert verifier.verify_proof(
+        _proof(iss=TENANT_B, sub=UID_B, key=KEY_B, kid="kid-b")
+    )
+    assert [str(r.url) for r in transport.calls] == [TENANT_B + tri._KEYS_PATH]
+
+
+@pytest.mark.usefixtures("inline_env")
+def test_inline_issuer_rejects_key_of_other_issuer():
+    assert (
+        _verifier(FakeTransport()).verify_proof(_proof(key=KEY_B, kid="kid-b")) is None
+    )
+
+
+@pytest.mark.usefixtures("inline_env")
+def test_inline_key_wins_over_fetched_key_with_same_kid():
+    url = TENANT_A + tri._KEYS_PATH
+    transport = FakeTransport({url: FakeResponse(200, _key_set(_jwk(KEY_B, "kid-a")))})
+    verifier = _verifier(transport)
+
+    assert verifier.verify_proof(_proof()) is not None
+    assert verifier.verify_proof(_proof(key=KEY_B)) is None
+    assert transport.calls == []
+
+
+@pytest.mark.usefixtures("inline_env")
+def test_inline_kid_verifies_after_keys_max_age_without_fetching():
+    transport = FakeTransport()
+    clock = Clock()
+    verifier = _verifier(transport, clock)
+
+    clock.now += tri._KEY_MAX_AGE_SECONDS + 1
+
+    assert verifier.verify_proof(_proof()) is not None
+    assert transport.calls == []
