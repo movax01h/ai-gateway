@@ -16,14 +16,21 @@ from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     FlowConfig as ExperimentalFlowConfig,
 )
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
+from duo_workflow_service.agent_platform.v1.flows.tools_config import (
+    parse_component_tools,
+)
+from duo_workflow_service.agent_platform.v1.flows.validation import (
+    _make_validation_tools_registry,
+)
 
 FLOW_ID = "resolve_dependency_bump"
 FLOW_VERSION = "1.0.0"
+TOOLS_KEY_VERSION = "1.0.1"
 AGENT_COMPONENT = "resolve_dep_bump_pipeline_fix"
 
 
-def _config_path(directory: Path) -> Path:
-    return directory / FLOW_ID / f"{FLOW_VERSION}.yml"
+def _config_path(directory: Path, version: str = FLOW_VERSION) -> Path:
+    return directory / FLOW_ID / f"{version}.yml"
 
 
 def _agent_component(config: FlowConfig) -> dict:
@@ -68,3 +75,33 @@ class TestResolveDependencyBumpConfig:
         assert v1_config.pop("version") == "v1"
         assert experimental_config.pop("version") == "experimental"
         assert v1_config == experimental_config
+
+
+class TestResolveDependencyBumpToolsKeyConfig:
+    """1.0.1 is 1.0.0 with its tools under ``tools:``, so a session gets the same tools from either version."""
+
+    def test_only_the_tools_key_differs_from_1_0_0(self):
+        config = yaml.safe_load(_config_path(FlowConfig.DIRECTORY_PATH).read_text())
+        tools_key_config = yaml.safe_load(
+            _config_path(FlowConfig.DIRECTORY_PATH, TOOLS_KEY_VERSION).read_text()
+        )
+
+        toolset = config["components"][0].pop("toolset")
+        tools = tools_key_config["components"][0].pop("tools")
+
+        assert tools == [{"server": "gitlab", "name": toolset}]
+        assert tools_key_config == config
+
+    def test_selectors_pick_the_native_tools_of_1_0_0(self):
+        """Under ``server: gitlab`` a native tool wins, so no name falls through to a GitLab MCP tool."""
+        selectors = parse_component_tools(
+            _agent_component(FlowConfig.from_yaml_config(FLOW_ID, TOOLS_KEY_VERSION))
+        )
+        toolset = _agent_component(FlowConfig.from_yaml_config(FLOW_ID, FLOW_VERSION))[
+            "toolset"
+        ]
+
+        assert selectors is not None
+        assert (
+            _make_validation_tools_registry(FLOW_ID).select_tools(selectors) == toolset
+        )
