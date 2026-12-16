@@ -340,8 +340,8 @@ def _unresolved_tool_names(
     A ``tools:`` selector is resolved as the flow resolves it, through ``ToolsRegistry.select_tools``. Under ``server:
     gitlab`` only a native tool that the flow can't get is flagged. A name that the registry doesn't know as a native
     tool can be a GitLab MCP tool, and MCP tools are never in a statically built registry. So a typo in such a name is
-    caught at runtime, where DWS logs a selector name that matches no enabled tool, and in the E2E run on GDK, not
-    here. ``orbit`` and ``slack`` names match MCP tools only, in every environment, so they are never flagged.
+    caught by ``scripts/check_gitlab_mcp_tool_names.py``, which gets the GitLab MCP tool names from GitLab, not here.
+    ``orbit`` and ``slack`` names match MCP tools only, in every environment, so they are never flagged.
     """
     allows_mcp_tools = config.should_auto_inject_mcp_tools()
 

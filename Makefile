@@ -267,6 +267,12 @@ INCLUDE_NAMES_BASE ?=
 check-include-names:
 	@poetry run python -m scripts.check_include_names $(if $(INCLUDE_NAMES_BASE),--base $(INCLUDE_NAMES_BASE))
 
+# Needs GITLAB_API_TOKEN, a token with the read_api scope. Set GITLAB_MCP_URL to check another instance than gitlab.com.
+GITLAB_MCP_URL ?=
+.PHONY: check-gitlab-mcp-tool-names
+check-gitlab-mcp-tool-names:
+	@poetry run python -m scripts.check_gitlab_mcp_tool_names $(if $(GITLAB_MCP_URL),--gitlab-url $(GITLAB_MCP_URL))
+
 .PHONY: install-test-deps
 install-test-deps:
 	@echo "Installing test dependencies..."
