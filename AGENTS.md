@@ -716,7 +716,13 @@ prompts/definitions/
 │   │   └── user/1.0.0.jinja        # User prompt template
 ```
 
-**Updating prompts**: Use `scripts/update_prompt_version.sh` to create new versions.
+**Updating prompts**: Use `scripts/update_prompt_version.sh` to create new versions. It asks
+questions, so pipe the answers: `printf 'y\n' | scripts/update_prompt_version.sh -v minor -d . <prompt_id>`.
+When the prompt has more than one version directory, such as `base/` and `amazon_q/`, the script
+first lists them, sorted by path, and asks which one to update. Pipe that number before the `y`. For example, `base/`
+is 2 after `amazon_q/` (`printf '2\ny\n'`) but 1 before `claude/`.
+It copies only the latest `.yml` of the selected directory, which still includes the old `.jinja` files. Copy the
+templates you change to the new version and point the include in each copied `.yml` at them.
 
 **Duo Developer**: Before changing the Duo Developer flow
 (`ai/features/code/developer/config/`) or its shared

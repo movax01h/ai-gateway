@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 # Function to display usage
 function show_usage {
