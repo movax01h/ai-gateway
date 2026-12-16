@@ -103,7 +103,17 @@ class GitlabHttpClient(ABC):
         parse_json: bool = True,
         timeout: Optional[float] = None,
         retry_transient_errors: bool = True,
+        idempotent: bool = False,
     ) -> Any:
+        """Send a POST request.
+
+        Args:
+            path: The API path to post to
+            body: The request body
+            parse_json: Whether to parse the response body as JSON
+            idempotent: Whether sending the request twice has the same effect as sending it once. Only then may a
+                request that got no response, and so might already have reached GitLab, be sent again.
+        """
         return await self._call(
             path,
             "POST",
@@ -111,6 +121,7 @@ class GitlabHttpClient(ABC):
             data=body,
             timeout=timeout,
             retry_transient_errors=retry_transient_errors,
+            idempotent=idempotent,
         )
 
     async def aput(
@@ -192,6 +203,7 @@ class GitlabHttpClient(ABC):
         object_hook: Union[Callable, None] = None,
         timeout: Optional[float] = None,
         retry_transient_errors: bool = True,
+        idempotent: bool = False,
     ) -> Any:
         pass
 
