@@ -43,6 +43,10 @@ from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
     WorkflowStatusEventEnum,
 )
 from duo_workflow_service.components.tools_registry import ToolsRegistry
+from duo_workflow_service.entities.message_ingestion import (
+    attached_document_blocks,
+    is_attached_document,
+)
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     ToolStatus,
@@ -286,6 +290,14 @@ class ChatFlow(Flow):
 
         if not rows.messages:
             raise EntryRejectedException(_NO_QUEUED_MESSAGE)
+        if documents := attached_document_blocks(self._additional_context):
+            # A row carries text only. The request's envelopes can't stand in: on this path GitLab sends a resumed
+            # run the envelopes of the run before, so a document put on a row would come back with every reply.
+            self.log.warning(
+                "The request's attached documents are dropped: mailbox messages carry text only",
+                workflow_id=self._workflow_id,
+                dropped_documents=len(documents),
+            )
         delivered = [row.text for row in rows.messages]
         if goal not in delivered:
             # The rows win. A goal that is none of them means GitLab and the client disagree on
@@ -322,7 +334,11 @@ class ChatFlow(Flow):
         """
         message = inbound_message(
             id=f"turn-{uuid4()!s}",
-            content=[{"type": "text", "text": goal}],
+            # What the user attached is part of the message, so it never enters `context.inputs`.
+            content=[
+                {"type": "text", "text": goal},
+                *attached_document_blocks(self._additional_context),
+            ],
             sender=User(),
         )
         if isinstance(message, InvalidInput):
@@ -367,7 +383,14 @@ class ChatFlow(Flow):
         additional_context: list[AdditionalContext],
         discarded_ui_chat_log: Optional[list[UiChatLog]] = None,
     ) -> dict[str, Any]:
-        """The envelopes a request brought, without a client context that reaches the agent as a notice instead."""
+        """The envelopes a request brought, without what reaches the agent another way.
+
+        The documents attached to the message stay with it (`_message` keeps them), and a client context reaches the
+        agent as a notice instead.
+        """
+        additional_context = [
+            item for item in additional_context if not is_attached_document(item)
+        ]
         if CLIENT_CONTEXT_CATEGORY not in self._declared_categories():
             additional_context = [
                 item

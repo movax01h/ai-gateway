@@ -892,6 +892,45 @@ class TestAMessageIsDeliveredOnce:
 
         assert len(model.calls) == 1
 
+    @pytest.mark.asyncio
+    async def test_each_message_carries_the_files_attached_to_it(
+        self, flow, compiled, model
+    ):
+        flow._additional_context = [
+            AdditionalContext(category="file", id="/repo/a.py", content="a = 1"),
+            AdditionalContext(category="snippet", id="/repo/b.py", content="b = 2"),
+        ]
+        with capture_logs() as logs:
+            await _turn(flow, compiled, WorkflowStatusEventEnum.START, "hello")
+        flow._additional_context = []
+        _, state = await _turn(flow, compiled, WorkflowStatusEventEnum.RESUME, "next")
+
+        # The documents reach the agent with the message, so no envelope is reported as skipped.
+        assert not [log for log in logs if "Unknown additional context" in log["event"]]
+        first, follow_up = (m.content for m in model.calls[-1] if m.type == "human")
+        # What the user wrote comes first, then each document, as text every model reads.
+        assert first == [
+            {"type": "text", "text": "hello"},
+            {
+                "type": "text",
+                "text": '<attached_document title="/repo/a.py">\na = 1\n</attached_document>',
+            },
+            {
+                "type": "text",
+                "text": (
+                    '<attached_document title="/repo/b.py" context="A selection from this file">\n'
+                    "b = 2\n</attached_document>"
+                ),
+            },
+        ]
+        # A follow-up without a file brings none back, and the transcript keeps only what the user wrote.
+        assert follow_up == "next"
+        assert [
+            entry["content"]
+            for entry in state[FlowStateKeys.UI_CHAT_LOG]
+            if entry["message_type"] == MessageTypeEnum.USER
+        ] == ["hello", "next"]
+
 
 _DEVELOPER_4 = Path(__file__).parents[5] / "ai/features/code/developer/config/4.0.0.yml"
 _PLAN_MODE = "Plan mode is on: this session is read-only."
@@ -1483,6 +1522,31 @@ class TestAMailboxMessageIsDeliveredOnce:
         ]
         assert request.user_entries() == [_FIRST]
         assert rails.consumed_message_ids_sent() == [(200, (message,))]
+        _delivered_once(session, rails, _FIRST, message)
+
+    @pytest.mark.asyncio
+    async def test_a_document_the_request_attached_is_dropped_and_logged(self, rails):
+        message = rails.queue(_FIRST)
+        session = ChatSession(rails)
+
+        with capture_logs() as logs:
+            request = await session.request(
+                "created",
+                _FIRST,
+                additional_context=[
+                    AdditionalContext(category="file", id="/repo/a.py", content="a = 1")
+                ],
+            )
+
+        # A row carries text only, so the model gets the queued message without the document.
+        assert request.conversations() == [[_FIRST]]
+        [logged] = [
+            log
+            for log in logs
+            if log["event"]
+            == "The request's attached documents are dropped: mailbox messages carry text only"
+        ]
+        assert logged["dropped_documents"] == 1
         _delivered_once(session, rails, _FIRST, message)
 
     @pytest.mark.asyncio

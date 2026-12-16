@@ -26,7 +26,9 @@ from duo_workflow_service.agent_platform.core.inbox.part import (
     INBOUND_CONFIG,
     InboundPart,
     Part,
+    TextPart,
     build_part,
+    typed_text,
 )
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.slash_commands.goal_parser import is_slash_command
@@ -137,8 +139,8 @@ class _WithParts(_Inbound):
 
     @property
     def text(self) -> str:
-        """The text parts joined with newlines."""
-        return "\n".join(part.text for part in self.content)
+        """What the user wrote: the text parts joined with newlines, without the documents that came with it."""
+        return typed_text(self.content)
 
 
 Choice = Literal["approve", "reject"]
@@ -313,15 +315,14 @@ class UserDirective(Directive):
     ) -> Self:
         """The directive a user's parts make.
 
+        As in legacy chat, a directive is text only (ADR-002 §1), so parts with a document attached make a message.
+
         Raises:
-            ValueError: If the text isn't a platform directive.
+            ValueError: If a part isn't text, or the text isn't a platform directive.
         """
-        # Every part is text today. When a part type without text joins `Part`, mypy
-        # flags this join, and ADR-002's rule comes back: as in legacy chat, a directive
-        # is text only, so parts with a file attached make a message.
-        return cls(
-            id=id, text="\n".join(part.text for part in content), recipient=recipient
-        )
+        if not all(isinstance(part, TextPart) for part in content):
+            raise ValueError("A directive is text only.")
+        return cls(id=id, text=typed_text(content), recipient=recipient)
 
     @model_validator(mode="after")
     def _is_a_directive(self) -> Self:

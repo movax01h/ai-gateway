@@ -183,6 +183,10 @@ A media part carries a reference, such as an upload ID. Each kind of media is it
 The prompt registry turns a reference into bytes when it builds the model call, close to the model clients, so the
 engine never couples to them. Bytes never sit in a row or in state.
 
+A plain-text document the user attached, such as an @-file, is the exception: it's text, not bytes, and it arrives with
+its content. It's a `text-plain` part, LangChain's standard `PlainTextContentBlock`, with the path as its `title`. A
+part type that maps to a LangChain standard block uses that block's type and keys.
+
 ### 7. A stopped turn stays in history, so the engine writes no `cancelled_turn`
 
 Rolling forward is the only recovery strategy the engine supports. A turn that stopped, failed or lost its run is over
@@ -221,7 +225,9 @@ client sends it, which is the usual deploy order: the Duo Workflow Service first
 These come from !7578:
 
 - When do per-message envelopes leave `context:inputs`, for example an @-file becoming a `FileReferencePart`? That
-  includes a steer's @-file, which can't reach `context:inputs` mid-run.
+  includes a steer's @-file, which can't reach `context:inputs` mid-run. The chat engine's `file` and `snippet` items
+  have left: they're `text-plain` parts of the message (§6). Other categories, such as `issue` or `merge_request`, are
+  still open.
   ([thread](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/merge_requests/7578#note_4052592432))
 - How does the prompt registry cache media bytes?
   ([thread](https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/merge_requests/7578#note_4052593050))

@@ -1,5 +1,5 @@
-from collections.abc import Mapping
-from typing import Literal, Self
+from collections.abc import Iterable, Mapping
+from typing import Literal, Optional, Self
 
 import structlog
 from pydantic import (
@@ -16,8 +16,10 @@ __all__ = [
     "INBOUND_CONFIG",
     "InboundPart",
     "Part",
+    "PlainTextPart",
     "TextPart",
     "build_part",
+    "typed_text",
 ]
 
 log = structlog.stdlib.get_logger(__name__)
@@ -74,11 +76,40 @@ class TextPart(_Part):
         return part
 
 
+class PlainTextPart(_Part):
+    """A plain-text document that came with the message, such as a file the user attached, and not their own words.
+
+    LangChain's standard `PlainTextContentBlock` (`text-plain`), so the part is the content block a model client
+    already reads: `title` names the document, for example its path, and `context` says what it is. LangChain's other
+    keys, such as the block `id`, are kept as extras.
+    """
+
+    type: Literal["text-plain"]
+    mime_type: Literal["text/plain"] = "text/plain"
+    text: str
+    title: Optional[str] = None
+    context: Optional[str] = None
+
+
 # A built part, as one of the part types this gateway reads. A new part type joins it.
-Part = TextPart
+Part = TextPart | PlainTextPart
+
+_PART_TYPES: dict[str, type[TextPart] | type[PlainTextPart]] = {
+    "text": TextPart,
+    "text-plain": PlainTextPart,
+}
 
 # What a writer passes for a part: a mapping with a `type`, or a part already built.
 InboundPart = Mapping[str, object] | Part
+
+
+def typed_text(parts: Iterable[Part]) -> str:
+    """What the user wrote: the text parts joined with newlines.
+
+    A document that came with the input has text too, but it isn't what the user wrote, so it's left out. Everything
+    that reads what the user wrote reads it here, so a new part type stays out of it.
+    """
+    return "\n".join(part.text for part in parts if isinstance(part, TextPart))
 
 
 def build_part(part: InboundPart, input_id: str) -> Part:
@@ -97,12 +128,13 @@ def build_part(part: InboundPart, input_id: str) -> Part:
     Raises:
         ValueError: If the part has no `type`, has one this gateway doesn't read, or isn't valid for its type.
     """
-    if isinstance(part, TextPart):
+    if isinstance(part, (TextPart, PlainTextPart)):
         return part
     kind = part.get("type") if isinstance(part, Mapping) else None
     if not isinstance(kind, str):
         raise ValueError("Every part needs a `type`.")
-    if kind != "text":
+    part_type = _PART_TYPES.get(kind)
+    if part_type is None:
         log.warning(
             "Refused an unsupported part type", part_type=kind, input_id=input_id
         )
@@ -110,4 +142,4 @@ def build_part(part: InboundPart, input_id: str) -> Part:
             f"This AI Gateway doesn't support `{kind}` parts. Upgrade it, or send the"
             " input without them."
         )
-    return TextPart.model_validate(part)
+    return part_type.model_validate(part)
