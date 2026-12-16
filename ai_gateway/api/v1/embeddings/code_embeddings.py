@@ -53,7 +53,7 @@ _EMBEDDING_ERROR_STATUS_CODES: dict[type[Exception], int] = {
 
 @router.post("/code_embeddings", response_model=EmbeddingsResponse)
 @router.post("/code_embeddings/index", response_model=EmbeddingsResponse)
-@feature_category(GitLabFeatureCategory.GLOBAL_SEARCH)
+@feature_category(GitLabFeatureCategory.SEMANTIC_CODE_SEARCH)
 async def code_embeddings_index(
     payload: EmbeddingsRequest,
     current_user: Annotated[StarletteUser, Depends(get_current_user)],
@@ -68,7 +68,7 @@ async def code_embeddings_index(
 
 
 @router.post("/code_embeddings/search", response_model=EmbeddingsResponse)
-@feature_category(GitLabFeatureCategory.GLOBAL_SEARCH)
+@feature_category(GitLabFeatureCategory.SEMANTIC_CODE_SEARCH)
 async def code_embeddings_search(
     payload: EmbeddingsRequest,
     current_user: Annotated[StarletteUser, Depends(get_current_user)],
