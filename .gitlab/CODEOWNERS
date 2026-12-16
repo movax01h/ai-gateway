@@ -3,8 +3,8 @@
 # Fix Pipeline flows can be approved by all Verify maintainers
 /docs/workflows/fix_pipeline.md @gitlab-org/maintainers/cicd-verify @gitlab-org/ci-cd/verify/frontend
 
-# Duo Developer flows and prompts (including the shared system prompt) are
-# co-owned by the Agent Developer team
+# Duo Developer flows and prompts are co-owned by the Agent Developer team. The GitLab Duo
+# core prompt in ai/shared/duo_core/ has its own required section below.
 /ai/features/code/developer/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/developer_agent_prompt/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/local_code_review/ @gitlab-org/ai-powered/agent-foundations/agent-developer
@@ -119,7 +119,7 @@
 # https://gitlab.com/groups/gitlab-org/maintainers/duo-workflow-service/-/group_members?with_inherited_permissions=exclude
 * @gitlab-org/maintainers/duo-workflow-service
 
-# Duo Developer flow configs and prompts (including the shared system prompt)
+# Duo Developer flow configs and prompts (the GitLab Duo core prompt has its own section below)
 /ai/features/code/developer/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/developer_agent_prompt/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 /ai/features/code/local_code_review/ @gitlab-org/ai-powered/agent-foundations/agent-developer
@@ -238,6 +238,12 @@
 # - TOOL_SPECIFIC_FUNCTIONS dictionary
 # - TOOL_SECURITY_OVERRIDES dictionary
 /duo_workflow_service/security/prompt_security.py
+
+# The GitLab Duo core prompt holds most of Duo Developer's system prompt and is shared with other GitLab Duo
+# agents. A required section of its own adds the Agent Developer team's approval to that of the ai/shared/
+# owners in the default section, instead of replacing it.
+[Duo Developer]
+/ai/shared/duo_core/ @gitlab-org/ai-powered/agent-foundations/agent-developer
 
 [Analytics Instrumentation] @gitlab-org/analytics-section/analytics-instrumentation/engineers @gitlab-org/analytics-section/analytics-instrumentation/external-reviewers
 /config/events/
