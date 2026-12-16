@@ -15,11 +15,12 @@ read denies everything.
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from lib.jwt.instance_id import _normalise_url, is_customers_dot_issuer
 
 __all__ = [
+    "ALLOWED_MODEL_REFS_CLAIM",
     "MAX_MODEL_BOUNDARY_BYTES",
     "MODEL_BOUNDARY_APPLIED_HEADER",
     "MODEL_BOUNDARY_CLAIM",
@@ -27,10 +28,12 @@ __all__ = [
     "MODEL_BOUNDARY_VERSION",
     "BoundaryLevel",
     "ModelBoundary",
+    "allowed_identifiers",
     "applied_policy_versions",
     "boundary_in_header",
     "model_boundary_claim_from_header",
     "parse_model_boundary",
+    "read_allowed_model_refs",
     "resolve_model_boundary",
 ]
 
@@ -42,6 +45,8 @@ MODEL_BOUNDARY_APPLIED_HEADER = "x-gitlab-model-boundary-applied"
 # saved levels is never empty.
 _MODEL_BOUNDARY_CONFIRMATION_PREFIX = "v1:"
 ALLOWED_MODEL_REFS_CLAIM = "gitlab_allowed_model_refs"
+# Provider variants of a ref share its allowlist entry (e.g. claude_fable_5_vertex).
+_PROVIDER_VARIANT_SUFFIXES = ("", "_vertex", "_bedrock")
 MAX_MODEL_BOUNDARY_BYTES = 3072
 
 MODEL_BOUNDARY_VERSION = 1
@@ -139,11 +144,21 @@ def _level(value: Any) -> Optional[BoundaryLevel]:
     )
 
 
-def _allowed_model_refs(extra: Mapping[str, Any]) -> Optional[frozenset[str]]:
+def read_allowed_model_refs(extra: Mapping[str, Any]) -> Optional[frozenset[str]]:
+    """The token's ``gitlab_allowed_model_refs``, or None when it has none.
+
+    A malformed allowlist denies everything.
+    """
     if ALLOWED_MODEL_REFS_CLAIM not in extra:
         return None
-    # A malformed allowlist denies, as the proxy clients read it.
     return _strings(extra[ALLOWED_MODEL_REFS_CLAIM]) or frozenset()
+
+
+def allowed_identifiers(refs: Iterable[str]) -> frozenset[str]:
+    """The catalog identifiers an allowlist of refs permits: each ref and its provider variants."""
+    return frozenset(
+        f"{ref}{suffix}" for ref in refs for suffix in _PROVIDER_VARIANT_SUFFIXES
+    )
 
 
 def parse_model_boundary(
@@ -242,4 +257,6 @@ def resolve_model_boundary(
 
     if MODEL_BOUNDARY_CLAIM not in extra:
         return None
-    return parse_model_boundary(extra[MODEL_BOUNDARY_CLAIM], _allowed_model_refs(extra))
+    return parse_model_boundary(
+        extra[MODEL_BOUNDARY_CLAIM], read_allowed_model_refs(extra)
+    )

@@ -21,6 +21,7 @@ from ai_gateway.model_selection.boundary import (
     allows_model,
     check_model,
     check_model_metadata,
+    check_proxy_model,
     route_named_model,
     tag_model_refusal,
 )
@@ -126,21 +127,26 @@ class TestCountryRuleWithoutOriginData:
         check_model(None, "not_in_the_catalog")
 
 
-def test_a_tag_model_refused_by_a_hosting_switch_keeps_the_switchs_sentence():
-    refusal = ModelBoundaryRefusal(
-        rule="boundary.gitlab_hosted",
-        set_by="instance",
-        policy_version=3,
-        requested_model="claude_haiku_4_5_20251001_vertex",
-        message="This instance has turned off GitLab-hosted models.",
+@pytest.mark.parametrize(
+    "boundary",
+    [{"gitlab_hosted_models_allowed": False, "levels": [INSTANCE]}],
+    indirect=True,
+)
+def test_a_tag_model_refused_by_a_hosting_switch_keeps_the_switchs_sentence(
+    config, boundary
+):
+    definition = config.get_model("claude_haiku_4_5_20251001_vertex")
+    with pytest.raises(ModelBoundaryRefusal) as error:
+        check_model(definition, definition.gitlab_identifier)
+
+    tagged = tag_model_refusal(
+        error.value, definition, "duo_agent_platform_agentic_chat"
     )
 
-    tagged = tag_model_refusal(refusal, None, "duo_agent_platform_agentic_chat")
-
-    assert tagged.message.startswith(
-        "This instance has turned off GitLab-hosted models. Agentic Chat uses "
+    assert tagged.message == (
+        "This instance has turned off GitLab-hosted models. Agentic Chat uses Claude Haiku 4.5 for some of its "
+        "steps, so it can't run. Ask your administrator to turn them on."
     )
-    assert tagged.message.endswith("for some of its steps, so it can't run.")
 
 
 @pytest.mark.parametrize(
@@ -784,6 +790,64 @@ class TestReroute:
             7,
         )
         assert model_boundary_reroute_ctx.get() is None
+
+
+class TestCheckProxyModel:
+    def test_no_boundary_changes_nothing(self, config):
+        model_boundary_ctx.set(None)
+
+        check_proxy_model(config.get_model(SONNET), SONNET)
+        check_proxy_model(None, "no_such_model")
+
+    @pytest.mark.parametrize(
+        "boundary", [_levels({**ACME, "providers": ["Anthropic"]})], indirect=True
+    )
+    def test_a_provider_block_says_the_route_cannot_use_another_provider(
+        self, config, boundary
+    ):
+        with pytest.raises(ModelBoundaryRefusal) as error:
+            check_proxy_model(config.get_model(SONNET), SONNET)
+
+        assert _fields(error.value) == (
+            "boundary.provider",
+            "acme",
+            7,
+        )
+        assert "can't use another provider" in error.value.message
+
+    @pytest.mark.parametrize(
+        "boundary", [_levels({**ACME, "models": ["claude_opus_5"]})], indirect=True
+    )
+    def test_a_name_outside_the_catalog_gets_the_cannot_check_refusal(
+        self, config, boundary
+    ):
+        with pytest.raises(ModelBoundaryRefusal) as error:
+            check_proxy_model(None, "no-such-model")
+
+        assert error.value.rule == "boundary.model"
+        assert "GitLab can't check no-such-model on this route" in error.value.message
+
+    @pytest.mark.parametrize(
+        ("boundary", "rule"),
+        [
+            pytest.param(
+                {"gitlab_hosted_models_allowed": False, "levels": [ACME]},
+                "boundary.gitlab_hosted",
+                id="hosting-off",
+            ),
+            pytest.param({"v": 2}, "boundary.malformed", id="malformed"),
+        ],
+        indirect=["boundary"],
+    )
+    def test_a_catalog_name_off_this_route_keeps_a_refusal_that_is_not_a_block(
+        self, config, boundary, rule
+    ):
+        # A block would say GitLab can't check the name on this route.
+        with pytest.raises(ModelBoundaryRefusal) as error:
+            check_proxy_model(None, "codestral-2501")
+
+        assert error.value.rule == rule
+        assert "can't check" not in error.value.message
 
 
 class TestDefaultPick:

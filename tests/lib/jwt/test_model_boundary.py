@@ -5,12 +5,15 @@ from typing import Any
 import pytest
 
 from lib.jwt.model_boundary import (
+    ALLOWED_MODEL_REFS_CLAIM,
     MAX_MODEL_BOUNDARY_BYTES,
     MODEL_BOUNDARY_CLAIM,
     BoundaryLevel,
+    allowed_identifiers,
     applied_policy_versions,
     model_boundary_claim_from_header,
     parse_model_boundary,
+    read_allowed_model_refs,
     resolve_model_boundary,
 )
 
@@ -513,3 +516,26 @@ def test_the_confirmation_matches_what_rails_expects_for_the_paired_claim():
         applied_policy_versions(parse_model_boundary(PAIRED_START_STATE_CLAIM))
         == "v1:1505,1452,2081,2057"
     )
+
+
+class TestModelBoundaryAllowlist:
+    """The ``gitlab_allowed_model_refs`` pieces the proxy clients and the boundary's re-route share."""
+
+    class TestReadAllowedModelRefs:
+        # The other malformed values are tests/proxy/clients/test_base.py's.
+        def test_a_list_that_mixes_in_a_non_string_allows_nothing(self):
+            assert (
+                read_allowed_model_refs({ALLOWED_MODEL_REFS_CLAIM: ["a", 1]})
+                == frozenset()
+            )
+
+    class TestAllowedIdentifiers:
+        def test_a_ref_covers_its_provider_variants(self):
+            assert allowed_identifiers(["claude_opus_5"]) == {
+                "claude_opus_5",
+                "claude_opus_5_vertex",
+                "claude_opus_5_bedrock",
+            }
+
+        def test_no_refs_permit_nothing(self):
+            assert allowed_identifiers([]) == frozenset()

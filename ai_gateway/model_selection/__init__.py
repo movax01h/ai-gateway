@@ -15,9 +15,11 @@ from .model_selection_config import (
     PromptParams,
     RestrictedModelAccessError,
     UnitPrimitiveConfig,
+    base_model_of,
     ensure_paid_credits_model_access,
     ensure_restricted_model_access,
     load_model_catalog,
+    normalize_model_name,
     paid_credit_models_gate_mode,
     validate_model_selection_config,
 )
@@ -37,9 +39,11 @@ __all__ = [
     "ProviderNotServedError",
     "RestrictedModelAccessError",
     "UnitPrimitiveConfig",
+    "base_model_of",
     "ensure_paid_credits_model_access",
     "ensure_restricted_model_access",
     "load_model_catalog",
+    "normalize_model_name",
     "paid_credit_models_gate_mode",
     "validate_model_selection_config",
 ]
