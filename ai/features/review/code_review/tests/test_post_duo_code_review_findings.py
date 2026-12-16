@@ -269,6 +269,8 @@ async def test_post_duo_code_review_findings_opens_a_truncated_summary_with_a_no
     _, review = posted_review(gitlab_client_mock)
     notice = truncation_notice({"truncated": True, "percent_shown": 20.5})
     assert review["summary"].startswith(f"{notice}\n\n- Well tested")
+    assert "Ask another reviewer to review this merge request." in review["summary"]
+    assert "%" not in review["summary"]
 
 
 @pytest.mark.asyncio
@@ -305,33 +307,26 @@ async def test_post_duo_code_review_findings_leaves_a_complete_summary_alone(
         (
             {"truncated": True, "percent_shown": 20.5},
             "merge request",
-            "**This merge request was too large for a full review. This review covers "
-            "about 20% of the diff.**",
-        ),
-        (
-            {"truncated": True, "percent_shown": 0.2},
-            "merge request",
-            "**This merge request was too large for a full review. This review covers "
-            "about 1% of the diff.**",
+            "**This merge request is too large for a full review. Ask another "
+            "reviewer to review this merge request.**",
         ),
         (
             {"truncated": True, "percent_shown": None},
             "merge request",
-            "**This merge request was too large for a full review. This review does "
-            "not cover all of the diff.**",
+            "**This merge request is too large for a full review. Ask another "
+            "reviewer to review this merge request.**",
         ),
         (
             {"truncated": True, "percent_shown": 40},
             "change",
-            "**This change was too large for a full review. This review covers about "
-            "40% of the diff.**",
+            "**This change is too large for a full review. Ask another reviewer to "
+            "review this change.**",
         ),
     ],
     ids=[
         "unknown",
         "complete",
         "truncated",
-        "tiny_share",
         "share_unknown",
         "other_subject",
     ],
@@ -489,6 +484,8 @@ class TestCheckoutSurface:
 
         notice = truncation_notice(review_truncation, "change")
         assert result["summary"] == f"{notice}\n\n- Well tested"
+        assert "Ask another reviewer to review this change." in result["summary"]
+        assert "%" not in result["summary"]
         assert "merge request" not in result["summary"]
 
     @pytest.mark.asyncio

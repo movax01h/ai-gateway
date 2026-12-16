@@ -65,12 +65,10 @@ from tests.duo_workflow_service.conftest import (
     first_checkpoint_fixture,
     isolate_monitoring_context,
     mcp_enabled_fixture,
-    mock_duo_workflow_service_container_fixture,
     mock_fetch_workflow_and_container_data_fixture,
     namespace_fixture,
     pre_approved_agent_privileges_names_fixture,
     workflow_config_fixture,
-    workflow_id_fixture,
 )
 
 # Mark the fixture imports above as intentional re-exports; pytest picks them up by attribute, never by call.
@@ -85,7 +83,6 @@ __all__ = [
     "issuer_fixture",
     "jwt_realm_fixture",
     "mcp_enabled_fixture",
-    "mock_duo_workflow_service_container_fixture",
     "mock_fetch_workflow_and_container_data_fixture",
     "namespace_fixture",
     "pin_default_model_to_first_entry",
@@ -95,7 +92,6 @@ __all__ = [
     "reset_litellm_settings",
     "user_is_debug_fixture",
     "workflow_config_fixture",
-    "workflow_id_fixture",
 ]
 
 WORKFLOW_ID = "42"

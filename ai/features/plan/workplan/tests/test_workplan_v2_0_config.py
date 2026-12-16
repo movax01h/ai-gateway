@@ -1048,9 +1048,9 @@ class TestWorkplanV200StepsRun:
         return after
 
     @pytest.mark.asyncio
-    async def test_the_score_and_the_feedback_reach_the_write(self, user):
+    async def test_the_score_and_the_feedback_reach_the_write(self, dws_user):
         context, write, _, announce = await _run_steps(
-            user, PUBLISH, UNREVIEWED | _reviewed(SCORER_ANSWER)
+            dws_user, PUBLISH, UNREVIEWED | _reviewed(SCORER_ANSWER)
         )
 
         written = _written(write)
@@ -1092,10 +1092,10 @@ class TestWorkplanV200StepsRun:
         ],
     )
     async def test_an_unscored_plan_is_written_without_a_score_or_feedback(
-        self, user, scorer_answer, reason
+        self, dws_user, scorer_answer, reason
     ):
         context, write, _, announce = await _run_steps(
-            user,
+            dws_user,
             PUBLISH,
             UNREVIEWED | (_reviewed(scorer_answer) if scorer_answer else {}),
         )
@@ -1115,9 +1115,9 @@ class TestWorkplanV200StepsRun:
             pytest.param(None, "write_plan", id="not_scored"),
         ],
     )
-    async def test_the_verdict_step_picks_the_round(self, user, scorer_answer, to):
+    async def test_the_verdict_step_picks_the_round(self, dws_user, scorer_answer, to):
         context = await self._first_round(
-            user,
+            dws_user,
             {
                 "planner": {"final_answer": {"plan": "## Why"}},
                 **(
@@ -1129,18 +1129,20 @@ class TestWorkplanV200StepsRun:
         assert _route("verdict", context) == to
 
     @pytest.mark.asyncio
-    async def test_a_verdict_step_without_a_plan_aborts(self, user):
+    async def test_a_verdict_step_without_a_plan_aborts(self, dws_user):
         context = await self._first_round(
-            user, {"planner": {"final_answer": {"plan": None}}}
+            dws_user, {"planner": {"final_answer": {"plan": None}}}
         )
 
         assert context["verdict"]["execution_result"] == "failed"
         assert _route("verdict", context) == "abort"
 
     @pytest.mark.asyncio
-    async def test_the_reviser_gets_the_blocking_points_of_the_first_round(self, user):
+    async def test_the_reviser_gets_the_blocking_points_of_the_first_round(
+        self, dws_user
+    ):
         context = await self._first_round(
-            user,
+            dws_user,
             {
                 "planner": {
                     "final_answer": {"plan": "## Why\n\n## Assumptions\n\n- One."}
@@ -1157,10 +1159,12 @@ class TestWorkplanV200StepsRun:
         assert review.value_from_state(_state(context)) == REVISION_FEEDBACK
 
     @pytest.mark.asyncio
-    async def test_a_plan_without_a_blocking_point_is_published_as_it_is(self, user):
+    async def test_a_plan_without_a_blocking_point_is_published_as_it_is(
+        self, dws_user
+    ):
         context = FIRST_ROUND | {"scorer": {"final_answer": NOT_BLOCKED}}
 
-        _, write, publish, announce = await _run_steps(user, PUBLISH, context)
+        _, write, publish, announce = await _run_steps(dws_user, PUBLISH, context)
 
         assert _written(write)["agent_plan"] == "## Draft"
         assert _written(write)["readiness_score"] == 100
@@ -1171,14 +1175,14 @@ class TestWorkplanV200StepsRun:
 
     @pytest.mark.asyncio
     async def test_the_second_run_publishes_the_revised_plan_with_its_own_score(
-        self, user
+        self, dws_user
     ):
-        first = await self._first_round(user)
+        first = await self._first_round(dws_user)
         assert first["verdict"]["tool_responses"]["score"] == 75
         assert _route("verdict", first) == "re_planner"
 
         context, write, publish, announce = await _run_steps(
-            user, PUBLISH_REVISED, first | SECOND_ROUND_ANSWERS
+            dws_user, PUBLISH_REVISED, first | SECOND_ROUND_ANSWERS
         )
 
         assert _route("verdict", context) == "re_write_plan"
@@ -1192,11 +1196,11 @@ class TestWorkplanV200StepsRun:
         )
 
     @pytest.mark.asyncio
-    async def test_a_revised_plan_that_is_still_blocked_is_published(self, user):
-        first = await self._first_round(user)
+    async def test_a_revised_plan_that_is_still_blocked_is_published(self, dws_user):
+        first = await self._first_round(dws_user)
 
         context, write, _, _ = await _run_steps(
-            user,
+            dws_user,
             PUBLISH_REVISED,
             first | SECOND_ROUND_ANSWERS | {"re_scorer": {"final_answer": BLOCKED}},
         )
@@ -1211,14 +1215,14 @@ class TestWorkplanV200StepsRun:
     # No route leads here: a plan of the reviser is always reviewed. The verdict still covers it.
     @pytest.mark.parametrize("decision", ["plan_ready", "ask_question"])
     async def test_a_revised_plan_without_a_review_keeps_nothing_of_the_first_score(
-        self, user, decision
+        self, dws_user, decision
     ):
-        first = await self._first_round(user)
+        first = await self._first_round(dws_user)
         answer = SECOND_ROUND_ANSWERS["re_planner"]["final_answer"]
         second_round = {"re_planner": {"final_answer": answer | {"decision": decision}}}
 
         context, write, _, announce = await _run_steps(
-            user, PUBLISH_REVISED, first | second_round
+            dws_user, PUBLISH_REVISED, first | second_round
         )
 
         # Flow state merges the second result into the first field by field.
@@ -1235,12 +1239,14 @@ class TestWorkplanV200StepsRun:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("decision", ["plan_ready", "ask_question"])
     async def test_a_second_round_without_a_plan_publishes_the_first_plan(
-        self, user, decision
+        self, dws_user, decision
     ):
-        first = await self._first_round(user)
+        first = await self._first_round(dws_user)
         no_plan = {"re_planner": {"final_answer": {"decision": decision}}}
 
-        context, write, publish, _ = await _run_steps(user, PUBLISH, first | no_plan)
+        context, write, publish, _ = await _run_steps(
+            dws_user, PUBLISH, first | no_plan
+        )
 
         assert _route("verdict", context) == "write_plan"
         assert _written(write)["agent_plan"] == "## Draft"

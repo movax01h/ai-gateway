@@ -67,7 +67,7 @@ def real_model_container_fixture():
     # pylint: disable=import-outside-toplevel
     from ai_gateway.config import Config
     from ai_gateway.container import ContainerApplication
-    from tests.duo_workflow_service.conftest import CONTAINER_APPLICATION_PACKAGES
+    from duo_workflow_service.server import CONTAINER_APPLICATION_PACKAGES
 
     with (
         patch("ai_gateway.searches.container.discoveryengine.SearchServiceAsyncClient"),
