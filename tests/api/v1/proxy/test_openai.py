@@ -5,6 +5,7 @@ from gitlab_cloud_connector import CloudConnectorUser, GitLabUnitPrimitive, User
 
 from ai_gateway.proxy.clients import ProxyModel
 from lib.billing_events.client import BillingEvent
+from tests.api.v1.proxy.conftest import SelfManagedProxyCliTokenCases
 
 
 @pytest.fixture(name="mock_proxy_model")
@@ -496,3 +497,13 @@ class TestUsageQuotaWithModelName:
                 f"request_{unit_primitive}",
                 category="ai_gateway.api.v1.proxy.openai",
             )
+
+
+@pytest.mark.usefixtures(
+    "mock_proxy_async_client",
+    "mock_track_internal_event",
+    "mock_send_billing_event",
+)
+@pytest.mark.parametrize("route", ["openai"])
+class TestSelfManagedProxyBoundaryWithTheCliAgentToken(SelfManagedProxyCliTokenCases):
+    pass

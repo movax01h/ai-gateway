@@ -290,6 +290,16 @@ LLMDefinition = Annotated[
 ]
 
 
+def normalize_model_name(name: str) -> str:
+    """A proxy model name in the catalog's spelling: every character but ASCII letters and digits becomes "_"."""
+    return re.sub(r"[^a-zA-Z0-9]", "_", name)
+
+
+def base_model_of(definition: LLMDefinition) -> str:
+    """The base model a catalog entry is a variant of: its ``base_model``, or its own identifier when it has none."""
+    return definition.base_model or definition.gitlab_identifier
+
+
 _MODEL_CLASS_MATCH_PROVIDERS: dict[ModelClassProvider, str] = {
     ModelClassProvider.ANTHROPIC: "anthropic",
     ModelClassProvider.GOOGLE_GENAI: "vertex_ai",

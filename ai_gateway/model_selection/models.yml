@@ -1905,6 +1905,7 @@ models:
     description: "Natural language processing technique that converts textual data into numerical vectors."
     cost_indicator: "$"
     max_context_tokens: 20000  # https://docs.cloud.google.com/vertex-ai/generative-ai/docs/embeddings/get-text-embeddings#api_limits
+    proxy_provider: vertex-ai
     model_class_provider: litellm_embedding
     family:
       - vertex

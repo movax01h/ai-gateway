@@ -7,7 +7,8 @@ Check order (prototype design choice 3): where models run, then family, model, p
 provider. The first rule that fails names the refusal, and within a rule the first level in ``levels`` that holds
 the value is the one named. A self-hosted model is checked against the self-hosted switch only, because the blocks
 cover GitLab-hosted models. Where the catalog doesn't record a model's family, developer country or provider, a
-block of that kind refuses it.
+block of that kind refuses it. A request on a ``/v1/proxy/*`` route is never re-routed, because the client chose the
+provider (``check_proxy_model``).
 
 A provider block refuses only when no other provider variant of the same base model passes. Otherwise the request
 runs on that variant, and ``model_boundary_reroute_ctx`` records it.
@@ -28,6 +29,7 @@ from ai_gateway.model_selection.model_selection_config import (
     ModelSelectionConfig,
     RestrictedModelAccessError,
     UnitPrimitiveConfig,
+    base_model_of,
     ensure_restricted_model_access,
     paid_credit_models_gate_mode,
 )
@@ -36,7 +38,7 @@ from lib.context.model import (
     model_boundary_ctx,
     model_boundary_reroute_ctx,
 )
-from lib.jwt.model_boundary import BoundaryLevel, ModelBoundary
+from lib.jwt.model_boundary import BoundaryLevel, ModelBoundary, allowed_identifiers
 
 __all__ = [
     "RULE_EMPTY",
@@ -51,6 +53,7 @@ __all__ = [
     "allows_model",
     "check_model",
     "check_model_metadata",
+    "check_proxy_model",
     "check_self_hosted_model",
     "pick_default_model",
     "rerouted_effort",
@@ -68,6 +71,7 @@ RULE_PROVENANCE = "boundary.provenance"
 RULE_PROVIDER = "boundary.provider"
 RULE_EMPTY = "boundary.empty"
 RULE_MALFORMED = "boundary.malformed"
+_BLOCK_RULES = (RULE_FAMILY, RULE_MODEL, RULE_PROVENANCE, RULE_PROVIDER)
 
 _REASONS = {
     "cost": " because of its cost",
@@ -264,9 +268,7 @@ def _blocking_rule(
         definition.base_model if definition else None
     )
     name = _display_name(definition, requested)
-    base = (
-        (definition.base_model or definition.gitlab_identifier) if definition else None
-    )
+    base = base_model_of(definition) if definition else None
     provider = definition.provider if definition else None
     return (
         _family_rule(boundary, provenance, name, requested)
@@ -374,17 +376,6 @@ def check_self_hosted_model(
         check_model(definition, requested, uncatalogued=uncatalogued)
 
 
-def _allowlist_permits(refs: frozenset[str], identifier: str) -> bool:
-    # Imported here: the proxy clients import this package.
-    from ai_gateway.proxy.clients.base import _PROVIDER_VARIANT_SUFFIXES
-
-    return any(
-        f"{ref}{suffix}" == identifier
-        for ref in refs
-        for suffix in _PROVIDER_VARIANT_SUFFIXES
-    )
-
-
 def _passes_named_checks(
     config: ModelSelectionConfig, boundary: ModelBoundary, definition: LLMDefinition
 ) -> bool:
@@ -394,7 +385,9 @@ def _passes_named_checks(
     either: a re-route is a new pick, and the run's start checks only the models it had before it.
     """
     refs = boundary.allowed_model_refs
-    if refs is not None and not _allowlist_permits(refs, definition.gitlab_identifier):
+    if refs is not None and definition.gitlab_identifier not in allowed_identifiers(
+        refs
+    ):
         return False
     try:
         ensure_restricted_model_access(
@@ -434,6 +427,69 @@ def _same_base_variants(
         ):
             variants.setdefault(identifier, candidate)
     return list(variants.values())
+
+
+def check_proxy_model(definition: Optional[LLMDefinition], requested: str) -> None:
+    """``check_model`` for a request on a ``/v1/proxy/*`` route, which is never re-routed to another provider.
+
+    The client chose the provider by calling the route with its body, so a provider block refuses the request, and
+    the message says the request can't use another provider.
+
+    Args:
+        definition: The catalog entry the name resolves to on this route, or None when it resolves to none (or to
+            several base models). Any block refuses a name with no entry, and the message says GitLab can't check it
+            on this route.
+        requested: The model reference for the refusal body.
+
+    Raises:
+        ModelBoundaryRefusal: The first rule that refuses the model.
+    """
+    boundary = model_boundary_ctx.get()
+    if boundary is None:
+        return
+    mark_model_boundary_checked()
+    refusal = _refusal_for(
+        boundary, definition, requested, uncatalogued=definition is None
+    )
+    if refusal is None:
+        return
+    if definition is None and refusal.rule in _BLOCK_RULES:
+        raise _not_checkable_on_this_route(refusal, requested)
+    if (
+        refusal.rule == RULE_PROVIDER
+        and definition is not None
+        and definition.provider is not None
+    ):
+        raise _cannot_use_another_provider(refusal, definition, requested)
+    raise refusal
+
+
+def _not_checkable_on_this_route(
+    refusal: ModelBoundaryRefusal, requested: str
+) -> ModelBoundaryRefusal:
+    """A block on a name with no entry on this route: GitLab can't check it here, so it isn't allowed."""
+    return ModelBoundaryRefusal(
+        refusal.rule,
+        refusal.set_by,
+        refusal.policy_version,
+        requested,
+        f"{_who(refusal.set_by or '')} limits which models can run, and GitLab can't check {requested} on this "
+        "route, so it isn't allowed while models are limited. Choose another model.",
+    )
+
+
+def _cannot_use_another_provider(
+    refusal: ModelBoundaryRefusal, definition: LLMDefinition, requested: str
+) -> ModelBoundaryRefusal:
+    """A provider block on a proxy request, which can't move to another provider."""
+    return ModelBoundaryRefusal(
+        refusal.rule,
+        refusal.set_by,
+        refusal.policy_version,
+        requested,
+        f"{_who(refusal.set_by or '')} doesn't allow {definition.provider}, and this request can't use "
+        f"another provider for {_display_name(definition, requested)}. Choose another model.",
+    )
 
 
 def route_named_model(
@@ -564,8 +620,12 @@ def tag_model_refusal(
     name = _display_name(definition, refusal.requested_model)
     feature = _FEATURE_NAMES.get(feature_setting or "", "This flow")
     steps = f"{feature} uses {name} for some of its steps, so it can't run."
-    if refusal.set_by is None or refusal.rule in (RULE_GITLAB_HOSTED, RULE_SELF_HOSTED):
+    if refusal.set_by is None:
         message = f"{refusal.message} {steps}"
+    elif refusal.rule in (RULE_GITLAB_HOSTED, RULE_SELF_HOSTED):
+        # The switch's sentence, why the run stops, then the switch's ask.
+        first, _, ask = refusal.message.partition(". ")
+        message = f"{first}. {steps} {ask}".rstrip()
     elif refusal.rule == RULE_MODEL:
         message = (
             f"{_who(refusal.set_by)} doesn't allow {name}. {steps} Ask whoever manages Model governance for "

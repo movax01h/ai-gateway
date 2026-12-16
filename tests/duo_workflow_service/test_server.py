@@ -134,6 +134,7 @@ from duo_workflow_service.server import (
     TOOL_APPROVAL_UNAVAILABLE_DETAILS,
     WORKFLOW_TASK_NAME_PREFIX,
     DuoWorkflowService,
+    _boundary_token_expiry_enabled,
     _cancel_as_infra_stop,
     _configured_stream_limit_s,
     _extract_error_message,
@@ -1942,6 +1943,116 @@ async def test_execute_workflow_does_not_end_a_run_whose_graph_ended_before_its_
         servicer,
         graph_ended=True,
     )
+
+    assert mock_workflow.last_error is None
+    mock_context.set_code.assert_called_once_with(grpc.StatusCode.OK)
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.current_monitoring_context")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_does_not_end_a_run_already_stopping_for_another_reason(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_current_monitoring_context,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    """A stop already under way keeps its own outcome when the token expires."""
+    # A side effect wins over the return value the harness sets.
+    mock_current_monitoring_context.get.side_effect = lambda *_args, **_kwargs: (
+        MagicMock(workflow_stop_reason="user stop")
+    )
+    mock_workflow = await _run_with_stream_token_expiring_in(
+        -1,
+        mock_resolve_flow,
+        mock_abstract_workflow_class,
+        mock_current_monitoring_context,
+        start_workflow_client_event,
+        mock_context,
+        servicer,
+    )
+
+    assert mock_workflow.last_error is None
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.current_monitoring_context")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_does_not_replace_a_cancel_already_under_way_at_token_expiry(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_current_monitoring_context,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    """A run being cancelled when the token expires keeps the cancel it already has."""
+    received = []
+
+    async def stopped_by_the_user(_goal):
+        asyncio.current_task().cancel("stopped by the user")
+        try:
+            await asyncio.sleep(0.2)
+        except asyncio.CancelledError as err:
+            received.append(str(err))
+            # The stop is still winding down when the token expires, within the next second.
+            try:
+                await asyncio.sleep(1.5)
+            except asyncio.CancelledError as again:
+                received.append(str(again))
+
+    def build_workflow(*_args, **_kwargs):
+        # Built after the harness set the workflow up, so this run replaces the harness's.
+        workflow = mock_abstract_workflow_class.return_value
+        workflow.run = stopped_by_the_user
+        return workflow
+
+    mock_abstract_workflow_class.side_effect = build_workflow
+    await _run_with_stream_token_expiring_in(
+        1,
+        mock_resolve_flow,
+        mock_abstract_workflow_class,
+        mock_current_monitoring_context,
+        start_workflow_client_event,
+        mock_context,
+        servicer,
+    )
+
+    assert received == ["stopped by the user"]
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.current_monitoring_context")
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_keeps_a_governed_run_past_its_token_expiry_when_the_cut_off_is_off(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    mock_current_monitoring_context,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+    monkeypatch,
+):
+    """DUO_WORKFLOW_BOUNDARY_TOKEN_EXPIRY_ENABLED=false turns off only the cut-off at token expiry."""
+    monkeypatch.setenv("DUO_WORKFLOW_BOUNDARY_TOKEN_EXPIRY_ENABLED", "false")
+    _boundary_token_expiry_enabled.cache_clear()
+    try:
+        mock_workflow = await _run_with_stream_token_expiring_in(
+            -1,
+            mock_resolve_flow,
+            mock_abstract_workflow_class,
+            mock_current_monitoring_context,
+            start_workflow_client_event,
+            mock_context,
+            servicer,
+        )
+    finally:
+        _boundary_token_expiry_enabled.cache_clear()
 
     assert mock_workflow.last_error is None
     mock_context.set_code.assert_called_once_with(grpc.StatusCode.OK)

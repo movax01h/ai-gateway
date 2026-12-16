@@ -3,8 +3,23 @@ from unittest.mock import ANY, AsyncMock, patch
 import pytest
 from gitlab_cloud_connector import CloudConnectorUser, GitLabUnitPrimitive, UserClaims
 
+from ai_gateway.api.v1.proxy.request import (
+    EXTENDED_FEATURE_CATEGORIES_FOR_PROXY_ENDPOINTS,
+)
 from ai_gateway.proxy.clients import ProxyModel
 from lib.billing_events.client import BillingEvent
+from lib.jwt.model_boundary import (
+    MODEL_BOUNDARY_APPLIED_HEADER,
+    MODEL_BOUNDARY_HEADER,
+)
+from tests.api.v1.proxy.conftest import (
+    SM_PROXY_ANTHROPIC_MESSAGE,
+    SM_PROXY_CUSTOMERS_DOT,
+    SM_PROXY_INSTANCE_UID,
+    SelfManagedProxyApp,
+    SelfManagedProxyCliTokenCases,
+    sm_proxy_post_route,
+)
 
 
 @pytest.fixture(name="mock_proxy_model")
@@ -341,72 +356,161 @@ class TestUsageQuotaWithModelName:
             assert model_metadata.name == model_name
 
 
-class TestProxyAnthropicBeforeTheBoundaryCheck:
-    """Nothing on ``/v1/proxy/*`` checks the model boundary yet: the proxy routes apply it from ai-assist position 3.
+class TestSelfManagedProxyBoundaryRoutes(SelfManagedProxyApp):
+    """The model boundary on ``/v1/proxy/*`` for a self-managed instance, through the app and the real proxy router.
 
-    So a proxied answer doesn't confirm a boundary that wasn't applied, and Rails refuses it instead of counting the
-    model as checked.
+    The token is shaped like the one Rails gets from CustomersDot: issuer CustomersDot, realm ``self-managed`` and a
+    ``gitlab_instance_uid``. CustomersDot tokens can't carry the boundary, so it travels in ``x-gitlab-model-boundary``
+    beside the token. The router's ``verify_project_namespace_metadata`` is not patched: it compares the token's uid with
+    ``X-Gitlab-Instance-Id``. The upstream HTTP client is mocked, so nothing leaves the process.
     """
 
     @pytest.fixture(name="auth_user")
-    def auth_user_fixture(self, unit_primitive):
+    def auth_user_fixture(self):
         return CloudConnectorUser(
             authenticated=True,
             claims=UserClaims(
-                scopes=[unit_primitive],
-                gitlab_instance_id="1",
-                extra={
-                    "gitlab_project_id": "1",
-                    "gitlab_namespace_id": "1",
-                    "gitlab_root_namespace_id": "1",
-                    "gitlab_model_boundary": {
-                        "v": 1,
-                        "gitlab_hosted_models_allowed": True,
-                        "self_hosted_models_allowed": True,
-                        "levels": [
-                            {
-                                "set_by": "acme",
-                                "policy_version": 7,
-                                "families": ["Claude"],
-                            }
-                        ],
-                    },
-                },
+                scopes=EXTENDED_FEATURE_CATEGORIES_FOR_PROXY_ENDPOINTS.keys(),
+                gitlab_realm="self-managed",
+                gitlab_instance_uid=SM_PROXY_INSTANCE_UID,
+                issuer=SM_PROXY_CUSTOMERS_DOT,
+                extra={},
             ),
         )
 
-    @pytest.mark.usefixtures("mock_track_internal_event")
-    def test_a_proxied_answer_is_not_confirmed(
-        self, mock_client, unit_primitive, mock_proxy_model
-    ):
-        with (
-            patch(
-                "ai_gateway.proxy.clients.ProxyClient.proxy",
-                return_value={"response": "test"},
-            ),
-            patch(
-                "ai_gateway.proxy.clients.AnthropicProxyModelFactory.factory",
-                new_callable=AsyncMock,
-                return_value=mock_proxy_model,
-            ),
+    @pytest.fixture(name="proxy_upstream_response")
+    def proxy_upstream_response_fixture(self) -> dict:
+        return SM_PROXY_ANTHROPIC_MESSAGE
+
+    @pytest.mark.usefixtures(
+        "mock_proxy_async_client",
+        "mock_track_internal_event",
+        "mock_send_billing_event",
+    )
+    class TestSelfManagedProxyBoundary:
+        def test_self_managed_proxy_boundary_refuses_a_blocked_model(
+            self, mock_client, headers, mock_proxy_async_client
+        ):
+            response = sm_proxy_post_route(
+                mock_client, headers, "anthropic", "claude-opus-5"
+            )
+
+            assert response.status_code == 403
+            body = response.json()
+            assert "detail" not in body
+            assert body["error"] == "model_not_allowed"
+            assert body["rule"] == "boundary.model"
+            assert body["set_by"] == "acme"
+            assert body["policy_version"] == 7
+            assert body["requested_model"] == "claude_opus_5"
+            mock_proxy_async_client.send.assert_not_called()
+
+        def test_self_managed_proxy_boundary_lets_an_allowed_model_reach_the_upstream(
+            self, mock_client, headers, mock_proxy_async_client
+        ):
+            response = sm_proxy_post_route(
+                mock_client, headers, "anthropic", "claude-sonnet-4-6"
+            )
+
+            assert response.status_code == 200
+            assert response.json()["content"][0]["text"] == "Hello!"
+            mock_proxy_async_client.send.assert_called_once()
+
+        def test_self_managed_proxy_boundary_confirms_the_boundary_it_applied(
+            self, mock_client, headers
+        ):
+            refused = sm_proxy_post_route(
+                mock_client, headers, "anthropic", "claude-opus-5"
+            )
+            allowed = sm_proxy_post_route(
+                mock_client, headers, "anthropic", "claude-sonnet-4-6"
+            )
+
+            assert refused.status_code == 403
+            assert refused.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == [
+                "v1:11,7"
+            ]
+            assert allowed.status_code == 200
+            assert allowed.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == [
+                "v1:11,7"
+            ]
+
+        def test_self_managed_proxy_boundary_confirms_a_streamed_response(
+            self, mock_client, headers, mock_proxy_async_client
         ):
             response = mock_client.post(
-                "/proxy/anthropic/",
-                headers={
-                    "Authorization": "Bearer 12345",
-                    "X-Gitlab-Authentication-Type": "oidc",
-                    "X-Gitlab-Unit-Primitive": unit_primitive,
-                    "X-Gitlab-Instance-Id": "1",
-                    "X-Gitlab-Project-Id": "1",
-                    "X-Gitlab-Namespace-Id": "1",
-                    "x-gitlab-root-namespace-id": "1",
-                },
+                "/proxy/anthropic/v1/messages",
+                headers=headers,
                 json={
-                    "model": "claude-3-5-haiku-20241022",
-                    "max_tokens": 1024,
-                    "messages": [{"role": "user", "content": "Hi, how are you?"}],
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
                 },
             )
 
-        assert response.status_code == 200
-        assert response.headers.get_list("x-gitlab-model-boundary-applied") == []
+            assert response.status_code == 200
+            assert mock_proxy_async_client.send.call_args.kwargs.get("stream") is True
+            assert "Hello!" in response.text
+            assert response.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == [
+                "v1:11,7"
+            ]
+
+        def test_self_managed_proxy_boundary_keeps_the_upstream_instance_uid_check(
+            self, mock_client, headers, mock_proxy_async_client
+        ):
+            headers = {**headers, "X-Gitlab-Instance-Id": "another-instance"}
+
+            response = sm_proxy_post_route(
+                mock_client, headers, "anthropic", "claude-opus-5"
+            )
+
+            assert response.status_code == 403
+            assert response.json() == {"detail": "Gitlab instance uid mismatch"}
+            mock_proxy_async_client.send.assert_not_called()
+
+    @pytest.mark.usefixtures(
+        "mock_proxy_async_client",
+        "mock_track_internal_event",
+        "mock_send_billing_event",
+    )
+    class TestSelfManagedProxyBoundaryUpstreamConfirmation:
+        """A provider can't confirm the boundary for the gateway: its copy of the header never reaches the client.
+
+        The pass-through doesn't forward it today; the middleware also drops any copy
+        (``TestModelBoundaryConfirmation`` in ``test_authentication.py``).
+        """
+
+        @pytest.fixture(name="proxy_proxy_upstream_response_headers")
+        def proxy_proxy_upstream_response_headers_fixture(self) -> dict:
+            return {MODEL_BOUNDARY_APPLIED_HEADER: "v1:11,7"}
+
+        def test_self_managed_proxy_boundary_upstream_copy_never_reaches_the_client(
+            self, mock_client, headers
+        ):
+            with_boundary = sm_proxy_post_route(
+                mock_client, headers, "anthropic", "claude-sonnet-4-6"
+            )
+            without = sm_proxy_post_route(
+                mock_client,
+                {k: v for k, v in headers.items() if k != MODEL_BOUNDARY_HEADER},
+                "anthropic",
+                "claude-sonnet-4-6",
+            )
+
+            assert with_boundary.status_code == 200
+            assert with_boundary.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == [
+                "v1:11,7"
+            ]
+            assert without.status_code == 200
+            assert without.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == []
+
+
+@pytest.mark.usefixtures(
+    "mock_proxy_async_client",
+    "mock_track_internal_event",
+    "mock_send_billing_event",
+)
+@pytest.mark.parametrize("route", ["anthropic"])
+class TestSelfManagedProxyBoundaryWithTheCliAgentToken(SelfManagedProxyCliTokenCases):
+    pass

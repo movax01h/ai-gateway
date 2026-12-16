@@ -13,6 +13,7 @@ from ai_gateway.proxy.clients.base import (
     BaseProxyModelFactory,
     ProxyModel,
     enforce_model_allowlist,
+    enforce_model_boundary,
     extract_json_body,
 )
 
@@ -143,6 +144,8 @@ class VertexAIProxyModelFactory(BaseProxyModelFactory):
         stream = _get_stream_flag(path_params, json_body)
 
         allowed_upstream_models = _load_allowed_upstream_models()
+
+        enforce_model_boundary(_UPSTREAM_SERVICE, path_params.model_name)
 
         if path_params.model_name not in allowed_upstream_models:
             raise fastapi.HTTPException(

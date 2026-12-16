@@ -17,6 +17,7 @@ from ai_gateway.proxy.clients.base import (
     BaseProxyModelFactory,
     ProxyModel,
     enforce_model_allowlist,
+    enforce_model_boundary,
     extract_json_body,
 )
 
@@ -168,6 +169,8 @@ class AnthropicProxyModelFactory(BaseProxyModelFactory):
         stream = _extract_stream_flag(json_body)
         allowed_upstream_models = _load_allowed_upstream_models()
         model_name = _extract_model_name(json_body)
+
+        enforce_model_boundary(_UPSTREAM_SERVICE, model_name)
 
         if model_name not in allowed_upstream_models:
             raise fastapi.HTTPException(
