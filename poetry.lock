@@ -1216,14 +1216,14 @@ word-list = ["pyahocorasick"]
 
 [[package]]
 name = "diff-cover"
-version = "11.0.5"
+version = "12.0.0"
 description = "Run coverage and linting reports on diffs"
 optional = false
 python-versions = ">=3.11"
 groups = ["test"]
 files = [
-    {file = "diff_cover-11.0.5-py3-none-any.whl", hash = "sha256:8249318eac961dffd034c6ec055b0cd975c4f2f4157430790816a696f19c4cd0"},
-    {file = "diff_cover-11.0.5.tar.gz", hash = "sha256:96713fb087a714c33c9a94ae8821cab3954b45b630e64fb39cca916c73b6da99"},
+    {file = "diff_cover-12.0.0-py3-none-any.whl", hash = "sha256:c42473c76db8d8e78477e8562988aab1dcfa4da9637dda7e09df746e2383ad55"},
+    {file = "diff_cover-12.0.0.tar.gz", hash = "sha256:2781d647f53f05745fda6e429de4de8d4c21acac423daa9914c94b564f5d4b83"},
 ]
 
 [package.dependencies]
@@ -8713,4 +8713,4 @@ cffi = ["cffi (>=1.11)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12.0,<3.13.0"
-content-hash = "43c573b132d9b302283343fb5030df9f47c3f7d618e98b8240c02983403d5091"
+content-hash = "1edf4e9b247c4d604079def931f7b117d71eb2c271e213c6343f84b44a2dccd5"
