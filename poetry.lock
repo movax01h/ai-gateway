@@ -1694,14 +1694,14 @@ tqdm = ["tqdm"]
 
 [[package]]
 name = "gitlab-cloud-connector"
-version = "3.31.0"
+version = "3.32.0"
 description = "Cloud Connector library for Python backends"
 optional = false
 python-versions = ">=3.11,<4.0"
 groups = ["main"]
 files = [
-    {file = "gitlab_cloud_connector-3.31.0-py3-none-any.whl", hash = "sha256:f369e1ef49314f2ecebe95a73d88e8e8f0aadc33dae906f559a5683b86a3cb49"},
-    {file = "gitlab_cloud_connector-3.31.0.tar.gz", hash = "sha256:3eb17c4d30fb6c3b825a355277361a5c022506014b594d70f64cb1ecc113303a"},
+    {file = "gitlab_cloud_connector-3.32.0-py3-none-any.whl", hash = "sha256:92e3d90683af93917e1473a420b36676990e9bb2f3532e99110b8cadaa42efaa"},
+    {file = "gitlab_cloud_connector-3.32.0.tar.gz", hash = "sha256:75c964bfad1ccd91c673159ab3dff356b4a2257a7c90b20f6279e76dd3828375"},
 ]
 
 [package.dependencies]
