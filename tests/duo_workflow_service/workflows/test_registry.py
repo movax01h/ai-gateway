@@ -1180,6 +1180,14 @@ def test_an_inline_template_flow_never_reaches_the_engine():
                 "gitlab_support_kb_search",
             ],
         ),
+        (
+            "1.0.2",
+            [
+                "gitlab_documentation_search",
+                "gitlab_issue_search",
+                "gitlab_support_kb_search",
+            ],
+        ),
     ],
 )
 def test_support_assistant_versions_expose_expected_tools(version, expected_tools):
