@@ -373,6 +373,17 @@ class TestTriageVerdictMerge:
             "triage_evidence": _VERDICT["triage_evidence"],
         }
 
+    async def test_only_triage_s_fix_line_reaches_the_finding(self):
+        fix = {"file": "app/c.rb", "line": 12, "code_excerpt": "Order.find(id)"}
+        scanned = {**_FINDING, "fix_line": {"file": "app/x.rb", "line": 1}}
+
+        cited, silent = await self._merge(
+            [{**_VERDICT, "fix_line": fix}, _VERDICT], [scanned, scanned]
+        )
+
+        assert cited["fix_line"] == fix
+        assert "fix_line" not in silent
+
     async def test_an_unset_optional_field_is_not_merged(self):
         verdict = {**_VERDICT, "verdict": "DROP", "triage_evidence": None}
 

@@ -15,7 +15,7 @@ import json
 import math
 from typing import Any
 
-__all__ = ["order_by_priority"]
+__all__ = ["assessed_severity_rank", "order_by_priority"]
 
 # Most severe first.
 SEVERITY_ORDER: tuple[str, ...] = (
@@ -64,6 +64,15 @@ def normalize_severity(value: Any) -> str:
 def severity_rank(value: Any) -> int:
     """Sort rank for a severity: 0 is the most severe."""
     return _SEVERITY_RANK[normalize_severity(value)]
+
+
+def assessed_severity_rank(value: Any) -> int:
+    """Rank for choosing between findings: 0 is the most severe; a missing or unrecognised severity ranks last."""
+    if isinstance(value, str) and (
+        name := _SEVERITY_ALIASES.get(value.strip().lower())
+    ):
+        return _SEVERITY_RANK[name]
+    return len(SEVERITY_ORDER)
 
 
 def normalize_tier(value: Any) -> int:

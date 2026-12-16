@@ -97,7 +97,7 @@ STAGE_SCHEMA = {
     "triage": TRIAGE_SCHEMA_ID,
 }
 FINDING_KEYS = ("file", "new_line", "code_excerpt", "tier", "severity", "cwe", "body")
-VERDICT_KEYS = ("verdict", "clause", "evidence", "triage_evidence")
+VERDICT_KEYS = ("verdict", "clause", "evidence", "triage_evidence", "fix_line")
 HANDLER_KEYS = ("name", "location", "guard", "active_if", "confirmed", "unresolved")
 REVIEW_PROMPTS = (DETECT_PROMPT_ID, "security_scan_sibling", "finding_adjudicator")
 REVIEW_CONTEXT = re.compile(r"^Context: .*?file:line evidence\.\n", re.DOTALL)
@@ -167,6 +167,11 @@ def _stage_tiers(stage: str) -> dict:
 def _prompt_system(prompt_id: str) -> str:
     prompt = next(p for p in (_config().prompts or []) if p.prompt_id == prompt_id)
     return str(prompt.legacy_prompt_template["system"])
+
+
+def _prompt_user(prompt_id: str) -> str:
+    prompt = next(p for p in (_config().prompts or []) if p.prompt_id == prompt_id)
+    return str(prompt.legacy_prompt_template["user"])
 
 
 def _cwes(text: str) -> set[str]:
@@ -967,6 +972,28 @@ class TestResponseSchemas:
         assert "not inside explanation" in properties["verdict"]["description"]
         for key in ("clause", "evidence", "triage_evidence"):
             assert properties[key]["description"]
+
+    def test_triage_cites_an_optional_quote_of_the_check_line_itself(self):
+        """An older answer without a fix line validates and never merges by sink; a quote of a surrounding line never
+        merges."""
+        schema = _schema(TRIAGE_SCHEMA_ID)
+        fix_line, system = (
+            schema["properties"]["fix_line"],
+            _prompt_system("finding_adjudicator"),
+        )
+        assert "fix_line" not in schema["required"]
+        assert set(fix_line["required"]) == {"file", "line", "code_excerpt"}
+        assert '"fix_line"' in system
+        assert (
+            '"triage_evidence" and "fix_line" when the verdict is KEEP'
+            in _prompt_user("finding_adjudicator")
+        )
+        for text in (fix_line["description"], system):
+            assert "the missing or broken check itself" in text
+            assert (
+                "never a surrounding brace, `config:`, `handler:` or closing line"
+                in text
+            )
 
     def test_unit_findings_come_first_then_a_bounded_summary(self):
         schema = _schema(UNIT_SCHEMA_ID)
