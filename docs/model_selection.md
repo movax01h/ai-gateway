@@ -795,10 +795,9 @@ header beside a CustomersDot token. A request with no boundary runs as it did be
 The AI Gateway and the Duo Workflow Service each confirm the boundary they applied:
 
 - The AI Gateway adds `x-gitlab-model-boundary-applied` to the HTTP response of each request that a boundary check
-  ran on: the routes that run a model, such as prompts, chat, code suggestions and embeddings. The `/v1/proxy/*`
-  routes run no boundary check, so they send no confirmation. The gateway refuses a malformed boundary, and that
-  refusal gets no header. Docs search runs no model, and Amazon Q runs outside the boundary on the customer's own AWS
-  role, so neither gets the header.
+  ran on: the routes that run a model, such as prompts, chat, code suggestions, embeddings and the `/v1/proxy/*`
+  routes. The gateway refuses a malformed boundary, and that refusal gets no header. Docs search runs no model, and
+  Amazon Q runs outside the boundary on the customer's own AWS role, so neither gets the header.
 - The Duo Workflow Service sends the same value as gRPC initial metadata, and lists `model_boundary` in its
   capabilities.
 - `GET /v1/models/definitions` reports `model_boundary_version`, the claim shape that the gateway enforces. GitLab sends
@@ -818,6 +817,9 @@ The confirmation shows that the service that answered applied the boundary. It c
 from calling a model before its first action reaches Workhorse. Nothing from that run reaches the person, but the call
 has happened. On an older Duo Workflow Service, a first action that takes longer than 20 seconds (execute) or 10 seconds
 (detached execute) is stopped after the response is committed, and the stop is only logged.
+
+A Duo Workflow Service stream that carries a boundary ends when its token expires. For the switch that turns that off,
+see [Model boundary token expiry in Duo Workflow Service](#model-boundary-token-expiry-in-duo-workflow-service).
 
 ## Feature allowlist for GitLab-managed models
 
@@ -1079,6 +1081,15 @@ This is useful when you want to validate a new model internally without exposing
 
 The actual access control happens in the client (GitLab Rails), which checks whether the user is a GitLab team member.
 GitLab team members see both the regular and developer models, while everyone else only sees the regular ones.
+
+## Model boundary token expiry in Duo Workflow Service
+
+A Duo Workflow Service stream that carries a model boundary runs on the boundary in the token it opened with, and the
+run ends when that token expires. That is what makes a boundary change reach every stream within an hour.
+
+Set `DUO_WORKFLOW_BOUNDARY_TOKEN_EXPIRY_ENABLED=false` to turn off only that cut-off. It is on by default and read once,
+at the first stream that carries a boundary. While it is off, the one-hour promise doesn't hold for Duo Workflow Service
+streams: a stream keeps the boundary it opened with until it ends.
 
 ## Restricted models
 

@@ -1,7 +1,7 @@
 import json
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, Optional
 
 import fastapi
 import litellm
@@ -22,15 +22,21 @@ from ai_gateway.instrumentators.model_requests import (
     init_llm_operations,
 )
 from ai_gateway.model_selection import (
+    LLMDefinition,
     ModelSelectionConfig,
+    base_model_of,
     ensure_paid_credits_model_access,
+    normalize_model_name,
 )
+from ai_gateway.model_selection.boundary import check_proxy_model
 from ai_gateway.proxy.clients.caller_identity import resolve_caller_identity
 from ai_gateway.vendor.langchain_litellm.litellm import _create_usage_metadata
 from lib.billing_events import BillingEvent
 from lib.billing_events.service import BillingEventService, ExecutionEnvironment
+from lib.context.model import model_boundary_ctx
 from lib.events import FeatureQualifiedNameStatic, GLReportingEventContext
 from lib.internal_events.client import InternalEventsClient
+from lib.jwt.model_boundary import allowed_identifiers, read_allowed_model_refs
 
 
 async def extract_json_body(request: fastapi.Request) -> Any:
@@ -46,16 +52,8 @@ async def extract_json_body(request: fastapi.Request) -> Any:
     return json_body
 
 
-ALLOWED_MODEL_REFS_CLAIM = "gitlab_allowed_model_refs"
-
-# Provider variants of a ref share its allowlist entry (e.g. claude_fable_5_vertex).
-_PROVIDER_VARIANT_SUFFIXES = ("", "_vertex", "_bedrock")
-
-
-def _upstream_models_for_refs(refs: list[str]) -> set[str]:
-    identifiers = {
-        f"{ref}{suffix}" for ref in refs for suffix in _PROVIDER_VARIANT_SUFFIXES
-    }
+def _upstream_models_for_refs(refs: Iterable[str]) -> set[str]:
+    identifiers = allowed_identifiers(refs)
 
     return {
         llm_def.params.model
@@ -64,6 +62,102 @@ def _upstream_models_for_refs(refs: list[str]) -> set[str]:
         .items()
         if identifier in identifiers and llm_def.params.model
     }
+
+
+def _single_model(candidates: list[LLMDefinition]) -> Optional[LLMDefinition]:
+    """The candidate when they are all variants of one base model; None when there are none or several bases."""
+    if len({base_model_of(candidate) for candidate in candidates}) != 1:
+        return None
+    return candidates[0]
+
+
+def resolve_catalog_definition(
+    route_provider: str, model_name: Any
+) -> Optional[LLMDefinition]:
+    """The catalog entry a provider's model name stands for on a proxy route, or None.
+
+    The route provider's ``params.model`` is matched first. Failing that, the name with every non-alphanumeric
+    character turned into ``_`` is matched against catalog identifiers and base models. A name that matches the
+    variants of more than one base model is ambiguous and resolves to None, so it is never mapped onto a model the
+    boundary might allow. That is checked across every match, before the variants this route serves are kept, so a
+    base served on this route doesn't hide a different base that isn't. A name that matches only entries another
+    provider serves resolves to None too: the request goes to this route's provider, so another provider's entry
+    would be checked against the wrong provider.
+    """
+    if not isinstance(model_name, str):
+        # A request body can carry anything in ``model``; only a string names a model.
+        return None
+
+    definitions = list(ModelSelectionConfig.instance().get_llm_definitions().values())
+    on_route = [d for d in definitions if d.supports_proxy_provider(route_provider)]
+
+    if exact := [d for d in on_route if d.params.model == model_name]:
+        return _single_model(exact)
+
+    # A normalised name is as long as the name, so one longer than every identifier and base model matches none of
+    # them. Skipping it keeps the regex off a name of any length a request body carries.
+    if len(model_name) > max(
+        len(n) for d in definitions for n in (d.gitlab_identifier, d.base_model) if n
+    ):
+        return None
+
+    normalised = normalize_model_name(model_name)
+    matches = [
+        d for d in definitions if normalised in (d.gitlab_identifier, d.base_model)
+    ]
+    if _single_model(matches) is None:
+        return None
+
+    candidates = [d for d in matches if d.supports_proxy_provider(route_provider)]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda d: d.gitlab_identifier != normalised)
+    return candidates[0]
+
+
+UNNAMED_MODEL = "the requested model"
+# A proxy route has no request body limit, so a name the catalog doesn't resolve is echoed only up to this length. The
+# catalog's identifiers and upstream names are far shorter.
+_MAX_ECHOED_MODEL_NAME = 255
+
+
+def _echoable(model_name: Any) -> bool:
+    """Whether the refusal can name ``model_name`` as sent: a string short enough, that a JSON body can carry."""
+    if not isinstance(model_name, str) or len(model_name) > _MAX_ECHOED_MODEL_NAME:
+        return False
+    try:
+        model_name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def enforce_model_boundary(route_provider: str, model_name: Any) -> None:
+    """Raise the boundary's refusal (an HTTP 403 body) if the request's model boundary refuses ``model_name``.
+
+    The boundary is resolved once after authentication into ``model_boundary_ctx``. With none, nothing changes.
+    Clients call this before the "Unsupported model" check, because the boundary names the rule that refuses.
+
+    Args:
+        route_provider: The provider the route proxies to (``proxy_provider`` in the catalog).
+        model_name: The upstream model name the request targets.
+
+    Raises:
+        ModelBoundaryRefusal: The first rule that refuses the model.
+    """
+    if model_boundary_ctx.get() is None:
+        return
+
+    definition = resolve_catalog_definition(route_provider, model_name)
+    if definition is not None:
+        requested = definition.gitlab_identifier
+    elif _echoable(model_name):
+        requested = model_name
+    else:
+        # A body's ``model`` can be any JSON value. Echoing a list back breaks the refusal body's shape, NaN can't be
+        # written as JSON at all, and a lone surrogate can't be encoded, so the refusal names it this way.
+        requested = UNNAMED_MODEL
+    check_proxy_model(definition, requested)
 
 
 def enforce_model_allowlist(request: fastapi.Request, model_name: str) -> None:
@@ -85,14 +179,9 @@ def enforce_model_allowlist(request: fastapi.Request, model_name: str) -> None:
 
     claims = getattr(request.user, "claims", None)
     extra = (claims.extra if claims else None) or {}
-    if ALLOWED_MODEL_REFS_CLAIM not in extra:
+    refs = read_allowed_model_refs(extra)
+    if refs is None:
         return
-
-    refs = extra[ALLOWED_MODEL_REFS_CLAIM]
-
-    # A malformed claim must deny, never error or widen access.
-    if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
-        refs = []
 
     if model_name not in _upstream_models_for_refs(refs):
         raise fastapi.HTTPException(

@@ -1,35 +1,54 @@
 # pylint: disable=line-too-long
 import json
-from unittest.mock import Mock
+from typing import Any, Optional
+from unittest.mock import Mock, patch
 
 import fastapi
 import httpx
 import litellm
 import pytest
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 from langchain_core.messages.ai import InputTokenDetails, UsageMetadata
 from starlette.datastructures import Headers
+from starlette.middleware import Middleware
+from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette_context.middleware import RawContextMiddleware
 
+from ai.apps.aigw.server import setup_custom_exception_handlers
 from ai_gateway.config import get_config
 from ai_gateway.instrumentators.model_requests import (
     ModelRequestInstrumentator,
     init_llm_operations,
 )
 from ai_gateway.model_selection import (
+    ModelBoundaryRefusal,
     ModelSelectionConfig,
     PaidCreditsModelAccessError,
+    normalize_model_name,
+)
+from ai_gateway.models.vertex_text import KindVertexTextModel
+from ai_gateway.proxy.clients import (
+    AnthropicProxyModelFactory,
+    OpenAIProxyModelFactory,
+    VertexAIProxyModelFactory,
 )
 from ai_gateway.proxy.clients.base import (
+    UNNAMED_MODEL,
     ProxyClient,
     ProxyModel,
     _usage_from_raw_response,
     current_proxy_client,
     enforce_model_allowlist,
     litellm_async_success_callback,
+    resolve_catalog_definition,
 )
 from lib.billing_events import BillingEvent
 from lib.billing_events.service import ExecutionEnvironment
-from lib.context.model import paid_credit_models_allowed_ctx
+from lib.context.model import model_boundary_ctx, paid_credit_models_allowed_ctx
+from lib.jwt.model_boundary import parse_model_boundary
 
 
 @pytest.fixture(name="proxy_client")
@@ -433,6 +452,27 @@ def test_provider_variants_have_a_base_model():
                 assert definitions[base].name == llm_def.name, identifier
 
 
+def _proxy_routes_of_the_catalog():
+    for definition in ModelSelectionConfig.instance().get_llm_definitions().values():
+        routes = definition.proxy_provider
+        for route in routes if isinstance(routes, list) else [routes] if routes else []:
+            yield pytest.param(
+                route,
+                definition.params.model,
+                definition.gitlab_identifier,
+                id=f"{route}-{definition.gitlab_identifier}",
+            )
+
+
+@pytest.mark.parametrize(
+    ("route", "name", "identifier"), list(_proxy_routes_of_the_catalog())
+)
+def test_every_proxy_entry_resolves_to_itself_on_its_route(route, name, identifier):
+    """A catalog edit that gives two entries on one route the same upstream name would refuse that name under any
+    block."""
+    assert resolve_catalog_definition(route, name).gitlab_identifier == identifier
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("mock_proxy_async_client")
 @pytest.mark.parametrize(
@@ -575,3 +615,708 @@ async def test_raw_response_fallback_registers_cache_tokens(
             input_token_details=InputTokenDetails(cache_read=5, cache_creation=3),
         ),
     )
+
+
+CLIENTS_INSTANCE = {"set_by": "instance", "policy_version": 11}
+
+
+CLIENTS_ACME = {"set_by": "acme", "policy_version": 7}
+
+
+CLIENTS_PAYMENTS = {"set_by": "acme/payments", "policy_version": 21}
+
+
+CLIENTS_VERTEX_PATH = (
+    "http://0.0.0.0:5052/v1/proxy/vertex-ai/v1/projects/p/locations/us-east5"
+    "/publishers/anthropic/models/{model}:streamRawPredict"
+)
+
+
+CLIENTS_URLS = {
+    "anthropic": "http://0.0.0.0:5052/v1/proxy/anthropic/v1/messages",
+    "openai": "http://0.0.0.0:5052/v1/proxy/openai/v1/chat/completions",
+    "vertex": CLIENTS_VERTEX_PATH,
+}
+
+
+# Per route: the model name the tests block, the identifier it resolves to, and the base model the block names.
+CLIENTS_BLOCKED = {
+    "anthropic": ("claude-opus-5", "claude_opus_5", "claude_opus_5"),
+    "vertex": ("claude-opus-5", "claude_opus_5_vertex", "claude_opus_5"),
+    "openai": ("gpt-6-astra", "gpt_6_astra", "gpt_6_astra"),
+}
+
+
+CLIENTS_BLOCKED_NAMES = {
+    "anthropic": "Claude Opus 5",
+    "vertex": "Claude Opus 5",
+    "openai": "GPT-6 Astra",
+}
+
+
+CLIENTS_ALLOWED = {
+    "anthropic": "claude-sonnet-4-6",
+    "vertex": "claude-sonnet-4-6",
+    "openai": "gpt-6.1-sol",
+}
+
+
+CLIENTS_ROUTES = pytest.mark.parametrize("route", ["anthropic", "openai", "vertex"])
+
+
+def _clients_claim(*levels: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "v": 1,
+        "gitlab_hosted_models_allowed": True,
+        "self_hosted_models_allowed": True,
+        "levels": list(levels) or [CLIENTS_ACME],
+    }
+
+
+def _clients_blocking(base: str, level: dict[str, Any] = CLIENTS_ACME):
+    return {**level, "models": [base], "reasons": {base: "cost"}}
+
+
+def clients_use_boundary(
+    claim: Optional[dict[str, Any]], allowed_refs: Optional[frozenset[str]] = None
+):
+    model_boundary_ctx.set(
+        None if claim is None else parse_model_boundary(claim, allowed_refs)
+    )
+
+
+async def clients_refusal_of(
+    call, route: str, model: str, **kwargs
+) -> ModelBoundaryRefusal:
+    with pytest.raises(ModelBoundaryRefusal) as error:
+        await call(route, model, **kwargs)
+    return error.value
+
+
+class _ClientsResolvedBoundary:
+    def __init__(self, app: ASGIApp, claim: Optional[dict[str, Any]]):
+        self.app = app
+        self.claim = claim
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope["user"] = CloudConnectorUser(authenticated=True, claims=UserClaims())
+        clients_use_boundary(self.claim)
+        await self.app(scope, receive, send)
+
+
+class TestModelBoundary:
+    """The model boundary on the ``/v1/proxy/*`` clients: applied beside ``gitlab_allowed_model_refs``, before the
+    "Unsupported model" check, with the refusal body of the rest of the gateway (HTTP 403, fields at the top level)."""
+
+    @pytest.fixture(name="catalog", autouse=True)
+    def catalog_fixture(self):
+        with patch.object(
+            ModelSelectionConfig,
+            "instance",
+            return_value=ModelSelectionConfig(default_models_override={}),
+        ):
+            yield
+
+    @pytest.fixture(name="two_bases")
+    def two_bases_fixture(self):
+        config = ModelSelectionConfig.instance()
+        definitions = config.get_llm_definitions()
+        sonnet = definitions["claude_sonnet_4_6"]
+        opus = definitions["claude_opus_5"]
+        clashing = {
+            **definitions,
+            "dup_a": sonnet.model_copy(
+                update={
+                    "gitlab_identifier": "dup_a",
+                    "base_model": "dup_base_a",
+                    "params": sonnet.params.model_copy(update={"model": "dup-model"}),
+                }
+            ),
+            "dup_b": opus.model_copy(
+                update={
+                    "gitlab_identifier": "dup_b",
+                    "base_model": "dup_base_b",
+                    "params": opus.params.model_copy(update={"model": "dup-model"}),
+                }
+            ),
+            "shadow_a": sonnet.model_copy(
+                update={
+                    "gitlab_identifier": "shadow_a",
+                    "base_model": "shadow",
+                    "proxy_provider": None,
+                }
+            ),
+            "shadow": opus.model_copy(
+                update={
+                    "gitlab_identifier": "shadow",
+                    "base_model": "shadow_b",
+                    "proxy_provider": None,
+                }
+            ),
+        }
+        with patch.object(config, "get_llm_definitions", return_value=clashing):
+            yield
+
+    @pytest.fixture(name="served_and_unserved")
+    def served_and_unserved_fixture(self):
+        """The name "collide" is the base model of a variant the Anthropic route serves, and the identifier of a
+        different base model it doesn't.
+
+        No catalog entry has that shape today, so the catalog is patched.
+        """
+        config = ModelSelectionConfig.instance()
+        definitions = config.get_llm_definitions()
+        sonnet = definitions["claude_sonnet_4_6"]
+        opus = definitions["claude_opus_5"]
+        colliding = {
+            **definitions,
+            "collide_a": sonnet.model_copy(
+                update={
+                    "gitlab_identifier": "collide_a",
+                    "base_model": "collide",
+                    "proxy_provider": "anthropic",
+                    "params": sonnet.params.model_copy(
+                        update={"model": "collide-served"}
+                    ),
+                }
+            ),
+            "collide": opus.model_copy(
+                update={
+                    "gitlab_identifier": "collide",
+                    "base_model": "collide_other",
+                    "proxy_provider": "vertex-ai",
+                    "params": opus.params.model_copy(
+                        update={"model": "collide-elsewhere"}
+                    ),
+                }
+            ),
+        }
+        with patch.object(config, "get_llm_definitions", return_value=colliding):
+            yield
+
+    @pytest.fixture(name="reset_boundary", autouse=True)
+    def reset_boundary_fixture(self):
+        token = model_boundary_ctx.set(None)
+        yield
+        model_boundary_ctx.reset(token)
+
+    @pytest.fixture(name="provider_keys", autouse=True)
+    def provider_keys_fixture(self, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    @pytest.fixture(name="factories")
+    def factories_fixture(self):
+        return {
+            "anthropic": AnthropicProxyModelFactory(),
+            "openai": OpenAIProxyModelFactory(),
+            "vertex": VertexAIProxyModelFactory(
+                endpoint="us-east5-aiplatform.googleapis.com",
+                project="p",
+                location="us-east5",
+            ),
+        }
+
+    @pytest.fixture(name="call")
+    def call_fixture(self, factories, request_factory):
+        async def run(route: str, model: str, extra: Optional[dict[str, Any]] = None):
+            request = request_factory(
+                request_url=CLIENTS_URLS[route].format(model=model),
+                request_body=json.dumps({"model": model, "messages": []}).encode(),
+            )
+            if extra is not None:
+                request.user = CloudConnectorUser(
+                    authenticated=True, claims=UserClaims(extra=extra)
+                )
+            with patch(
+                "ai_gateway.proxy.clients.vertex_ai.access_token", return_value="token"
+            ):
+                return await factories[route].factory(request)
+
+        return run
+
+    @pytest.mark.asyncio
+    class TestBlockedAndAllowed:
+        @CLIENTS_ROUTES
+        async def test_a_blocked_model_is_refused_with_the_boundary_body(
+            self, call, route
+        ):
+            name, identifier, base = CLIENTS_BLOCKED[route]
+            clients_use_boundary(
+                _clients_claim(
+                    CLIENTS_INSTANCE, _clients_blocking(base, CLIENTS_PAYMENTS)
+                )
+            )
+
+            refusal = await clients_refusal_of(call, route, name)
+
+            assert refusal.body() == {
+                "error": "model_not_allowed",
+                "rule": "boundary.model",
+                "set_by": "acme/payments",
+                "policy_version": 21,
+                "requested_model": identifier,
+                "message": refusal.message,
+            }
+            assert "acme/payments" in refusal.message
+            assert CLIENTS_BLOCKED_NAMES[route] in refusal.message
+
+        @CLIENTS_ROUTES
+        async def test_an_allowed_model_passes_through(self, call, route):
+            _, _, base = CLIENTS_BLOCKED[route]
+            clients_use_boundary(
+                _clients_claim(CLIENTS_INSTANCE, _clients_blocking(base))
+            )
+
+            model = await call(route, CLIENTS_ALLOWED[route])
+
+            assert model.model_name == CLIENTS_ALLOWED[route]
+
+        @CLIENTS_ROUTES
+        async def test_an_empty_boundary_changes_nothing(self, call, route):
+            clients_use_boundary(_clients_claim(CLIENTS_ACME))
+
+            model = await call(route, CLIENTS_BLOCKED[route][0])
+
+            assert model.model_name == CLIENTS_BLOCKED[route][0]
+
+        @CLIENTS_ROUTES
+        async def test_no_boundary_changes_nothing(self, call, route):
+            model = await call(route, CLIENTS_BLOCKED[route][0])
+
+            assert model.model_name == CLIENTS_BLOCKED[route][0]
+
+    @pytest.mark.asyncio
+    class TestRules:
+        async def test_a_provider_block_with_another_variant_the_route_cannot_reach(
+            self, call
+        ):
+            clients_use_boundary(
+                _clients_claim({**CLIENTS_ACME, "providers": ["Anthropic"]})
+            )
+
+            refusal = await clients_refusal_of(call, "anthropic", "claude-opus-5")
+
+            assert refusal.rule == "boundary.provider"
+            assert "acme" in refusal.message
+            assert "Anthropic" in refusal.message
+            assert "Claude Opus 5" in refusal.message
+            assert "can't use another provider" in refusal.message
+
+    class TestNameMapping:
+        @pytest.mark.parametrize(
+            "provider,name,identifier",
+            [
+                ("anthropic", "claude-opus-5", "claude_opus_5"),
+                ("vertex-ai", "claude-opus-5", "claude_opus_5_vertex"),
+                (
+                    "vertex-ai",
+                    "claude-haiku-4-5@20251001",
+                    "claude_haiku_4_5_20251001_vertex",
+                ),
+            ],
+        )
+        def test_params_model_of_the_routes_provider_comes_first(
+            self, provider, name, identifier
+        ):
+            assert (
+                resolve_catalog_definition(provider, name).gitlab_identifier
+                == identifier
+            )
+
+        @pytest.mark.parametrize(
+            "provider,name,identifier",
+            [
+                ("openai", "gpt-6-1-sol", "gpt_6_1_sol"),
+                ("anthropic", "claude-haiku-4-5", "claude_haiku_4_5_20251001"),
+            ],
+        )
+        def test_the_normalised_name_matches_identifiers_and_base_models(
+            self, provider, name, identifier
+        ):
+            assert (
+                resolve_catalog_definition(provider, name).gitlab_identifier
+                == identifier
+            )
+
+        def test_a_name_only_another_providers_entry_matches_resolves_to_nothing(
+            self,
+        ):
+            # Codestral 25.01 is served on Fireworks only.
+            assert resolve_catalog_definition("vertex-ai", "codestral-2501") is None
+
+        def test_the_normalised_match_takes_the_variant_the_route_serves(self):
+            assert (
+                resolve_catalog_definition(
+                    "vertex-ai", "claude_opus_5"
+                ).gitlab_identifier
+                == "claude_opus_5_vertex"
+            )
+
+        @pytest.mark.parametrize("name", ["nope", "", "gpt-nothing", "claude-opus"])
+        def test_a_name_that_matches_nothing_resolves_to_nothing(self, name):
+            assert resolve_catalog_definition("anthropic", name) is None
+
+        def test_a_name_longer_than_any_catalog_name_is_not_normalized(self):
+            # A request body can carry a name of any length; normalizing one runs a regex over all of it.
+            with patch(
+                "ai_gateway.proxy.clients.base.normalize_model_name",
+                wraps=normalize_model_name,
+            ) as normalize:
+                assert (
+                    resolve_catalog_definition(
+                        "anthropic", "claude-opus-5" + "-" * 100_000
+                    )
+                    is None
+                )
+                assert (
+                    resolve_catalog_definition(
+                        "openai", "gpt-6-1-sol"
+                    ).gitlab_identifier
+                    == "gpt_6_1_sol"
+                )
+
+            normalize.assert_called_once_with("gpt-6-1-sol")
+
+        @pytest.mark.usefixtures("two_bases")
+        @pytest.mark.parametrize("name", ["dup-model", "shadow"])
+        def test_a_name_that_matches_several_base_models_resolves_to_nothing(
+            self, name
+        ):
+            assert resolve_catalog_definition("anthropic", name) is None
+
+        @pytest.mark.usefixtures("served_and_unserved")
+        def test_a_name_with_one_base_still_resolves_beside_a_collision(self):
+            assert (
+                resolve_catalog_definition("anthropic", "collide-a").gitlab_identifier
+                == "collide_a"
+            )
+
+    @pytest.mark.asyncio
+    class TestUnresolvedNames:
+        @CLIENTS_ROUTES
+        async def test_a_name_that_matches_nothing_gets_the_unsupported_model_error(
+            self, call, route
+        ):
+            model_boundary_ctx.set(parse_model_boundary(_clients_claim(CLIENTS_ACME)))
+
+            with pytest.raises(fastapi.HTTPException) as error:
+                await call(route, "no-such-model")
+
+            assert (error.value.status_code, error.value.detail) == (
+                400,
+                "Unsupported model",
+            )
+
+        @CLIENTS_ROUTES
+        async def test_a_name_that_matches_nothing_is_refused_when_models_are_blocked(
+            self, call, route
+        ):
+            clients_use_boundary(
+                _clients_claim(
+                    CLIENTS_INSTANCE,
+                    _clients_blocking("claude_opus_5", CLIENTS_PAYMENTS),
+                )
+            )
+
+            refusal = await clients_refusal_of(call, route, "no-such-model")
+
+            assert (refusal.rule, refusal.set_by, refusal.policy_version) == (
+                "boundary.model",
+                "acme/payments",
+                21,
+            )
+            assert refusal.requested_model == "no-such-model"
+            assert "acme/payments" in refusal.message
+            assert "no-such-model" in refusal.message
+
+        @pytest.mark.parametrize(
+            ("block", "rule"),
+            [
+                pytest.param(
+                    {"families": ["GPT"]}, "boundary.family", id="family-only"
+                ),
+                pytest.param(
+                    {"countries": ["CN"]}, "boundary.provenance", id="country-only"
+                ),
+                pytest.param(
+                    {"providers": ["Fireworks"]},
+                    "boundary.provider",
+                    id="provider-only",
+                ),
+            ],
+        )
+        async def test_a_name_that_matches_nothing_is_refused_under_a_block_on_what_the_catalog_records(
+            self, call, block, rule
+        ):
+            clients_use_boundary(_clients_claim({**CLIENTS_ACME, **block}))
+
+            refusal = await clients_refusal_of(call, "anthropic", "no-such-model")
+
+            assert (refusal.rule, refusal.requested_model) == (rule, "no-such-model")
+            assert "acme" in refusal.message
+            assert "no-such-model" in refusal.message
+
+        @pytest.mark.parametrize(
+            "provider",
+            [
+                pytest.param(
+                    "Gemini Enterprise Agent Platform", id="the-routes-provider"
+                ),
+                pytest.param("Fireworks", id="the-catalog-entrys-provider"),
+            ],
+        )
+        async def test_a_name_only_another_providers_entry_matches_is_refused_under_any_provider_block(
+            self, call, provider
+        ):
+            name = "codestral-2501"
+            clients_use_boundary(
+                _clients_claim({**CLIENTS_ACME, "providers": [provider]})
+            )
+
+            refusal = await clients_refusal_of(call, "vertex", name)
+
+            assert (refusal.rule, refusal.requested_model) == (
+                "boundary.provider",
+                name,
+            )
+            # The name has no entry on this route, so GitLab can't check it here, whatever other routes serve.
+            assert f"GitLab can't check {name} on this route" in refusal.message
+            assert "doesn't know" not in refusal.message
+
+        async def test_a_google_text_model_passes_a_block_its_vertex_entry_clears(
+            self, call
+        ):
+            name = KindVertexTextModel.TEXTEMBEDDING_005.value
+            clients_use_boundary(_clients_claim(_clients_blocking("claude_opus_5")))
+
+            assert (await call("vertex", name)).model_name == name
+
+        async def test_a_google_text_model_is_refused_when_its_provider_is_blocked(
+            self, call
+        ):
+            name = KindVertexTextModel.TEXTEMBEDDING_005.value
+            clients_use_boundary(
+                _clients_claim(
+                    {**CLIENTS_ACME, "providers": ["Gemini Enterprise Agent Platform"]}
+                )
+            )
+
+            refusal = await clients_refusal_of(call, "vertex", name)
+
+            assert (refusal.rule, refusal.requested_model) == (
+                "boundary.provider",
+                "text_embedding_005_vertex",
+            )
+            assert "Gemini Enterprise Agent Platform" in refusal.message
+            assert "text-embedding-005" in refusal.message
+            assert "doesn't know" not in refusal.message
+
+        @pytest.mark.usefixtures("two_bases")
+        async def test_an_ambiguous_name_is_refused_rather_than_mapped_to_an_allowed_model(
+            self, call
+        ):
+            clients_use_boundary(_clients_claim(_clients_blocking("dup_base_b")))
+
+            refusal = await clients_refusal_of(call, "anthropic", "dup-model")
+
+            assert refusal.rule == "boundary.model"
+            assert refusal.requested_model == "dup-model"
+
+        @pytest.mark.usefixtures("served_and_unserved")
+        @pytest.mark.parametrize("blocked", ["collide_other", "collide"])
+        async def test_a_cross_provider_collision_is_refused_as_unrecorded(
+            self, call, blocked
+        ):
+            clients_use_boundary(_clients_claim(_clients_blocking(blocked)))
+
+            refusal = await clients_refusal_of(call, "anthropic", "collide")
+
+            assert (refusal.rule, refusal.requested_model) == (
+                "boundary.model",
+                "collide",
+            )
+
+        async def test_a_blocked_model_the_route_does_not_support_gets_the_403_not_the_400(
+            self, call
+        ):
+            clients_use_boundary(_clients_claim(_clients_blocking("gpt_6_1_sol")))
+
+            refusal = await clients_refusal_of(call, "openai", "gpt-6-1-sol")
+
+            assert (refusal.rule, refusal.requested_model) == (
+                "boundary.model",
+                "gpt_6_1_sol",
+            )
+            assert "acme" in refusal.message
+
+        async def test_an_allowed_model_the_route_does_not_support_keeps_the_400(
+            self, call
+        ):
+            clients_use_boundary(_clients_claim(_clients_blocking("gpt_6_astra")))
+
+            with pytest.raises(fastapi.HTTPException) as error:
+                await call("openai", "gpt-6-1-sol")
+
+            assert (error.value.status_code, error.value.detail) == (
+                400,
+                "Unsupported model",
+            )
+
+    @pytest.mark.asyncio
+    class TestNoBoundary:
+        async def test_the_400_still_comes_before_the_allowlist_403(self, call):
+            with pytest.raises(fastapi.HTTPException) as error:
+                await call(
+                    "openai", "no-such-model", extra={"gitlab_allowed_model_refs": []}
+                )
+
+            assert error.value.status_code == 400
+
+    @pytest.mark.asyncio
+    class TestMalformedBoundary:
+        @CLIENTS_ROUTES
+        async def test_denies_every_request(self, call, route):
+            model_boundary_ctx.set(parse_model_boundary("garbage"))
+
+            for name in (
+                CLIENTS_BLOCKED[route][0],
+                CLIENTS_ALLOWED[route],
+                "no-such-model",
+            ):
+                refusal = await clients_refusal_of(call, route, name)
+
+                assert (refusal.rule, refusal.set_by, refusal.policy_version) == (
+                    "boundary.malformed",
+                    None,
+                    0,
+                )
+
+    @pytest.mark.asyncio
+    class TestBothClaims:
+        @CLIENTS_ROUTES
+        async def test_a_model_the_boundary_allows_and_the_allowlist_does_not_is_refused_by_the_allowlist(
+            self, call, route
+        ):
+            _, _, base = CLIENTS_BLOCKED[route]
+            clients_use_boundary(_clients_claim(_clients_blocking(base)))
+
+            with pytest.raises(fastapi.HTTPException) as error:
+                await call(
+                    route,
+                    CLIENTS_ALLOWED[route],
+                    extra={"gitlab_allowed_model_refs": [base]},
+                )
+
+            assert (error.value.status_code, error.value.detail) == (
+                403,
+                "Model is not allowed by the namespace model allowlist",
+            )
+
+        @CLIENTS_ROUTES
+        async def test_a_model_both_allow_passes(self, call, route):
+            _, _, base = CLIENTS_BLOCKED[route]
+            allowed = {
+                "anthropic": "claude_sonnet_4_6",
+                "vertex": "claude_sonnet_4_6",
+                "openai": "gpt_6_1_sol",
+            }[route]
+            clients_use_boundary(_clients_claim(_clients_blocking(base)))
+
+            model = await call(
+                route,
+                CLIENTS_ALLOWED[route],
+                extra={"gitlab_allowed_model_refs": [allowed]},
+            )
+
+            assert model.model_name == CLIENTS_ALLOWED[route]
+
+        async def test_the_boundary_is_named_when_both_refuse(self, call):
+            clients_use_boundary(_clients_claim(_clients_blocking("claude_opus_5")))
+
+            refusal = await clients_refusal_of(
+                call,
+                "anthropic",
+                "claude-opus-5",
+                extra={"gitlab_allowed_model_refs": []},
+            )
+
+            assert refusal.rule == "boundary.model"
+
+    class TestHttpRefusal:
+        @pytest.fixture(name="client")
+        def client_fixture(self):
+            claim = _clients_claim(
+                CLIENTS_INSTANCE, _clients_blocking("claude_opus_5", CLIENTS_PAYMENTS)
+            )
+            app = FastAPI(
+                middleware=[
+                    Middleware(RawContextMiddleware),
+                    Middleware(_ClientsResolvedBoundary, claim=claim),
+                ]
+            )
+            setup_custom_exception_handlers(app)
+            factory = AnthropicProxyModelFactory()
+
+            @app.post("/v1/proxy/anthropic/v1/messages")
+            async def messages(request: Request):
+                model = await factory.factory(request)
+                return {"model": model.model_name}
+
+            return TestClient(app)
+
+        @pytest.mark.parametrize(
+            "body",
+            [
+                pytest.param('{"model": NaN}', id="nan"),
+                pytest.param('{"model": ["claude-opus-5"]}', id="list"),
+                pytest.param('{"model": {"name": "claude-opus-5"}}', id="object"),
+                pytest.param('{"model": null}', id="null"),
+                pytest.param('{"model": 42}', id="number"),
+                # A proxy route has no body limit: a long name would fill the refusal and the access log.
+                pytest.param(
+                    '{"model": "' + "m" * 256 + '"}', id="unknown-name-over-255"
+                ),
+                # A lone surrogate parses, but the refusal body can't encode it.
+                pytest.param('{"model": "\\ud800"}', id="lone-surrogate"),
+            ],
+        )
+        def test_a_model_that_cannot_be_echoed_is_refused_with_a_string_in_its_place(
+            self, client, body
+        ):
+            with patch("ai.apps.aigw.server.context") as access_log:
+                response = client.post(
+                    "/v1/proxy/anthropic/v1/messages",
+                    content=body,
+                    headers={"content-type": "application/json"},
+                )
+
+            assert response.status_code == 403
+            assert response.json()["requested_model"] == UNNAMED_MODEL
+            assert len(response.text) < 1000
+            # The access log takes its fields from the same refusal, so they are bounded with the body.
+            access_log.update.assert_called_once_with(
+                {
+                    "model_boundary_outcome": "refused",
+                    "model_boundary_rule": "boundary.model",
+                    "model_boundary_set_by": "acme/payments",
+                    "model_boundary_policy_version": 21,
+                    "model_boundary_requested_model": UNNAMED_MODEL,
+                }
+            )
+
+        @pytest.mark.parametrize(
+            "model",
+            [
+                pytest.param("", id="empty-string"),
+                pytest.param("模型-é", id="non-ascii"),
+                pytest.param("m" * 255, id="255-characters"),
+            ],
+        )
+        def test_a_string_outside_the_catalog_is_refused_by_name(self, client, model):
+            response = client.post(
+                "/v1/proxy/anthropic/v1/messages", json={"model": model}
+            )
+
+            assert response.status_code == 403
+            assert json.loads(response.text)["requested_model"] == model

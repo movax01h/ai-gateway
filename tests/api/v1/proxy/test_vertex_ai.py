@@ -8,6 +8,7 @@ from gitlab_cloud_connector import CloudConnectorUser, GitLabUnitPrimitive, User
 
 from ai_gateway.proxy.clients import ProxyModel
 from lib.billing_events.client import BillingEvent
+from tests.api.v1.proxy.conftest import SelfManagedProxyCliTokenCases
 
 
 @pytest.fixture(name="mock_proxy_model")
@@ -417,3 +418,13 @@ class TestUsageQuotaWithModelName:
             model_metadata = call_args[1]["model_metadata"]
             assert model_metadata is not None
             assert model_metadata.name == model_name
+
+
+@pytest.mark.usefixtures(
+    "mock_proxy_async_client",
+    "mock_track_internal_event",
+    "mock_send_billing_event",
+)
+@pytest.mark.parametrize("route", ["vertex"])
+class TestSelfManagedProxyBoundaryWithTheCliAgentToken(SelfManagedProxyCliTokenCases):
+    pass

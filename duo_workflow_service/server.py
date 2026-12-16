@@ -1336,7 +1336,9 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
             asyncio.get_running_loop().call_later(
                 max(0.0, token_expires_at - time.time()), end_run_at_token_expiry
             )
-            if token_expires_at is not None and token_rejection is None
+            if token_expires_at is not None
+            and token_rejection is None
+            and _boundary_token_expiry_enabled()
             else None
         )
 
@@ -2344,6 +2346,15 @@ def _configured_stream_limit_s() -> float:
         log.warning("Invalid DUO_WORKFLOW_STREAM_LIMIT_S, limit disabled", value=limit)
         return 0.0
     return limit
+
+
+@functools.cache
+def _boundary_token_expiry_enabled() -> bool:
+    """DUO_WORKFLOW_BOUNDARY_TOKEN_EXPIRY_ENABLED, read once: only "false" stops ending a run at token expiry."""
+    return (
+        os.environ.get("DUO_WORKFLOW_BOUNDARY_TOKEN_EXPIRY_ENABLED", "true").lower()
+        != "false"
+    )
 
 
 def _cancel_as_infra_stop(task: asyncio.Task, stop_reason: str) -> None:
