@@ -101,6 +101,10 @@ from duo_workflow_service.entities.image_blocks import (
     image_rejection_note,
     without_image_payloads,
 )
+from duo_workflow_service.entities.message_ingestion import (
+    document_text_block,
+    non_blank_text_block,
+)
 from duo_workflow_service.entities.state import MessageTypeEnum, ToolStatus, UiChatLog
 from duo_workflow_service.errors.error_handler import (
     ModelError,
@@ -874,6 +878,16 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                 INBOUND_MESSAGES_VARIABLE: view,
             }
         )
+        # The documents attached to the messages follow the rendered text, so a template places only text and every
+        # flow gets them.
+        documents = [
+            document_text_block(part.model_dump())
+            for message in view
+            for part in message.content
+            if part.type == "text-plain"
+        ]
+        if documents:
+            rendered.content = [*non_blank_text_block(rendered.text), *documents]
 
         return [rendered]
 
