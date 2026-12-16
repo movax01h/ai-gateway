@@ -14,6 +14,9 @@ from duo_workflow_service.conversation.history_optimizer.optimizers.compaction i
 from duo_workflow_service.conversation.history_optimizer.optimizers.legacy_trim import (
     LegacyTrimOptimizer,
 )
+from duo_workflow_service.conversation.history_optimizer.optimizers.native_web_history import (
+    NativeWebHistoryOptimizer,
+)
 from duo_workflow_service.conversation.history_optimizer.pipeline import (
     HistoryOptimizerPipeline,
 )
@@ -52,10 +55,12 @@ def build_history_optimizer_pipeline(
 ) -> HistoryOptimizerPipeline:
     """Construct a ``HistoryOptimizerPipeline`` from typed opt-in flags.
 
-    Framework-enforced invariant: ``LegacyTrimOptimizer`` is always the
-    terminal stage of the pipeline, regardless of whether compaction is
-    enabled. When compaction is enabled, ``CompactionOptimizer`` runs first;
-    ``LegacyTrimOptimizer`` follows as a self-guarded safety net that catches:
+    Framework-enforced invariants: ``NativeWebHistoryOptimizer`` is always the
+    first stage, so no later stage sees native web blocks that were never
+    secured, and ``LegacyTrimOptimizer`` is always the terminal stage,
+    regardless of whether compaction is enabled. When compaction is enabled,
+    ``CompactionOptimizer`` runs next; ``LegacyTrimOptimizer`` follows as a
+    self-guarded safety net that catches:
 
     (a) Histories with fewer than ``max_recent_messages`` messages that are
         over-budget -- ``should_compact()`` won't trigger for these, so
@@ -70,9 +75,10 @@ def build_history_optimizer_pipeline(
     tool-result pruning) is encoded structurally in this function's body --
     flow authors do not choose order.
     """
-    optimizers: list[HistoryOptimizer] = []
+    optimizers: list[HistoryOptimizer] = [NativeWebHistoryOptimizer()]
 
-    # Pre-main optimizers (e.g., ToolResultPruner) must run before the main
+    # Pre-main optimizers (``NativeWebHistoryOptimizer`` above, and future ones
+    # such as ToolResultPruner) must run before the main
     # optimizer so that the main optimizer sees already-pruned messages and
     # its token-count thresholds remain accurate. Encoding this order here,
     # rather than letting flow authors compose lists, prevents accidental

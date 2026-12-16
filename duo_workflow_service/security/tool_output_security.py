@@ -21,11 +21,13 @@ from typing import Any
 
 TRUNCATED_TOOL_OUTPUT_TAG = "truncated_tool_output"
 TRUNCATION_NOTICE_TAG = "truncation_notice"
+WEB_RESULTS_NOTE_TAG = "web_results_note"
 
 # All delimiter tags that must be encoded in untrusted content
 SECURITY_DELIMITER_TAGS = [
     TRUNCATED_TOOL_OUTPUT_TAG,
     TRUNCATION_NOTICE_TAG,
+    WEB_RESULTS_NOTE_TAG,
 ]
 
 

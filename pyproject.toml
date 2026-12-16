@@ -98,6 +98,7 @@ openai = "^2.37.0"
 ormsgpack = "^1.12.1"
 packaging = "^24.1"
 tenacity = "^9.0.0"
+google-re2 = "^1.1"
 
 [[tool.poetry.source]]
 name = "gitlab_cloud_connector"

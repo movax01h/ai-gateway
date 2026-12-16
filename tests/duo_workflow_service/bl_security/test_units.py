@@ -1,6 +1,8 @@
 """Unit tests for the pure BL discovery selection logic (``duo_workflow_service.bl_security.units``)."""
 
 import collections
+import time
+from unittest import mock
 
 import pytest
 import structlog
@@ -1103,6 +1105,55 @@ class TestResolveExtraAnchorPatterns:
         once = bl_units.resolve_extra_anchor_patterns([r"_endpoint\.rb$"])
         assert bl_units.resolve_extra_anchor_patterns(once) == once
 
+    def test_a_backtracking_pattern_matches_in_linear_time(self):
+        # Python's re needs tens of seconds for this path; RE2 microseconds.
+        (rx,) = bl_units.resolve_extra_anchor_patterns([r"(a+)+$"])
+        start = time.monotonic()
+        assert not rx.search("a" * 25 + "!")
+        assert time.monotonic() - start < 1
+
+    def test_a_pattern_re2_cannot_compile_is_dropped(self):
+        for pattern in (r"(?<=api/)x", r"(a)\1", "api\ud800_x"):
+            assert bl_units.resolve_extra_anchor_patterns([pattern]) == [], pattern
+
+    def test_python_end_of_string_is_kept(self):
+        (rx,) = bl_units.resolve_extra_anchor_patterns([r"\Aapi/.*_ctl\.rb\Z"])
+        assert rx.pattern == r"\Aapi/.*_ctl\.rb\Z"
+        assert rx.search("api/v1/x_ctl.rb")
+        assert not rx.search("api/v1/x_ctl.rb.bak")
+
+    def test_an_escaped_backslash_before_z_is_left_alone(self):
+        (lit,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb\\Z"])
+        assert lit.search("api/x_ctl.rb\\Z")
+        assert not lit.search("api/x_ctl.rb")
+        (end,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb\\\Z"])
+        assert end.search("api/x_ctl.rb\\")
+        assert not end.search("api/x_ctl.rb\\x")
+
+    def test_a_dropped_pattern_logs_why_re2_rejected_it(self):
+        with structlog.testing.capture_logs() as logs:
+            assert bl_units.resolve_extra_anchor_patterns([r"(?<=api/)x"]) == []
+        (event,) = [e for e in logs if e.get("reason") == "regex_compile_error"]
+        assert "invalid perl operator" in event["err"]
+
+    def test_a_set_only_rejection_still_drops_the_pattern(self):
+        with mock.patch.object(bl_units.re2, "compile", return_value=None) as compile_:
+            assert bl_units.resolve_extra_anchor_patterns([r"(?<=api/)x"]) == []
+        compile_.assert_called_once()
+
+    def test_a_path_with_a_lone_surrogate_is_matched_not_raised_on(self):
+        (rx,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb$"])
+        assert rx.search("app/x\udcff/x_ctl.rb")
+
+    def test_the_over_cap_exact_path_pattern_survives_a_second_resolve(self):
+        (rx,) = bl_units.resolve_extra_anchor_patterns([r"_ctl\.rb$"])
+        over = [
+            "svc/f%03d_ctl.rb" % i for i in range(bl_units.MAX_EXTRA_ANCHOR_FILES + 1)
+        ]
+        capped = bl_units.cap_extra_anchor_files([rx], over)
+        assert bl_units.resolve_extra_anchor_patterns(capped) == list(capped)
+        assert bl_units._is_anchor(over[0], capped)
+
     def test_one_answer_feeds_both_inputs(self):
         answer = {"globs": ["*_endpoint.rb"], "anchor_patterns": [r"_endpoint\.rb$"]}
         assert bl_units.resolve_extra_globs(answer) == ["*_endpoint.rb"]
@@ -1111,7 +1162,35 @@ class TestResolveExtraAnchorPatterns:
         ]
 
 
+def _encodable(value) -> bool:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, dict):
+        return all(_encodable(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_encodable(v) for v in value)
+    return True
+
+
 class TestTunerAnswerLogging:
+    @pytest.mark.parametrize(
+        "resolve, answer",
+        [
+            (bl_units.resolve_extra_anchor_patterns, ["api\ud800_x"]),
+            (bl_units.resolve_extra_anchor_patterns, ["a\udcff" * 300]),
+            (bl_units.resolve_extra_globs, ["app/\ud800/*.rb", "\udcff"]),
+        ],
+    )
+    def test_a_lone_surrogate_never_reaches_the_log(self, resolve, answer):
+        with structlog.testing.capture_logs() as logs:
+            resolve(answer)
+        assert logs
+        assert all(_encodable(event) for event in logs), logs
+
     def _drops(self, logs):
         return [
             (e["list"], e["reason"], e["item"])

@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from duo_workflow_service.agents.tools_executor import (
     MALFORMED_TOOL_CALL_ERROR_TEMPLATE,
 )
+from duo_workflow_service.entities.native_web_history import to_history
 from duo_workflow_service.entities.state import ChatWorkflowState
 from duo_workflow_service.tools import MalformedToolCallError, Toolset
 
@@ -60,8 +61,13 @@ async def retry_malformed_tool_calls(
             max_retries=MAX_MALFORMED_TOOL_CALL_RETRIES,
         )
 
-        # Append the malformed response and error messages to history for the LLM to see
-        correction_messages: list[BaseMessage] = [current_response, *current_errors]
+        # Append the malformed response and error messages to history for the LLM to see.
+        # Secures and reduces the malformed completion itself (`to_history`) before the
+        # retry call below reads its native web content.
+        correction_messages: list[BaseMessage] = [
+            to_history(current_response),
+            *current_errors,
+        ]
         state["conversation_history"][agent_name].extend(correction_messages)
 
         # Re-invoke the LLM with the updated history

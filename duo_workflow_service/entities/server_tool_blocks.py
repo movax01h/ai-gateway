@@ -19,6 +19,7 @@ from duo_workflow_service.entities.state import (
     UiChatLog,
     build_tool_info,
 )
+from duo_workflow_service.security.secret_redaction import redact_secrets_for_ui
 
 log = structlog.stdlib.get_logger("server_tool_blocks")
 
@@ -247,10 +248,13 @@ class ServerToolResults:
         if self.blocked_url(call_block) is not None:
             status, tool_response = ToolStatus.FAILURE, BLOCKED_WEBSITE_MESSAGE
 
+        # The card shows args and sources verbatim, so they get the redaction a streamed client tool card's args get.
         # Empty means no key on both paths; `status` already says the search ran.
-        tool_info = build_tool_info(name, args, tool_response or None)
+        tool_info = build_tool_info(
+            name, redact_secrets_for_ui(args, tool_name=name), tool_response or None
+        )
         if links := source_links(tool_response):
-            tool_info["sources"] = links
+            tool_info["sources"] = redact_secrets_for_ui(links, tool_name=name)
 
         return UiChatLog(
             message_type=MessageTypeEnum.TOOL,

@@ -675,7 +675,7 @@ response_schemas:
             type: string
         anchor_patterns:
           type: array
-          description: Additional entry-point path regexes (Python `re`, searched).
+          description: Additional entry-point path regexes (RE2 syntax, searched).
           items:
             type: string
       required: [globs, anchor_patterns]
@@ -816,7 +816,7 @@ prompts:
         - A glob is matched against the repository-relative path. A slash-bearing pattern's directory half is right-anchored, so put `**` before the basename half when you mean a whole subtree: `app/gateway/**/*` covers the tree under `app/gateway/`, while `app/gateway/*` covers only its top layer.
         - Use these for a layer the built-in vocabulary would miss: a project-specific directory that holds request handlers, access rules, or object loading; or a filename habit this project uses instead of its framework's default suffix.
         `anchor_patterns` — additional entry-point path regexes. At most 20. Each file one matches is added as a candidate and marked as an entry point.
-        - Python `re` syntax, `search`ed (not fully matched) against the repository-relative path. Escape dots: `_endpoint\.rb$`, not `_endpoint.rb$`.
+        - RE2 syntax, so no look-arounds or backreferences, `search`ed (not fully matched) against the repository-relative path. Escape dots: `_endpoint\.rb$`, not `_endpoint.rb$`.
         - Use these only for files that receive a request — a route table, a request handler, a controller-equivalent, a middleware that gates a request. A model, a policy or a service is not an entry point; add those areas with `globs`.
         - Keep each pattern narrow. A pattern that matches more than 50 files adds none of them.
         </what_to_propose>

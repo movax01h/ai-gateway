@@ -15,6 +15,9 @@ from duo_workflow_service.conversation.history_optimizer.optimizers.compaction i
 from duo_workflow_service.conversation.history_optimizer.optimizers.legacy_trim import (
     LegacyTrimOptimizer,
 )
+from duo_workflow_service.conversation.history_optimizer.optimizers.native_web_history import (
+    NativeWebHistoryOptimizer,
+)
 from duo_workflow_service.conversation.history_optimizer.schema import (
     CompactionConfig,
     CompactionResult,
@@ -62,20 +65,21 @@ class TestBuildHistoryOptimizerPipeline:
     def test_default_uses_legacy_trim_only(
         self, flow_context, mock_prompt_registry, mock_internal_events_client
     ):
-        """When compaction is not specified, the pipeline contains only LegacyTrimOptimizer."""
+        """When compaction is not specified, NativeWebHistoryOptimizer runs first, then LegacyTrimOptimizer."""
         pipeline = build_history_optimizer_pipeline(
             flow_context=flow_context,
             agent_name="agent",
             prompt_registry=mock_prompt_registry,
             internal_events_client=mock_internal_events_client,
         )
-        assert len(pipeline.optimizers) == 1
-        assert isinstance(pipeline.optimizers[0], LegacyTrimOptimizer)
+        assert len(pipeline.optimizers) == 2
+        assert isinstance(pipeline.optimizers[0], NativeWebHistoryOptimizer)
+        assert isinstance(pipeline.optimizers[1], LegacyTrimOptimizer)
 
     def test_compaction_false_yields_legacy_trim_only(
         self, flow_context, mock_prompt_registry, mock_internal_events_client
     ):
-        """Explicitly disabled compaction yields a single LegacyTrimOptimizer."""
+        """Explicitly disabled compaction still keeps NativeWebHistoryOptimizer first."""
         pipeline = build_history_optimizer_pipeline(
             compaction=False,
             flow_context=flow_context,
@@ -83,8 +87,9 @@ class TestBuildHistoryOptimizerPipeline:
             prompt_registry=mock_prompt_registry,
             internal_events_client=mock_internal_events_client,
         )
-        assert len(pipeline.optimizers) == 1
-        assert isinstance(pipeline.optimizers[0], LegacyTrimOptimizer)
+        assert len(pipeline.optimizers) == 2
+        assert isinstance(pipeline.optimizers[0], NativeWebHistoryOptimizer)
+        assert isinstance(pipeline.optimizers[1], LegacyTrimOptimizer)
 
     @pytest.mark.parametrize(
         "compaction_arg",
@@ -98,7 +103,7 @@ class TestBuildHistoryOptimizerPipeline:
         mock_prompt_registry,
         mock_internal_events_client,
     ):
-        """Enabled compaction yields [CompactionOptimizer, LegacyTrimOptimizer]."""
+        """Enabled compaction yields [NativeWebHistoryOptimizer, CompactionOptimizer, LegacyTrimOptimizer]."""
         pipeline = build_history_optimizer_pipeline(
             compaction=compaction_arg,
             flow_context=flow_context,
@@ -106,9 +111,10 @@ class TestBuildHistoryOptimizerPipeline:
             prompt_registry=mock_prompt_registry,
             internal_events_client=mock_internal_events_client,
         )
-        assert len(pipeline.optimizers) == 2
-        assert isinstance(pipeline.optimizers[0], CompactionOptimizer)
-        assert isinstance(pipeline.optimizers[1], LegacyTrimOptimizer)
+        assert len(pipeline.optimizers) == 3
+        assert isinstance(pipeline.optimizers[0], NativeWebHistoryOptimizer)
+        assert isinstance(pipeline.optimizers[1], CompactionOptimizer)
+        assert isinstance(pipeline.optimizers[2], LegacyTrimOptimizer)
 
     def test_compaction_true_uses_default_config(
         self, flow_context, mock_prompt_registry, mock_internal_events_client
@@ -120,7 +126,7 @@ class TestBuildHistoryOptimizerPipeline:
             prompt_registry=mock_prompt_registry,
             internal_events_client=mock_internal_events_client,
         )
-        optimizer = pipeline.optimizers[0]
+        optimizer = pipeline.optimizers[1]
         assert isinstance(optimizer, CompactionOptimizer)
         assert optimizer._config == CompactionConfig()
 
@@ -135,7 +141,7 @@ class TestBuildHistoryOptimizerPipeline:
             prompt_registry=mock_prompt_registry,
             internal_events_client=mock_internal_events_client,
         )
-        optimizer = pipeline.optimizers[0]
+        optimizer = pipeline.optimizers[1]
         assert isinstance(optimizer, CompactionOptimizer)
         assert optimizer._config is cfg
 
@@ -149,7 +155,7 @@ class TestBuildHistoryOptimizerPipeline:
             prompt_registry=mock_prompt_registry,
             internal_events_client=mock_internal_events_client,
         )
-        optimizer = pipeline.optimizers[0]
+        optimizer = pipeline.optimizers[1]
         assert optimizer._workflow_id == flow_context.flow_id
         assert optimizer._workflow_type == flow_context.flow_type
         assert optimizer._user is flow_context.user
@@ -167,7 +173,7 @@ class TestBuildHistoryOptimizerPipeline:
             prompt_registry=mock_prompt_registry,
             internal_events_client=mock_internal_events_client,
         )
-        optimizer = pipeline.optimizers[0]
+        optimizer = pipeline.optimizers[1]
         assert isinstance(optimizer, LegacyTrimOptimizer)
         assert optimizer._agent_name == "my_agent"
         assert optimizer._internal_events_client is mock_internal_events_client
@@ -183,7 +189,7 @@ class TestBuildHistoryOptimizerPipeline:
             prompt_registry=mock_prompt_registry,
             internal_events_client=mock_internal_events_client,
         )
-        trim_optimizer = pipeline.optimizers[1]
+        trim_optimizer = pipeline.optimizers[2]
         assert isinstance(trim_optimizer, LegacyTrimOptimizer)
         assert trim_optimizer._agent_name == "my_agent"
         assert trim_optimizer._internal_events_client is mock_internal_events_client
@@ -377,9 +383,14 @@ class TestBuildHistoryOptimizerPipelineCompactionThenTrim:
             internal_events_client=mock_internal_events_client,
         )
 
-        final_messages, (compaction_result, trim_result) = await pipeline.optimize(
-            messages
-        )
+        (
+            final_messages,
+            (
+                _native_web_result,
+                compaction_result,
+                trim_result,
+            ),
+        ) = await pipeline.optimize(messages)
 
         assert compaction_result.was_modified
         assert summary.content in [m.content for m in final_messages]
