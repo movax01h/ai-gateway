@@ -192,12 +192,15 @@ class PostDuoCodeReviewFindings(DuoBaseTool):
             )
 
         published, suppressed = select_findings(findings or [], min_confidence)
-        summary_text = build_summary(
-            published, summary, truncation_notice(review_truncation)
-        )
+        notice = truncation_notice(review_truncation)
+        summary_text = build_summary(published, summary, notice)
         previous = render_previous_findings(
             previous_findings or [], resolved_discussion_ids(existing_discussions)
         )
+        # With no new comments, Rails displays the outstanding list instead of the summary.
+        if previous and not published and notice:
+            previous = f"{previous}\n\n{notice}"
+
         logger.info(
             "Publishing code review findings",
             published=len(published),
