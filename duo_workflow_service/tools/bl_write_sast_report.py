@@ -21,6 +21,9 @@ from contract import contract_pb2
 from duo_workflow_service.bl_security.code_flow import (
     clear_flow_state,
     code_flows_detail,
+    flow_sink,
+    merge_by_sink,
+    verify_fix_line,
     verify_flow,
 )
 from duo_workflow_service.bl_security.cwe_guidance import SOLUTIONS, owasp_identifiers
@@ -256,7 +259,8 @@ def _collapse_after_reanchor(
     # Running it after (never instead of) the exact pass makes the result strictly more collapsed.
     # Last, quotes of different parts of one handler; ``contents`` holds the file texts read by
     # `_verify_anchors`.
-    return _merge_overlapping_spans(_collapse_contained_excerpts(kept), contents or {})
+    kept = _merge_overlapping_spans(_collapse_contained_excerpts(kept), contents or {})
+    return _merge_findings_by_sink(kept)
 
 
 def _fingerprint_of(finding: Finding) -> str:
@@ -359,6 +363,22 @@ def _hashed_k(
         if digest.hexdigest() == sha:
             return k
     return None
+
+
+def _tracked_location(finding: Finding) -> Optional[tuple[str, int]]:
+    """Where the finding is tracked: its located flow sink, else its located anchor; ``None`` if neither is located."""
+    sink = flow_sink(finding.raw)
+    if sink:
+        return sink
+    if _anchor_status_of(finding) in (_ANCHOR_VERIFIED, _ANCHOR_CORRECTED):
+        return finding.file, finding.line
+    return None
+
+
+def _merge_findings_by_sink(findings: List[Finding]) -> List[Finding]:
+    """``merge_by_sink`` over the findings' dicts, which it annotates in place; the survivors come back as findings."""
+    by_raw = {id(f.raw): f for f in findings}
+    return [by_raw[id(raw)] for raw in merge_by_sink([f.raw for f in findings])]
 
 
 def _match_one(
@@ -518,8 +538,8 @@ def _usable_known(raw: Any) -> List[dict]:
 
 
 def _number_signatures(findings: List[Finding], located: list) -> List[Optional[str]]:
-    """The signatures of the ``located`` (file, function, line, index) findings; a pinned ``[k]`` overrides the
-    count."""
+    """The signatures of the ``located`` (file, function, (line, anchor file, anchor line), index) findings; a pinned
+    ``[k]`` overrides the count."""
     out: List[Optional[str]] = [None] * len(findings)
     keys = {i: (file, fn, findings[i].cwe) for file, fn, _, i in located}
     taken = {
@@ -543,20 +563,21 @@ def _number_signatures(findings: List[Finding], located: list) -> List[Optional[
 
 
 def _located(findings: List[Finding], sources: dict) -> list:
-    """(file, function, line, index) of each finding whose anchor was located in a file that was read."""
+    """(file, function, (line, anchor file, anchor line), index) of each finding's tracked location in a read file."""
     located = []
     for i, f in enumerate(findings):
-        text = sources.get(f.file)
-        # An unlocated quote has no reliable line, so no stable scope either.
-        if text and _anchor_status_of(f) in (_ANCHOR_VERIFIED, _ANCHOR_CORRECTED):
-            located.append((f.file, _enclosing_function(text, f.line), f.line, i))
+        loc = _tracked_location(f)
+        if loc and (text := sources.get(loc[0])):
+            file, line = loc
+            fn = _enclosing_function(text, line)
+            located.append((file, fn, (line, f.file, f.line), i))
     return located
 
 
 def _tracking_signatures(findings: List[Finding], sources: dict) -> List[Optional[str]]:
-    """Each finding's ``scope_offset`` value, ``<file>|<function>[<k>]:<cwe>``; ``None`` when its file was not read.
+    """Each finding's ``scope_offset`` value, ``<file>|<function>[<k>]:<cwe>``; ``None`` if its tracked file was unread.
 
-    ``k`` numbers the same-CWE findings in one function by anchored line, never by model output order. Findings
+    ``k`` numbers the same-CWE findings in one function by tracked line, never by model output order. Findings
     matched earlier by `_match_known` carry a pinned ``k`` (see `_apply_pins`) that the numbering keeps.
     """
     return _number_signatures(findings, _located(findings, sources))
@@ -1215,7 +1236,7 @@ class BlWriteSastReportInput(BaseModel):
         "function and CWE; it is the id when none is given, a match keeps the finding's CWE, and counters above 16 "
         "never match. "
         "A finding the model re-reports at the same code keeps the known id, title, severity, CWE and "
-        "signature counter. Findings whose anchor was not located or whose file was not read are never pinned.",
+        "signature counter. Findings with no located sink or anchor, or whose file was not read, are never pinned.",
     )
 
 
@@ -1321,10 +1342,16 @@ class _AnchorVerifier:
         """Locate each step of every finding's ``flow``, through the same excerpt search as the anchor."""
         for f in findings:
             try:
-                for step in parse_flow(f.raw.get("flow")):
+                if not f.verdict:
+                    # A finding that skipped triage carries only the scan model's fix line.
+                    f.raw.pop("fix_line", None)
+                for step in parse_flow(f.raw.get("flow")) + parse_flow(
+                    [f.raw.get("fix_line")]
+                ):
                     if self.allowed(step.file):
                         await self.read(step.file)
                 verify_flow(f.raw, self.cached_if_allowed, _find_excerpt_line)
+                verify_fix_line(f.raw, self.cached_if_allowed, _find_excerpt_line)
             except Exception as flow_err:
                 _log.info("bl_flow finding skipped", err=str(flow_err))
                 clear_flow_state(f.raw)
@@ -1528,7 +1555,12 @@ class BlWriteSastReport(DuoBaseTool):
             # algorithm present, and that ranks above hash and location.
             if signature:
                 sig = {"algorithm": "scope_offset", "value": signature}
-                item = {"file": file, "start_line": line, "end_line": line}
+                tracked_file, tracked_line = _tracked_location(f) or (file, line)
+                item = {
+                    "file": tracked_file,
+                    "start_line": tracked_line,
+                    "end_line": tracked_line,
+                }
                 item["signatures"] = [sig]
                 vuln["tracking"] = {"type": "source", "items": [item]}
             # Every distinct located path to this finding's sink.

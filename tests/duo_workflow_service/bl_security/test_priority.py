@@ -12,6 +12,7 @@ from duo_workflow_service.bl_security.priority import (
     NEUTRAL_SEVERITY,
     NEUTRAL_TIER,
     SEVERITY_ORDER,
+    assessed_severity_rank,
     normalize_severity,
     normalize_tier,
     order_by_priority,
@@ -341,3 +342,14 @@ class TestOrderByPriority:
 
     def test_empty_list(self):
         assert order_by_priority([]) == []
+
+
+def test_assessed_severity_rank_runs_from_critical_to_info_then_unassessed():
+    rank = assessed_severity_rank
+    assert [rank(s) for s in ("Critical", "High", "Medium", "Low", "Info")] == list(
+        range(5)
+    )
+    assert [
+        rank(s) for s in (" HIGH ", "crit", "MED", "moderate", "Informational")
+    ] == [1, 0, 2, 2, 4]
+    assert {rank(s) for s in ("unknown", "n/a", "", None, 3)} == {5}

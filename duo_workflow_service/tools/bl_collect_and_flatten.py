@@ -37,7 +37,7 @@ _NO_TRUNCATION = TruncationConfig(
 )
 
 # The fields a triage verdict adds to the finding it judges.
-_VERDICT_FIELDS = ("verdict", "clause", "evidence", "triage_evidence")
+_VERDICT_FIELDS = ("verdict", "clause", "evidence", "triage_evidence", "fix_line")
 
 
 def _maybe_json(value: Any) -> Any:
@@ -84,9 +84,10 @@ def _merge_verdict(answer: Any, item: Any) -> Any:
         )
         finding = {}
     fields = {k: verdict[k] for k in _VERDICT_FIELDS if verdict.get(k) is not None}
+    kept = {k: v for k, v in finding.items() if k != "fix_line"}
     return {
         "explanation": verdict.get("explanation", ""),
-        "findings": [{**finding, **fields}],
+        "findings": [{**kept, **fields}],
     }
 
 

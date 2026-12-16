@@ -570,7 +570,14 @@ class TestReanchor:
         excerpt = "Record.find(params[:id])"
         flow = [{"file": p, "line": 1, "code_excerpt": excerpt} for p in blocked]
         findings = [
-            {"file": "a.rb", "new_line": 1, "code_excerpt": excerpt, "flow": flow}
+            {
+                "file": "a.rb",
+                "new_line": 1,
+                "code_excerpt": excerpt,
+                "flow": flow,
+                "verdict": "KEEP",
+                "fix_line": {"file": ".env", "line": 1, "code_excerpt": excerpt},
+            }
         ]
 
         await _verify_anchors(writer, findings)
@@ -3564,3 +3571,192 @@ class TestExecuteOwnsTheAnchorCache:
         assert "Wrote 1 vulnerabilities" in out
         (vuln,) = json.loads(written["contents"])["vulnerabilities"]
         assert vuln["description"].endswith(bl.UNVERIFIED_LINE_NOTE)
+
+
+class TestCodeFlowMerge:
+    """Two reports of one missing check, one anchored on the route and one in the handler, end at one sink."""
+
+    pytestmark = pytest.mark.asyncio
+
+    ROUTES = 'router.post("/orders/:id/refund", refund)\n'
+    ORDERS = """function refund(req) {
+    const order = Order.find(req.params.id)
+    order.refund()
+}
+"""
+    # The code_flows detail as the SAST report schema 15.2.2 defines it, abridged:
+    # https://gitlab.com/gitlab-org/security-products/security-report-schemas/-/blob/v15.2.2/dist/sast-report-format.json
+    NODE_SCHEMA = {
+        "type": "object",
+        "required": ["file_location", "node_type"],
+        "properties": {
+            "type": {"const": "code-flow-node"},
+            "node_type": {"enum": ["source", "sink", "propagation"]},
+            "file_location": {
+                "type": "object",
+                "required": ["type", "file_name", "line_start"],
+                "properties": {
+                    "type": {"const": "file-location"},
+                    "file_name": {"type": "string", "minLength": 1},
+                    "line_start": {"type": "integer", "minimum": 1},
+                },
+            },
+        },
+    }
+    DETAILS_SCHEMA = {
+        "type": "object",
+        "additionalProperties": {
+            "type": "object",
+            "required": ["name", "type", "items"],
+            "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "type": {"const": "code-flows"},
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {"type": "array", "minItems": 1, "items": NODE_SCHEMA},
+                },
+            },
+        },
+    }
+
+    QUERIES = "db.query(order.id)\n"
+
+    @pytest.fixture(autouse=True)
+    def _bind_fixture(self, bl_writer):
+        self.writer = bl_writer
+
+    async def _write(self, monkeypatch, findings):
+        files = {
+            "routes.js": self.ROUTES,
+            "orders.js": self.ORDERS,
+            "queries.js": self.QUERIES,
+        }
+        writes = {}
+
+        async def _fake(metadata, action):
+            if action.HasField("runReadFile"):
+                return files.get(action.runReadFile.filepath, "")
+            if action.HasField("runWriteFile"):
+                writes["contents"] = action.runWriteFile.contents
+            return "ok"
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        await self.writer._execute(json.dumps(findings))
+        return json.loads(writes["contents"])["vulnerabilities"]
+
+    def _findings(self, sink="order.refund()", fix="order.refund()"):
+        route = {"file": "routes.js", "line": 1, "code_excerpt": self.ROUTES.strip()}
+        handler = {
+            "file": "orders.js",
+            "line": 1,
+            "code_excerpt": "function refund(req) {",
+        }
+        sink_step = {"file": "orders.js", "line": 3, "code_excerpt": sink}
+        fix_line = {"file": "orders.js", "line": 3, "code_excerpt": fix}
+        findings = [
+            {
+                "cwe": "CWE-639",
+                "file": "routes.js",
+                "new_line": 1,
+                "code_excerpt": self.ROUTES.strip(),
+                "body": "The refund route has no authorization.",
+                "severity": "High",
+                "flow": [route, sink_step],
+            },
+            {
+                "cwe": "CWE-862",
+                "file": "orders.js",
+                "new_line": 2,
+                "code_excerpt": "const order = Order.find(req.params.id)",
+                "body": "Any user can refund another user's order.",
+                "severity": "Critical",
+                "flow": [handler, sink_step],
+            },
+        ]
+        for f in findings:
+            f["fix_line"] = fix_line
+            f["verdict"] = "KEEP"
+        return findings
+
+    async def test_one_vulnerability_carries_both_flows(self, monkeypatch):
+        (vuln,) = await self._write(monkeypatch, self._findings())
+
+        assert vuln["severity"] == "Critical"
+        flows = vuln["details"]["code_flows"]
+        assert [
+            [n["file_location"]["file_name"] for n in f] for f in flows["items"]
+        ] == [
+            ["orders.js", "orders.js"],
+            ["routes.js", "orders.js"],
+        ]
+        jsonschema = pytest.importorskip("jsonschema")
+        jsonschema.validate(vuln["details"], self.DETAILS_SCHEMA)
+
+    async def test_the_tracking_signature_is_taken_at_the_sink(self, monkeypatch):
+        (vuln,) = await self._write(monkeypatch, self._findings())
+
+        (item,) = vuln["tracking"]["items"]
+        assert item["signatures"][0]["value"] == "orders.js|refund[0]:862"
+        assert (item["file"], item["start_line"]) == ("orders.js", 3)
+        assert vuln["location"] == {"file": "orders.js", "start_line": 2}
+
+    async def test_the_higher_severity_survives_whatever_its_place(self, monkeypatch):
+        findings = self._findings()
+        findings[0]["severity"], findings[1]["severity"] = "CRITICAL", "low"
+
+        (vuln,) = await self._write(monkeypatch, findings)
+
+        assert vuln["severity"] == "Critical"
+        assert vuln["location"] == {"file": "routes.js", "start_line": 1}
+
+    async def test_a_fix_line_off_one_flow_merges_when_other_has_it(self, monkeypatch):
+        """The query line is the handler's anchor, off the route's flow: the handler vouches for it."""
+        (vuln,) = await self._write(
+            monkeypatch, self._findings(fix="Order.find(req.params.id)")
+        )
+
+        assert len(vuln["details"]["code_flows"]["items"]) == 2
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    async def test_a_fix_line_in_a_file_only_the_other_flow_reads_merges_in_either_order(
+        self, monkeypatch, reverse
+    ):
+        """The route's finding cites a query file neither its anchor nor its flow reads; the handler's flow has it."""
+        findings = self._findings(fix="db.query(order.id)")
+        step = {"file": "queries.js", "line": 1, "code_excerpt": "db.query(order.id)"}
+        findings[1]["flow"].insert(1, step)
+        for f in findings:
+            f["fix_line"] = {**step}
+
+        (vuln,) = await self._write(
+            monkeypatch, findings[::-1] if reverse else findings
+        )
+
+        assert len(vuln["details"]["code_flows"]["items"]) == 2
+
+    @pytest.mark.parametrize(
+        ("fix", "spoil"),
+        [
+            ("order.refund()", lambda f, i: i == 1 and f.pop("fix_line")),
+            ("order.refund()", lambda f, i: i == 1 and f.pop("verdict")),
+            ("order.destroy()", lambda f, i: None),
+            ("order.destroy()", lambda f, i: f.update(fix_line_located={"line": 3})),
+        ],
+        ids=["no-fix-line", "skipped-triage", "unconfirmed", "model-written-located"],
+    )
+    async def test_a_fix_line_that_is_missing_untriaged_or_unconfirmed_keeps_both(
+        self, monkeypatch, fix, spoil
+    ):
+        findings = self._findings(fix=fix)
+        for i, f in enumerate(findings):
+            spoil(f, i)
+
+        assert len(await self._write(monkeypatch, findings)) == 2
+
+    async def test_an_unlocated_sink_keeps_both_and_emits_no_flow(self, monkeypatch):
+        vulns = await self._write(monkeypatch, self._findings(sink="order.destroy()"))
+
+        assert len(vulns) == 2
+        assert all("details" not in v for v in vulns)
