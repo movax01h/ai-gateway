@@ -33,8 +33,12 @@
     read internal notes, so the flow does not rely only on
     gitlab-org/gitlab!279033 hiding them from the session token. Workspace
     agents bring their own toolset, so this does not cover them.
+-   The research and planner stages include the 1.1.0 ``resolving_ambiguity``
+    and ``asking_a_question`` partials, which ask about any gap that changes
+    what gets built instead of assuming it.
 
-The research stage and the gates must match 1.3.0 exactly.
+The gates must match 1.3.0 exactly, and the research stage differs only by
+the 1.1.0 partials.
 """
 
 import copy
@@ -1030,12 +1034,36 @@ class TestWorkplanV200MatchesV130OutsideChanges:
 
         assert planner == previous
 
-    def test_the_research_prompt_matches_1_3_0(self):
+    def test_the_research_prompt_differs_only_by_the_question_partials(self):
         prompt_id = "workplan_research_prompt"
-
-        assert _system(_config(), prompt_id) == _system(
-            _config(PREVIOUS_VERSION), prompt_id
+        previous = (
+            _system(_config(PREVIOUS_VERSION), prompt_id)
+            .replace(
+                "4. Resolve as much ambiguity as you can yourself (see below), recording\n"
+                "  every finding and decision in `findings` as you go - keep it current\n"
+                "  on every turn, not just your last one.",
+                "4. Settle what the work item, its comments and the codebase answer\n"
+                "  (see below), recording every finding and decision in `findings` as\n"
+                "  you go - keep it current on every turn, not just your last one.",
+            )
+            .replace(
+                "resolving_ambiguity/1.0.0.jinja", "resolving_ambiguity/1.1.0.jinja"
+            )
+            .replace("asking_a_question/1.0.0.jinja", "asking_a_question/1.1.0.jinja")
         )
+
+        assert _system(_config(), prompt_id) == previous
+
+    @pytest.mark.parametrize(
+        "prompt_id", ["workplan_research_prompt", "workplan_planner_prompt"]
+    )
+    def test_the_question_stages_include_the_1_1_0_partials(self, prompt_id):
+        system = _system(_config(), prompt_id)
+
+        assert "resolving_ambiguity/1.1.0.jinja" in system
+        assert "asking_a_question/1.1.0.jinja" in system
+        assert "resolving_ambiguity/1.0.0" not in system
+        assert "asking_a_question/1.0.0" not in system
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")

@@ -34,6 +34,9 @@ environment: ambient
 # back into, so the second round has components of its own: `re_planner`,
 # `re_falsifier` and `re_scorer`. The `verdict` step runs a second time, and
 # its `next_step` says what follows: `revise`, `publish` or `publish_revised`.
+#
+# The research and planner stages include the 1.1.0 question partials: they
+# ask about any gap that changes what gets built instead of assuming it.
 
 components:
   - name: research
@@ -645,9 +648,9 @@ prompts:
           pattern, a similar feature already built - is not worth a question;
           only ask about what the codebase genuinely leaves open. Use
           `list_work_items` when you need sibling or related-item context too.
-        4. Resolve as much ambiguity as you can yourself (see below), recording
-          every finding and decision in `findings` as you go - keep it current
-          on every turn, not just your last one. Name real paths and symbols
+        4. Settle what the work item, its comments and the codebase answer
+          (see below), recording every finding and decision in `findings` as
+          you go - keep it current on every turn, not just your last one. Name real paths and symbols
           there rather than gesturing at areas of the code
           (`duo_workflow_service/tools/work_item.py` and `CreateWorkItemNote`,
           not "the notes tooling"): the plan's Context section is built out of
@@ -661,11 +664,11 @@ prompts:
           finish with `decision: ready`. The planner that picks this up next
           sees only `findings`, not you, so write it to stand on its own.
 
-        {% include 'workplan/partials/resolving_ambiguity/1.0.0.jinja' %}
+        {% include 'workplan/partials/resolving_ambiguity/1.1.0.jinja' %}
 
         {% include 'workplan/partials/requesting_context/1.0.0.jinja' %}
 
-        {% include 'workplan/partials/asking_a_question/1.0.0.jinja' %}
+        {% include 'workplan/partials/asking_a_question/1.1.0.jinja' %}
 
         {% include 'workspace_agent_skills/base/1.0.0.jinja' %}
       user: 'Here is my task - {{goal}}'
@@ -715,9 +718,10 @@ prompts:
           since research finished. That same read of the notes is how you
           avoid re-posting a question already waiting on the work item - see
           "Never ask the same question twice" below.
-        2. Resolve as much remaining ambiguity as you can yourself (see below).
-          If a genuine question comes up while drafting that the research
-          didn't already settle, post it and stop - return no plan this run.
+        2. Settle what the work item, its comments and the research answer
+          (see below). If a genuine question comes up while drafting that the
+          research didn't already settle, post it and stop - return no plan
+          this run.
           If the work item turns out too thin to plan from at all, request
           more context instead (see "Requesting more context" below).
           Otherwise, finish with `decision: plan_ready`, the finished plan in
@@ -725,11 +729,11 @@ prompts:
           author" below). You have no tool that writes the Workplan widget:
           later steps review the plan, write it and post the announcement.
 
-        {% include 'workplan/partials/resolving_ambiguity/1.0.0.jinja' %}
+        {% include 'workplan/partials/resolving_ambiguity/1.1.0.jinja' %}
 
         {% include 'workplan/partials/requesting_context/1.0.0.jinja' %}
 
-        {% include 'workplan/partials/asking_a_question/1.0.0.jinja' %}
+        {% include 'workplan/partials/asking_a_question/1.1.0.jinja' %}
 
         {% include 'workspace_agent_skills/base/1.0.0.jinja' %}
 
