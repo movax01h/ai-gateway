@@ -52,24 +52,93 @@ async def _run(
 class TestScore:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("dimensions", "score", "verdict", "level"),
+        ("dimensions", "items", "score", "verdict", "level"),
         [
-            (_dimensions(), 100, "plan is ready", "High"),
-            (_dimensions(15, coverage=20), 80, "plan is ready", "High"),
-            (_dimensions(15), 75, "needs refinement", "Medium"),
-            (_dimensions(10, coverage=0), 40, "needs refinement", "Medium"),
-            (_dimensions(5, coverage=15), 35, "incomplete", "Low"),
-            (_dimensions(0), 0, "incomplete", "Low"),
+            (_dimensions(), [], 100, "plan is ready", "High"),
+            (_dimensions(15, coverage=20), [], 80, "plan is ready", "High"),
+            # Below 80 with a blocking point, or with a dimension rated below 10. Otherwise the score does not go below the
+            # ready band.
+            (_dimensions(15), [BLOCKING], 75, "needs refinement", "Medium"),
+            (_dimensions(10, coverage=0), [BLOCKING], 40, "needs refinement", "Medium"),
+            (_dimensions(5, coverage=15), [BLOCKING], 35, "incomplete", "Low"),
+            (_dimensions(0), [BLOCKING], 0, "incomplete", "Low"),
         ],
     )
     async def test_score_is_the_sum_of_the_dimensions(
-        self, dimensions, score, verdict, level
+        self, dimensions, items, score, verdict, level
     ):
-        result = await _run(_scorer(dimensions), NO_DEFECT, PLAN, "@dev")
+        result = await _run(_scorer(dimensions, items=items), NO_DEFECT, PLAN, "@dev")
 
         assert (result["score"], result["verdict"]) == (score, verdict)
         # The comment names the level of the verdict, never the score.
-        assert result["announcement"] == f"@dev\n\n**Readiness: {level} ({verdict}).**"
+        assert result["announcement"].startswith(
+            f"@dev\n\n**Readiness: {level} ({verdict}).**"
+        )
+        assert f" {score} " not in result["announcement"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("dimensions", "items", "score", "text"),
+        [
+            pytest.param(
+                _dimensions(15),
+                [],
+                80,
+                "The ratings add up to 75, raised to 80 because no point blocks.",
+                id="no_points",
+            ),
+            pytest.param(
+                _dimensions(10, coverage=20),
+                [{"text": f"Item {number}."} for number in range(5)],
+                80,
+                "The ratings add up to 60, raised to 80 because no point blocks.",
+                id="only_non_blocking_points",
+            ),
+        ],
+    )
+    async def test_no_blocking_point_keeps_the_plan_ready(
+        self, dimensions, items, score, text
+    ):
+        result = await _run(_scorer(dimensions, items=items), NO_DEFECT, PLAN, "@dev")
+
+        assert (result["score"], result["verdict"]) == (score, "plan is ready")
+        assert (result["capped"], result["next_step"]) == (False, "publish")
+        assert result["text"].endswith(text)
+        assert result["announcement"].startswith(
+            "@dev\n\n**Readiness: High (plan is ready).**"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("dimensions", "items", "score", "verdict"),
+        [
+            pytest.param(_dimensions(0), [], 0, "incomplete", id="no_ratings"),
+            pytest.param(
+                _dimensions(15, coverage=5),
+                [],
+                65,
+                "needs refinement",
+                id="one_dimension_mostly_failing",
+            ),
+            pytest.param(
+                _dimensions(15, completeness=0),
+                [{"text": "Add the tests."}],
+                60,
+                "needs refinement",
+                id="one_dimension_absent_with_a_non_blocking_point",
+            ),
+        ],
+    )
+    async def test_a_dimension_rated_below_10_gets_no_floor(
+        self, dimensions, items, score, verdict
+    ):
+        # The rubric calls a rating of 5 mostly failing and 0 absent, so the plan keeps the sum of its ratings.
+        result = await _run(_scorer(dimensions, items=items), NO_DEFECT, PLAN, "@dev")
+
+        assert (result["score"], result["verdict"]) == (score, verdict)
+        assert result["text"].endswith(
+            f"The ratings add up to {score}; no cap applied."
+        )
 
     @pytest.mark.asyncio
     async def test_the_result_of_a_scored_plan(self):
@@ -691,11 +760,12 @@ class TestRevision:
             revised_falsifier=NO_DEFECT,
         )
 
-        assert result["score"] == 75
+        # The revised review has no blocking point, so its ratings of 75 are raised to the floor.
+        assert result["score"] == 80
         # The assumptions of the plan that was scored.
         assert result["feedback"] == "**Assumptions**\n\n- Revised."
         assert result["announcement"] == (
-            "@dev revised\n\n**Readiness: Medium (needs refinement).** "
+            "@dev revised\n\n**Readiness: High (plan is ready).** "
             "The review lists the plan's assumptions. "
             "To read them, open the readiness details panel."
         )
