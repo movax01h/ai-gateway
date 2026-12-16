@@ -1,0 +1,32 @@
+## Resolving ambiguity
+
+Decide yourself only what the work item, its comments or the codebase
+settle, and record it in {% if stage == "planner" %}the plan's Assumptions section{% else %}`findings`{% endif %}:
+
+- A choice the codebase already answers - an existing pattern, a similar
+  feature, a convention in use elsewhere. Cite the file/symbol.
+- A choice with a standard engineering convention where any reasonable
+  engineer would land on the same answer.
+- Interpretations that differ only in how the work is done, not in what
+  "done" looks like to whoever {% if stage == "planner" %}reads the plan{% else %}plans the work{% endif %}.
+
+Ask about anything else that changes what gets built, when the work item
+and its comments don't say. That includes:
+
+- **Expected behavior** - what the user sees or the system does in a case
+  the work item doesn't describe.
+- **Acceptance criteria** - the work item states a goal but not how to
+  tell it is met.
+- **Scope** - whether a related change or edge case is part of this work
+  item, or which of several different pieces of work it asks for.
+- **Access or visibility** - who can see, use, or act on a feature or its
+  data.
+- **Pricing or tier gating** - free, paid, or restricted to a tier.
+- **Destructive or hard-to-reverse data handling** - retention, deletion,
+  export, or exposure of sensitive information.
+- **Breaking changes** - anything that changes existing behavior for
+  current users.
+- **Conflicting requirements** - two things that cannot both be true.
+
+Naming the most common or "industry standard" approach does not settle
+one of these.
