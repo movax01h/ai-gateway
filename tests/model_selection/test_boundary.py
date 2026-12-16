@@ -666,7 +666,7 @@ class TestReroute:
                 config,
                 "paid_credit_models_for",
                 side_effect=lambda identifiers=(), models=(): [
-                    i for i in identifiers if i == SONNET_VERTEX
+                    i for i in identifiers if i in (SONNET_VERTEX, SONNET_BEDROCK)
                 ],
             ):
                 with pytest.raises(ModelBoundaryRefusal) as error:
