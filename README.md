@@ -86,45 +86,22 @@ lefthook run pre-commit
 
 ## Troubleshooting
 
-### Installation of Poetry 1.8.3 fails
-
-You might encounter a known symlink failure when installing `poetry` during `mise install`.
-
-The error may look something like:
-
-```shell
-Error output:
-dyld[87914]: Library not loaded: @executable_path/../lib/libpython3.10.dylib
-  Referenced from: <4C4C4415-5555-3144-A171-523C428CAE71> /Users/yourusername/Code/ai-assist/.venv/bin/python
-  Reason: tried: '/Users/yourusername/Code/ai-assist/.venv/lib/libpython3.10.dylib' (no such file)
-```
-
-To fix the issue, locate the `libpython3.10.dylib` on your system. Once you have located the file, use the `ln -s` command to create a symbolic link from the location where `poetry` expects it to be to where it is actually located.
-
-Example command:
-
-```shell
-ln -s /Users/yourusername/.local/share/mise/installs/python/3.10.14/lib/libpython3.10.dylib /Users/yourusername/Code/ai-assist/.venv/lib/libpython3.10.dylib
-```
-
-Next, try installing `poetry` again.
-
 ### How to manually activate the virtualenv
 
-- `poetry shell` or `poetry install` should create the virtualenv environment.
-- To activate virtualenv, use command: `. ./.venv/bin/activate`.
+- `poetry install` should create the virtualenv environment.
+- To activate virtualenv, use command: `. ./.venv/bin/activate`, or `eval $(poetry env activate)`, which also creates the virtualenv if it is missing.
 - To deactivate your virtualenv, use command: `deactivate`.
 - To list virtualenvs, use `poetry env list`.
-- To remove virtualenv, use `poetry env remove [name of virtualenv]`.
+- To remove virtualenv, use `poetry env remove`. With `virtualenvs.in-project = true` (set in `poetry.toml`), this removes the project's `.venv`.
 
 ### Resolving Dependency Conflicts with Poetry
 
 ```shell
-poetry install --sync
+poetry sync --with test,lint
 ```
 
 If you're experiencing unexpected package conflicts, import errors, or your development environment has accumulated extra packages
-over time, the `--sync` flag ensures your environment exactly matches the project's lock file. This command installs missing
+over time, `poetry sync --with test,lint` ensures your environment exactly matches the project's lock file. This command installs missing
 dependencies, removes any extraneous packages that aren't defined in poetry.lock, effectively resetting your environment to a clean
 state.
 

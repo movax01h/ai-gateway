@@ -74,8 +74,8 @@ Each layer only uses entities from the layer directly below it (enforced via CI 
 poetry install
 
 # Activate virtualenv
-poetry shell
-# or manually: . ./.venv/bin/activate
+. ./.venv/bin/activate
+# or, in bash/zsh: eval $(poetry env activate)
 
 # Copy environment template
 cp example.env .env
@@ -784,7 +784,7 @@ AIGW_LOGGING__LEVEL=debug poetry run ai_gateway
 poetry run troubleshoot
 
 # Check Poetry dependency conflicts
-poetry install --sync
+poetry sync --with test,lint
 ```
 
 ### Documentation

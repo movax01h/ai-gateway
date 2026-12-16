@@ -55,10 +55,8 @@ See [Application settings doc](../docs/application_settings.md)
 
 1. Clone project and change to project directory.
 1. Run `mise install` to install all required tools.
-1. [Install the `poetry-plugin-shell`](https://github.com/python-poetry/poetry-plugin-shell?tab=readme-ov-file#installation)
-1. Init shell: `poetry shell`.
-1. [Activate virtualenv](../README.md#how-to-manually-activate-the-virtualenv).
 1. Install dependencies: `poetry install`.
+1. [Activate virtualenv](../README.md#how-to-manually-activate-the-virtualenv).
 1. Copy the `example.env` file to `.env`: `cp example.env .env`
 1. Update the `.env` file in the root folder with the following variables:
 
