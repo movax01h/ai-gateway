@@ -1,17 +1,15 @@
-from collections.abc import Generator
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from gitlab_cloud_connector import CloudConnectorUser, UserClaims
+from gitlab_cloud_connector import CloudConnectorUser
 from langchain.messages import AIMessage
 
-from ai_gateway.container import ContainerApplication
 from duo_workflow_service.checkpointer.write_mode import (
     incremental_checkpoints_enabled,
 )
-from duo_workflow_service.components.tools_registry import ToolMetadata, ToolsRegistry
+from duo_workflow_service.components.tools_registry import ToolsRegistry
 from duo_workflow_service.entities.event import WorkflowEvent
 from duo_workflow_service.entities.server_tool_blocks import web_search_denied_domains
 from duo_workflow_service.entities.state import (
@@ -22,9 +20,7 @@ from duo_workflow_service.entities.state import (
     WorkflowState,
     WorkflowStatusEnum,
 )
-from duo_workflow_service.executor.outbox import Outbox
 from duo_workflow_service.gitlab.gitlab_api import Namespace, Project
-from duo_workflow_service.server import CONTAINER_APPLICATION_PACKAGES
 from duo_workflow_service.tools.filesystem import _swap_field_descriptions
 from duo_workflow_service.tracking.monitoring_context import (
     MonitoringContext,
@@ -48,17 +44,6 @@ def plan_fixture(plan_steps: list[Task]) -> Plan:
 @pytest.fixture(name="mock_now")
 def mock_now_fixture() -> datetime:
     return datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
-
-
-@pytest.fixture(name="tool_metadata", scope="function")
-def tool_metadata_fixture(gl_http_client, project_mock, workflow_id):
-    return ToolMetadata(
-        workflow_id=workflow_id,
-        outbox=MagicMock(spec=Outbox),
-        gitlab_client=gl_http_client,
-        gitlab_host="gitlab.example.com",
-        project=project_mock,
-    )
 
 
 @pytest.fixture(name="graph_input", scope="function")
@@ -146,11 +131,6 @@ def deny_web_search_fixture():
         web_search_denied_domains.reset(token)
 
 
-@pytest.fixture(name="workflow_id")
-def workflow_id_fixture():
-    return "1234"
-
-
 @pytest.fixture(name="workflow_type")
 def workflow_type_fixture() -> GLReportingEventContext:
     return GLReportingEventContext.from_workflow_definition("software_development")
@@ -190,14 +170,9 @@ def system_template_override_fixture() -> str:
 
 
 @pytest.fixture(name="user")
-def user_fixture():
-    return CloudConnectorUser(
-        authenticated=True,
-        claims=UserClaims(
-            scopes=["duo_workflow_execute_workflow"],
-            issuer="gitlab-duo-workflow-service",
-        ),
-    )
+def user_fixture(dws_user: CloudConnectorUser) -> CloudConnectorUser:
+    """Override the AI Gateway ``user`` from tests/conftest.py with the root ``dws_user``."""
+    return dws_user
 
 
 @pytest.fixture(name="namespace")
@@ -314,37 +289,6 @@ def mock_ai_message_fixture():
     mock_message.invalid_tool_calls = []
     mock_message.additional_kwargs = {}
     return mock_message
-
-
-@pytest.fixture(name="mock_duo_workflow_service_container", scope="module")
-def mock_duo_workflow_service_container_fixture() -> Generator[
-    ContainerApplication, None, None
-]:
-    """Module-scoped container fixture that wires the DI container once per test module.
-
-    wire(packages=CONTAINER_APPLICATION_PACKAGES) costs ~220ms per call because it introspects the entire
-    duo_workflow_service package. Scoping this to module means it runs once per test file instead of once per test,
-    saving ~220ms × N tests.
-
-    Tests that need to change provider behavior should use override/reset_override on specific providers (e.g.
-    usage_quota.service), which is cheap and safe on a shared wired container.
-    """
-    from ai_gateway.config import Config  # pylint: disable=import-outside-toplevel
-
-    with (
-        patch("ai_gateway.searches.container.discoveryengine.SearchServiceAsyncClient"),
-        patch(
-            "ai_gateway.models.v2.container.connect_google_gen_vertex_ai",
-            return_value=None,
-        ),
-    ):
-        config = Config(
-            _env_file=None, _env_prefix="AIGW_TEST", mock_model_responses=True
-        )
-        container = ContainerApplication()
-        container.config.from_dict(config.model_dump())
-        container.wire(packages=CONTAINER_APPLICATION_PACKAGES)
-        yield container
 
 
 @pytest.fixture(name="ui_chat_log")

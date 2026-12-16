@@ -11,9 +11,11 @@ import atexit
 import gc
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from unittest.mock import AsyncMock
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 
 from ai_gateway.prompts.base import (
     _jinja2_variables_cache,
@@ -22,6 +24,10 @@ from ai_gateway.prompts.base import (
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient
 from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
+
+if TYPE_CHECKING:
+    from ai_gateway.container import ContainerApplication
+    from duo_workflow_service.components.tools_registry import ToolMetadata
 
 
 @pytest.hookimpl(trylast=True)
@@ -100,3 +106,71 @@ def project_mock_fixture() -> Project:
         languages=[],
         exclusion_rules=None,
     )
+
+
+@pytest.fixture(name="dws_user")
+def dws_user_fixture() -> CloudConnectorUser:
+    """Return the Duo Workflow Service user that runs a workflow."""
+    return CloudConnectorUser(
+        authenticated=True,
+        claims=UserClaims(
+            scopes=["duo_workflow_execute_workflow"],
+            issuer="gitlab-duo-workflow-service",
+        ),
+    )
+
+
+@pytest.fixture(name="workflow_id")
+def workflow_id_fixture() -> str:
+    return "1234"
+
+
+@pytest.fixture(name="tool_metadata", scope="function")
+def tool_metadata_fixture(
+    gl_http_client: AsyncMock, project_mock: Project, workflow_id: str
+) -> "ToolMetadata":
+    # pylint: disable=import-outside-toplevel
+    from duo_workflow_service.components.tools_registry import ToolMetadata
+    from duo_workflow_service.executor.outbox import Outbox
+
+    return ToolMetadata(
+        workflow_id=workflow_id,
+        outbox=MagicMock(spec=Outbox),
+        gitlab_client=gl_http_client,
+        gitlab_host="gitlab.example.com",
+        project=project_mock,
+    )
+
+
+@pytest.fixture(name="mock_duo_workflow_service_container", scope="module")
+def mock_duo_workflow_service_container_fixture() -> Iterator["ContainerApplication"]:
+    """Module-scoped container fixture that wires the DI container once per test module.
+
+    wire(packages=CONTAINER_APPLICATION_PACKAGES) costs ~220ms per call because it introspects the entire
+    duo_workflow_service package. Scoping this to module means it runs once per test file instead of once per test,
+    saving ~220ms × N tests.
+
+    Tests that need to change provider behavior should use override/reset_override on specific providers (e.g.
+    usage_quota.service), which is cheap and safe on a shared wired container.
+
+    The imports are local so that loading this conftest does not import the Duo Workflow Service server.
+    """
+    # pylint: disable=import-outside-toplevel
+    from ai_gateway.config import Config
+    from ai_gateway.container import ContainerApplication
+    from duo_workflow_service.server import CONTAINER_APPLICATION_PACKAGES
+
+    with (
+        patch("ai_gateway.searches.container.discoveryengine.SearchServiceAsyncClient"),
+        patch(
+            "ai_gateway.models.v2.container.connect_google_gen_vertex_ai",
+            return_value=None,
+        ),
+    ):
+        config = Config(
+            _env_file=None, _env_prefix="AIGW_TEST", mock_model_responses=True
+        )
+        container = ContainerApplication()
+        container.config.from_dict(config.model_dump())
+        container.wire(packages=CONTAINER_APPLICATION_PACKAGES)
+        yield container

@@ -405,7 +405,7 @@ class TestWorkplanV110GraphBuilds:
         return container
 
     @pytest.fixture(name="builder")
-    def builder_fixture(self, mock_container, user, tool_metadata):
+    def builder_fixture(self, mock_container, dws_user, tool_metadata):
         # Flow-defined prompts are in-memory (registered from the config
         # itself), so the builder needs the same wrapping Flow uses:
         # InMemoryPromptRegistry over the local registry, with this config's
@@ -436,7 +436,7 @@ class TestWorkplanV110GraphBuilds:
             ),
             workflow_id="test-workflow-workplan-1-1-0",
             workflow_type=GLReportingEventContext.from_workflow_definition("workplan"),
-            user=user,
+            user=dws_user,
             internal_event_client=mock_container.internal_event.client(),
             catalog_items=None,
         )
