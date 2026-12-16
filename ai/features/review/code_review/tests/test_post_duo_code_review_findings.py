@@ -215,6 +215,87 @@ async def test_post_duo_code_review_findings_re_review_with_outstanding_threads(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("percent_shown", "findings"),
+    [(52.4, []), (None, []), (52.4, [finding(confidence=2)])],
+)
+async def test_truncated_re_review_keeps_notice_with_outstanding_findings(
+    gitlab_client_mock, metadata, percent_shown, findings
+):
+    gitlab_client_mock.apost = AsyncMock(return_value=success_response())
+    tool = PostDuoCodeReviewFindings(metadata=metadata)
+    state = {"truncated": True, "percent_shown": percent_shown}
+
+    await tool._arun(
+        project_id=123,
+        merge_request_iid=45,
+        findings=findings,
+        min_confidence=5,
+        summary="Nothing new.",
+        previous_findings=[previous("still_outstanding", file="b.rb")],
+        review_truncation=state,
+    )
+
+    _, review = posted_review(gitlab_client_mock)
+    assert review["findings"] == []
+    assert review["previous_findings"] == (
+        "- **Still outstanding:** `b.rb`: Nil check on `user`.\n\n"
+        f"{truncation_notice(state)}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_complete_re_review_with_outstanding_findings_has_no_notice(
+    gitlab_client_mock, metadata
+):
+    gitlab_client_mock.apost = AsyncMock(return_value=success_response())
+    tool = PostDuoCodeReviewFindings(metadata=metadata)
+
+    await tool._arun(
+        project_id=123,
+        merge_request_iid=45,
+        findings=[],
+        summary="Nothing new.",
+        previous_findings=[previous("still_outstanding", file="b.rb")],
+        review_truncation={"truncated": False, "percent_shown": None},
+    )
+
+    _, review = posted_review(gitlab_client_mock)
+    assert review["summary"] == "Nothing new."
+    assert review["previous_findings"] == (
+        "- **Still outstanding:** `b.rb`: Nil check on `user`."
+    )
+
+
+@pytest.mark.asyncio
+async def test_truncated_re_review_with_new_comments_shows_the_notice_once(
+    gitlab_client_mock, metadata
+):
+    gitlab_client_mock.apost = AsyncMock(return_value=success_response())
+    tool = PostDuoCodeReviewFindings(metadata=metadata)
+    state = {"truncated": True, "percent_shown": 52.4}
+    notice = truncation_notice(state)
+
+    await tool._arun(
+        project_id=123,
+        merge_request_iid=45,
+        findings=[finding()],
+        min_confidence=5,
+        summary="One new issue.",
+        previous_findings=[previous("still_outstanding", file="b.rb")],
+        review_truncation=state,
+    )
+
+    _, review = posted_review(gitlab_client_mock)
+    assert "previous_findings" not in review
+    assert review["summary"] == (
+        f"{notice}\n\nOne new issue.\n\n**Previous findings**\n"
+        "- **Still outstanding:** `b.rb`: Nil check on `user`."
+    )
+    assert review["summary"].count(notice) == 1
+
+
+@pytest.mark.asyncio
 async def test_post_duo_code_review_findings_re_review_keeps_open_points_on_resolved_threads(
     gitlab_client_mock, metadata
 ):
