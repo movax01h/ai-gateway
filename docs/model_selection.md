@@ -1120,6 +1120,31 @@ use restricted models; outside self-hosted mode, the service also logs a warning
 `DUO_WORKFLOW_AUTH__TRUSTED_RESTRICTED_ISSUERS` gets restricted models through a signed proof instead, so this list
 does not apply to it.
 
+The service verifies that proof with keys it fetches from `<issuer>/-/cloud_connector/keys`. For a Dedicated instance
+that refuses this fetch, its entry can carry its public key set inline in an optional `jwks` field, in the same shape
+that endpoint returns:
+
+```json
+{
+  "https://tenant-a.gitlab-dedicated.com": {
+    "uid": "00000000-0000-4000-8000-000000000000",
+    "flows": ["bl_security"],
+    "jwks": {"keys": [{"kid": "<kid>", "kty": "RSA", "alg": "RS256", "use": "sig", "n": "<modulus>", "e": "AQAB"}]}
+  }
+}
+```
+
+Only public keys are accepted: an entry with a private member (such as `d`) or any other invalid key is rejected and
+logged. A proof signed with an inline `kid` is verified without a fetch. For any other `kid`, the service falls back
+to fetching the keys from the instance, at most once every 60 seconds. When an instance rotates its signing key, the
+service picks up the new key by fetching it if the instance is reachable. If the instance blocks the fetch, add the
+new public key to the config and redeploy the service; until then, proofs signed with the new key are rejected. List
+the old and new keys together during a rotation, then remove the old key and redeploy once the rotation is done.
+Inline keys do not expire, and they win over a fetched key with the same `kid`, so a retired key stays trusted until
+you remove it from the config, even after the instance drops it from its keys endpoint. If a key is compromised,
+remove it and redeploy right away. Service versions that predate `jwks` support reject the whole entry, so deploy a
+version with `jwks` support before you add `jwks` to any tenant config.
+
 ## Model deprecations
 
 There are two kinds of model deprecation, depending on whether the model is going away everywhere or only for a

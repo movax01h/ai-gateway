@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from types import MappingProxyType
 from typing import Callable, Mapping, Optional, TypeGuard
@@ -43,6 +43,9 @@ log = structlog.stdlib.get_logger("trusted_restricted_issuers")
 # JSON object: {"https://<tenant>.gitlab-dedicated.com": {"uid": "<instance uuid>", "flows": ["bl_security"]}}.
 # `uid` is the instance ID that the caller's signed main token vouches for, as returned by
 # lib.jwt.trusted_instance_id: the CustomersDot `gitlab_instance_uid`, or `sub` for a self-signed instance token.
+# An entry may also carry `"jwks": {"keys": [<public RS256 JWK>, ...]}`, the shape the issuer's keys endpoint returns.
+# Proofs are checked against those keys with no fetch; a kid not in them falls back to fetching the issuer's keys.
+# Only public keys are accepted: an entry whose inline key has a private member is rejected.
 # Read on each call.
 TRUSTED_RESTRICTED_ISSUERS_ENV = "DUO_WORKFLOW_AUTH__TRUSTED_RESTRICTED_ISSUERS"
 
@@ -64,6 +67,9 @@ _ALGORITHM = CompositeProvider.RS256_ALGORITHM
 _RESTRICTED_FLOW_PROOF_TYPE = "restricted_flow_proof"
 _PROOF_MAX_LIFETIME_SECONDS = 3600
 _PROOF_CLOCK_LEEWAY_SECONDS = 60
+_PRIVATE_JWK_MEMBERS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
+# The RSA members jose decodes as numbers, public and private.
+_RSA_NUMBERS = ("n", "e", "d", "p", "q", "dp", "dq", "qi")
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,8 @@ class TrustedIssuer:
     issuer: str
     uid: str
     flows: frozenset[str]
+    # Inline public keys by kid, or None to use only the fetched keys. Excluded from the hash: the dicts aren't hashable.
+    keys: Optional[Mapping[str, dict]] = field(default=None, hash=False)
 
     @property
     def keys_url(self) -> str:
@@ -126,7 +134,7 @@ def _parse_entry(url: object, value: object) -> tuple[Optional[TrustedIssuer], s
     issuer, reason = _canonical_issuer(url)
     if issuer is None:
         return None, reason
-    if not isinstance(value, dict) or set(value) != {"uid", "flows"}:
+    if not isinstance(value, dict) or set(value) - {"jwks"} != {"uid", "flows"}:
         return None, "bad shape"
     uid, flows = value["uid"], value["flows"]
     if not _is_canonical_uuid(uid):
@@ -135,7 +143,27 @@ def _parse_entry(url: object, value: object) -> tuple[Optional[TrustedIssuer], s
         return None, "bad shape"
     if not flows or not all(isinstance(flow, str) and flow for flow in flows):
         return None, "empty flows"
-    return TrustedIssuer(issuer=issuer, uid=uid, flows=frozenset(flows)), ""
+    keys, reason = _inline_keys(value["jwks"]) if "jwks" in value else (None, "")
+    entry = None if reason else TrustedIssuer(issuer, uid, frozenset(flows), keys)
+    return entry, reason
+
+
+def _inline_keys(jwks: object) -> tuple[Optional[Mapping[str, dict]], str]:
+    """The validated public keys of an entry's inline `jwks`, or None and the reason it is rejected.
+
+    The reason never includes key material.
+    """
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if isinstance(keys, list) and any(
+        isinstance(key, dict) and not _PRIVATE_JWK_MEMBERS.isdisjoint(key)
+        for key in keys
+    ):
+        return None, "jwks has private key material"
+    try:
+        parsed = _validate_key_set(jwks)
+    except KeyFetchError as e:
+        return None, f"jwks invalid: {e}"
+    return MappingProxyType({kid: dict(key) for kid, key in parsed.items()}), ""
 
 
 class _RepeatedKeys(tuple):
@@ -190,15 +218,19 @@ class KeyFetchError(Exception):
 
 
 def _parse_keys(body: bytes) -> dict[str, dict]:
-    data = json.loads(body)
+    return _validate_key_set(json.loads(body))
+
+
+def _validate_key_set(data: object) -> dict[str, dict]:
+    """The usable keys of a decoded `{"keys": [...]}` key set by kid; raises KeyFetchError if any key is unusable."""
     keys = data.get("keys") if isinstance(data, dict) else None
     if not isinstance(keys, list) or not keys or len(keys) > _MAX_KEYS:
         raise KeyFetchError("unexpected key set shape")
 
     parsed: dict[str, dict] = {}
-    for key in keys:
+    for index, key in enumerate(keys):
         if not isinstance(key, dict):
-            raise KeyFetchError("key is not an object")
+            raise KeyFetchError(f"key is not an object at keys[{index}]")
         kid = key.get("kid")
         if (
             not isinstance(kid, str)
@@ -207,12 +239,15 @@ def _parse_keys(body: bytes) -> dict[str, dict]:
             or key.get("kty") != "RSA"
             or key.get("alg", _ALGORITHM) != _ALGORITHM
             or key.get("use", "sig") != "sig"
+            # jose builds a buffer as large as a non-string number, so an `n` of 3000000000 would use ~3 GB.
+            or any(m in key and not isinstance(key[m], str) for m in _RSA_NUMBERS)
         ):
-            raise KeyFetchError("unusable key")
+            raise KeyFetchError(f"unusable key at keys[{index}]")
         try:
             jwk.construct(key, _ALGORITHM)
-        except JWKError as e:
-            raise KeyFetchError("key does not load") from e
+        except (JWKError, TypeError, ValueError) as e:
+            # jose raises ValueError or TypeError, not JWKError, for some malformed RSA numbers, such as a missing `n`.
+            raise KeyFetchError(f"key does not load at keys[{index}]") from e
         parsed[kid] = key
     return parsed
 
@@ -446,7 +481,8 @@ class TrustedRestrictedIssuerVerifier:
         kid = header.get("kid")
         if header.get("alg") != _ALGORITHM or not isinstance(kid, str) or not kid:
             return None
-        key = self._cache_for(issuer).key_for(kid)
+        # Inline keys never expire, need no fetch, and win over a fetched key with the same kid.
+        key = (issuer.keys or {}).get(kid) or self._cache_for(issuer).key_for(kid)
         if key is None:
             log.warning(
                 "Unknown kid for trusted restricted-flow issuer proof",
