@@ -146,6 +146,43 @@ lint:include_names:
     - if [ -n "$BASE" ]; then git fetch origin "$BASE" --depth=1; fi
     - make check-include-names INCLUDE_NAMES_BASE="$BASE"
 
+lint:gitlab_mcp_tool_names:
+  # Checks that every `server: gitlab` tool name of a flow config is a native
+  # tool or a tool of the GitLab MCP server on gitlab.com. gitlab.com can run
+  # behind Rails `master`, so a tool that Rails merged but gitlab.com doesn't
+  # run yet fails until the deploy. GITLAB_API_TOKEN is the Guest project
+  # access token of the Docker builds; the script only reads with it.
+  stage: test
+  extends: .poetry
+  # Same as `lint`: start right away, and install the dependencies only on a cold cache.
+  needs: []
+  # On main, in the schedule and on tags, a failure must not hold the release
+  # jobs that wait for the test stage. MRs into main stay allowed to fail until
+  # a fetch error gets its own exit code: https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/issues/4550
+  allow_failure: true
+  rules:
+    # Forks and security forks have no token; skip instead of failing.
+    - if: "$GITLAB_API_TOKEN == null"
+      when: never
+    # MRs and pushes to main run the job when these files change. Schedules
+    # always run it, because `changes` is true there: that catches a Rails
+    # rename or removal.
+    - changes:
+        - "duo_workflow_service/agent_platform/v1/flows/configs/**/*.yml"
+        - "duo_workflow_service/agent_platform/experimental/flows/configs/**/*.yml"
+        - "ai/features/*/*/config/**/*.yml"
+        - "duo_workflow_service/agent_platform/v1/flows/tools_config.py"
+        - "duo_workflow_service/agent_platform/v1/flows/validation.py"
+        - "duo_workflow_service/components/tools_registry.py"
+        - "duo_workflow_service/tools/**/*.py"
+        - "ai/features/*/*/components/**/*.py"
+        - "lib/feature_roots.py"
+        - "scripts/check_gitlab_mcp_tool_names.py"
+        - ".gitlab/ci/lint.gitlab-ci.yml"
+  script:
+    - make install-lint-deps
+    - make check-gitlab-mcp-tool-names
+
 lint:doc:
   stage: test
   image: ${DOCS_LINT_IMAGE}
