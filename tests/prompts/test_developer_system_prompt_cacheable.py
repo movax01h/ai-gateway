@@ -115,9 +115,18 @@ _SESSIONS = [
 ]
 
 
-@pytest.mark.parametrize("system", list(_LAYOUTS.values()), ids=list(_LAYOUTS))
+# The numeric project ID steered 4.0.0 towards the REST API over `glab`, so its session context names the project by
+# URL only: https://gitlab.com/gitlab-org/gitlab/-/work_items/598848
+_LEFT_OUT = {"developer/4.0.0": {"project_id"}}
+
+
+@pytest.mark.parametrize("layout", list(_LAYOUTS))
 @pytest.mark.parametrize("plan_enabled", [False, True])
-def test_instructions_are_identical_across_sessions(system, plan_enabled: bool) -> None:
+def test_instructions_are_identical_across_sessions(
+    layout: str, plan_enabled: bool
+) -> None:
+    system = _LAYOUTS[layout]
+    left_out = _LEFT_OUT.get(layout, set())
     discover_feature_prompts()
     instructions, session_context = zip(
         *(
@@ -131,7 +140,7 @@ def test_instructions_are_identical_across_sessions(system, plan_enabled: bool) 
 
     assert instructions[0] == instructions[1]
     for session, context in zip(_SESSIONS, session_context):
-        for value in session.values():
+        for key, value in session.items():
             texts = (
                 [text for kind in value.values() for text in kind]
                 if isinstance(value, dict)
@@ -139,7 +148,7 @@ def test_instructions_are_identical_across_sessions(system, plan_enabled: bool) 
             )
             for text in map(str, texts):
                 assert text not in instructions[0]
-                assert text in context
+                assert (text in context) != (key in left_out)
 
 
 @pytest.mark.parametrize(

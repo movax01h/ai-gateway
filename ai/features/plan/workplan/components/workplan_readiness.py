@@ -71,6 +71,10 @@ _CAP_RESOLUTION_UNKNOWN = 20
 _CAP_BLOCKING = 75
 # Each item that does not block takes this much off the highest score the plan can get, for up to three of them.
 _NON_BLOCKING_ITEM_COST = 5
+# With no blocking point the plan is ready, whatever the ratings add up to: points that do not block never take it
+# below the ready band. Not when the scorer rates a dimension below this: the rubric calls it mostly failing or absent.
+_FLOOR_NO_BLOCKING = _READY_SCORE
+_FLOOR_MIN_RATING = 10
 _MAX_SCORE = 100
 # The feedback lists every blocking point. Points that do not block only fill the list up to this many in all.
 _MAX_FEEDBACK_ITEMS = 3
@@ -150,6 +154,9 @@ class _Dimensions(_ReviewModel):
 
     def total(self) -> int:
         return sum(self.model_dump().values())
+
+    def lowest(self) -> int:
+        return min(self.model_dump().values())
 
 
 class _Claim(_ReviewModel):
@@ -376,6 +383,8 @@ def readiness_verdict(
     evidence caps it lower. A defect it could not settle, and an item it marks blocking, need evidence, and are listed
     as not blocking without it.
     Items that do not block cap the score inside the ready band: 95 for one, 90 for two, 85 for three or more.
+    When no point blocks and every dimension is rated 10 or more, the score is at least 80, the lowest score of the
+    ready band, even if the ratings add up to less.
     The feedback lists every blocking point, and points that do not block only while the list has fewer than three.
     The plan's assumptions are listed after the items and do not change the score. The announcement is the planner's
     comment, followed by the readiness level (High, Medium or Low, not the score) and what the feedback has, with a
@@ -401,6 +410,7 @@ def readiness_verdict(
 
     blocking_items = sum(item.blocking for item in items)
     uncapped = scorer.dimensions.total()
+    floor = 0
     if claim_point is not None and _is_confirmed(scorer.claim):
         known = bool(scorer.claim.resolution.strip())
         cap = _CAP_RESOLUTION_KNOWN if known else _CAP_RESOLUTION_UNKNOWN
@@ -412,7 +422,9 @@ def readiness_verdict(
         counted = min(len(items), _MAX_FEEDBACK_ITEMS)
         cap = _MAX_SCORE - counted * _NON_BLOCKING_ITEM_COST
         capped_by = _count(len(items), "non-blocking point")
-    score = min(uncapped, cap)
+        if scorer.dimensions.lowest() >= _FLOOR_MIN_RATING:
+            floor = _FLOOR_NO_BLOCKING
+    score = max(min(uncapped, cap), floor)
 
     if score >= _READY_SCORE:
         verdict = _VERDICT_READY
@@ -428,10 +440,15 @@ def readiness_verdict(
     assumptions = _assumptions(plan)
     note = _readiness_note(verdict, shown, assumptions, work_item_url)
     ratings = f"The ratings add up to {uncapped}"
+    if score < uncapped:
+        adjustment = f", capped by {capped_by}."
+    elif score > uncapped:
+        adjustment = f", raised to {score} because no point blocks."
+    else:
+        adjustment = "; no cap applied."
 
     return {
-        "text": f"Readiness score: {score} of {_MAX_SCORE} ({verdict}). {ratings}"
-        + (f", capped by {capped_by}." if score < uncapped else "; no cap applied."),
+        "text": f"Readiness score: {score} of {_MAX_SCORE} ({verdict}). {ratings}{adjustment}",
         "score": score,
         "uncapped_score": uncapped,
         "capped": score < uncapped,
@@ -534,7 +551,8 @@ class WorkplanReadinessVerdict(DuoBaseTool):
         "the scorer's ratings, capped by the feedback items of the review: "
         "a little for items that do not block, below the ready band for a "
         "blocking item, and lower when the scorer confirmed the falsifier's "
-        "defect with repository evidence. A defect the scorer could not settle "
+        "defect with repository evidence. When no point blocks and every dimension is "
+        "rated 10 or more, the score is at least 80, the lowest score of the ready band. A defect the scorer could not settle "
         "blocks only when the scorer gives evidence for it. It also returns the feedback list, "
         "followed by the assumptions of the plan, and the comment that "
         "announces the plan with its readiness level. A plan with no readable review "

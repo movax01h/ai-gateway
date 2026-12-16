@@ -1,4 +1,8 @@
 import pytest
+from langchain_core.messages.content import (
+    PlainTextContentBlock,
+    create_plaintext_block,
+)
 from pydantic import TypeAdapter, ValidationError
 
 from duo_workflow_service.agent_platform.core.inbox import (
@@ -11,6 +15,7 @@ from duo_workflow_service.agent_platform.core.inbox import (
     InvalidInput,
     Message,
     Notice,
+    PlainTextPart,
     Recovery,
     TextPart,
     User,
@@ -429,6 +434,54 @@ class TestInboundMessageShape:
             TypeAdapter(InboundMessage).validate_python(
                 {**saved, "sender": {"type": "component", "name": "lead"}}
             )
+
+
+class TestAttachedDocuments:
+    @staticmethod
+    def _message_with_a_document():
+        return inbound_message(
+            id="msg-1",
+            content=[
+                _text("what is in it?"),
+                create_plaintext_block(text="a = 1", title="/repo/a.py"),
+            ],
+            sender=USER,
+        )
+
+    def test_a_document_is_a_part_and_not_the_messages_text(self):
+        message = self._message_with_a_document()
+
+        assert isinstance(message, Message)
+        assert message.text == "what is in it?"
+        (_, document) = message.content
+        assert isinstance(document, PlainTextPart)
+        assert (document.title, document.text) == ("/repo/a.py", "a = 1")
+
+    def test_a_document_part_has_only_keys_of_langchains_standard_block(self):
+        assert set(PlainTextPart.model_fields) <= set(
+            PlainTextContentBlock.__annotations__
+        )
+
+    def test_a_document_loads_back_from_a_checkpoint(self):
+        message = self._message_with_a_document()
+        serializer = CheckpointSerializer()
+
+        saved = serializer.loads_typed(serializer.dumps_typed(message.model_dump()))
+
+        assert TypeAdapter(InboundMessage).validate_python(saved) == message
+
+    def test_a_directive_sent_with_a_document_is_a_message(self):
+        message = inbound_message(
+            id="msg-1",
+            content=[
+                _text("/compact keep the plan"),
+                create_plaintext_block(text="secret = 1", title="/repo/a.py"),
+            ],
+            sender=USER,
+        )
+
+        assert isinstance(message, Message)
+        assert message.text == "/compact keep the plan"
 
 
 class TestNotice:

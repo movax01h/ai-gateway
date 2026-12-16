@@ -40,6 +40,7 @@ from langgraph.types import Command, Send, interrupt
 from structlog.testing import capture_logs
 
 from ai_gateway.model_selection import ModelBoundaryRefusal
+from contract import contract_pb2
 from duo_workflow_service.agent_platform.core.inbox import (
     Claimant,
     Question,
@@ -86,8 +87,10 @@ from duo_workflow_service.errors.typing import (
     UnrecoverableWorkflowException,
     WorkflowAlreadyFinishedException,
 )
-from duo_workflow_service.executor.outbox import OutgoingMessageTooLargeError
+from duo_workflow_service.executor.action import ToolExceptionWithResponse
+from duo_workflow_service.executor.outbox import Outbox, OutgoingMessageTooLargeError
 from duo_workflow_service.gitlab.executor_http_client import (
+    ExecutorGitLabHttpClient,
     ExecutorRequestTimeoutError,
 )
 from duo_workflow_service.gitlab.http_client import (
@@ -4490,6 +4493,48 @@ async def test_aexit_drops_when_answer_checkpoint_save_failed(
 
 
 @pytest.mark.asyncio
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_aexit_finishes_when_answer_checkpoint_save_timed_out(
+    _mock_duo_workflow_metrics,
+    gitlab_workflow,
+    http_client,
+    checkpoint_data,
+    checkpoint_metadata,
+    workflow_id,
+):
+    """A terminal checkpoint save that times out on the DWS side reaches __aexit__ as itself, not as
+    CheckpointSaveError: the executor may still have saved it, so the pending FINISH finishes the session."""
+    await _admitted(gitlab_workflow)
+    status_handler = AsyncMock()
+    status_handler.get_workflow_status.return_value = "finished"
+    gitlab_workflow._status_handler = status_handler
+    gitlab_workflow._deferred_statuses = {
+        WorkflowStatusEventEnum.FINISH: _DEFERRED_FINISH
+    }
+    http_client.apost.side_effect = ExecutorRequestTimeoutError(
+        "POST", "/api/v4/ai/duo_workflows/workflows/1/checkpoints", 60.0
+    )
+
+    with pytest.raises(ExecutorRequestTimeoutError) as raised:
+        await gitlab_workflow.aput(
+            {"configurable": {"checkpoint_id": None}},
+            checkpoint_data[0]["checkpoint"],
+            checkpoint_metadata,
+            ChannelVersions(),
+        )
+
+    with patch.object(gitlab_workflow, "_track_workflow_completion"):
+        suppressed = await gitlab_workflow.__aexit__(
+            type(raised.value), raised.value, None
+        )
+
+    assert suppressed is True
+    calls = [c.args[1] for c in status_handler.update_workflow_status.call_args_list]
+    assert WorkflowStatusEventEnum.FINISH in calls
+    assert WorkflowStatusEventEnum.DROP not in calls
+
+
+@pytest.mark.asyncio
 async def test_created_status_with_no_checkpoint_succeeds(
     http_client,
     workflow_id,
@@ -6862,6 +6907,7 @@ async def test_aput_raises_on_failed_post(
 @pytest.mark.parametrize(
     "status_code,body,expected_level",
     [
+        (0, {}, "warning"),
         (401, {"error": "invalid_token"}, "warning"),
         (403, {"message": "403 Forbidden - Your account has been blocked."}, "warning"),
         (404, {"message": "404 Not found"}, "warning"),
@@ -6881,8 +6927,8 @@ async def test_aput_failed_post_log_level(
     body,
     expected_level,
 ):
-    """Failures caused by the user's or session's state are warnings; failures that point at our payload or at GitLab
-    stay errors."""
+    """Failures caused by the user's or session's state, or a status 0 that kept the executor from getting a response,
+    are warnings; failures that point at our payload or at GitLab stay errors."""
     await _admitted(gitlab_workflow)
     http_client.apost.return_value = GitLabHttpResponse(
         status_code=status_code, body=body
@@ -6936,6 +6982,274 @@ async def test_aput_failed_post_access_denied_only_on_401_and_403(
         )
 
     assert isinstance(raised.value, CheckpointAccessDeniedError) is access_denied
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_aput_saves_checkpoint_as_idempotent_request(
+    _mock_duo_workflow_metrics,
+    gitlab_workflow,
+    http_client,
+    checkpoint_data,
+    checkpoint_metadata,
+):
+    """Saving a checkpoint is safe to repeat, so the client may retry it after a short network failure (issue 3553)."""
+    await _admitted(gitlab_workflow)
+    http_client.apost.return_value = GitLabHttpResponse(status_code=200, body={})
+
+    await gitlab_workflow.aput(
+        {"configurable": {"checkpoint_id": None}},
+        checkpoint_data[0]["checkpoint"],
+        checkpoint_metadata,
+        ChannelVersions(),
+    )
+
+    assert http_client.apost.call_args.kwargs["idempotent"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,expected_reason",
+    [
+        (
+            ToolExceptionWithResponse(
+                "HTTP action error: request to https://gitlab.com/api/v4/x?private=1 failed, reason: read ECONNRESET",
+                server_error="request to https://gitlab.com/api/v4/x?private=1 failed, reason: read ECONNRESET",
+            ),
+            "request to https://gitlab.com/api/v4/x failed, reason: read ECONNRESET",
+        ),
+        (
+            ToolExceptionWithResponse(
+                "HTTP action error: Command was interrupted by the user",
+                server_error="Command was interrupted by the user",
+            ),
+            "Command was interrupted by the user",
+        ),
+    ],
+    ids=["network failure", "cancelled"],
+)
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_aput_failed_client_request_raises_checkpoint_save_error_with_reason(
+    mock_duo_workflow_metrics,
+    gitlab_workflow,
+    http_client,
+    checkpoint_data,
+    checkpoint_metadata,
+    error,
+    expected_reason,
+):
+    """When the executor reports that the request failed, after any retries, the save fails with the reason instead of
+    an empty body, counted as status 0 and logged as a warning, with any query string left out."""
+    await _admitted(gitlab_workflow)
+    http_client.apost.side_effect = error
+
+    with capture_logs() as cap_logs:
+        with pytest.raises(CheckpointSaveError) as raised:
+            await gitlab_workflow.aput(
+                {"configurable": {"checkpoint_id": None}},
+                checkpoint_data[0]["checkpoint"],
+                checkpoint_metadata,
+                ChannelVersions(),
+            )
+
+    assert str(raised.value).startswith("Failed to save checkpoint: ")
+    assert str(raised.value).endswith(expected_reason)
+    assert "private" not in str(raised.value)
+    assert not isinstance(raised.value, CheckpointAccessDeniedError)
+    failure_logs = [
+        log for log in cap_logs if log["event"] == "Failed to save checkpoint"
+    ]
+    assert len(failure_logs) == 1
+    assert failure_logs[0]["log_level"] == "warning"
+    assert failure_logs[0]["client_error"] == expected_reason
+    mock_duo_workflow_metrics.count_checkpoints.assert_called_once_with(
+        endpoint="/api/v4/ai/duo_workflows/workflows/:id/checkpoints",
+        status_code=0,
+        method="POST",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status_code,body,expected_message",
+    [
+        (
+            0,
+            {},
+            "Failed to save checkpoint: the executor got no response from GitLab (status 0)",
+        ),
+        (500, {"message": "500"}, "Failed to save checkpoint: {'message': '500'}"),
+    ],
+)
+@patch("duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics")
+async def test_aput_failed_post_message(
+    _mock_duo_workflow_metrics,
+    gitlab_workflow,
+    http_client,
+    checkpoint_data,
+    checkpoint_metadata,
+    status_code,
+    body,
+    expected_message,
+):
+    """A status 0 response has an empty body, so the message says what happened instead of showing `{}`."""
+    await _admitted(gitlab_workflow)
+    http_client.apost.return_value = GitLabHttpResponse(
+        status_code=status_code, body=body
+    )
+
+    with pytest.raises(CheckpointSaveError) as raised:
+        await gitlab_workflow.aput(
+            {"configurable": {"checkpoint_id": None}},
+            checkpoint_data[0]["checkpoint"],
+            checkpoint_metadata,
+            ChannelVersions(),
+        )
+
+    assert str(raised.value) == expected_message
+
+
+# ---------------------------------------------------------------------------
+# A checkpoint save through the real executor HTTP client (issue 3553)
+# ---------------------------------------------------------------------------
+
+# How the Node executor reports a dropped connection, and an unknown host, under node-fetch.
+EXECUTOR_ECONNRESET = (
+    "request to https://gitlab.com/api/v4/x failed, reason: read ECONNRESET"
+)
+EXECUTOR_ENOTFOUND = (
+    "request to https://gitlab.example.com/api/v4/x failed, reason: getaddrinfo ENOTFOUND "
+    "gitlab.example.com"
+)
+
+
+def _executor_reply(status_code: int, error: str = "") -> contract_pb2.ActionResponse:
+    """An executor's reply to a runHTTPRequest action.
+
+    Status 0 with the reason in ``error`` is how an executor reports that it got no response from GitLab.
+    """
+    response = contract_pb2.ActionResponse()
+    response.httpResponse.statusCode = status_code
+    response.httpResponse.body = "{}" if status_code else ""
+    response.httpResponse.error = error
+    return response
+
+
+@pytest.fixture(name="executor_replies")
+def executor_replies_fixture():
+    """The executor's replies, in order, as this mock's side effect.
+
+    Each call receives the action DWS sent.
+    """
+    return AsyncMock()
+
+
+@pytest.fixture(name="executor_http_client")
+def executor_http_client_fixture(executor_replies):
+    """The real executor HTTP client, with the executor on the other end of the stream faked and no backoff waits."""
+    client = ExecutorGitLabHttpClient(Outbox())
+
+    async def answer(action):
+        return contract_pb2.ClientEvent(actionResponse=await executor_replies(action))
+
+    with (
+        patch.object(
+            client.outbox, "put_action_and_wait_for_response", side_effect=answer
+        ),
+        patch("asyncio.sleep", new=AsyncMock(return_value=None)),
+    ):
+        yield client
+
+
+@pytest_asyncio.fixture(name="save_checkpoint_through_executor")
+async def save_checkpoint_through_executor_fixture(
+    executor_http_client,
+    executor_replies,
+    workflow_id,
+    workflow_type,
+    workflow_config,
+    checkpoint_data,
+    checkpoint_metadata,
+):
+    """Save a checkpoint from an admitted run; the executor accepts the entry's status event, then forgets it."""
+    workflow = GitLabWorkflow(
+        executor_http_client, workflow_id, workflow_type, workflow_config
+    )
+    executor_replies.return_value = _executor_reply(200)
+    await _admitted(workflow)
+    executor_replies.reset_mock(return_value=True)
+
+    async def save():
+        with patch(
+            "duo_workflow_service.checkpointer.gitlab_workflow.duo_workflow_metrics"
+        ):
+            await workflow.aput(
+                {"configurable": {"checkpoint_id": None}},
+                checkpoint_data[0]["checkpoint"],
+                checkpoint_metadata,
+                ChannelVersions(),
+            )
+
+    return save
+
+
+def _checkpoint_posts(executor_replies) -> int:
+    return sum(
+        1
+        for call_ in executor_replies.call_args_list
+        if call_.args[0].runHTTPRequest.method == "POST"
+        and "/checkpoints" in call_.args[0].runHTTPRequest.path
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", ["", EXECUTOR_ECONNRESET], ids=["no reason", "ECONNRESET"]
+)
+async def test_checkpoint_save_through_executor_is_retried_after_status_0(
+    executor_replies, save_checkpoint_through_executor, error
+):
+    """One status 0 reply, then GitLab is reachable again: the save is sent again and succeeds."""
+    executor_replies.side_effect = [
+        _executor_reply(0, error),
+        _executor_reply(200),
+    ]
+
+    await save_checkpoint_through_executor()
+
+    assert _checkpoint_posts(executor_replies) == 2
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_save_through_executor_with_permanent_reason_fails_at_once(
+    executor_replies, save_checkpoint_through_executor
+):
+    """An unknown host is not a failure a retry can fix: the save fails at once, as a CheckpointSaveError."""
+    executor_replies.side_effect = [
+        _executor_reply(0, EXECUTOR_ENOTFOUND),
+        _executor_reply(200),
+    ]
+
+    with pytest.raises(CheckpointSaveError, match="ENOTFOUND"):
+        await save_checkpoint_through_executor()
+
+    assert _checkpoint_posts(executor_replies) == 1
+
+
+@pytest.mark.asyncio
+async def test_plain_post_through_executor_with_status_0_is_not_sent_again(
+    executor_http_client, executor_replies
+):
+    """A POST not marked idempotent might already have reached GitLab, so it is not sent again."""
+    executor_replies.side_effect = [
+        _executor_reply(0, EXECUTOR_ECONNRESET),
+        _executor_reply(200),
+    ]
+
+    with pytest.raises(ToolExceptionWithResponse):
+        await executor_http_client.apost(path="/api/v4/projects/1/issues", body="{}")
+
+    executor_replies.assert_called_once()
 
 
 @pytest.mark.asyncio

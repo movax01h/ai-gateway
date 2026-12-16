@@ -84,7 +84,9 @@ from duo_workflow_service.errors.typing import (
     WorkflowAlreadyFinishedException,
     find_model_boundary_refusal,
 )
+from duo_workflow_service.executor.action import ToolExceptionWithResponse
 from duo_workflow_service.executor.outbox import OutgoingMessageTooLargeError
+from duo_workflow_service.gitlab.executor_http_client import strip_url_query_strings
 from duo_workflow_service.gitlab.gitlab_api import Checkpoint as GitLabCheckpoint
 from duo_workflow_service.gitlab.gitlab_api import WorkflowConfig
 from duo_workflow_service.gitlab.http_client import (
@@ -144,10 +146,12 @@ T = TypeVar("T", bound=callable)  # type: ignore
 
 _logger = structlog.stdlib.get_logger("workflow_checkpointer")
 
-# Checkpoint save responses that reflect the user's or the session's state in GitLab rather than a problem with the
-# checkpoint we sent: an expired token, a blocked account, or a workflow that no longer exists. Any other failure,
-# for example a 400 for content Postgres cannot store or a 5xx, points at our payload or at GitLab and stays an error.
-CHECKPOINT_SAVE_EXPECTED_FAILURE_STATUSES = frozenset({401, 403, 404})
+# Checkpoint save responses that reflect the user's or the session's state rather than a problem with the checkpoint
+# we sent: an expired token, a blocked account, a workflow that no longer exists, or (status 0) a failure that kept the
+# executor from getting a response, usually the network on the user's side (Workhorse also reports status 0 when its
+# own request times out). Any other failure, for example a 400 for content Postgres cannot store or a 5xx, points at
+# our payload or at GitLab and stays an error.
+CHECKPOINT_SAVE_EXPECTED_FAILURE_STATUSES = frozenset({0, 401, 403, 404})
 
 # Checkpoint save responses meaning the session has no access any more. Unlike a 5xx, no later save can succeed,
 # so the flow stops instead of spending model calls whose results cannot be saved.
@@ -2559,6 +2563,57 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 if matches(channel_values):
                     yield checkpoint_tuple
 
+    def _client_save_error(
+        self,
+        error: ToolExceptionWithResponse,
+        thread_ts: str,
+    ) -> CheckpointSaveError:
+        """Log a checkpoint save that failed in the executor, and return the error to raise.
+
+        The executor reported that the request failed, after any retries, and why. Counted as status 0, and logged as
+        a warning like the other ``CHECKPOINT_SAVE_EXPECTED_FAILURE_STATUSES``: usually a network failure on the user's
+        side kept the executor from getting a response (Workhorse reports status 0 too when its own request times out),
+        so there is nothing in our payload to fix.
+        """
+        duo_workflow_metrics.count_checkpoints(
+            endpoint="/api/v4/ai/duo_workflows/workflows/:id/checkpoints",
+            status_code=0,
+            method="POST",
+        )
+        self._logger.warning(
+            "Failed to save checkpoint",
+            workflow_id=self._workflow_id,
+            thread_ts=thread_ts,
+            client_error=strip_url_query_strings(error.server_error or str(error)),
+        )
+        return CheckpointSaveError(
+            f"Failed to save checkpoint: {strip_url_query_strings(str(error))}"
+        )
+
+    async def _post_checkpoint(
+        self, endpoint: str, payload: Dict[str, Any], thread_ts: str
+    ) -> Any:
+        """Send a checkpoint save to GitLab, raising :class:`CheckpointSaveError` if it fails in the executor."""
+        try:
+            # Idempotent: Rails stores a re-sent checkpoint as one more header
+            # row, which readers skip in favour of the latest, and skips blobs
+            # it already has. So a save that got no response from GitLab is
+            # retried, rather than losing the turn to a short network failure.
+            return await self._client.apost(
+                path=endpoint,
+                body=dumps_checkpoint(payload),
+                idempotent=True,
+            )
+        # A DWS-side timeout (ExecutorRequestTimeoutError) is not caught: the
+        # executor never answered and may still have saved the checkpoint, so
+        # it reaches __aexit__ as itself and a pending FINISH still finishes the
+        # session. A failure the executor reports, after its retries, means it
+        # knows the request got no response, or the user cancelled it, so it is
+        # raised as CheckpointSaveError and __aexit__ drops the session instead
+        # of finishing one whose answer may be missing.
+        except ToolExceptionWithResponse as error:
+            raise self._client_save_error(error, thread_ts) from error
+
     @override
     async def aput(
         self,
@@ -2707,10 +2762,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         with duo_workflow_metrics.time_gitlab_response(
             endpoint="/api/v4/ai/duo_workflows/workflows/:id/checkpoints", method="POST"
         ):
-            response = await self._client.apost(
-                path=endpoint,
-                body=dumps_checkpoint(payload),
-            )
+            response = await self._post_checkpoint(endpoint, payload, checkpoint["id"])
             duo_workflow_metrics.count_checkpoints(
                 endpoint="/api/v4/ai/duo_workflows/workflows/:id/checkpoints",
                 status_code=(
@@ -2746,7 +2798,14 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 if response.status_code in CHECKPOINT_SAVE_ACCESS_DENIED_STATUSES
                 else CheckpointSaveError
             )
-            raise error_class(f"Failed to save checkpoint: {response.body}")
+            # Status 0: the executor got no response from GitLab and gave no
+            # reason, so the empty body says nothing.
+            detail = (
+                "the executor got no response from GitLab (status 0)"
+                if response.status_code == 0
+                else response.body
+            )
+            raise error_class(f"Failed to save checkpoint: {detail}")
 
         # Before anything below can raise: GitLab stored the save, so the rows it named are consumed.
         self._mailbox_ledger.settle(checkpoint_ns, consumed_message_ids)

@@ -30,6 +30,7 @@ class MockGitLabHttpClient(GitlabHttpClient):
         object_hook=None,
         timeout=None,
         retry_transient_errors=True,
+        idempotent=False,
     ):
         result = await self.mock_call(
             path, method, parse_json, data, params, object_hook

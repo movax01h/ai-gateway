@@ -141,7 +141,7 @@ class CheckpointFetchError(Exception):
 
 
 class CheckpointSaveError(Exception):
-    """Raised when the Rails API rejects a checkpoint POST.
+    """Raised when the Rails API rejects a checkpoint POST, or the executor got no response for it.
 
     A distinct type lets callers tell a checkpoint-save failure apart from other runtime errors.
     """

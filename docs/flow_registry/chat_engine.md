@@ -206,6 +206,17 @@ a reconnect, and the gate records its question and asks again. The reply is answ
 The message in the inbox isn't kept in state, so it lasts only as long as its run. A run that ends before the agent
 renders it loses it, and a retry replays the turn without it.
 
+**Documents attached to the message** are parts of it. `ChatFlow` turns each `file` and `snippet` item into a
+`text-plain` part, LangChain's standard `PlainTextContentBlock` with the path as its `title`, so they never enter
+`context.inputs`. The path is the item's `metadata.relativePath` when the client sends one, because `gitlab-lsp` gives
+an `@` file its absolute URI as ID and an editor selection a random one. An editor selection is a `file` item with the
+`snippet` subtype, and reads as a selection like a `snippet` item. A selection from an output channel has no path, so
+its channel name is its title. The agent that renders the message adds each document after the rendered text, as a
+text block framed in `<attached_document title="…">`, so every model client sends it and a template places only text.
+The content stays as the client sent it, as `read_file` returns a file. The transcript keeps only what the user wrote.
+A directive is text only, so `/compact` sent with a document is a message. On [the mailbox](#the-mailbox) the
+documents are dropped for now.
+
 **A notice** tells the agent something nobody typed, such as where the user mentioned it and how to answer
 ([ADR-002](decisions/adr-002-the-engine-shapes-user-input-into-typed-messages.md) §1). It has no sender and gets no
 USER entry, so the session page shows only what people wrote. It goes into the inbox in arrival order: before the
@@ -248,6 +259,9 @@ capability for such a session. A run then takes its messages from the queued row
   finishes names the row in `consumed_message_ids`, and GitLab consumes it in that save's transaction (ADR-003 §4).
 - **A run that ends before that save finds the row again.** A reconnect after a gateway that died lists the same row,
   and the agent renders it once. A row that is consumed is not listed again, so no message is delivered twice.
+- **A row carries text only, so documents attached to the message are dropped.** `ChatFlow` logs how many. It can't
+  put the request's documents on a row instead, because GitLab sends a resumed run the envelopes of the run before,
+  and a document would come back with every reply.
 
 Three entries are rejected with an `InvalidRequestException`, so no run starts and nothing is marked failed:
 
@@ -288,7 +302,7 @@ Limits:
 - A row that a reconnect or a decision is the first to deliver gets no USER UI log entry, because neither is graph input.
   This matters once GitLab queues a row outside a message entry, such as a message that is sent while a run is going.
 
-Two things don't cross yet. Attachments and the rest of the message's `additional_context` aren't rendered into the
+Two things don't cross yet. Images and the rest of the message's `additional_context` aren't rendered into the
 message. A platform directive such as `/compact` is typed as a directive, and no component runs it yet.
 
 The engine also issues directives of its own, which no client can send

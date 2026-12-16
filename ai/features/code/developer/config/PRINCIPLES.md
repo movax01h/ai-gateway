@@ -52,8 +52,9 @@ specifics elsewhere; the direction is to move them into goals, not to add more.
 
 ## 3. The system prompt states principles, not procedures
 
-The shared system prompt
-([`ai/features/code/developer/prompts/common/`](/ai/features/code/developer/prompts/common/))
+The shared system prompt (from 4.0.0 on, the GitLab Duo core in
+[`ai/shared/duo_core/prompts/`](/ai/shared/duo_core/prompts/) plus Duo Developer's layer in
+[`ai/features/code/developer/prompts/common/`](/ai/features/code/developer/prompts/common/))
 describes what the agent is, what good looks like, and what it must never do. It is not
 a runbook: no step-by-step scripts, no enumerated edge cases, no instructions added in
 reaction to one bad session.
@@ -187,7 +188,8 @@ the gain.
 
 The Agent Developer team co-owns the Duo Developer surface (see `CODEOWNERS`): the flow
 configs in this directory, `ai/features/code/developer/prompts/common/`,
-`ai/features/code/developer_agent_prompt/`, and `ai/features/code/local_code_review/`.
+`ai/features/code/developer_agent_prompt/`, `ai/features/code/local_code_review/`, and the
+GitLab Duo core prompt in `ai/shared/duo_core/` (together with the owners of `ai/shared/`).
 Expect a review from the team on changes to these paths.
 
 Questions: see the
