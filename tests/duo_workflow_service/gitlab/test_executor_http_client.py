@@ -10,6 +10,7 @@ from langchain_core.tools import ToolException
 from structlog.testing import capture_logs
 
 from contract import contract_pb2
+from duo_workflow_service.executor.action import ToolExceptionWithResponse
 from duo_workflow_service.executor.outbox import (
     ClientStreamClosedError,
     Outbox,
@@ -21,6 +22,7 @@ from duo_workflow_service.gitlab.executor_http_client import (
     ExecutorRequestTimeoutError,
     GitLabGraphQLError,
     RetryableStatusError,
+    _ExecutorClientError,
     _is_retryable_error,
     _RetryAfter,
     _WaitRetryAfter,
@@ -871,6 +873,26 @@ def test_rest_timeout_is_configurable(monkeypatch, env: dict, expected: float):
             ToolException("HTTP action error: failed to establish a new connection"),
             True,
         ),
+        (
+            _ExecutorClientError(
+                ToolExceptionWithResponse(
+                    "HTTP action error: read ECONNRESET", server_error="read ECONNRESET"
+                ),
+                retryable=True,
+            ),
+            True,
+        ),
+        # Only the flag decides, not the network keywords in the message.
+        (
+            _ExecutorClientError(
+                ToolExceptionWithResponse(
+                    "HTTP action error: request timed out",
+                    server_error="request timed out",
+                ),
+                retryable=False,
+            ),
+            False,
+        ),
         (ToolException("Permission denied"), False),
         (ToolException("Access denied"), False),
         (ToolException("Not found"), False),
@@ -1596,3 +1618,242 @@ async def test_call_oversized_payload_propagates_typed_error_without_retry(clien
 )
 def test_graphql_error_is_resource_not_available(errors, expected):
     assert GitLabGraphQLError(errors).is_resource_not_available() is expected
+
+
+# ---------------------------------------------------------------------------
+# Tests for requests the executor got no response from GitLab for (status 0)
+# ---------------------------------------------------------------------------
+
+# Requests that are safe to send again: a GET, and a POST its caller marks idempotent.
+SAFE_REQUESTS = [
+    pytest.param("aget", {"path": "/api/v4/test"}, id="GET"),
+    pytest.param(
+        "apost",
+        {
+            "path": "/api/v4/ai/duo_workflows/workflows/1/checkpoints",
+            "body": "{}",
+            "idempotent": True,
+        },
+        id="idempotent POST",
+    ),
+]
+
+# Writes that might already have reached GitLab when the executor reports a failure.
+UNSAFE_REQUESTS = [
+    pytest.param("apost", {"path": "/api/v4/test", "body": "{}"}, id="POST"),
+    pytest.param("aput", {"path": "/api/v4/test", "body": "{}"}, id="PUT"),
+    pytest.param("apatch", {"path": "/api/v4/test", "body": "{}"}, id="PATCH"),
+]
+
+# How the Node executor reports a dropped connection under node-fetch.
+NETWORK_FAILURE = (
+    "request to https://gitlab.com/api/v4/test failed, reason: read ECONNRESET"
+)
+
+
+def client_failure_response(error: str) -> contract_pb2.ActionResponse:
+    """Build the ActionResponse an executor returns when it got no response from GitLab.
+
+    The Node executor reports status code 0, an empty body, and the reason in ``error``.
+    """
+    action_response = http_action_response("", status_code=0)
+    action_response.httpResponse.error = error
+    return action_response
+
+
+@pytest.fixture(name="executor_replies")
+def executor_replies_fixture(client):
+    """Answer the actions ``client`` sends with the ``ActionResponse`` objects set as this mock's side effect.
+
+    Patches the outbox rather than ``_execute_action_and_get_action_response``, so the real function turns an
+    ``httpResponse.error`` into the exception the client handles.
+    """
+    replies = AsyncMock()
+
+    async def answer(action):
+        return contract_pb2.ClientEvent(actionResponse=await replies(action))
+
+    with patch.object(
+        client.outbox, "put_action_and_wait_for_response", side_effect=answer
+    ):
+        yield replies
+
+
+# Failures a retry can fix, as executors report them.
+TRANSIENT_FAILURES = [
+    NETWORK_FAILURE,
+    "request to https://gitlab.com/api/v4/test failed, reason: socket hang up",
+    "request to https://gitlab.com/api/v4/test failed, reason: connect ETIMEDOUT 172.65.251.78:443",
+    "request to https://gitlab.com/api/v4/test failed, reason: getaddrinfo EAI_AGAIN gitlab.com",
+    "Request to https://gitlab.com/api/v4/test timed out after 15 seconds",
+    "The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second "
+    "argument to fetch()",
+    "request timed out",
+    # A request path can contain a marker, here "epipe": the reason still decides.
+    "request to https://gitlab.example.com/api/v4/projects/acme%2Faws-codepipeline-demo failed, reason: read "
+    "ECONNRESET",
+    "Request to https://gitlab.example.com/api/v4/projects/acme%2Fepipe timed out after 30 seconds",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [*TRANSIENT_FAILURES, ""])
+@pytest.mark.parametrize("method_name, kwargs", SAFE_REQUESTS)
+async def test_client_failure_is_retried_for_safe_requests(
+    client, executor_replies, method_name: str, kwargs: dict, error: str
+):
+    """A request that is safe to send again is retried after a transient failure, or a failure without a reason."""
+    executor_replies.side_effect = [
+        client_failure_response(error),
+        http_action_response('{"key": "value"}'),
+    ]
+
+    with patch("duo_workflow_service.gitlab.executor_http_client.logger"):
+        result = await getattr(client, method_name)(**kwargs)
+
+    assert result.status_code == 200
+    assert result.body == {"key": "value"}
+    assert executor_replies.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [*TRANSIENT_FAILURES, "read: connection reset by peer"]
+)
+@pytest.mark.parametrize("method_name, kwargs", UNSAFE_REQUESTS)
+async def test_client_failure_is_not_retried_for_unsafe_requests(
+    client, executor_replies, method_name: str, kwargs: dict, error: str
+):
+    """A write that might already have reached GitLab is not sent again: the executor's error surfaces at once.
+
+    Not even when the reason matches the network keywords that other errors are retried on.
+    """
+    executor_replies.side_effect = [
+        client_failure_response(error),
+        http_action_response("{}"),
+    ]
+
+    with pytest.raises(ToolExceptionWithResponse) as raised:
+        await getattr(client, method_name)(**kwargs)
+
+    assert raised.value.server_error == error
+    executor_replies.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name, kwargs", UNSAFE_REQUESTS)
+async def test_client_failure_without_reason_is_not_retried_for_unsafe_requests(
+    client, executor_replies, method_name: str, kwargs: dict
+):
+    """Without a reason, an unsafe write returns the status 0 response at once, as before."""
+    executor_replies.side_effect = [
+        client_failure_response(""),
+        http_action_response("{}"),
+    ]
+
+    result = await getattr(client, method_name)(**kwargs, parse_json=False)
+
+    assert result.status_code == 0
+    executor_replies.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Command was interrupted by the user",
+        "The user aborted a request.",
+        "This operation was aborted",
+        "request aborted: context canceled",
+        "response body exceeded size limit (4194304 bytes)",
+        "request to https://gitlab.example.com/api/v4/test failed, reason: self signed certificate in certificate "
+        "chain",
+        "request to https://gitlab.example.com/api/v4/test failed, reason: unable to verify the first certificate",
+        "request to https://gitlab.example.com/api/v4/test failed, reason: Client network socket disconnected before "
+        "secure TLS connection was established",
+        "request to https://gitlab.example.com/api/v4/test failed, reason: getaddrinfo ENOTFOUND gitlab.example.com",
+        "request to https://gitlab.example.com/api/v4/test failed, reason: connect ECONNREFUSED 127.0.0.1:3128",
+        "fetch failed",
+        # A marker in the request URL, here "epipe", does not make a permanent failure transient.
+        "request to https://gitlab.example.com/api/v4/projects/acme%2Faws-codepipeline-demo failed, reason: "
+        "getaddrinfo ENOTFOUND gitlab.example.com",
+        "https://gitlab.example.com/api/v4/projects/acme%2Faws-codepipeline-demo",
+    ],
+)
+@pytest.mark.parametrize("method_name, kwargs", SAFE_REQUESTS)
+async def test_cancelled_or_permanent_client_failure_is_not_retried(
+    client, executor_replies, method_name: str, kwargs: dict, error: str
+):
+    """Only a failure a retry can fix is retried: not a cancellation, a misconfigured client or an unknown reason."""
+    executor_replies.side_effect = [
+        client_failure_response(error),
+        http_action_response("{}"),
+    ]
+
+    with pytest.raises(ToolExceptionWithResponse) as raised:
+        await getattr(client, method_name)(**kwargs)
+
+    assert raised.value.server_error == error
+    executor_replies.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_plain_text_reply_to_http_request_is_not_retried(
+    client, executor_replies
+):
+    """A plainTextResponse carries no status code, so its unset status 0 is not a request the executor got no
+    response for: it is not sent again."""
+    executor_replies.side_effect = [
+        plain_text_action_response('{"key": "value"}'),
+        http_action_response('{"key": "value"}'),
+    ]
+
+    await client.aget(path="/api/v4/test", parse_json=False)
+
+    executor_replies.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name, kwargs", SAFE_REQUESTS)
+async def test_client_failure_raises_with_reason_once_retries_are_exhausted(
+    client, executor_replies, method_name: str, kwargs: dict
+):
+    """Once the retry budget is spent, the executor's error is raised with its reason."""
+    executor_replies.return_value = client_failure_response(NETWORK_FAILURE)
+
+    with patch("duo_workflow_service.gitlab.executor_http_client.logger"):
+        with pytest.raises(ToolExceptionWithResponse) as raised:
+            await getattr(client, method_name)(**kwargs)
+
+    assert str(raised.value) == f"HTTP action error: {NETWORK_FAILURE}"
+    assert raised.value.server_error == NETWORK_FAILURE
+    assert executor_replies.call_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name, kwargs", SAFE_REQUESTS)
+async def test_client_failure_without_reason_returns_status_0_once_retries_are_exhausted(
+    client, executor_replies, method_name: str, kwargs: dict
+):
+    """Without a reason to raise, the last status 0 response is returned once the retry budget is spent."""
+    executor_replies.return_value = client_failure_response("")
+
+    with patch("duo_workflow_service.gitlab.executor_http_client.logger"):
+        result = await getattr(client, method_name)(**kwargs, parse_json=False)
+
+    assert result.status_code == 0
+    assert executor_replies.call_count == 4
+
+
+def test_client_failure_retry_log_omits_query_string():
+    """The message tenacity logs before a retry drops the query string from the URL the executor quotes."""
+    reason = "request to https://gitlab.com/api/v4/projects/1/issues?search=secret failed, reason: read ECONNRESET"
+
+    error = _ExecutorClientError(
+        ToolExceptionWithResponse(f"HTTP action error: {reason}", server_error=reason),
+        retryable=True,
+    )
+
+    assert str(error) == (
+        "HTTP action error: request to https://gitlab.com/api/v4/projects/1/issues failed, reason: read ECONNRESET"
+    )

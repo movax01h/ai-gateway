@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, Optional, Union
@@ -21,6 +22,7 @@ from tenacity.wait import wait_base
 
 from contract import contract_pb2
 from duo_workflow_service.executor.action import (
+    ToolExceptionWithResponse,
     _execute_action_and_get_action_response,
 )
 from duo_workflow_service.executor.outbox import ClientStreamClosedError, Outbox
@@ -85,14 +87,64 @@ _RETRY_WAIT_MAX_SECONDS = 27
 # these waits are driven by the header rather than by the ladder above.
 _RETRYABLE_STATUS_CODES = frozenset({401, 429})
 
-# Methods whose DWS-side timeout (ExecutorRequestTimeoutError) is retried.
+# Methods that are safe to send again after a failure that leaves it unknown
+# whether the request reached Rails.
 #
-# A timeout is the failure where the request most likely already reached
-# Rails: retrying a slow POST that creates an issue, note or MR would likely
-# create a duplicate. So only safe methods are retried on timeout; the rest
-# surface the timeout at once. Status responses (5xx, 401, 429) are still
-# retried for every method.
-_TIMEOUT_RETRYABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# A DWS-side timeout (ExecutorRequestTimeoutError) is the failure where the
+# request most likely already reached Rails: retrying a slow POST that creates
+# an issue, note or MR would likely create a duplicate. A request the executor
+# got no response for (see _ExecutorClientError) can have reached Rails too,
+# for example when the connection drops while the response is on its way. So
+# a timeout is retried only for safe methods. A request the executor got no
+# response for is retried for safe methods and for requests the caller marks
+# idempotent, and only when the executor gives a transient reason (see
+# _TRANSIENT_CLIENT_ERROR_MARKERS) or none. A timed-out idempotent request is
+# not retried: each attempt waits out the full timeout again, and a client
+# that never answers must not stall DWS. The rest surface at once. Status
+# responses (5xx, 401, 429) are still retried for every method.
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Substrings of an executor-reported request failure (`httpResponse.error`)
+# that a retry can fix, matched case-insensitively. The URL the reason quotes
+# is left out of the match, so a request path such as
+# ".../aws-codepipeline-demo" cannot match "epipe". Any other reason is
+# surfaced at once: a cancellation (which a retry would undo), Workhorse's
+# response size limit, and client misconfiguration such as a TLS or
+# certificate error, an unknown host (ENOTFOUND) or a refused connection to a
+# wrong proxy, which would otherwise stall every read for the whole retry
+# budget.
+#
+# The Node executor (gitlab-lsp) reports the fetch error's message. Under
+# node-fetch that is "request to <url> failed, reason: <Node system error>",
+# which carries the errno code; under Bun it is Bun's own wording. Its own
+# request timeout reads "Request to <url> timed out after <n> seconds".
+# Workhorse reports "request timed out". Native fetch's bare "fetch failed" is
+# deliberately not on the list: it is also the wording for permanent failures,
+# such as an unknown host or a TLS error, so such a failure surfaces at once.
+_TRANSIENT_CLIENT_ERROR_MARKERS = (
+    # Node system errors
+    "econnreset",
+    "etimedout",
+    "epipe",
+    "eai_again",
+    "enetunreach",
+    "ehostunreach",
+    "socket hang up",
+    # Bun's ECONNRESET
+    "the socket connection was closed unexpectedly",
+    # Go
+    "connection reset by peer",
+    "broken pipe",
+    "i/o timeout",
+    # The executor's and Workhorse's request timeouts
+    "timed out",
+)
+
+# A query string in a URL, which can carry user-supplied values.
+_URL_QUERY_STRING = re.compile(r"(https?://[^\s?#]*)[?#]\S*")
+
+# A whole URL, which an executor-reported reason quotes.
+_URL = re.compile(r"https?://\S+")
 
 # Network-error keywords that indicate a transient connectivity problem.
 _NETWORK_ERROR_KEYWORDS = (
@@ -137,7 +189,9 @@ class GitLabGraphQLError(Exception):
 
 
 class RetryableStatusError(Exception):
-    """Raised inside an attempt so :data:`retry_on_transient_error` retries a GitLab answer with a retryable status.
+    """Raised inside an attempt so :data:`retry_on_transient_error` retries a response with a retryable status.
+
+    The status is a GitLab answer's, or status 0 from an executor that got no response and gave no reason.
 
     Each caller converts it back after the last attempt: :meth:`ExecutorGitLabHttpClient._call` to a
     :class:`GitLabHttpResponse` with the status, :meth:`ExecutorGitLabHttpClient.graphql` to an :class:`Exception`,
@@ -154,6 +208,52 @@ class RetryableStatusError(Exception):
 def is_retryable_status(status_code: int) -> bool:
     """Whether a GitLab answer with ``status_code`` is worth another attempt: any 5xx, a 401 or a 429."""
     return status_code >= 500 or status_code in _RETRYABLE_STATUS_CODES
+
+
+def strip_url_query_strings(text: str) -> str:
+    """Remove the query string from every URL in ``text``, for logging.
+
+    The Node executor's error messages quote the full request URL.
+    """
+    return _URL_QUERY_STRING.sub(r"\1", text)
+
+
+class _ExecutorClientError(Exception):
+    """Raised internally for a request the executor got no response from GitLab for.
+
+    The executor reports such a failure, for example a dropped connection on the user's machine, as status code 0 with
+    the reason in ``httpResponse.error``, which ``_execute_action_and_get_action_response`` raises as a
+    :class:`ToolExceptionWithResponse`. Wrapping it means only ``retryable`` decides whether it is retried, not the
+    network keywords in its message. Like :class:`RetryableStatusError`, this exception never reaches callers:
+    :meth:`ExecutorGitLabHttpClient._call` raises the original error again.
+    """
+
+    def __init__(self, error: ToolExceptionWithResponse, retryable: bool) -> None:
+        # Logged by tenacity before each retry.
+        super().__init__(strip_url_query_strings(str(error)))
+        self.error = error
+        self.retryable = retryable
+
+
+def _may_retry_client_failure(method: str, idempotent: bool, reason: str) -> bool:
+    """Whether a request the executor got no response from GitLab for can be sent again.
+
+    Only a request that is safe to repeat may be retried, because the first attempt might already have reached GitLab,
+    and only for a reason a retry can fix. An executor that gives no reason leaves nothing to judge, so its failure is
+    retried.
+    """
+    if not (idempotent or method.upper() in _SAFE_METHODS):
+        return False
+
+    if not reason:
+        return True
+
+    # The request URL can contain a marker, so it is left out of the match.
+    reason_without_urls = _URL.sub("", reason).lower()
+
+    return any(
+        marker in reason_without_urls for marker in _TRANSIENT_CLIENT_ERROR_MARKERS
+    )
 
 
 class _RetryAfter:
@@ -281,6 +381,7 @@ def _is_retryable_error(exc: BaseException) -> bool:
 
     Retryable conditions:
     - DWS-side REST timeouts (``ExecutorRequestTimeoutError``), for safe methods only (GET, HEAD, OPTIONS)
+    - Requests the executor got no response for, if safe to repeat and transient (``_ExecutorClientError``)
     - Other timeout errors (asyncio.TimeoutError or messages containing "timed out")
     - Network connectivity errors (connection refused, reset, etc.)
     - Retryable HTTP statuses: 5xx, and 401 caused by database replica lag
@@ -293,15 +394,16 @@ def _is_retryable_error(exc: BaseException) -> bool:
     # Checked before the "timed out" message match below, which would retry it
     # regardless of method.
     if isinstance(exc, ExecutorRequestTimeoutError):
-        return exc.method.upper() in _TIMEOUT_RETRYABLE_METHODS
+        return exc.method.upper() in _SAFE_METHODS
+    if isinstance(exc, _ExecutorClientError):
+        return exc.retryable
     if isinstance(exc, (asyncio.TimeoutError, RetryableStatusError)):
         return True
     if isinstance(exc, Exception):
         message = str(exc).lower()
-        if "timed out" in message:
-            return True
-        if any(keyword in message for keyword in _NETWORK_ERROR_KEYWORDS):
-            return True
+        return "timed out" in message or any(
+            keyword in message for keyword in _NETWORK_ERROR_KEYWORDS
+        )
     return False
 
 
@@ -363,6 +465,7 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
         object_hook: Union[Callable, None] = None,
         timeout: Optional[float] = None,
         retry_transient_errors: bool = True,
+        idempotent: bool = False,
     ) -> Any:
         # Logged without the query string, which can carry user-supplied values.
         log_path = path.split("?", 1)[0]
@@ -393,7 +496,28 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
                     timeout_s=attempt_timeout,
                 )
                 raise ExecutorRequestTimeoutError(method, log_path, attempt_timeout)
+            except ToolExceptionWithResponse as error:
+                # The executor got no response from GitLab because of a dropped
+                # client-side connection.
+                raise _ExecutorClientError(
+                    error,
+                    retryable=_may_retry_client_failure(
+                        method, idempotent, error.server_error or ""
+                    ),
+                ) from error
             status_code = action_response.httpResponse.statusCode
+            if (
+                status_code == 0
+                and action_response.WhichOneof("response_type") == "httpResponse"
+                and _may_retry_client_failure(method, idempotent, "")
+            ):
+                # The same failure from an executor that gives no reason. The
+                # retry ladder returns it as a status 0 response once spent.
+                raise RetryableStatusError(
+                    status_code,
+                    action_response.httpResponse.body,
+                    action_response.httpResponse.headers,
+                )
             if is_retryable_status(status_code):
                 raise RetryableStatusError(
                     status_code,
@@ -419,6 +543,10 @@ class ExecutorGitLabHttpClient(GitlabHttpClient):
 
         try:
             return await request()
+        except _ExecutorClientError as exc:
+            # Not retried, or all retry attempts exhausted. Raise the
+            # executor's error, which carries its reason.
+            raise exc.error from None
         except RetryableStatusError as exc:
             # All retry attempts exhausted.  Return the last response as a
             # regular response so callers can inspect the status code, matching
