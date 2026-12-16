@@ -125,19 +125,16 @@ def truncation_notice(
     """The line that opens the summary when the reviewer saw only part of the change under review.
 
     Written here rather than by the reviewer, so it appears on every truncated review whatever the reviewer concluded.
+    It carries no percentage on purpose: the share of the review context kept is not the share of the diff reviewed.
     """
     if not isinstance(review_truncation, dict) or not review_truncation.get(
         "truncated"
     ):
         return None
 
-    lead = f"This {subject} was too large for a full review."
-    percent_shown = review_truncation.get("percent_shown")
-    if percent_shown is None:
-        return f"**{lead} This review does not cover all of the diff.**"
     return (
-        f"**{lead} This review covers about "
-        f"{max(1, round(percent_shown))}% of the diff.**"
+        f"**This {subject} is too large for a full review. "
+        f"Ask another reviewer to review this {subject}.**"
     )
 
 
