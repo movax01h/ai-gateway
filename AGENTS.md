@@ -2,6 +2,9 @@
 
 This file provides guidance to GitLab Duo when working with this repository.
 
+Before you commit or open an MR, read [Commit Guidelines](#commit-guidelines): commit messages and
+MR titles must be Conventional Commits, or `lint:commit` fails.
+
 ## Architectural Overview
 
 ### Project Structure
