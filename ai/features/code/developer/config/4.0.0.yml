@@ -104,14 +104,10 @@ prompts:
         parts:
           # Stable across sessions, so it is read from the prompt cache.
           - text: |
-              {% extends 'developer/common/system/1.0.0.jinja' %}
-              {% block tool_instructions %}
-              - Available CLI tools: glab (authenticated for this GitLab instance), git
-              - Use `glab` for GitLab operations (it's authenticated for this instance).
-              {%- endblock %}
+              {% extends 'developer/common/system/2.0.0.jinja' %}
           # Per session, below the cache breakpoint.
           - text: |
-              {% include 'developer/common/session_context/1.1.0.jinja' %}
+              {% include 'developer/common/session_context/2.0.0.jinja' %}
       message: |
         {%- if plan_enabled is not none -%}
         <context>

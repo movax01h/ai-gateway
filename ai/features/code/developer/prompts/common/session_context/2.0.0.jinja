@@ -1,0 +1,13 @@
+<env>
+  Today's date: {{ today }}
+  {%- if project_id %}
+  Checked-out project: {{ project_url }}{% if primary_branch %} (default branch: {{ primary_branch }}){% endif %}. It is your local workspace; your task may target any project on this GitLab instance.
+  {%- endif %}
+  {%- if agent_user_environment %}
+  Execution environment: {{ agent_user_environment }}
+  {%- endif %}
+</env>
+
+{% include 'rules/base/1.0.0.jinja' %}
+
+{% include 'workspace_agent_skills/base/1.0.0.jinja' %}

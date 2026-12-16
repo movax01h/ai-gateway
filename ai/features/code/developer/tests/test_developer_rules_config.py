@@ -1,9 +1,11 @@
 """The developer flows that opt in to rules render memory in its own section after AGENTS.md."""
 
+import re
 from pathlib import Path
 
 import pytest
 import yaml
+from jinja2 import ChoiceLoader, DictLoader
 
 from ai_gateway.prompts.base import jinja_env
 from ai_gateway.prompts.config.template import Template
@@ -63,15 +65,22 @@ def test_memory_renders_after_agents_md(version):
     assert rendered.index("</AGENTS.md>") < rendered.index("The session owner")
 
 
+def _reading_agents_dot_md(text: str):
+    """The same system text, with its session context reading AGENTS.md from `agents_dot_md` as before `rules`."""
+    match = re.search(r"developer/common/session_context/[\d.]+\.jinja", text)
+    assert match and jinja_env.loader
+    name = match.group(0)
+    source = jinja_env.loader.get_source(jinja_env, name)[0]
+    before = source.replace("rules/base/1.0.0.jinja", "agents_dot_md/base/1.0.0.jinja")
+    assert before != source
+    loader = ChoiceLoader([DictLoader({name: before}), jinja_env.loader])
+    return jinja_env.overlay(loader=loader).from_string(text)
+
+
 @pytest.mark.parametrize("version", _OPTED_IN)
 def test_without_memory_renders_as_before(version):
     session_context = jinja_env.from_string(_session_context(version))
-    # main renders the same prompt with session_context 1.0.0, which reads agents_dot_md.
-    on_main = _session_context(version).replace(
-        "session_context/1.1.0.jinja", "session_context/1.0.0.jinja"
-    )
-    assert on_main != _session_context(version)
-    before = jinja_env.from_string(on_main).render(
+    before = _reading_agents_dot_md(_session_context(version)).render(
         today="2026-12-14", agents_dot_md=_AGENTS_MD
     )
 
