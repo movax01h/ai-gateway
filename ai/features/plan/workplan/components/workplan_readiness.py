@@ -22,6 +22,10 @@ the flow also passes the reviser's answer and the review of its plan. The tool t
 `next_step` is "publish_revised" whatever the review says, so there is one revision. When the reviser returned no plan,
 the first plan keeps its score and `next_step` is "publish".
 
+A flow whose reviser can ask passes `reviser_can_ask`. When the reviser then answers `ask_question` with no plan, it
+posted questions, and `next_step` is "ask": the flow pauses there, and nothing is written. The result is otherwise
+the first plan's, so a flow without the input never gets "ask".
+
 The result does not carry the plan or its tracks: a tool result is sanitised, and the plan must reach GitLab as it was
 written. The flow has a write step for each plan, which reads it from the agent that wrote it, and `next_step` says
 which one runs. The revised plan is the one when it has text, see `has_revised_plan`: the step that publishes the
@@ -134,6 +138,10 @@ _READINESS_LEVELS = {
 _REVISE = "revise"
 _PUBLISH = "publish"
 _PUBLISH_REVISED = "publish_revised"
+_ASK = "ask"
+# The reviser's `decision` when it posted questions and stopped without a plan.
+_ASK_QUESTION = "ask_question"
+_ASKED = "The reviser asked about a point of the review. The run waits for the answers, and nothing is written yet."
 
 
 class _ReviewModel(BaseModel):
@@ -530,7 +538,8 @@ class WorkplanReadinessVerdictInput(BaseModel):
         description="The reviser's answer, on the second run of a flow that revises the plan once: `plan`, "
         "`announcement` and `tracks`. With a plan in it, that plan is the one scored, with "
         "`revised_scorer` and `revised_falsifier` as its review. Without a plan in it, the first plan keeps its "
-        'review. `next_step` is then "publish_revised" with a plan in it and "publish" without, never "revise".',
+        'review. `next_step` is then "publish_revised" with a plan in it and "publish" without, never "revise". '
+        'With `reviser_can_ask`, it is "ask" for an `ask_question` answer with no plan in it.',
     )
     revised_scorer: Any = Field(
         default=None,
@@ -539,6 +548,11 @@ class WorkplanReadinessVerdictInput(BaseModel):
     revised_falsifier: Any = Field(
         default=None,
         description="The falsifier's result for the revised plan, as `falsifier`.",
+    )
+    reviser_can_ask: bool = Field(
+        default=False,
+        description='True in a flow that can pause for the reviser\'s questions. `next_step` is then "ask" when the '
+        "reviser's answer is `ask_question` with no plan. Without it, such an answer publishes the first plan.",
     )
 
 
@@ -559,7 +573,8 @@ class WorkplanReadinessVerdict(DuoBaseTool):
         'gets the comment unchanged and no score. `next_step` is "revise" when a '
         "blocking point is left, and `revision_feedback` then lists every "
         "point of the review, for a flow that revises the plan. With the reviser's answer "
-        'it scores the revised plan and `next_step` is "publish_revised". It does not return '
+        'it scores the revised plan and `next_step` is "publish_revised". With `reviser_can_ask`, '
+        '`next_step` is "ask" when the reviser asked a question and returned no plan. It does not return '
         "the plan. A fixed line stands in for "
         "a missing comment. Fails when there is no plan. "
         "Deterministic, no LLM call and no request to GitLab."
@@ -575,6 +590,8 @@ class WorkplanReadinessVerdict(DuoBaseTool):
     ) -> Optional[str]:
         if not isinstance(tool_response, dict):
             return "Compute the readiness score of the Workplan"
+        if tool_response.get("next_step") == _ASK:
+            return "Wait for the answers to the questions about the Workplan"
         if tool_response.get("score") is None:
             return f"The Workplan is not scored. {tool_response.get('unscored')}"
         return (
@@ -592,14 +609,22 @@ class WorkplanReadinessVerdict(DuoBaseTool):
         revision: Any = None,
         revised_scorer: Any = None,
         revised_falsifier: Any = None,
+        reviser_can_ask: bool = False,
         **_kwargs: Any,
     ) -> Dict[str, Any]:
-        revised = isinstance(revision, dict) and has_revised_plan(revision.get("plan"))
+        answered = isinstance(revision, dict)
+        revised = answered and has_revised_plan(revision.get("plan"))
         if revised:
             plan, announcement = revision["plan"], revision.get("announcement")
             scorer, falsifier = revised_scorer, revised_falsifier
         # Which write step runs. The first plan is also the one when the reviser returned none.
         publish = _PUBLISH_REVISED if revised else _PUBLISH
+        # A plan wins over the decision: an answer that carries one is reviewed and published.
+        asked = answered and not revised and revision.get("decision") == _ASK_QUESTION
+        # No write step runs: the flow pauses, and the reviser answers again.
+        paused = (
+            {"next_step": _ASK, "text": _ASKED} if reviser_can_ask and asked else {}
+        )
 
         # The planner's schema does not require a plan, so a `plan_ready` answer can arrive without one.
         if not plan or not plan.strip():
@@ -614,7 +639,9 @@ class WorkplanReadinessVerdict(DuoBaseTool):
         if not isinstance(review, str):
             result = readiness_verdict(*review, plan, announcement, work_item_url or "")
             # One revision: a blocking point in the revised plan is published with it.
-            return result | ({} if revision is None else {"next_step": publish})
+            return (
+                result | ({} if revision is None else {"next_step": publish}) | paused
+            )
 
         # A score and feedback of None: the write step then sends neither to GitLab.
         return {
@@ -624,4 +651,4 @@ class WorkplanReadinessVerdict(DuoBaseTool):
             "unscored": review,
             # Nothing to revise against.
             "next_step": publish,
-        }
+        } | paused
