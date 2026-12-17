@@ -21,6 +21,7 @@ from duo_workflow_service.policies.tool_call_policy import (
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.filesystem import (
     DEFAULT_CONTEXT_EXCLUSIONS,
+    SEARCH_SKIPPED_PATHS_NOTE,
     _author_id,
     _format_no_matches_message,
     apply_client_path_policy_texts,
@@ -80,7 +81,7 @@ class GrepInput(BaseModel):
     )
 
 
-_GREP_GITIGNORE_SENTENCE = "in the given directory, respecting .gitignore rules."
+_GREP_DIRECTORY_SENTENCE = "in the given directory."
 _GREP_CLIENT_POLICY_SENTENCE = "in the given directory. `search_directory` may be absolute or relative to the workspace."
 
 
@@ -88,7 +89,8 @@ class Grep(DuoBaseTool):
     name: str = "grep"
     description: str = f"""Search code and text content within files across the codebase.
 
-    This tool searches, recursively, through all files {_GREP_GITIGNORE_SENTENCE}
+    This tool searches, recursively, through the files {_GREP_DIRECTORY_SENTENCE}
+    {SEARCH_SKIPPED_PATHS_NOTE}
 
     **Primary use cases:**
     Use this search tool for finding:
@@ -121,7 +123,7 @@ class Grep(DuoBaseTool):
     def _gate_client_path_policy_description(self) -> "Grep":
         apply_client_path_policy_texts(
             self,
-            (_GREP_GITIGNORE_SENTENCE, _GREP_CLIENT_POLICY_SENTENCE),
+            (_GREP_DIRECTORY_SENTENCE, _GREP_CLIENT_POLICY_SENTENCE),
             field_swaps={
                 "search_directory": (
                     "The relative path of directory in which to search.",

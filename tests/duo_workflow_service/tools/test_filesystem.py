@@ -28,6 +28,7 @@ from duo_workflow_service.tools.filesystem import (  # Mkdir,
     FILE_POLICY_NOTE,
     GITIGNORED_FILE_NOTE,
     IMAGE_READ_CAPABILITY,
+    SEARCH_SKIPPED_PATHS_NOTE,
     TRUSTED_ABSOLUTE_PATH_SEGMENTS,
     EditFile,
     EditFileInput,
@@ -3079,6 +3080,25 @@ class TestImageSupportGated:
         assert response[1]["type"] == "image"
 
 
+class TestGitignoreWording:
+    """The descriptions must hold for clients that gate on .gitignore and for those that do not."""
+
+    @pytest.mark.parametrize(
+        "tool_cls", [ReadFile, ReadFileChunked, ReadFiles, WriteFile, EditFile]
+    )
+    def test_file_tools_do_not_claim_gitignored_files_are_always_refused(
+        self, tool_cls
+    ):
+        description = tool_cls().description
+        assert "Some clients refuse files listed in .gitignore" in description
+        assert "Cannot access files listed in .gitignore" not in description
+
+    def test_find_files_does_not_claim_gitignore_is_always_respected(self):
+        description = FindFiles().description
+        assert SEARCH_SKIPPED_PATHS_NOTE in description
+        assert "respects .gitignore rules" not in description
+
+
 class TestClientOwnsPathPolicy:
     """DWS skips its path checks for a client declaring `file_access_policy`."""
 
@@ -3275,11 +3295,6 @@ class TestClientOwnsPathPolicy:
             FindFiles,
             "- A pattern with `/` is matched from the repository root, and `*` does not cross `/`.\n    - `**`",
             "Searches the workspace only. For other folders, use list_dir or grep with an absolute path.",
-        ),
-        (
-            FindFiles,
-            "Uses gitignore-style glob syntax and respects .gitignore rules:",
-            "Uses gitignore-style glob syntax:\n",
         ),
         (
             Mkdir,

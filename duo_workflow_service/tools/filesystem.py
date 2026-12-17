@@ -84,12 +84,25 @@ PATH_TRAVERSAL_PATTERNS = ("../", "..\\", "%2e%2e", "%252e%252e", "\u002e\u002e"
 # restrictions.  Kept in one place so all five tools stay in sync.
 GITIGNORED_FILE_NOTE = (
     "NOTE on file-access restrictions:\n"
-    "- Gitignored files: Cannot access files listed in .gitignore. If the file is not sensitive,\n"
-    "    you may fall back to `run_command` with a shell command (e.g. `cat <file>`).\n"
+    "- Gitignored files: Some clients refuse files listed in .gitignore, and the error then says\n"
+    "    the file is gitignored. Only then, and only if the file is not sensitive, you may fall back\n"
+    "    to `run_command` with a shell command (e.g. `cat <file>`).\n"
     "    Do NOT use `git rm --cached` as a workaround.\n"
     "- Secrets-denylisted files: Cannot access `.env`, `.env.*`, `.ssh/`, `.gnupg/`,\n"
     "    `Dockerfile.secrets`, or similar sensitive paths.\n"
     "- Do NOT attempt to access secrets-denylisted files via `run_command` or any other shell command workaround."
+)
+
+# What `grep` and `find_files` leave out differs by client. The Language Server from 10.7.0
+# (gitlab-lsp#2763) searches gitignored files. An older Language Server, one with the hidden
+# `--respect-gitignore` switch on, and the Go executor that CI flows used before GitLab moved
+# them to the Duo CLI skip them. Worded to hold for all of them.
+SEARCH_SKIPPED_PATHS_NOTE = (
+    "Depending on the client, the search may skip hidden files, common dependency and build output\n"
+    "    directories (such as `node_modules/` and `dist/`), paths listed in `.ignore` or `.rgignore`,\n"
+    "    and files ignored by .gitignore. If an expected file is missing from the results, check its\n"
+    "    directory with `list_dir`, or try `read_file` on its path: `list_dir` also hides gitignored\n"
+    "    files on clients that refuse them."
 )
 
 # Security denylist of sensitive directories and files that should not be accessed
@@ -1207,10 +1220,6 @@ class FindFilesInput(BaseModel):
 
 
 _FIND_FILES_ROOT_LINE = "- A pattern with `/` is matched from the repository root, and `*` does not cross `/`."
-_FIND_FILES_GITIGNORE_LINE = (
-    "Uses gitignore-style glob syntax and respects .gitignore rules:"
-)
-_FIND_FILES_CLIENT_POLICY_GITIGNORE_LINE = "Uses gitignore-style glob syntax:"
 _FIND_FILES_SCOPE_LINE = "\n    - Searches the workspace only. For other folders, use list_dir or grep with an absolute path."
 
 
@@ -1243,7 +1252,9 @@ class FindFiles(DuoBaseTool):
     - Searching text content within files (use grep instead)
     - Finding where functions/variables are used (use grep instead)
 
-    {_FIND_FILES_GITIGNORE_LINE}
+    {SEARCH_SKIPPED_PATHS_NOTE}
+
+    Uses gitignore-style glob syntax:
     - A pattern without `/` matches file names at any depth.
     - A pattern with `/` is matched from the repository root, and `*` does not cross `/`.
     - `**` matches any number of directories.
@@ -1255,7 +1266,6 @@ class FindFiles(DuoBaseTool):
         apply_client_path_policy_texts(
             self,
             (_FIND_FILES_ROOT_LINE, _FIND_FILES_ROOT_LINE + _FIND_FILES_SCOPE_LINE),
-            (_FIND_FILES_GITIGNORE_LINE, _FIND_FILES_CLIENT_POLICY_GITIGNORE_LINE),
         )
         return self
 
