@@ -7,7 +7,9 @@
     1.1.0 question partials. It asks about a point of the review, blocking or
     not, that it can't settle from the work item, its comments or the code,
     or whose answer changes what gets built. It then returns ``ask_question``
-    and no plan. It still runs only when a point blocks.
+    and no plan. It still runs only when a point blocks. The partials have
+    no stage conditionals, so its prompt ends with the planner's "This
+    stage" section, and it binds no ``stage``.
 -   The reviser's router is unchanged: an answer without a plan goes to the
     verdict. The verdict binds ``reviser_can_ask`` and answers ``ask`` for such
     an answer, which routes to the new ``revise_gate``. The gate sends the
@@ -235,15 +237,16 @@ class TestWorkplanV210Reviser:
 
         assert _components()["re_planner"] == {
             **before,
-            "inputs": [*before["inputs"], STAGE],
             "toolset": [*before["toolset"], COMMENT_TOOL],
         }
 
-    def test_it_asks_with_the_tools_and_the_stage_of_the_planner(self):
+    def test_it_asks_with_the_tools_of_the_planner_but_binds_no_stage(self):
         components = _components()
 
         assert components["re_planner"]["toolset"] == components["planner"]["toolset"]
+        # Only `requesting_context` reads the stage, and the reviser does not include it.
         assert STAGE in components["planner"]["inputs"]
+        assert STAGE not in components["re_planner"]["inputs"]
 
     def test_it_returns_the_planners_schema_which_has_the_question_decision(self):
         components = _components()
@@ -312,7 +315,6 @@ class TestWorkplanV210Reviser:
         rendered = " ".join(
             jinja2_formatter(
                 _system(REVISER_PROMPT),
-                stage="planner",
                 workspace_agent_skills=None,
                 has_workspace_agents=False,
             ).split()
@@ -340,7 +342,6 @@ class TestWorkplanV210Reviser:
         rendered = " ".join(
             jinja2_formatter(
                 _system(REVISER_PROMPT),
-                stage="planner",
                 workspace_agent_skills=None,
                 has_workspace_agents=False,
             ).split()
@@ -383,7 +384,6 @@ class TestWorkplanV210Reviser:
     def test_its_prompt_renders_the_question_format_for_the_planning_stage(self):
         rendered = jinja2_formatter(
             _system(REVISER_PROMPT),
-            stage="planner",
             workspace_agent_skills=None,
             has_workspace_agents=False,
         )
@@ -392,6 +392,16 @@ class TestWorkplanV210Reviser:
         assert "decision: ask_question" in rendered
         # The research stage's decision.
         assert "needs_input" not in rendered
+
+    def test_its_prompt_ends_with_the_terms_of_the_planning_stage(self):
+        # The question partials have no stage conditionals: they point at this section. The reviser asks as the
+        # planner does, so it names the planner's terms.
+        _, closing = _system(REVISER_PROMPT).split("\n## This stage\n")
+        _, planner_closing = _system("workplan_planner_prompt").split(
+            "\n## This stage\n"
+        )
+
+        assert closing == planner_closing
 
     def test_its_prompt_still_has_the_rules_of_the_planner_for_the_plan(self):
         planner = _system("workplan_planner_prompt")
@@ -430,7 +440,7 @@ class TestWorkplanV210Reviser:
         read -= AgentComponentBase._RUNTIME_INJECTED_VARS | optional
         # pylint: enable=protected-access
 
-        assert "stage" in bound
+        assert "stage" not in bound
         assert read == bound
 
 
