@@ -78,6 +78,7 @@ USE_CASES_MODELS_MAP = {
         KindGitLabModel.CLAUDE_4_5_SONNET,
         KindGitLabModel.CLAUDE_4_5_SONNET_VERTEX,
         KindGitLabModel.CLAUDE_5_5_SONNET,
+        KindGitLabModel.CLAUDE_5_5_SONNET_BEDROCK,
         KindGitLabModel.CLAUDE_5_5_SONNET_VERTEX,
     },
     KindUseCase.CODE_GENERATIONS: {

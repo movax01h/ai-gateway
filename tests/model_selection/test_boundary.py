@@ -585,11 +585,11 @@ class TestReroute:
     def test_runs_the_first_allowed_variant_in_the_feature_list(self, config, boundary):
         served = route_named_model(config.get_model(SONNET), "code_completions")
 
-        # claude_sonnet_5_5_bedrock is not selectable for code_completions; the Vertex variant is.
-        assert served.gitlab_identifier == SONNET_VERTEX
+        # code_completions lists Bedrock before Vertex in selectable_models, unlike catalog order.
+        assert served.gitlab_identifier == SONNET_BEDROCK
         assert model_boundary_reroute_ctx.get() == BoundaryReroute(
             requested_model=SONNET,
-            served_model=SONNET_VERTEX,
+            served_model=SONNET_BEDROCK,
             set_by="acme",
             policy_version=7,
         )
@@ -607,7 +607,7 @@ class TestReroute:
                 "model_boundary_set_by": "acme",
                 "model_boundary_policy_version": 7,
                 "model_boundary_requested_model": SONNET,
-                "model_boundary_served_model": SONNET_VERTEX,
+                "model_boundary_served_model": SONNET_BEDROCK,
             }
         ]
 
@@ -644,7 +644,7 @@ class TestReroute:
             route_named_model(
                 config.get_model(SONNET), "code_completions"
             ).gitlab_identifier
-            == SONNET_VERTEX
+            == SONNET_BEDROCK
         )
 
     def test_never_serves_a_restricted_variant(self, config, boundary):
@@ -672,7 +672,7 @@ class TestReroute:
                 config,
                 "paid_credit_models_for",
                 side_effect=lambda identifiers=(), models=(): [
-                    i for i in identifiers if i == SONNET_VERTEX
+                    i for i in identifiers if i in (SONNET_VERTEX, SONNET_BEDROCK)
                 ],
             ):
                 with pytest.raises(ModelBoundaryRefusal) as error:
@@ -734,9 +734,9 @@ class TestReroute:
             )
         )
 
-        # The Bedrock variant is left, but code_completions can't serve it.
+        # The Bedrock variant is left, but review_merge_request_dap can't serve it.
         with pytest.raises(ModelBoundaryRefusal) as error:
-            route_named_model(config.get_model(SONNET), "code_completions")
+            route_named_model(config.get_model(SONNET), "review_merge_request_dap")
 
         assert _fields(error.value) == (
             "boundary.provider",
