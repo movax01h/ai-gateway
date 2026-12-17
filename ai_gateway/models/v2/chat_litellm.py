@@ -31,6 +31,7 @@ from ai_gateway.models.v2._model_compat import (
     supports_assistant_prefill,
 )
 from ai_gateway.models.v2.litellm_model_registry import (
+    CONVERSE_REASONING_EFFORT_BLOCK_FLAG,
     register_builtin_models,
     register_external_models,
     register_fireworks_models,
@@ -97,6 +98,30 @@ def _litellm_maps_reasoning_effort(
         )
         return False
     return "reasoning_effort" in (supported or [])
+
+
+def _takes_converse_reasoning_block(
+    model: Optional[str], custom_llm_provider: Optional[str]
+) -> bool:
+    """Whether Bedrock Converse takes this model's effort as `reasoning.effort`."""
+    if custom_llm_provider != "bedrock" or not model:
+        return False
+    # LiteLLM keys a Bedrock entry without the provider prefix.
+    entry = litellm.model_cost.get(model.removeprefix("bedrock/")) or {}
+    return bool(entry.get(CONVERSE_REASONING_EFFORT_BLOCK_FLAG))
+
+
+def _send_converse_reasoning_block(kwargs: Dict[str, Any]) -> None:
+    """Send `reasoning_effort` as `reasoning.effort` to a model that Bedrock Converse reads it from.
+
+    The pinned LiteLLM only sends that shape for OpenAI GPT and turns the effort of any other such model into
+    Anthropic `thinking`. Remove with `_ERGO_1_0_BEDROCK_METADATA`, once LiteLLM ships the model:
+    https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/issues/4332
+    """
+    if kwargs.get("reasoning_effort") and _takes_converse_reasoning_block(
+        kwargs.get("model"), kwargs.get("custom_llm_provider")
+    ):
+        kwargs["reasoning"] = {"effort": kwargs.pop("reasoning_effort")}
 
 
 def _drop_unsupported_web_search(kwargs: Dict[str, Any]) -> None:
@@ -484,6 +509,7 @@ class ChatLiteLLM(_LChatLiteLLM):
         _force_gpt_5_max_completion_tokens(kwargs)
         _remove_deprecated_temperature_parameters(kwargs)
         _drop_temperature_for_claude_reasoning_effort(kwargs)
+        _send_converse_reasoning_block(kwargs)
         _rewrite_trailing_assistant_prefill(kwargs)
         inject_user_identity_header(kwargs, self.user_id_header)
         _drop_unsupported_web_search(kwargs)

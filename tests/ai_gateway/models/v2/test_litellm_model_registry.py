@@ -180,6 +180,10 @@ class TestErgo10BedrockMetadata:
         assert registered[model_name]["supports_vision"] is False
         assert registered[model_name]["max_input_tokens"] == 1_000_000
         assert registered[model_name]["max_output_tokens"] == 131_072
+        assert (
+            registered[model_name]["supports_bedrock_converse_reasoning_effort_block"]
+            is True
+        )
 
     def test_routed_to_converse(self, mock_register) -> None:
         """Ergo goes to Converse, not to InvokeModel, which is what LiteLLM picks for an unlisted Bedrock model."""
@@ -604,6 +608,35 @@ class TestRegisterFireworksModels:
         assert entry["supports_tool_choice"] is True
         assert entry["max_input_tokens"] == 200_000
         assert entry["max_output_tokens"] == 8_192
+
+    def test_declared_effort_levels_let_reasoning_effort_through(
+        self, fireworks_chat_definition: ChatLiteLLMDefinition
+    ) -> None:
+        """LiteLLM rejects `reasoning_effort` for a Fireworks model it does not know to reason.
+
+        A prompt binds the effort per call, and the pinned LiteLLM does not ship Kimi K3.1 Pro.
+        """
+        model = fireworks_chat_definition.params.model
+        definition = fireworks_chat_definition.model_copy(
+            update={"effort_levels": ["low", "high", "max"]}
+        )
+
+        with patch.dict(litellm.model_cost):
+            register_fireworks_models({"plain": fireworks_chat_definition})
+            without_levels = litellm.get_supported_openai_params(
+                model=model, custom_llm_provider="fireworks_ai"
+            )
+            del litellm.model_cost[f"fireworks_ai/{model}"]
+
+            register_fireworks_models({"effort": definition})
+            with_levels = litellm.get_supported_openai_params(
+                model=model, custom_llm_provider="fireworks_ai"
+            )
+            entry = litellm.model_cost[f"fireworks_ai/{model}"]
+
+        assert "reasoning_effort" not in (without_levels or [])
+        assert "reasoning_effort" in (with_levels or [])
+        assert entry["reasoning_effort_levels"] == ["low", "high", "max"]
 
     def test_registers_both_model_and_identifier_keys(self, mock_register) -> None:
         """Router-style entries register both the model name and the identifier."""

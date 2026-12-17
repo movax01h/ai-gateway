@@ -38,6 +38,7 @@ from ai_gateway.models.v2.chat_litellm import (
     _remember_temperature_rejecting_model,
     _remove_deprecated_temperature_parameters,
     _rewrite_trailing_assistant_prefill,
+    _send_converse_reasoning_block,
     litellm_supports_native_web_search,
 )
 from ai_gateway.vendor.langchain_litellm.litellm import ChatLiteLLM as _LChatLiteLLM
@@ -2845,6 +2846,70 @@ class TestReasoningEffort:
 
         assert model.model_kwargs["reasoning_effort"] == "xhigh"
         assert "allowed_openai_params" not in model.model_kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level", ["low", "max"])
+    @pytest.mark.parametrize("bound_per_call", [True, False])
+    async def test_ergo_effort_becomes_the_converse_reasoning_block(
+        self, level: str, bound_per_call: bool
+    ):
+        """A prompt binds the effort per call, and the class also takes it as a field.
+
+        The pinned litellm would send either as Anthropic `thinking`.
+        """
+        model = ChatLiteLLM(
+            model="bedrock/global.amazon.ergo-1.0",
+            custom_llm_provider="bedrock",
+            reasoning_effort=None if bound_per_call else level,
+        )
+        chat = model.bind(reasoning_effort=level) if bound_per_call else model
+
+        with patch.object(
+            _LChatLiteLLM,
+            "acompletion_with_retry",
+            new=AsyncMock(return_value=TestNonStreamedModelName._response()),
+        ) as super_call:
+            await chat.ainvoke("hi")
+
+        sent = super_call.call_args.kwargs
+        assert sent["reasoning"] == {"effort": level}
+        assert "reasoning_effort" not in sent
+
+    def test_other_bedrock_models_keep_reasoning_effort(self):
+        kwargs = {
+            "model": "bedrock/global.anthropic.claude-sonnet-5-5",
+            "custom_llm_provider": "bedrock",
+            "reasoning_effort": "high",
+        }
+
+        _send_converse_reasoning_block(kwargs)
+
+        assert kwargs["reasoning_effort"] == "high"
+        assert "reasoning" not in kwargs
+
+    def test_ergo_effort_reaches_converse_as_reasoning_effort(self):
+        kwargs = {
+            "model": "bedrock/global.amazon.ergo-1.0",
+            "custom_llm_provider": "bedrock",
+            "reasoning_effort": "low",
+        }
+        _send_converse_reasoning_block(kwargs)
+        optional_params = litellm.utils.get_optional_params(
+            model="global.amazon.ergo-1.0",
+            custom_llm_provider="bedrock",
+            reasoning=kwargs["reasoning"],
+        )
+        request = litellm.AmazonConverseConfig()._transform_request(
+            model="global.amazon.ergo-1.0",
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )
+
+        fields = request["additionalModelRequestFields"]
+        assert fields["reasoning"] == {"effort": "low"}
+        assert "thinking" not in fields
 
     def test_allows_param_through_when_litellm_cannot_resolve_the_model(self):
         _litellm_maps_reasoning_effort.cache_clear()

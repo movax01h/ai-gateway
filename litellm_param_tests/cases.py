@@ -107,6 +107,7 @@ class Entry:
         str | None
     )  # custom_llm_provider from models.yml. None means a self-hosted family.
     model: str | None  # params.model from models.yml
+    effort_levels: tuple[str, ...] = ()  # effort_levels from models.yml
 
 
 def load_entries() -> list[Entry]:
@@ -131,6 +132,7 @@ def load_entries() -> list[Entry]:
                 kind=kind,
                 provider=getattr(params, "custom_llm_provider", None),
                 model=getattr(params, "model", None),
+                effort_levels=tuple(definition.effort_levels),
             )
         )
     return sorted(entries, key=lambda entry: entry.ident)
@@ -239,3 +241,25 @@ async def run_case(harness: Any, entry: Entry, pset: ParamSet) -> Any:
         return await prompt.bound.last.bind(**pset.bind).ainvoke([HumanMessage("hi")])
 
     return await prompt.ainvoke({})
+
+
+async def run_effort_case(harness: Any, entry: Entry, effort: str) -> Any:
+    """Send one request with the effort a user picked, which the prompt binds as `reasoning_effort`."""
+    metadata = metadata_for(entry, harness.managed_config)
+    metadata.effort = effort
+    prompt = harness.managed_registry.get(
+        PROMPT_ID[CHAT], "^1.0.0", model_metadata=metadata
+    )
+    return await prompt.ainvoke({})
+
+
+def sent_effort(body: Any) -> str | None:
+    """Return the effort level a request body carries, in any shape a provider reads it from."""
+    if not isinstance(body, dict):
+        return None
+    fields = {**body, **body.get("additionalModelRequestFields", {})}
+    return (
+        fields.get("reasoning_effort")
+        or (fields.get("reasoning") or {}).get("effort")
+        or (fields.get("output_config") or {}).get("effort")
+    )

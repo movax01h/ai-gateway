@@ -760,6 +760,10 @@ Model configuration in `ai_gateway/model_selection/models.yml`:
 - Defines available models per feature and deployment type
 - Unit primitives in `unit_primitives.yml`
 - Validate with: `poetry run validate-model-selection-config`
+- **Effort levels on a new model**: check the provider's effort control on the API path the gateway calls (Bedrock
+  Converse and the OpenAI-compatible API can differ), declare the accepted levels in `effort_levels`, and test the
+  model picker with the `duo_chat_effort_selection` feature flag on. A model with no levels shows "This model has a
+  single effort level."
 
 ### Deployment Environments
 

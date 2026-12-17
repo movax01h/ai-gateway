@@ -1,7 +1,8 @@
 """Check that litellm accepts the parameters our code sends, for every litellm entry in models.yml.
 
-A case fails when litellm raises, when the request goes somewhere unexpected, or when something tries to open a real
-connection. A pass proves litellm accepts the parameters. It does not prove the provider does.
+A case fails when litellm raises, when the request goes somewhere unexpected, when a picked effort level is missing from
+the request body, or when something tries to open a real connection. A pass proves litellm accepts the parameters. It
+does not prove the provider does.
 """
 
 import json
@@ -17,6 +18,23 @@ pytestmark = pytest.mark.asyncio
 
 ENTRIES = cases.load_entries()
 _CASE_TIMEOUT_SECONDS = 30
+
+
+def _effort_matrix() -> list:
+    params = []
+    for entry in ENTRIES:
+        for effort in entry.effort_levels:
+            marks = []
+            if entry.ident in cases.SKIPS:
+                marks.append(
+                    pytest.mark.skip(
+                        reason=f"{entry.ident}: {cases.SKIPS[entry.ident]}"
+                    )
+                )
+            params.append(
+                pytest.param(entry, effort, id=f"{entry.ident}-{effort}", marks=marks)
+            )
+    return params
 
 
 def _matrix() -> list:
@@ -70,6 +88,29 @@ async def test_litellm_accepts_parameters(harness, net, entry, pset):
     sent = [f"{call.method} {call.url}" for call in net.calls]
     assert net.matching(method, host, path), (
         f"{label}: expected {method} {host} {path}, litellm sent {sent}"
+    )
+
+
+@pytest.mark.parametrize("entry,effort", _effort_matrix())
+async def test_litellm_accepts_every_declared_effort_level(harness, net, entry, effort):
+    label = f"model={entry.ident} effort={effort}"
+
+    try:
+        await fakenet.run_guarded(
+            cases.run_effort_case(harness, entry, effort), net, _CASE_TIMEOUT_SECONDS
+        )
+    except (fakenet.OutboundConnectionBlocked, Exception) as error:  # pylint: disable=broad-exception-caught
+        pytest.fail(f"{label}: {type(error).__name__}: {error}")
+
+    method, host, path = cases.expected_route(entry)
+    sent = net.matching(method, host, path)
+    assert sent, (
+        f"{label}: expected {method} {host} {path}, litellm sent "
+        f"{[f'{call.method} {call.url}' for call in net.calls]}"
+    )
+    # litellm can accept an effort and then drop it or send another shape, as it did for Ergo (#4369).
+    assert [cases.sent_effort(call.body) for call in sent] == [effort] * len(sent), (
+        f"{label}: the effort is missing from the request body {[call.body for call in sent]}"
     )
 
 
