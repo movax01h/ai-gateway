@@ -62,8 +62,8 @@ Usage::
 """
 
 import copy
+import json
 import re
-from functools import partial
 from typing import Any, Callable, List, Optional
 
 import structlog
@@ -202,6 +202,36 @@ def _redact_keyword_match(
     )
 
 
+# A JSON escape: a backslash and the character after it. Read left to right, so ``\\n`` is an escaped backslash
+# and an ``n``, not a line break.
+_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _is_json_whitespace(gap: str) -> bool:
+    """Whether ``gap``, a piece of JSON text, decodes to nothing but whitespace.
+
+    A last backslash is the one that escapes a ``"`` opening the value, so it is dropped first. Text that does not
+    decode is not whitespace.
+    """
+    try:
+        return not json.loads(f'"{gap.removesuffix(chr(92))}"', strict=False).strip()
+    except ValueError:
+        return False
+
+
+# What the ``=`` and ``=>`` patterns allow between the keyword and the quote, read across real line breaks.
+_OPERATOR_GAP = re.compile(r"\w*[\]'\"]{0,2}\s*(?:={1,3}|!==?|=>)\s*")
+
+
+def _decodes_to_operator_gap(gap: str) -> bool:
+    """Whether ``gap``, a piece of JSON text, decodes to what ``_OPERATOR_GAP`` allows."""
+    try:
+        decoded = json.loads(f'"{gap.removesuffix(chr(92))}"', strict=False)
+    except ValueError:
+        return False
+    return bool(_OPERATOR_GAP.fullmatch(decoded))
+
+
 def _redact_keyword_assignments(detector: KeywordDetector, text: str) -> str:
     """Redact the captured value of each keyword-assignment match in place.
 
@@ -210,7 +240,7 @@ def _redact_keyword_assignments(detector: KeywordDetector, text: str) -> str:
     The denylist patterns are applied directly instead, which both keeps the
     replacement local to the match and reaches every assignment.
 
-    Each pattern is applied in one ``Pattern.sub`` pass.  Rewriting the whole
+    Each pattern is applied in one pass over the text.  Rewriting the whole
     text once per match instead costs time quadratic in the number of matches,
     which stalled the event loop for tens of seconds on a multi-megabyte log.
 
@@ -224,15 +254,36 @@ def _redact_keyword_assignments(detector: KeywordDetector, text: str) -> str:
     regex-based detectors, which match them wherever they appear.
     """
     for pattern, group_number in QUOTES_REQUIRED_DENYLIST_REGEX_TO_GROUP.items():
-        text = pattern.sub(
-            partial(
-                _redact_keyword_match,
-                group_number=group_number,
-                detector=detector,
-                text=text,
-            ),
-            text,
-        )
+        pieces, position = [], 0
+        while match := pattern.search(text, position):
+            # In JSON text a line break is the two characters ``\n``, which the patterns do not see as whitespace.
+            # As with a real line break, a keyword belongs to the value only if nothing but whitespace lies
+            # between the first break and the opening quote, or only an assignment operator lies between the
+            # keyword and the quote. If not, search again from just after the keyword, as an assignment may start
+            # at a later keyword.
+            quote = max(match.start(group_number) - 1, 0)
+            cut = next(
+                (
+                    escape.start()
+                    for escape in _ESCAPE.finditer(text, match.start(), quote)
+                    if escape.group(1) == "n"
+                ),
+                -1,
+            )
+            if (
+                cut == -1
+                or _is_json_whitespace(text[cut + 2 : quote])
+                or _decodes_to_operator_gap(text[match.end(1) : quote])
+            ):
+                pieces.append(text[position : match.start()])
+                pieces.append(
+                    _redact_keyword_match(match, group_number, detector, text)
+                )
+                position = match.end()
+            else:
+                pieces.append(text[position : match.end(1)])
+                position = match.end(1)
+        text = "".join(pieces) + text[position:]
 
     return text
 

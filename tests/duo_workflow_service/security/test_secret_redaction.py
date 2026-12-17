@@ -192,6 +192,93 @@ class TestKeywordAssignmentRedaction:
         text = "The password policy requires 12 characters."
         assert redact_secrets(text, tool_name="test") == text
 
+    @pytest.mark.parametrize(
+        "payload,expected",
+        [
+            (
+                {
+                    "description": "- `deploy`: high for production and secrets.\n"
+                    "- `api`: the proto and the client.\n"
+                    "- `examples/`; high for release rules."
+                },
+                None,
+            ),
+            (
+                {"description": "a\nb", "password": "hunter2\n"},
+                {"description": "a\nb", "password": REDACTED_PLACEHOLDER},
+            ),
+            (
+                {"sql": "ALTER ROLE app_secret\nPASSWORD 'hunter2';"},
+                {"sql": f"ALTER ROLE app_secret\nPASSWORD '{REDACTED_PLACEHOLDER}';"},
+            ),
+            (
+                {"sql": "ALTER USER app WITH PASSWORD\n  'hunter2';"},
+                {"sql": f"ALTER USER app WITH PASSWORD\n  '{REDACTED_PLACEHOLDER}';"},
+            ),
+            (
+                {"sql": "ALTER USER app WITH PASSWORD\r\n\t'hunter2';"},
+                {"sql": f"ALTER USER app WITH PASSWORD\r\n\t'{REDACTED_PLACEHOLDER}';"},
+            ),
+            ({"c": "secret.\n---\n  `x`;"}, None),
+            (
+                {"sql": "secret\n= 'hunter2';"},
+                {"sql": f"secret\n= '{REDACTED_PLACEHOLDER}';"},
+            ),
+            ({"c": "secret.\n= `x`;"}, None),
+            (
+                {"cfg": "secrets.password\n= 'hunter2';"},
+                {"cfg": f"secrets.password\n= '{REDACTED_PLACEHOLDER}';"},
+            ),
+            (
+                {"sql": "ALTER USER app WITH PASSWORD\n\f\u00a0'hunter2';"},
+                {
+                    "sql": "ALTER USER app WITH PASSWORD\n\f\u00a0"
+                    f"'{REDACTED_PLACEHOLDER}';"
+                },
+            ),
+            (
+                {"cmd": "set secret=C:\\new 'hunter2';"},
+                {"cmd": f"set secret=C:\\new '{REDACTED_PLACEHOLDER}';"},
+            ),
+            (
+                {"c": "the secret.\n- `cfg` and secret.\nPASSWORD `hunter2`;"},
+                {
+                    "c": "the secret.\n- `cfg` and secret.\n"
+                    f"PASSWORD `{REDACTED_PLACEHOLDER}`;"
+                },
+            ),
+        ],
+    )
+    def test_escaped_line_break_in_json_text(self, payload, expected):
+        """A keyword must not pair with a value on a later line; an assignment on that line is still redacted."""
+        result = redact_secrets(json.dumps(payload), tool_name="test")
+        assert json.loads(result) == (expected or payload)
+
+    def test_escaped_double_quote_after_escaped_line_break_redacted(self):
+        """The backslash that escapes the opening quote is not text between the break and the value.
+
+        The value group takes the backslash before the closing quote with it, as on ``main``, so the result is not
+        parsed as JSON here.
+        """
+        result = redact_secrets(
+            json.dumps({"c": 'password=\n"hunter2";'}), tool_name="test"
+        )
+        assert "hunter2" not in result
+
+    def test_text_after_escaped_line_break_that_does_not_decode_is_not_whitespace(
+        self,
+    ):
+        """``\\x`` is no JSON escape, so the keyword is left alone as it is before any other text."""
+        text = "the secret.\\n\\x `api`; high"
+        assert redact_secrets(text, tool_name="test") == text
+
+    def test_nested_matches_across_escaped_line_breaks_do_not_recurse(self):
+        """Each level's value holds the next keyword and an escaped line break."""
+        text = "x"
+        for _ in range(2000):
+            text = "secret\\n- `" + text + "`;"
+        assert redact_secrets(text, tool_name="test") == text
+
     def test_structured_secret_in_path_still_redacted(self):
         """Regex detectors still redact real tokens wherever they appear.
 
