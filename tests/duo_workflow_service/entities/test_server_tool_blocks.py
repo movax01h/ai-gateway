@@ -1,4 +1,5 @@
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 from structlog.testing import capture_logs
 
 from duo_workflow_service.entities.server_tool_blocks import (
@@ -10,6 +11,7 @@ from duo_workflow_service.entities.server_tool_blocks import (
     _is_anthropic_server_tool_result_block,
     _is_anthropic_server_tool_use_block,
     _on_denylist,
+    discarded_server_tool_cards,
     fetched_urls,
     native_web_call,
     split_content_around_server_tools,
@@ -729,3 +731,68 @@ def test_segments_skip_the_note_without_a_message_id(deny_web_search):
 )
 def test_blocked_pages_note(urls, expected):
     assert _blocked_pages_note(urls) == expected
+
+
+_SEARCH_CALL = {
+    "type": "server_tool_use",
+    "id": "srvtu_1",
+    "name": "web_search",
+    "input": {"query": "gitlab duo"},
+}
+_SEARCH_RESULT = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtu_1",
+    "content": [{"type": "web_search_result", "url": "https://x", "title": "X"}],
+}
+
+
+def test_discarded_response_gets_a_card_per_call_cancelled_without_a_result():
+    unanswered = {**_SEARCH_CALL, "id": "srvtu_2"}
+    discarded = AIMessage(
+        content=[
+            _SEARCH_CALL,
+            _SEARCH_RESULT,
+            {"type": "text", "text": "Cut o"},
+            unanswered,
+        ]
+    )
+
+    answered_card, cancelled_card = discarded_server_tool_cards(
+        discarded, component_name="agent"
+    )
+
+    assert answered_card["message_id"] == "srvtu_1"
+    assert answered_card["status"] == ToolStatus.SUCCESS
+    assert answered_card["component_name"] == "agent"
+    assert answered_card["tool_info"]["sources"] == [{"title": "X", "url": "https://x"}]
+    assert cancelled_card["message_id"] == "srvtu_2"
+    assert cancelled_card["status"] == ToolStatus.CANCELLED
+    assert not discarded_server_tool_cards(HumanMessage(content="Hi"))
+    assert not discarded_server_tool_cards(AIMessage(content="Here it is."))
+
+
+@pytest.mark.parametrize(
+    ("call_block", "settled", "expected"),
+    [
+        pytest.param(_SEARCH_CALL, False, ToolStatus.SUCCESS, id="result"),
+        pytest.param(_SEARCH_CALL, True, ToolStatus.SUCCESS, id="result-settled"),
+        pytest.param(
+            {**_SEARCH_CALL, "id": "srvtu_2"},
+            False,
+            ToolStatus.PENDING,
+            id="no-result-streaming",
+        ),
+        pytest.param(
+            {**_SEARCH_CALL, "id": "srvtu_2"},
+            True,
+            ToolStatus.CANCELLED,
+            id="no-result-settled",
+        ),
+    ],
+)
+def test_search_card_status(call_block, settled, expected):
+    results = ServerToolResults([_SEARCH_CALL, _SEARCH_RESULT])
+
+    card = results.build_ui_chat_log(call_block, settled=settled)
+
+    assert card["status"] == expected

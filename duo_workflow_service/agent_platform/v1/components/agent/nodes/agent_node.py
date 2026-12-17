@@ -67,6 +67,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogWriterAgentTools,
     build_server_tool_ui_entries,
     final_answer_ui_entries_key,
+    log_discarded_server_tool_turn,
     log_server_tool_turn,
     serialize_server_tool_ui_entries,
 )
@@ -459,6 +460,38 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         ):
             return
         self._log_reasoning_text(self._extract_text(completion), completion.id)
+
+    def _history_for_retry(
+        self,
+        history: Sequence[BaseMessage],
+        completion: AIMessage,
+        *corrections: BaseMessage,
+    ) -> list[BaseMessage]:
+        """The history to call the model again with, after a completion that is not kept as the response.
+
+        The cards of the server-tool results the completion holds are logged first, from the completion as the model
+        sent it: the copy the history stores no longer holds those results.
+        """
+        return self._history_with_stored_completion(
+            history, completion, to_history(completion), *corrections
+        )
+
+    def _history_with_stored_completion(
+        self,
+        history: Sequence[BaseMessage],
+        completion: AIMessage,
+        *stored_completion_and_corrections: BaseMessage,
+    ) -> list[BaseMessage]:
+        """As :meth:`_history_for_retry`, for a caller that holds the stored copy of the completion already."""
+        if self._ui_history is not None:
+            log_discarded_server_tool_turn(
+                self._ui_history,
+                completion,
+                component_name=component_name_from_node(self.name),
+            )
+        return restore_message_consistency(
+            [*history, *stored_completion_and_corrections]
+        )
 
     def _store_completion(
         self, completion: AIMessage
@@ -1072,12 +1105,10 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     truncation_retries = self._count_truncation(
                         truncation_retries, finish_reason
                     )
-                    history = restore_message_consistency(
-                        [
-                            *history,
-                            to_history(completion),
-                            HumanMessage(content=self._TRUNCATION_RECOVERY_MESSAGE),
-                        ]
+                    history = self._history_for_retry(
+                        history,
+                        completion,
+                        HumanMessage(content=self._TRUNCATION_RECOVERY_MESSAGE),
                     )
                     continue
 
@@ -1100,8 +1131,8 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                     # The corrections answer ``tool_calls`` only. A completion that also
                     # carries ``invalid_tool_calls`` would otherwise be retried with those
                     # calls unanswered, which the provider rejects.
-                    history = restore_message_consistency(
-                        [*history, *check.corrections]
+                    history = self._history_with_stored_completion(
+                        history, completion, *check.corrections
                     )
                     continue
 
@@ -1122,12 +1153,10 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                             f"ignored the wrap-up instruction {wrap_up_retries} times in a row, "
                             f"exceeding the maximum of {budget.max_wrap_up_retries} retries."
                         )
-                    history = restore_message_consistency(
-                        [
-                            *history,
-                            to_history(completion),
-                            HumanMessage(content=self._wrap_up_message()),
-                        ]
+                    history = self._history_for_retry(
+                        history,
+                        completion,
+                        HumanMessage(content=self._wrap_up_message()),
                     )
                     continue
 

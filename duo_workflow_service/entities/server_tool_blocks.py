@@ -104,6 +104,25 @@ def _is_server_tool_call_block(block: Any) -> TypeGuard[dict]:
     ) or openai_web_search.is_call_block(block)
 
 
+def discarded_server_tool_cards(
+    message: Any, *, component_name: Optional[str] = None
+) -> list[UiChatLog]:
+    """The cards for the server-tool calls ``message`` holds the results of.
+
+    For a response that is thrown away and retried. No later response repeats a result, and the copy of the response the
+    history stores does not hold it, so the cards are written here, from the response as the model sent it, or never.
+    A call without a result gets a cancelled card, see ``ServerToolResults.build_ui_chat_log``.
+    """
+    results = ServerToolResults(getattr(message, "content", None))
+    return [
+        results.build_ui_chat_log(
+            segment.block, component_name=component_name, settled=True
+        )
+        for segment in results.segments(None)
+        if isinstance(segment, ServerToolBoundary)
+    ]
+
+
 def source_links(tool_response: Any) -> list[SourceLink]:
     """``{title, url}`` per http(s) source; no snippets or encrypted payloads."""
     items = tool_response if isinstance(tool_response, list) else []
@@ -229,8 +248,18 @@ class ServerToolResults:
         return openai_web_search.results_by_call_id(self._blocks)
 
     def build_ui_chat_log(
-        self, call_block: dict, *, component_name: Optional[str] = None
+        self,
+        call_block: dict,
+        *,
+        component_name: Optional[str] = None,
+        settled: bool = False,
     ) -> UiChatLog:
+        """The card for ``call_block``.
+
+        ``settled`` says the message is complete, so no result will follow. An Anthropic call without a result is then
+        ``CANCELLED``: the provider does not run a server tool that shares a response with a client tool call. While
+        the message streams (not ``settled``) the call stays ``PENDING``, since its result can still arrive.
+        """
         tool_response: Any
         if openai_web_search.is_call_block(call_block):
             name, args, status = openai_web_search.card_fields(call_block)
@@ -239,7 +268,10 @@ class ServerToolResults:
             result = self._anthropic.get(call_block.get("id", ""))
             name = call_block.get("name") or "server_tool"
             args = call_block.get("input") or streamed_tool_input(call_block)
-            status = ToolStatus.SUCCESS if result else ToolStatus.PENDING
+            if result:
+                status = ToolStatus.SUCCESS
+            else:
+                status = ToolStatus.CANCELLED if settled else ToolStatus.PENDING
             tool_response = (result or {}).get("content")
             if _is_result_error(tool_response):
                 status = ToolStatus.FAILURE

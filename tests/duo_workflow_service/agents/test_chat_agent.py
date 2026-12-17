@@ -21,6 +21,9 @@ from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
 )
 from duo_workflow_service.agents.chat_agent import ChatAgent, _suggest_patterns
 from duo_workflow_service.agents.prompt_adapter import ChatAgentPromptTemplate
+from duo_workflow_service.agents.tool_call_validator import (
+    MAX_MALFORMED_TOOL_CALL_RETRIES,
+)
 from duo_workflow_service.audit_events.collector import AuditEventCollector
 from duo_workflow_service.audit_events.context import audit_collector_context
 from duo_workflow_service.audit_events.event_types import AuditEventType
@@ -3102,15 +3105,17 @@ class TestServerToolResponse:
         assert summary["message_id"] == "agent-msg-id:seg1"
         assert summary["content"] == " Here is what I found."
 
-    def test_pending_card_when_result_block_absent(self, chat_agent):
+    def test_cancelled_card_for_a_search_without_a_result(self, chat_agent):
         msg = AIMessage(
             content=[
+                {"type": "text", "text": "Checking."},
                 {
                     "type": "server_tool_use",
                     "id": "srvtu_1",
                     "name": "web_search",
                     "input": {},
                 },
+                {"type": "text", "text": " One moment."},
             ],
             id="agent-msg-id",
         )
@@ -3118,8 +3123,124 @@ class TestServerToolResponse:
 
         chat_agent._build_ui_chat_log(msg, {"conversation_history": {}}, result)
 
-        assert len(result["ui_chat_log"]) == 1
-        assert result["ui_chat_log"][0]["status"] == ToolStatus.PENDING
+        # The text is split as the notifier streamed it, around the card it shows as pending.
+        # No result follows, so the stored card is cancelled and replaces the streamed one.
+        assert [
+            (entry["message_type"], entry["message_id"], entry.get("status"))
+            for entry in result["ui_chat_log"]
+        ] == [
+            (MessageTypeEnum.AGENT, "agent-msg-id", ToolStatus.SUCCESS),
+            (MessageTypeEnum.TOOL, "srvtu_1", ToolStatus.CANCELLED),
+            (MessageTypeEnum.AGENT, "agent-msg-id:seg1", ToolStatus.SUCCESS),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_result_in_a_malformed_response_keeps_the_card(self, chat_agent):
+        """The malformed response is retried, and the copy the history stores does not hold its search result."""
+        malformed = AIMessage(
+            content=[
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtu_1",
+                    "name": "web_search",
+                    "input": {"query": "gitlab duo"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtu_1",
+                    "content": [
+                        {"type": "web_search_result", "url": "https://x", "title": "X"}
+                    ],
+                },
+                {"type": "tool_use", "id": "toolu_2", "name": "get_issue", "input": {}},
+            ],
+            tool_calls=[_tool_call("get_issue", "toolu_2")],
+            id="msg_2",
+        )
+        chat_agent.prompt_adapter.get_response = AsyncMock(
+            side_effect=[
+                malformed,
+                AIMessage(content="Here is the answer.", id="msg_3"),
+            ]
+        )
+
+        with patch(
+            "duo_workflow_service.agents.chat_agent.validate_tool_calls",
+            return_value=[ToolMessage(content="bad args", tool_call_id="toolu_2")],
+        ):
+            response = await chat_agent.run(
+                TestOperationType._run_state(HumanMessage(content="What changed?"))
+            )
+
+        card, answer = response["ui_chat_log"]
+        assert card["message_id"] == "srvtu_1"
+        assert card["status"] == ToolStatus.SUCCESS
+        assert card["tool_info"]["sources"] == [{"title": "X", "url": "https://x"}]
+        assert (answer["message_id"], answer["content"]) == (
+            "msg_3",
+            "Here is the answer.",
+        )
+
+    @pytest.mark.asyncio
+    async def test_result_in_the_last_failed_retry_keeps_the_card(self, chat_agent):
+        """When every retry is malformed, the last response is replaced by an error message, not kept."""
+
+        def malformed(index: int) -> AIMessage:
+            return AIMessage(
+                content=[
+                    {
+                        "type": "server_tool_use",
+                        "id": f"srvtu_{index}",
+                        "name": "web_search",
+                        "input": {"query": "gitlab duo"},
+                    },
+                    {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": f"srvtu_{index}",
+                        "content": [
+                            {
+                                "type": "web_search_result",
+                                "url": "https://x",
+                                "title": "X",
+                            }
+                        ],
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": f"toolu_{index}",
+                        "name": "get_issue",
+                        "input": {},
+                    },
+                ],
+                tool_calls=[_tool_call("get_issue", f"toolu_{index}")],
+                id=f"msg_{index}",
+            )
+
+        attempts = MAX_MALFORMED_TOOL_CALL_RETRIES + 1
+        chat_agent.prompt_adapter.get_response = AsyncMock(
+            side_effect=[malformed(index) for index in range(attempts)]
+        )
+        errors = [ToolMessage(content="bad args", tool_call_id="toolu")]
+
+        with (
+            patch(
+                "duo_workflow_service.agents.chat_agent.validate_tool_calls",
+                return_value=errors,
+            ),
+            patch(
+                "duo_workflow_service.agents.tool_call_validator.validate_tool_calls",
+                return_value=errors,
+            ),
+        ):
+            response = await chat_agent.run(
+                TestOperationType._run_state(HumanMessage(content="What changed?"))
+            )
+
+        *cards, error = response["ui_chat_log"]
+        assert [(card["message_id"], card["status"]) for card in cards] == [
+            (f"srvtu_{index}", ToolStatus.SUCCESS) for index in range(attempts)
+        ]
+        assert error["message_type"] == MessageTypeEnum.AGENT
 
     def test_openai_web_search_call_splits_text_and_carries_citations(self, chat_agent):
         msg = AIMessage(

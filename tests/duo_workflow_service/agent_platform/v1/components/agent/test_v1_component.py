@@ -3922,9 +3922,13 @@ class TestServerToolCardsInUiChatLog:
 
     @staticmethod
     async def _run_turn(component, completion, base_flow_state, thread_id="turn"):
-        """Run one turn of ``component`` in a real graph with a checkpointer; return the reloaded state values."""
+        """Run one turn of ``component`` in a real graph with a checkpointer; return the reloaded state values.
+
+        A list of completions scripts the model's replies in order, for a turn that retries.
+        """
+        replies = completion if isinstance(completion, list) else [completion]
         component.prompt_registry.get_on_behalf.return_value.ainvoke = AsyncMock(
-            return_value=completion
+            side_effect=replies
         )
         router = Mock()
         router.route.return_value = END
@@ -3980,6 +3984,73 @@ class TestServerToolCardsInUiChatLog:
             values["context"][component.name]["final_answer"]
             == "Let me check PyPI.The latest release is 2.8.0."
         )
+
+    @pytest.mark.asyncio
+    async def test_search_beside_a_client_tool_gets_a_cancelled_card(
+        self, make_agent_component, base_flow_state
+    ):
+        """Anthropic does not run such a search, so no result follows: the card says it did not run."""
+        component = make_agent_component(
+            inputs=["context:user_input"], ui_log_events=self._CHAT_UI_LOG_EVENTS
+        )
+        _, search, _, _ = _anthropic_search_answer().content
+        completion = AIMessage(
+            id="msg_tools",
+            content=[
+                {"type": "text", "text": "Let me check."},
+                search,
+                {"type": "tool_use", "id": "call-1", "name": "t", "input": {}},
+            ],
+            tool_calls=[{"id": "call-1", "name": "t", "args": {}}],
+        )
+
+        values = await self._run_turn(
+            component,
+            [completion, AIMessage(id="msg_answer", content="It is 2.8.0.")],
+            base_flow_state,
+        )
+
+        log = values[FlowStateKeys.UI_CHAT_LOG]
+        assert (log[0]["message_id"], log[0]["content"]) == (
+            "msg_tools",
+            "Let me check.",
+        )
+        (card,) = [entry for entry in log if entry["message_id"] == "srvtoolu_1"]
+        assert card["status"] == ToolStatus.CANCELLED
+
+    @staticmethod
+    def _assert_search_card(card):
+        assert (card["message_type"], card["message_id"]) == (
+            MessageTypeEnum.TOOL,
+            "srvtoolu_1",
+        )
+        assert card["status"] == ToolStatus.SUCCESS
+        assert card["tool_info"]["sources"] == [
+            {"title": _SEARCH_RESULT_TITLE, "url": _SEARCH_RESULT_URL}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_search_run_by_a_truncated_response_keeps_its_card(
+        self, make_agent_component, base_flow_state
+    ):
+        """The truncated response holds the call and its result, which the retried one does not repeat."""
+        component = make_agent_component(
+            inputs=["context:user_input"], ui_log_events=self._CHAT_UI_LOG_EVENTS
+        )
+        _, search, result, _ = _anthropic_search_answer().content
+        truncated = AIMessage(
+            id="msg_truncated",
+            content=[search, result, {"type": "text", "text": "The latest rel"}],
+            response_metadata={"stop_reason": "max_tokens"},
+        )
+        retried = AIMessage(id="msg_answer", content="The latest release is 2.8.0.")
+
+        values = await self._run_turn(component, [truncated, retried], base_flow_state)
+
+        card, answer = values[FlowStateKeys.UI_CHAT_LOG]
+        self._assert_search_card(card)
+        assert answer["message_type"] == MessageTypeEnum.AGENT
+        assert answer["content"] == "The latest release is 2.8.0."
 
     @pytest.mark.asyncio
     async def test_streamed_entries_are_replaced_not_duplicated(

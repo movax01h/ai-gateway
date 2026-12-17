@@ -1306,3 +1306,77 @@ def test_checkpoint_round_trip_still_serializes_without_native_blocks_marker_or_
     assert '"title":null' not in serialized
     # The fetched page text, sanitized but readable, survived the round trip.
     assert "Illustrative example text." in serialized
+
+
+class TestSkippedSearchNote:
+    """A search call with no result did not run: the model is told, so it does not invent a reason."""
+
+    _CALL = {
+        "type": "server_tool_use",
+        "id": "srvtu_skipped",
+        "name": "web_search",
+        "input": {"query": "langgraph <latest> release"},
+    }
+    _TOOL_USE = {"type": "tool_use", "id": "toolu_1", "name": "get_issue", "input": {}}
+
+    def _message(self):
+        return AIMessage(
+            content=[{"type": "text", "text": "Checking."}, self._CALL, self._TOOL_USE]
+        )
+
+    def test_to_history_replaces_the_call_with_a_note_naming_the_query(self):
+        stored = to_history(self._message())
+
+        assert not any(
+            block.get("type") == "server_tool_use" for block in stored.content
+        )
+        (note,) = [block for block in stored.content if is_history_note(block)]
+        assert (
+            'web_search for "langgraph &lt;latest&gt; release" did not run'
+            in note["text"]
+        )
+        assert "Call it on its own." in note["text"]
+        assert stored.content[-1] == self._TOOL_USE
+
+    def test_a_streamed_call_names_its_query_from_partial_json(self):
+        streamed = {
+            "type": "server_tool_use",
+            "id": "srvtu_streamed",
+            "name": "web_search",
+            "input": {},
+            "partial_json": '{"query": "langgraph release"}',
+        }
+        with _scan_calls() as calls:
+            stored = to_history(AIMessage(content=[streamed, self._TOOL_USE]))
+
+        # The query reaches the note only after the scanner has seen it.
+        assert len(calls) == 1
+        assert "langgraph release" in calls[0]
+        (note,) = [block for block in stored.content if is_history_note(block)]
+        assert 'web_search for "langgraph release" did not run' in note["text"]
+
+    def test_a_streamed_call_with_invalid_partial_json_names_no_query(self):
+        streamed = {
+            "type": "server_tool_use",
+            "id": "srvtu_streamed",
+            "name": "web_search",
+            "input": {},
+            "partial_json": '{"query": "langgraph rel',
+        }
+        stored = to_history(AIMessage(content=[streamed, self._TOOL_USE]))
+
+        (note,) = [block for block in stored.content if is_history_note(block)]
+        assert "did not run" in note["text"]
+        assert "langgraph" not in note["text"]
+
+    def test_the_backstop_leaves_the_query_out(self):
+        (cleaned,) = drop_unsecured_native_blocks([self._message()])
+
+        (note,) = [block for block in cleaned.content if is_history_note(block)]
+        assert "did not run" in note["text"]
+        assert "langgraph" not in note["text"]
+
+    def test_a_call_with_its_result_gets_no_skipped_note(self):
+        stored = to_history(AIMessage(content=_search_pair()))
+
+        assert not any("did not run" in str(block) for block in stored.content)
