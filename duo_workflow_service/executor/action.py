@@ -113,8 +113,8 @@ async def _execute_action_accepting_image(
     """Like ``_execute_action``, but an ``imageResponse`` is a valid result.
 
     Only actions whose tools can turn an image into model-visible content
-    blocks (the ``read_file`` family) should call this; everything else uses
-    ``_execute_action`` so an unexpected image stays a protocol error.
+    blocks should call this; everything else uses ``_execute_action`` so an
+    unexpected image stays a protocol error.
     """
     log = structlog.stdlib.get_logger("workflow")
 

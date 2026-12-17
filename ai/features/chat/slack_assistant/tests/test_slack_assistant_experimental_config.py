@@ -55,6 +55,7 @@ def test_the_agent_selects_slack_orbit_and_gitlab_tools_by_server_and_name():
         "slack_search_channels",
         "slack_read_channel",
         "slack_read_thread",
+        "slack_read_file",
     ]
     assert selectors["orbit"] == ["list_commands", "invoke_command"]
     assert "toolset" not in _agent()

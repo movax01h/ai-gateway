@@ -13,7 +13,6 @@ from langchain_core.tools.base import ToolException
 from pydantic import BaseModel, Field, create_model, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
-from ai_gateway.models.v2._model_compat import current_model_supports_vision
 from contract import contract_pb2
 from duo_workflow_service.client_capabilities import (
     client_owns_path_policy,
@@ -22,6 +21,7 @@ from duo_workflow_service.client_capabilities import (
 from duo_workflow_service.entities.image_response import (
     image_response_to_blocks,
     supported_image_formats_display,
+    with_no_vision_note,
 )
 from duo_workflow_service.executor.action import (
     _execute_action,
@@ -442,12 +442,6 @@ def _gate_read_file_notes(tool: DuoBaseTool, image_note: str) -> None:
         )
 
 
-_NO_VISION_NOTE = (
-    "This model cannot see images. The file was read, but the image will not be shown to it. "
-    "Do not read it again; ask the user to describe it, or to switch to a model with image support."
-)
-
-
 def _image_response_to_blocks_if_enabled(
     image: ImageActionResult, file_path: str
 ) -> str | list[dict[str, Any]]:
@@ -458,10 +452,7 @@ def _image_response_to_blocks_if_enabled(
     is off, or the client sent an image without having declared the capability.
     """
     if _image_support_enabled():
-        blocks = image_response_to_blocks(image, file_path=file_path)
-        if isinstance(blocks, list) and current_model_supports_vision() is False:
-            blocks = [*blocks, {"type": "text", "text": _NO_VISION_NOTE}]
-        return blocks
+        return with_no_vision_note(image_response_to_blocks(image, file_path=file_path))
     if not is_feature_enabled(FeatureFlag.DAP_TOOL_IMAGE_INPUT):
         return (
             f'Cannot read file: "{file_path}" is an image file, and image '
