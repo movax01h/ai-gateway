@@ -37,6 +37,9 @@ environment: ambient
 #
 # The research and planner stages include the 1.1.0 question partials: they
 # ask about any gap that changes what gets built instead of assuming it.
+# `resolving_ambiguity/1.1.0` and `asking_a_question/1.1.0` have no stage
+# conditionals, so each prompt names its stage's terms in a "This stage"
+# section at the end of its system prompt.
 
 components:
   - name: research
@@ -671,6 +674,15 @@ prompts:
         {% include 'workplan/partials/asking_a_question/1.1.0.jinja' %}
 
         {% include 'workspace_agent_skills/base/1.0.0.jinja' %}
+
+        ## This stage
+
+        - You finish this stage with `decision: ready`, which moves the work
+          item on to planning.
+        - Your sources are your codebase research.
+        - Your question decision is `decision: needs_input`.
+        - You record what you decided in `findings`.
+        - Whoever plans the work reads your output.
       user: 'Here is my task - {{goal}}'
       placeholder: history
   - prompt_id: workplan_planner_prompt
@@ -883,6 +895,15 @@ prompts:
         than announcing a plan that was already there. On a run that ends with
         a question instead, that question comment is the notification and
         there is no plan to announce.
+
+        ## This stage
+
+        - You finish this stage by returning the plan with
+          `decision: plan_ready`.
+        - Your sources are the research findings.
+        - Your question decision is `decision: ask_question`.
+        - You record what you decided in the plan's Assumptions section.
+        - Whoever implements the plan reads your output.
       user: 'Here is my task - {{goal}}. Research findings so far: {{research_findings}}'
       placeholder: history
   # The planner's prompt can't be shared: a component must bind every variable
