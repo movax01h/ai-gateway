@@ -9,6 +9,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from duo_workflow_service.gitlab.gitlab_api import Project
 from duo_workflow_service.tools import filesystem, search_system
+from duo_workflow_service.tools.filesystem import SEARCH_SKIPPED_PATHS_NOTE
 from duo_workflow_service.tools.search_system import (
     ExtractLinesFromText,
     ExtractLinesFromTextInput,
@@ -1054,6 +1055,13 @@ def test_extract_lines_from_text_format_display_message():
     assert message == expected_message
 
 
+@pytest.mark.parametrize("tool_cls", [Grep, GrepLiteral])
+def test_grep_does_not_claim_gitignore_is_always_respected(tool_cls):
+    description = tool_cls().description
+    assert SEARCH_SKIPPED_PATHS_NOTE in description
+    assert "respecting .gitignore rules" not in description
+
+
 class TestGrepClientOwnsPathPolicy:
     """DWS skips its path checks for a client declaring `file_access_policy`."""
 
@@ -1222,13 +1230,13 @@ class TestGrepClientOwnsPathPolicy:
         description = tool_class().description
 
         assert "`search_directory` may be absolute or relative" in description
-        assert ".gitignore rules" not in description
+        assert "in the given directory.\n" not in description
 
     @pytest.mark.parametrize("tool_class", [Grep, GrepLiteral])
     def test_off_description_is_unchanged(self, tool_class):
         description = tool_class().description
 
-        assert "respecting .gitignore rules" in description
+        assert "through the files in the given directory.\n" in description
         assert "may be absolute" not in description
 
     _FIELD_OLD = "The relative path of directory in which to search."
