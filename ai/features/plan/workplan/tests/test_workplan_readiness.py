@@ -830,6 +830,92 @@ class TestRevision:
         assert result == first | {"next_step": "publish"}
 
 
+class TestAsk:
+    """The run of a flow whose reviser can ask, after the reviser answered."""
+
+    ASKED = {"decision": "ask_question"}
+    PAUSED = {
+        "next_step": "ask",
+        "text": "The reviser asked about a point of the review. The run waits for the answers, "
+        "and nothing is written yet.",
+    }
+
+    async def _second_run(self, revision, **inputs):
+        return await _run(
+            _scorer(items=[BLOCKING]),
+            NO_DEFECT,
+            PLAN,
+            "@dev draft",
+            revision=revision,
+            **inputs,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_question_without_a_plan_pauses_the_run(self):
+        first = await _run(_scorer(items=[BLOCKING]), NO_DEFECT, PLAN, "@dev draft")
+        result = await self._second_run(self.ASKED, reviser_can_ask=True)
+
+        # The first plan's result, so the same fields: flow state merges this run into the first.
+        assert result == first | self.PAUSED
+
+    @pytest.mark.asyncio
+    async def test_an_unscored_first_plan_pauses_too(self):
+        result = await _run(None, plan=PLAN, revision=self.ASKED, reviser_can_ask=True)
+
+        assert result["score"] is None
+        assert (result["next_step"], result["text"]) == tuple(self.PAUSED.values())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("revision", "inputs", "next_step"),
+        [
+            # A flow without the gate has no route for "ask".
+            pytest.param(ASKED, {}, "publish", id="a_flow_that_can_not_pause"),
+            pytest.param(
+                ASKED, {"reviser_can_ask": False}, "publish", id="not_allowed_to_ask"
+            ),
+            pytest.param(
+                {"decision": "plan_ready"},
+                {"reviser_can_ask": True},
+                "publish",
+                id="no_plan_and_no_question",
+            ),
+            pytest.param(
+                "not an answer",
+                {"reviser_can_ask": True},
+                "publish",
+                id="not_an_answer",
+            ),
+            # The plan wins: it is reviewed and published, whatever the decision says.
+            pytest.param(
+                {"decision": "ask_question", "plan": "## Why"},
+                {"reviser_can_ask": True},
+                "publish_revised",
+                id="a_question_with_a_plan",
+            ),
+        ],
+    )
+    async def test_any_other_answer_is_published(self, revision, inputs, next_step):
+        result = await self._second_run(revision, **inputs)
+
+        assert result["next_step"] == next_step
+        assert result["text"] != self.PAUSED["text"]
+
+    @pytest.mark.asyncio
+    async def test_the_run_after_the_answers_replaces_the_paused_result(self):
+        paused = await self._second_run(self.ASKED, reviser_can_ask=True)
+        result = await self._second_run(
+            TestRevision.REVISION,
+            revised_scorer=_scorer(),
+            revised_falsifier=NO_DEFECT,
+            reviser_can_ask=True,
+        )
+
+        assert result["next_step"] == "publish_revised"
+        # Nothing of the paused result is left when flow state merges this one into it.
+        assert paused | result == result
+
+
 class TestAssumptions:
     ASSUMPTIONS = "- **Port:** 8000.\n- **Tests:** none."
 
@@ -1139,6 +1225,10 @@ class TestDisplayMessage:
                 "The Workplan is not scored. The plan was not reviewed.",
             ),
             (None, "Compute the readiness score of the Workplan"),
+            (
+                {"score": 75, "verdict": "needs refinement", "next_step": "ask"},
+                "Wait for the answers to the questions about the Workplan",
+            ),
         ],
     )
     def test_it_reports_the_score_once_there_is_one(self, tool_response, message):
