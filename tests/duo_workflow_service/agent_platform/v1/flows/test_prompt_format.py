@@ -8,6 +8,8 @@ import pytest
 import yaml
 
 from duo_workflow_service.agent_platform.v1.flows.flow_config import (
+    BaseFlowConfig,
+    FlowConfig,
     PartialFlowConfig,
 )
 from duo_workflow_service.agent_platform.v1.flows.prompt_format import (
@@ -35,7 +37,7 @@ class TestTheFlowVersionOptsIn:
         # A repository prompt's format can't be read from the config, so it can't count as opted in.
         data = yaml.safe_load(_FIXTURE.read_text())
         component = dict(data["components"][0], prompt_version="^1.0.0")
-        config = _load_fixture(components=[component])
+        config = _load_complete_fixture(components=[component])
 
         with pytest.raises(ValueError, match="declares its prompts inline"):
             opts_into_chat_engine(config)
@@ -51,7 +53,7 @@ class TestTheFlowVersionOptsIn:
                 "prompt_template": {"system": "a"},
             }
         )
-        config = _load_fixture(prompts=data["prompts"])
+        config = _load_complete_fixture(prompts=data["prompts"])
 
         with pytest.raises(ValueError, match="all its prompts with 'template'"):
             opts_into_chat_engine(config)
@@ -62,18 +64,26 @@ def fixture_config_fixture():
     return _load_fixture()
 
 
-def _load_fixture(**overrides: Any):
+def _load_fixture():
     """The fixture config as the registry would load it, identity included."""
-    if not overrides:
-        return PartialFlowConfig.from_registry_file(
-            _FIXTURE, "developer", "4.0.0"
-        ).to_config()
+    return PartialFlowConfig.from_registry_file(
+        _FIXTURE, "developer", "4.0.0"
+    ).to_config()
 
+
+def _load_complete_fixture(**overrides: Any) -> BaseFlowConfig:
+    """The fixture with *overrides*, loaded as a complete ``FlowConfig`` with its registry identity.
+
+    ``PartialFlowConfig`` already refuses a chat-partial config with two prompts, or with both an inline and a
+    repository prompt. A complete ``FlowConfig`` skips those rules, so these tests reach the format check itself.
+    """
     with NamedTemporaryFile("w", suffix=".yml") as edited:
         data = yaml.safe_load(_FIXTURE.read_text())
-        yaml.safe_dump(data | overrides, edited)
+        complete = {
+            "routers": [{"from": "agent", "to": "end"}],
+            "flow": {"entry_point": "agent"},
+        }
+        yaml.safe_dump(data | complete | overrides, edited)
         edited.flush()
 
-        return PartialFlowConfig.from_registry_file(
-            Path(edited.name), "developer", "4.0.0"
-        ).to_config()
+        return FlowConfig.from_registry_file(Path(edited.name), "developer", "4.0.0")

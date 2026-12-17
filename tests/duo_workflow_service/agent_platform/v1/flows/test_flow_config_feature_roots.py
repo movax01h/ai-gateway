@@ -17,7 +17,9 @@ _YAML = (
     'version: "v1"\n'
     "environment: chat-partial\n"
     'name: "{name}"\n'
-    "components: []\n"
+    "components:\n"
+    '  - name: "x"\n'
+    "    type: AgentComponent\n"
     "routers: []\n"
     "flow:\n"
     '  entry_point: "x"\n'

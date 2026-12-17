@@ -1288,15 +1288,14 @@ def test_engine_owned_config_requires_a_component_name():
 
 
 def test_engine_owned_config_keeps_the_chat_partial_validations():
-    config = engine_owned_chat_partial_config(
-        components=[
-            {"name": "one", "type": "AgentComponent", "toolset": []},
-            {"name": "two", "type": "AgentComponent", "toolset": []},
-        ]
-    )
-
-    with pytest.raises(ValueError, match="exactly one component"):
-        engine_owned_factory(config)
+    # The config refuses it when it is validated, so it never reaches the engine.
+    with pytest.raises(ValidationError, match="exactly one component"):
+        engine_owned_chat_partial_config(
+            components=[
+                {"name": "one", "type": "AgentComponent", "toolset": []},
+                {"name": "two", "type": "AgentComponent", "toolset": []},
+            ]
+        )
 
 
 def test_engine_owned_config_requires_the_v1_schema():

@@ -49,9 +49,6 @@ from duo_workflow_service.agent_platform.v1.chat_engine import ChatFlow
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier.llm_backend import (
     TOOL_APPROVAL_REVIEW_MODEL_TAGS,
 )
-from duo_workflow_service.agent_platform.v1.components.prompt_reference import (
-    prompt_reference_of,
-)
 from duo_workflow_service.agent_platform.v1.flows import FetchedFlow
 from duo_workflow_service.agent_platform.v1.flows import Flow as V1Flow
 from duo_workflow_service.agent_platform.v1.flows import FlowConfig as V1FlowConfig
@@ -395,36 +392,16 @@ def flow_factory(
     if config.environment != CHAT_PARTIAL_ENVIRONMENT:
         return partial(flow_cls, config=config)
 
-    if len(config.components) != 1:
-        raise ValueError(
-            f"Chat-partial environment allows exactly one component, but received {len(config.components)}"
-        )
-
-    agent_component = config.components[0]
-
-    if agent_component["type"] != "AgentComponent":
-        raise ValueError(f"Invalid component type: {agent_component['type']}")
-
-    if config.prompts and len(config.prompts) > 1:
-        raise ValueError(
-            f"Chat-partial environment expects exactly one prompt in prompt configuration, "
-            f"but received {len(config.prompts)}"
-        )
-
-    prompt_reference = prompt_reference_of(agent_component)
-
-    if config.prompts and prompt_reference and prompt_reference.is_stored:
-        raise ValueError(
-            "Chat-partial environment expects either inline or in repository prompt configuration, but received both"
-        )
-
-    # A chat-partial version runs on the chat engine when its prompts declare ``template``, and on legacy
-    # ``chat.Workflow`` otherwise. The config is the only signal: legacy chat reads only ``prompt_template``, and
-    # it has nowhere to put what ``template.message`` renders, so the format a version declares already says which
-    # of the two can run it. Which sessions get a version is GitLab's call, through per-session version
-    # resolution behind a feature flag.
+    # Validating a chat-partial config already refused what the environment can't run (``ChatPartialMixin``), so
+    # this only picks the executor. A chat-partial version runs on the chat engine when its prompts declare
+    # ``template``, and on legacy ``chat.Workflow`` otherwise. The config is the only signal: legacy chat reads only
+    # ``prompt_template``, and it has nowhere to put what ``template.message`` renders, so the format a version
+    # declares already says which of the two can run it. Which sessions get a version is GitLab's call, through
+    # per-session version resolution behind a feature flag.
     if on_the_engine:
         return _engine_owned_chat_factory(config)
+
+    agent_component = config.components[0]
 
     # Extract agent name from component for proper event tracking
     # This ensures chat-partial agents (e.g., Duo Planner, analytics_agent)

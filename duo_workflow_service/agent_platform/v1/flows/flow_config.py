@@ -615,6 +615,7 @@ class _ChatPartialConfig(Protocol):
     components: list[dict]
     flow: Optional[FlowConfigMetadata]
     routers: Optional[list[dict]]
+    prompts: Optional[list]
     _config_id: Optional[str]
     _config_version: Optional[str]
 
@@ -631,6 +632,42 @@ class ChatPartialMixin:
     SUPPORTED_ENVIRONMENTS: ClassVar[frozenset[str]] = frozenset(
         {CHAT_PARTIAL_ENVIRONMENT}
     )
+
+    @model_validator(mode="after")
+    def _check_chat_partial_content(self: _ChatPartialConfig) -> _ChatPartialConfig:
+        """Refuse what the ``chat-partial`` environment can't run, whichever executor runs it.
+
+        The environment runs one ``AgentComponent`` with at most one prompt, declared either inline or as a
+        repository prompt. Rules that only the chat engine needs stay with the engine in the registry.
+
+        Raises:
+            ValueError: If the config breaks one of these rules. Pydantic reports it as a ``ValidationError``.
+        """
+        if len(self.components) != 1:
+            raise ValueError(
+                f"Chat-partial environment allows exactly one component, but received {len(self.components)}"
+            )
+
+        agent_component = self.components[0]
+
+        if agent_component.get("type") != "AgentComponent":
+            raise ValueError(f"Invalid component type: {agent_component.get('type')}")
+
+        if self.prompts and len(self.prompts) > 1:
+            raise ValueError(
+                f"Chat-partial environment expects exactly one prompt in prompt configuration, "
+                f"but received {len(self.prompts)}"
+            )
+
+        prompt_reference = prompt_reference_of(agent_component)
+
+        if self.prompts and prompt_reference and prompt_reference.is_stored:
+            raise ValueError(
+                "Chat-partial environment expects either inline or in repository prompt configuration, but received "
+                "both"
+            )
+
+        return self
 
     def _complete_as(
         self: _ChatPartialConfig, complete_cls: type[_ConfigT]
