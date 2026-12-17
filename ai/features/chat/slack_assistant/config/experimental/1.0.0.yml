@@ -34,6 +34,7 @@ components:
           - "slack_search_channels"
           - "slack_read_channel"
           - "slack_read_thread"
+          - "slack_read_file"
       - server: orbit
         name:
           - "list_commands"

@@ -1,7 +1,8 @@
 """Typed executor image results: validation and conversion to content blocks.
 
-``read_file`` on an image comes back as the ``ActionResponse.imageResponse`` oneof and
-reaches here as an :class:`~duo_workflow_service.executor.image_result.ImageActionResult`.
+An image from ``read_file`` or an MCP tool comes back as the ``ActionResponse.imageResponse``
+oneof and reaches here as an
+:class:`~duo_workflow_service.executor.image_result.ImageActionResult`.
 An invalid payload converts to an error string rather than raising, so the tool keeps its
 string-or-blocks contract either way. Format policy is shared with user attachments.
 """
@@ -9,6 +10,7 @@ string-or-blocks contract either way. Format policy is shared with user attachme
 import base64
 from typing import Any, Union
 
+from ai_gateway.models.v2._model_compat import current_model_supports_vision
 from duo_workflow_service.entities.attachments import (
     ALLOWED_IMAGE_MIME_TYPES,
     payload_matches_mime_type,
@@ -45,22 +47,33 @@ def supported_image_formats_display() -> str:
 # with downscaling.
 MAX_IMAGE_DECODED_BYTES = 2 * 1024 * 1024
 
+MAX_MIME_TYPE_DISPLAY_LENGTH = 100
 
-def _invalid_image_response(reason: str) -> str:
+NO_VISION_NOTE = (
+    "This model cannot see images. The tool returned the image, but it will not be shown to the model. "
+    "Do not request it again; ask the user to describe it, or to switch to a model with image support."
+)
+
+
+def _invalid_image_response(reason: str, tool_name: str) -> str:
     return (
-        f"read_file returned an invalid image response: {reason}. "
+        f"{tool_name} returned an invalid image response: {reason}. "
         "The file may be corrupted, or the client executor is out of date."
     )
 
 
 def image_response_to_blocks(
-    image: ImageActionResult, *, file_path: str | None = None
+    image: ImageActionResult,
+    *,
+    file_path: str | None = None,
+    tool_name: str = "read_file",
 ) -> Union[str, list[dict[str, Any]]]:
     """Convert a typed executor image result into content blocks.
 
     Args:
         image: The typed result surfaced from ``ActionResponse.imageResponse``.
         file_path: The path the tool read, included in the text lead-in.
+        tool_name: The source tool to name in validation errors.
 
     Returns:
         ``[text block, image block]`` for a valid image, where the text block
@@ -69,10 +82,14 @@ def image_response_to_blocks(
         type, empty payload, over the size cap).
     """
     if image.mime_type not in ALLOWED_IMAGE_MIME_TYPES:
-        return _invalid_image_response(f"unsupported mime type {image.mime_type!r}")
+        mime_type = image.mime_type[:MAX_MIME_TYPE_DISPLAY_LENGTH]
+        return (
+            f"{tool_name} returned an unsupported mime type {mime_type!r}. "
+            f"Supported formats: {supported_image_formats_display()}."
+        )
 
     if not image.data:
-        return _invalid_image_response("missing image data")
+        return _invalid_image_response("missing image data", tool_name)
 
     size = len(image.data)
     if size > MAX_IMAGE_DECODED_BYTES:
@@ -88,7 +105,7 @@ def image_response_to_blocks(
     # would fail there with an opaque error instead of a readable one here.
     if not payload_matches_mime_type(image.data, image.mime_type):
         return _invalid_image_response(
-            f"content does not match the declared type {image.mime_type!r}"
+            f"content does not match the declared type {image.mime_type!r}", tool_name
         )
 
     location = f": {file_path}" if file_path else ""
@@ -103,3 +120,16 @@ def image_response_to_blocks(
             mime_type=image.mime_type,
         ),
     ]
+
+
+def with_no_vision_note(
+    blocks: Union[str, list[dict[str, Any]]],
+) -> Union[str, list[dict[str, Any]]]:
+    """Append :data:`NO_VISION_NOTE` to image blocks when the model is known not to see images.
+
+    The image stays in the result: the request-time strip in ``_model_compat`` swaps it for a notice on those models.
+    An error string passes through unchanged.
+    """
+    if isinstance(blocks, list) and current_model_supports_vision() is False:
+        return [*blocks, {"type": "text", "text": NO_VISION_NOTE}]
+    return blocks

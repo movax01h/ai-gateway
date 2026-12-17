@@ -13,6 +13,7 @@ from structlog.testing import capture_logs
 from contract import contract_pb2
 from duo_workflow_service.entities.image_response import (
     MAX_IMAGE_DECODED_BYTES,
+    NO_VISION_NOTE,
     supported_image_formats_display,
 )
 from duo_workflow_service.executor.action import ToolExceptionWithResponse
@@ -2768,6 +2769,7 @@ class TestImageResponseConversion:
         assert isinstance(result, list)
         assert result[0]["type"] == "text"
         assert "./screenshot.png" in result[0]["text"]
+        assert result[0]["text"].endswith("The image follows.")
         assert result[1]["type"] == "image"
         assert result[1]["base64"] == self.FAKE_PNG_BASE64
         assert result[1]["mime_type"] == "image/png"
@@ -2787,7 +2789,7 @@ class TestImageResponseConversion:
         )
 
         with patch(
-            "duo_workflow_service.tools.filesystem.current_model_supports_vision",
+            "duo_workflow_service.entities.image_response.current_model_supports_vision",
             return_value=verdict,
         ):
             result = await tool._arun("./screenshot.png")
@@ -2797,7 +2799,7 @@ class TestImageResponseConversion:
         notes = [b for b in result[2:] if b.get("type") == "text"]
         assert (len(notes) == 1) is note_expected
         if note_expected:
-            assert "Do not read it again" in notes[0]["text"]
+            assert notes[0]["text"] == NO_VISION_NOTE
 
     @pytest.mark.asyncio
     async def test_read_file_chunked_converts_image_response(self, mock_project):
