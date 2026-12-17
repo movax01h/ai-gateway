@@ -245,7 +245,7 @@ class TestDuplicateQuestionStopDecision:
 
     EXPECTED_DECISION = {"research": "needs_input", "planner": "ask_question"}
 
-    # 2.0.0 includes the 1.1.0 partial, which has its own copy of the conditional.
+    # 2.0.0 names the decision in the prompt's "This stage" section instead.
     @pytest.mark.parametrize("version", ["1.0.0", "2.0.0"])
     @pytest.mark.parametrize("component_name", AGENT_COMPONENT_NAMES)
     def test_stop_names_this_stage_decision_and_the_schema_accepts_it(
@@ -270,15 +270,16 @@ class TestQuestionEndOfTurn:
     """The 2.0.0 planner has no ``update_work_item``, so after posting questions it must not return a plan."""
 
     EXPECTED = {
-        "research": "do not set `decision: ready`",
-        "planner": "do not return a plan or finish with `decision: plan_ready`",
+        "research": "You finish this stage with `decision: ready`",
+        "planner": "You finish this stage by returning the plan with\n  `decision: plan_ready`",
     }
 
     @pytest.mark.parametrize("component_name", AGENT_COMPONENT_NAMES)
-    def test_2_0_0_names_what_this_stage_must_not_do(self, component_name):
+    def test_2_0_0_names_how_this_stage_finishes(self, component_name):
         config = FlowConfig.from_yaml_config("workplan", "2.0.0")
         rendered = _rendered_system_prompt(config, _component(config, component_name))
 
+        assert "do not finish this stage" in rendered
         assert self.EXPECTED[component_name] in rendered
 
 

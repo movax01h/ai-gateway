@@ -35,10 +35,12 @@
     agents bring their own toolset, so this does not cover them.
 -   The research and planner stages include the 1.1.0 ``resolving_ambiguity``
     and ``asking_a_question`` partials, which ask about any gap that changes
-    what gets built instead of assuming it.
+    what gets built instead of assuming it. Neither partial has stage
+    conditionals, so each prompt ends with a "This stage" section naming its
+    stage's terms.
 
 The gates must match 1.3.0 exactly, and the research stage differs only by
-the 1.1.0 partials.
+the question partials and its "This stage" section.
 """
 
 import copy
@@ -1051,8 +1053,10 @@ class TestWorkplanV200MatchesV130OutsideChanges:
             )
             .replace("asking_a_question/1.0.0.jinja", "asking_a_question/1.1.0.jinja")
         )
+        system, closing = _system(_config(), prompt_id).split("\n## This stage\n")
 
-        assert _system(_config(), prompt_id) == previous
+        assert system.rstrip() == previous.rstrip()
+        assert closing.count("\n- ") == 5
 
     @pytest.mark.parametrize(
         "prompt_id", ["workplan_research_prompt", "workplan_planner_prompt"]
@@ -1064,6 +1068,19 @@ class TestWorkplanV200MatchesV130OutsideChanges:
         assert "asking_a_question/1.1.0.jinja" in system
         assert "resolving_ambiguity/1.0.0" not in system
         assert "asking_a_question/1.0.0" not in system
+
+    @pytest.mark.parametrize(
+        "partial_name", ["resolving_ambiguity", "asking_a_question"]
+    )
+    def test_the_question_partials_have_no_template_logic(self, partial_name):
+        partial = (
+            Path(__file__).resolve().parents[1]
+            / f"prompts/partials/{partial_name}/1.1.0.jinja"
+        )
+        text = partial.read_text(encoding="utf-8")
+
+        assert "{%" not in text
+        assert "{{" not in text
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")

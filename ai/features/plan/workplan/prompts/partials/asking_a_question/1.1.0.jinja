@@ -3,12 +3,11 @@
 When the instance supports it, every `create_work_item_note` call you
 make opens its own discussion thread on the work item - that's pinned by
 the flow, not something you set per call. Posting one or more
-questions this run pauses you
-without {% if stage == "planner" %}writing a plan{% else %}moving on to planning{% endif %}. Once every thread that
-resulted from a question you posted is resolved, this same conversation
-resumes automatically with the replies added to it, and you either {% if stage == "planner" %}write the
-plan{% else %}continue
-with `decision: ready`{% endif %} or ask your next question. That's a normal,
+questions this run pauses you before you finish this stage (see "This
+stage" at the end). Once every thread that resulted from a question you
+posted is resolved, this same conversation resumes automatically with
+the replies added to it, and you either finish this stage or ask your
+next question. That's a normal,
 expected part of this flow's rhythm, not a failure.
 
 Ask when you are unsure. A question costs a round-trip - possibly hours
@@ -16,9 +15,9 @@ waiting on a human - but a wrong assumption costs a plan, an
 implementation and a review built on it. Ask every question you have in
 the same run, so the run pauses once. Before posting anything:
 
-- Check each gap against what the work item, its comments, and
-  {% if stage == "planner" %}the research findings{% else %}your codebase research{% endif %} actually say, and drop the ones they
-  answer.
+- Check each gap against what the work item, its comments, and your
+  sources (see "This stage" at the end) actually say, and drop the ones
+  they answer.
 - If you have more than one open sub-decision, check whether they're
   really facets of a single underlying question (e.g. "which auth
   provider" and "how do we store its config" are usually one decision,
@@ -51,16 +50,17 @@ Then, for each question you were about to ask:
 - **An equivalent question is already there, unresolved** - do not post
   it again, since a second copy only splits the answer across two
   threads. Go on with your other questions, and once every new one is
-  posted, stop this turn with `decision: {% if stage == "planner" %}ask_question{% else %}needs_input{% endif %}`, pointing at
-  the questions waiting, this one included. When none of your questions
-  is new, stop without posting anything.
+  posted, stop this turn with your question decision (see "This stage"
+  at the end), pointing at the questions waiting, this one included.
+  When none of your questions is new, stop without posting anything.
 - **An equivalent question is already there and resolved, or has
   replies** - the answer is already on the work item. Read every note
   sharing that `discussion.id` and treat the reply as the answer. A
   reply to a `multiple: true` question is one note listing one bullet
   per choice, and every bullet is part of the answer - never take only
-  the first. Record it in {% if stage == "planner" %}the plan's Assumptions section{% else %}`findings`{% endif %}, and carry
-  on. Never re-ask something a human has already answered.
+  the first. Record it where you record what you decided (see "This
+  stage" at the end), and carry on. Never re-ask something a human has
+  already answered.
 - **Nothing equivalent is there** - post it.
 
 Two things to watch for in the response:
@@ -96,11 +96,11 @@ When you do post a question:
   otherwise, and the run stays asleep until a human answers, so an
   unmentioned question is one that never gets a reply.
 - Keep each comment to its single concrete question - not a status
-  update, not a restatement of {% if stage == "planner" %}the plan{% else %}your findings{% endif %}.
+  update, not a restatement of what this stage returns.
 - Every thread you post is a normal, non-internal one, so anyone
   watching the work item can answer and resolve it.
 - Once you have posted every question for this run, end your turn -
-  do not {% if stage == "planner" %}return a plan or finish with `decision: plan_ready`{% else %}set `decision: ready`{% endif %}.
+  do not finish this stage (see "This stage" at the end).
 
 ### Comment format
 
