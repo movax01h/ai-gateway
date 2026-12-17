@@ -1,6 +1,6 @@
 """Guards for the shipped skillguard_scan flow config.
 
-The SkillGuard DAP flow is a security scanner, so a silent regression in the
+The Skill Analyzer DAP flow is a security scanner, so a silent regression in the
 shipped config is worse than a loud failure: a broken scan that still reports
 COMPLETED would pass a malicious skill through. These tests pin the structural
 invariants of ``skillguard_scan/1.0.0.yml`` so an accidental edit fails CI here
@@ -48,10 +48,14 @@ DETERMINISTIC_STEPS = [
 
 # Each supervisor and the subagent prompt it must delegate to.
 SUPERVISORS = [
-    ("fact_check_supervisor", "skillguard_fact_check_supervisor", "fact_check_agent"),
-    ("purpose_supervisor", "skillguard_purpose_supervisor", "purpose_agent"),
-    ("audit_supervisor", "skillguard_audit_supervisor", "audit_agent"),
-    ("judge_supervisor", "skillguard_judge_supervisor", "judge_agent"),
+    (
+        "fact_check_supervisor",
+        "skill_analyzer_fact_check_supervisor",
+        "fact_check_agent",
+    ),
+    ("purpose_supervisor", "skill_analyzer_purpose_supervisor", "purpose_agent"),
+    ("audit_supervisor", "skill_analyzer_audit_supervisor", "audit_agent"),
+    ("judge_supervisor", "skill_analyzer_judge_supervisor", "judge_agent"),
 ]
 
 
@@ -74,7 +78,7 @@ def _literal_input(component: dict, as_name: str) -> str:
     return next(i["from"] for i in component["inputs"] if i.get("as") == as_name)
 
 
-class TestSkillguardScanConfigLoads:
+class TestSkillAnalyzerScanConfigLoads:
     """Guard 1 — the shipped YAML parses and the entry point is stable."""
 
     def test_config_loads_successfully(self):
@@ -83,7 +87,7 @@ class TestSkillguardScanConfigLoads:
         assert config.environment == "ambient"
 
 
-class TestSkillguardScanAbortsOnFailedStep:
+class TestSkillAnalyzerScanAbortsOnFailedStep:
     """Guard 2 — a failed deterministic step must abort, not continue.
 
     ``DeterministicStepComponent`` records ``execution_result="failed"`` and returns normally, so without a conditional
@@ -120,7 +124,7 @@ class TestSkillguardScanAbortsOnFailedStep:
         assert routes["default_route"] == "abort"
 
 
-class TestSkillguardScanDeterministicTimeouts:
+class TestSkillAnalyzerScanDeterministicTimeouts:
     """Guard 3 — every deterministic step overrides the default timeout.
 
     The install pulls ~70 MB over the network and the scan/report steps scale with the number of skills; the default 120
@@ -136,7 +140,7 @@ class TestSkillguardScanDeterministicTimeouts:
         )
 
 
-class TestSkillguardScanSetupScriptIsPosixSafe:
+class TestSkillAnalyzerScanSetupScriptIsPosixSafe:
     """Guard 4 — the install script must stay POSIX-sh compatible.
 
     ``run_command`` may execute under ``/bin/sh`` (dash/busybox), not bash. ``set -o pipefail`` and ``curl | tar`` are
@@ -173,7 +177,7 @@ class TestSkillguardScanSetupScriptIsPosixSafe:
         )
 
 
-class TestSkillguardScanSupervisorsAreWired:
+class TestSkillAnalyzerScanSupervisorsAreWired:
     """Guard 6 — each supervisor delegates to its subagent with a cap.
 
     The flow runs one subagent per skill behind a supervisor. A supervisor pointed at the wrong prompt, or without a
