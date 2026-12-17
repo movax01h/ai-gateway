@@ -9,6 +9,9 @@ import yaml
 from langgraph.graph import StateGraph
 from pydantic import ValidationError
 
+from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
+    config_from_data as experimental_config_from_data,
+)
 from duo_workflow_service.agent_platform.v1.components import (
     BaseComponent,
     RouterProtocol,
@@ -416,26 +419,25 @@ class TestFlowConfig:
         assert partial["environment"].is_required()
         assert get_args(partial["environment"].annotation) == ("chat-partial",)
 
-    @pytest.mark.parametrize(
-        "components",
-        [[], [{"type": "AgentComponent"}]],
-        ids=["no components", "component without name"],
-    )
-    def test_completing_without_entry_point_needs_a_named_component(self, components):
+    def test_completing_without_entry_point_needs_a_named_component(self):
         """Validation accepts such a config, as before; only completing it needs the name."""
         config = config_from_data(
-            {"version": "v1", "environment": "chat-partial", "components": components}
+            {
+                "version": "v1",
+                "environment": "chat-partial",
+                "components": [{"type": "AgentComponent"}],
+            }
         )
 
         with pytest.raises(ValueError, match="needs a first component with a 'name'"):
             config.to_config()
 
-    def test_a_chat_partial_config_with_entry_point_takes_any_components(self):
+    def test_a_chat_partial_config_with_entry_point_needs_no_component_name(self):
         config = config_from_data(
             {
                 "version": "v1",
                 "environment": "chat-partial",
-                "components": [],
+                "components": [{"type": "AgentComponent"}],
                 "flow": {"entry_point": "agent"},
             }
         )
@@ -684,6 +686,151 @@ class TestFlowConfig:
         with patch.object(FlowConfig, "DIRECTORY_PATH", Path(tmp_path)):
             config = FlowConfig.from_yaml_config(safe_path)
             assert config.flow.entry_point == "test_agent"
+
+
+_INLINE_PROMPT = {
+    "prompt_id": "agent_prompt",
+    "name": "agent prompt",
+    "unit_primitives": [],
+    "prompt_template": {"system": "You answer questions."},
+}
+
+
+@pytest.mark.parametrize(
+    "build,version",
+    [(config_from_data, "v1"), (experimental_config_from_data, "experimental")],
+    ids=["v1", "experimental"],
+)
+class TestChatPartialRules:
+    """What a chat-partial config may contain, refused when it is validated, in both schemas."""
+
+    @pytest.mark.parametrize(
+        "content,message",
+        [
+            (
+                {"components": []},
+                "Chat-partial environment allows exactly one component, but received 0",
+            ),
+            (
+                {
+                    "components": [
+                        {"name": "one", "type": "AgentComponent"},
+                        {"name": "two", "type": "AgentComponent"},
+                    ]
+                },
+                "Chat-partial environment allows exactly one component, but received 2",
+            ),
+            (
+                {"components": [{"name": "agent", "type": "OneOffComponent"}]},
+                "Invalid component type: OneOffComponent",
+            ),
+            (
+                {"components": [{"name": "agent"}]},
+                "Invalid component type: None",
+            ),
+            (
+                {
+                    "components": [{"name": "agent", "type": "AgentComponent"}],
+                    "prompts": [
+                        _INLINE_PROMPT,
+                        {**_INLINE_PROMPT, "prompt_id": "other_prompt"},
+                    ],
+                },
+                "Chat-partial environment expects exactly one prompt in prompt configuration, but received 2",
+            ),
+            (
+                {
+                    "components": [
+                        {
+                            "name": "agent",
+                            "type": "AgentComponent",
+                            "prompt_id": "agent_prompt",
+                            "prompt_version": "^1.0.0",
+                        }
+                    ],
+                    "prompts": [_INLINE_PROMPT],
+                },
+                "Chat-partial environment expects either inline or in repository prompt configuration, but received "
+                "both",
+            ),
+            (
+                {
+                    "components": [
+                        {
+                            "name": "agent",
+                            "type": "AgentComponent",
+                            "prompt_version": "^1.0.0",
+                        }
+                    ]
+                },
+                "Field required",
+            ),
+        ],
+        ids=[
+            "no component",
+            "two components",
+            "another component type",
+            "no component type",
+            "two prompts",
+            "inline and repository prompt",
+            "prompt version without prompt id",
+        ],
+    )
+    def test_a_config_that_breaks_a_rule_is_refused(
+        self, build, version, content, message
+    ):
+        with pytest.raises(ValidationError, match=message):
+            build({"version": version, "environment": "chat-partial", **content})
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            {"components": [{"name": "agent", "type": "AgentComponent"}]},
+            {
+                "components": [
+                    {
+                        "name": "agent",
+                        "type": "AgentComponent",
+                        "prompt_id": "agent_prompt",
+                    }
+                ],
+                "prompts": [_INLINE_PROMPT],
+            },
+            {
+                "components": [
+                    {
+                        "name": "agent",
+                        "type": "AgentComponent",
+                        "prompt_id": "agent_prompt",
+                        "prompt_version": "^1.0.0",
+                    }
+                ]
+            },
+        ],
+        ids=["no prompt", "inline prompt", "repository prompt"],
+    )
+    def test_a_config_that_keeps_the_rules_validates(self, build, version, content):
+        config = build({"version": version, "environment": "chat-partial", **content})
+
+        assert config.components == content["components"]
+
+    def test_other_environments_keep_their_own_rules(self, build, version):
+        components = [
+            {"name": "one", "type": "AgentComponent"},
+            {"name": "two", "type": "OneOffComponent"},
+        ]
+
+        config = build(
+            {
+                "version": version,
+                "environment": "ambient",
+                "components": components,
+                "routers": [{"from": "one", "to": "two"}, {"from": "two", "to": "end"}],
+                "flow": {"entry_point": "one"},
+            }
+        )
+
+        assert config.components == components
 
 
 class TestToConfig:

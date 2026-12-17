@@ -180,6 +180,39 @@ class TestToolsetOptional:
         validator.validate(yaml.dump(yml_dict))
 
 
+class TestChatPartialRules:
+    """The AI Catalog shows these errors when an author saves a chat-partial flow that breaks a rule."""
+
+    @pytest.mark.parametrize(
+        "components,error",
+        [
+            (
+                [],
+                "Value error, Chat-partial environment allows exactly one component, but received 0",
+            ),
+            (
+                [{"name": "one", "type": "AgentComponent"}]
+                + [{"name": "two", "type": "AgentComponent"}],
+                "Value error, Chat-partial environment allows exactly one component, but received 2",
+            ),
+        ],
+        ids=["no component", "two components"],
+    )
+    def test_a_config_that_breaks_a_rule_is_a_validation_error(
+        self, validator: FlowValidator, components: list[dict], error: str
+    ):
+        config = {
+            "version": "v1",
+            "environment": "chat-partial",
+            "components": components,
+        }
+
+        with pytest.raises(FlowValidationError) as exc_info:
+            validator.validate_dict(config)
+
+        assert exc_info.value.errors == [error]
+
+
 class TestFlowConfigStructure:
     def test_yaml_syntax_error(self, validator: FlowValidator):
         invalid_yaml = "key: [unclosed bracket"

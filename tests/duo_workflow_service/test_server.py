@@ -6976,6 +6976,45 @@ async def test_validate_flow_config_with_an_ai_catalog_agent_reference(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
+@pytest.mark.parametrize("component_count", [0, 2])
+async def test_validate_flow_config_reports_a_broken_chat_partial_rule_as_a_validation_error(
+    component_count,
+):
+    """Runs the real validator: a chat-partial rule is the author's mistake, not an unexpected error."""
+    config_struct = struct_pb2.Struct()
+    config_struct.update(
+        {
+            "version": "v1",
+            "environment": "chat-partial",
+            "components": [
+                {"name": f"agent{index}", "type": "AgentComponent"}
+                for index in range(component_count)
+            ],
+        }
+    )
+    service = DuoWorkflowService()
+
+    with patch("duo_workflow_service.server.log") as mock_log:
+        response = await service.ValidateFlowConfig(
+            contract_pb2.ValidateFlowConfigRequest(flow_config=config_struct),
+            MagicMock(spec=grpc.ServicerContext),
+        )
+
+    assert response.valid is False
+    assert list(response.errors) == [
+        "Value error, Chat-partial environment allows exactly one component, "
+        f"but received {component_count}"
+    ]
+    mock_log.error.assert_not_called()
+    mock_log.info.assert_any_call(
+        "Flow config validation failed",
+        errors=list(response.errors),
+        size_bytes=config_struct.ByteSize(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_duo_workflow_service_container")
 @patch("duo_workflow_service.server.FlowValidator")
 async def test_validate_flow_config_valid(mock_flow_validator_cls):
     """A valid flow config returns valid=True with no errors."""

@@ -52,7 +52,8 @@ class FlowValidator:
     validation without touching any real external systems.
 
     Chat-partial flows use ``chat.Workflow`` at runtime and have empty routers by
-    design; for those, only the ``flow_factory`` environment-level checks run.
+    design; for those, only their config's own validation and the ``flow_factory``
+    checks run.
     """
 
     @inject
@@ -150,8 +151,8 @@ class FlowValidator:
         if flow_cls is None:
             flow_cls = get_flow_schema(config.version).flow_cls
 
-        # Environment-level checks: component count for chat-partial, prompt
-        # security scan, which prompt format may be used, etc.
+        # Environment-level checks: prompt security scan, which prompt format may be
+        # used, and the chat engine's own rules for chat-partial.
         flow_factory(flow_cls, config)
 
         if environment == "chat-partial":

@@ -69,9 +69,9 @@ def _config(**overrides: Any) -> FlowConfig:
 
 
 def _components(*names: str, **overrides: Any) -> FlowConfig:
-    # The builder never reads the environment; the one-component rule of
-    # chat-partial lives in the registry. Multi-component shapes are built
-    # under `ambient`.
+    # The builder never reads the environment. Validating a chat-partial config
+    # allows only one component (`ChatPartialMixin`), so multi-component shapes
+    # are built under `ambient`.
     return _config(
         environment="ambient",
         components=[{"name": name, "type": "NodeComponent"} for name in names],
@@ -282,10 +282,11 @@ async def test_a_turn_ends_at_the_boundary_with_idle(builder):
 @pytest.mark.asyncio
 async def test_a_completed_chat_partial_config_builds_and_ends_its_turn(builder):
     """Completion writes the route the builder requires: omitting it would be rejected."""
+    # The environment allows only an `AgentComponent`; `_node_components` builds a stub for it.
     authored = PartialFlowConfig(
         version="v1",
         environment="chat-partial",
-        components=[{"name": "agent", "type": "NodeComponent"}],
+        components=[{"name": "agent", "type": "AgentComponent"}],
     )
 
     with _node_components():
