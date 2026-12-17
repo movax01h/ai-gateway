@@ -39,8 +39,8 @@ TOOL_APPROVAL_REVIEW_PROMPT_VERSION = "^1.2.0"
 # The response schema the reviewer answers through: a ``verdict`` of allow, ask or deny, and a ``reason``.
 TOOL_APPROVAL_REVIEW_SCHEMA_ID = "tool_approval_review"
 TOOL_APPROVAL_REVIEW_SCHEMA_VERSION = "^1.0.0"
-# A fast model: the user waits on every review.
-TOOL_APPROVAL_REVIEW_MODEL_TAGS = "small"
+# A fast model: the user waits on every review. `tool_approval_review` pins it apart from the routing tiers.
+TOOL_APPROVAL_REVIEW_MODEL_TAGS = ["tool_approval_review", "small"]
 # The ``agent_name`` the review's model calls log, as the reviewer agent's did, so review cost stays apart from the
 # reviewed agent's.
 TOOL_APPROVAL_REVIEWER_AGENT_NAME = "tool_approval_reviewer"
@@ -104,7 +104,7 @@ class LLMReviewerBackend:
             tools=tools,
             # As AgentComponent: forcing a tool call fails with extended thinking, and a text reply is no verdict.
             tool_choice="auto",
-            # Without model metadata for the `small` tag, fall back to the Duo Agent Platform's default model, as the
+            # Without model metadata for either tag, fall back to the Duo Agent Platform's default model, as the
             # reviewer did when it ran as an agent component. The prompt declares no `models_from` of its own.
             is_graph_node=True,
             internal_event_extra=self._internal_event_extra,

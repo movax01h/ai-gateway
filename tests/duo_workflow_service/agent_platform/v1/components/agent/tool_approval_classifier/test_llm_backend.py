@@ -5,6 +5,8 @@ from unittest.mock import patch
 import pytest
 from langchain_core.messages import AIMessage
 
+from ai_gateway.model_metadata import ModelMetadataByTag, build_model_metadata_by_tag
+from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.prompts import feature_roots
 from ai_gateway.response_schemas.registry import ResponseSchemaRegistry
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier import (
@@ -14,6 +16,9 @@ from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_class
     ToolApprovalReview,
     ToolApprovalVerdict,
     review_from_answer,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier.llm_backend import (
+    TOOL_APPROVAL_REVIEW_MODEL_TAGS,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier.request import (
     render_tool_approval_request,
@@ -221,3 +226,46 @@ class TestLLMReviewerBackend:
         backend, _ = _backend(FakePrompt(message))
 
         assert await backend.review(REQUEST, {}) is None
+
+
+class TestReviewerModel:
+    """The reviewer's model, as the shipped unit_primitives.yml resolves it."""
+
+    @staticmethod
+    def _by_tag(feature_setting: str) -> ModelMetadataByTag:
+        by_tag = build_model_metadata_by_tag(
+            feature_setting, fireworks_api_base_url="https://example.com"
+        )
+        # A copy, so a lookup that falls through to the default isn't mistaken for the `small` tag.
+        return ModelMetadataByTag(default=by_tag["small"].model_copy(), by_tag=by_tag)
+
+    def test_duo_developer_pins_the_reviewer_apart_from_the_routing_tiers(self):
+        metadata = self._by_tag("duo_developer")
+        reviewer = metadata.get(TOOL_APPROVAL_REVIEW_MODEL_TAGS)
+
+        assert reviewer is metadata.by_tag["tool_approval_review"]
+        assert reviewer.llm_definition.gitlab_identifier == "claude_haiku_5_5_vertex"
+
+    @pytest.mark.parametrize(
+        "feature_setting",
+        ["duo_agent_platform", "duo_agent_platform_agentic_chat"],
+    )
+    def test_without_the_pin_the_reviewer_runs_on_the_small_tag(self, feature_setting):
+        metadata = self._by_tag(feature_setting)
+
+        assert "tool_approval_review" not in metadata.by_tag
+        assert metadata.get(TOOL_APPROVAL_REVIEW_MODEL_TAGS) is metadata.by_tag["small"]
+
+    def test_a_pooled_small_tag_always_comes_with_a_reviewer_pin(self):
+        """A pooled `small` must not move the reviewer: pin the reviewer, or keep the pool at one model."""
+        configs = ModelSelectionConfig.instance().get_unit_primitive_config_map()
+
+        for feature_setting, config in configs.items():
+            tags = config.models_for_tags
+            if "small" not in tags or "tool_approval_review" in tags:
+                continue
+
+            assert len(tags["small"].models) == 1, (
+                f"{feature_setting} pools `small` and has no `tool_approval_review` pin, "
+                "so the reviewer's model would vary from session to session"
+            )

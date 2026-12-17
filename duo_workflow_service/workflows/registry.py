@@ -493,9 +493,9 @@ def flow_model_tags(
             tags.add(requested)
         elif isinstance(requested, list):
             tags.update(tag for tag in requested if isinstance(tag, str))
-    # The auto mode classifier isn't a component of the config, but its reviewer runs on this tag's model.
+    # The auto mode classifier isn't a component of the config, but its reviewer runs on one of these tags' models.
     if auto_mode_classifier_reviews(config):
-        tags.add(TOOL_APPROVAL_REVIEW_MODEL_TAGS)
+        tags.update(TOOL_APPROVAL_REVIEW_MODEL_TAGS)
     return frozenset(tags)
 
 
