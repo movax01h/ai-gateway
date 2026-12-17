@@ -14,8 +14,8 @@ The suite is in `litellm_param_tests/`. It is outside `testpaths`, so `tests:uni
 1. It builds each model through the same prompt registry the service uses, with the mock flag off.
 1. It sends each parameter set through the model. LiteLLM's real code validates the parameters and builds the request.
 1. A fake HTTP transport answers the request. No request leaves the process, and the job needs no credentials.
-1. A case fails if LiteLLM raises, if the request goes to an unexpected URL, or if anything tries to open a real
-   connection.
+1. A case fails if LiteLLM raises, if the request goes to an unexpected URL, if a picked effort level is missing from
+   the request body, or if anything tries to open a real connection.
 
 A new entry in `models.yml` becomes a case with no code change.
 
@@ -36,6 +36,9 @@ Each set is backed by an incident or by a parameter every route must accept.
 | Chat | `plain`, `tools_tool_choice` (#2587), `tool_calls_without_tools` (#2121), `max_tokens`, `temperature` |
 | Completion | `plain`, `fim` |
 | Embedding | `plain` |
+
+A second test sends each chat entry once per level in its `effort_levels`, the way a prompt binds the effort a user
+picked, and checks that the level is in the request body. Its test ID is `<entry>-<effort level>`.
 
 ## Add a parameter set
 

@@ -31,6 +31,8 @@ models:
     max_context_tokens: 1_048_576
     supports_vision: true  # https://fireworks.ai/models/fireworks/kimi-k3p1-pro
     model_class_provider: litellm
+    # Same levels as Kimi K3: https://platform.kimi.ai/docs/guide/use-reasoning-effort
+    effort_levels: *kimi_k3_effort
     params:
       model: "accounts/fireworks/models/kimi-k3p1-pro"
       custom_llm_provider: "fireworks_ai"
@@ -1594,6 +1596,8 @@ models:
     max_context_tokens: 1_000_000  # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
     supports_vision: false  # 2026-12-04 - text-only input per the Bedrock model card
     model_class_provider: litellm
+    # The levels Bedrock accepts for Ergo; "none" returns 400 (model card, Chat Completions sample).
+    effort_levels: [low, medium, high, xhigh, max]
     params:
       model: bedrock/global.amazon.ergo-1.0
       custom_llm_provider: bedrock

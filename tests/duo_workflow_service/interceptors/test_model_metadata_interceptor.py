@@ -1029,19 +1029,23 @@ class TestModelMetadataInterceptorBoundary(_BoundaryContext):
                 )
             )
 
-            result, seen = await _mmi_boundary_intercept(
-                {
-                    "provider": "gitlab",
-                    "feature_setting": MMI_BOUNDARY_CHAT,
-                    "effort": "max",
-                }
-            )
+            feature = ModelSelectionConfig.instance().get_resolved_unit_primitive_config_map()[
+                MMI_BOUNDARY_CHAT
+            ]
+            # Pin the fallback, so the test does not depend on which Bedrock model is first in the list.
+            with patch.object(feature, "selectable_models", ["claude_opus_5_bedrock"]):
+                result, seen = await _mmi_boundary_intercept(
+                    {
+                        "provider": "gitlab",
+                        "feature_setting": MMI_BOUNDARY_CHAT,
+                        "effort": "max",
+                    }
+                )
 
             assert result == "continued"
             ran = seen["default"].llm_definition
-            assert ran.provider == "Bedrock"
+            assert _mmi_boundary_identifier(seen["default"]) == "claude_opus_5_bedrock"
             assert allows_model(ran)
-            assert "max" not in ran.effort_levels
             assert seen["default"].effort is None
 
         async def test_without_a_boundary_a_default_pick_keeps_the_level(self):

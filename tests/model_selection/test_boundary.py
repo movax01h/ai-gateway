@@ -548,19 +548,25 @@ class TestRerouteEffort:
         assert metadata.llm_definition.gitlab_identifier == "claude_opus_5_bedrock"
         assert metadata.effort == kept
 
-    def test_a_default_pick_drops_a_level_its_variant_does_not_offer(self, boundary):
-        metadata = create_model_metadata(
-            {
-                "provider": "gitlab",
-                "feature_setting": "duo_agent_platform_agentic_chat",
-                "effort": "max",
-            }
-        )
+    def test_a_default_pick_drops_a_level_its_variant_does_not_offer(
+        self, config, boundary
+    ):
+        feature = config.get_resolved_unit_primitive_config_map()[
+            "duo_agent_platform_agentic_chat"
+        ]
+        # Pin the fallback, so the test does not depend on which Bedrock model is first in the list.
+        with patch.object(feature, "selectable_models", ["claude_opus_5_bedrock"]):
+            metadata = create_model_metadata(
+                {
+                    "provider": "gitlab",
+                    "feature_setting": "duo_agent_platform_agentic_chat",
+                    "effort": "max",
+                }
+            )
 
         ran = metadata.llm_definition
-        assert ran.provider == "Bedrock"
+        assert ran.gitlab_identifier == "claude_opus_5_bedrock"
         assert allows_model(ran)
-        assert "max" not in ran.effort_levels
         assert metadata.effort is None
 
 

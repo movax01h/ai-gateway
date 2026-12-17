@@ -48,6 +48,7 @@ from ai_gateway.model_selection import LLMDefinition
 from ai_gateway.model_selection.models import ChatLiteLLMParams
 
 __all__ = [
+    "CONVERSE_REASONING_EFFORT_BLOCK_FLAG",
     "ENV_VAR_NAME",
     "load_external_model_metadata",
     "register_builtin_models",
@@ -170,6 +171,10 @@ _FABLE_5_2_BEDROCK_METADATA: Dict[str, Any] = {
     "supports_assistant_prefill": False,
 }
 
+CONVERSE_REASONING_EFFORT_BLOCK_FLAG = (
+    "supports_bedrock_converse_reasoning_effort_block"
+)
+
 # From the Bedrock model card: text in and out, tool use, structured outputs,
 # prompt caching and summarized reasoning.
 # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
@@ -185,6 +190,8 @@ _ERGO_1_0_BEDROCK_METADATA: Dict[str, Any] = {
     "supports_prompt_caching": True,
     "supports_vision": False,
     "supports_reasoning": True,
+    # Converse takes Ergo's effort as `reasoning.effort`, as it does for GPT. Same key as LiteLLM main.
+    CONVERSE_REASONING_EFFORT_BLOCK_FLAG: True,
 }
 
 BUILTIN_MODEL_METADATA: Dict[str, Dict[str, Any]] = {
@@ -302,6 +309,10 @@ def register_fireworks_models(llm_definitions: dict[str, LLMDefinition]) -> None
         if params.max_tokens:
             entry["max_output_tokens"] = params.max_tokens
             entry["max_tokens"] = params.max_tokens
+        # LiteLLM rejects `reasoning_effort` for a Fireworks model it does not know to reason.
+        if llm_def.effort_levels:
+            entry["supports_reasoning"] = True
+            entry["reasoning_effort_levels"] = list(llm_def.effort_levels)
 
         # `model` holds deployment-style IDs (accounts/gitlab/deployments/...);
         # router-style entries additionally set `identifier`
