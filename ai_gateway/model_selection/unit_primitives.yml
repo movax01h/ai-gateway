@@ -587,6 +587,8 @@ configurable_unit_primitives:
       - "claude_sonnet_4_5_20250929_bedrock"
       - "claude_sonnet_4_6"
       - "claude_sonnet_4_6_vertex"
+      - "claude_sonnet_5_5"
+      - "claude_sonnet_5_5_vertex"
 
   - feature_setting: "review_merge_request_dap"
     unit_primitives: []
