@@ -1611,7 +1611,9 @@ class TestFlowModelTags:
         ("flags", "tags"),
         [
             pytest.param(
-                {"duo_auto_mode_classifier"}, frozenset({"small"}), id="classifier-on"
+                {"duo_auto_mode_classifier"},
+                frozenset({"tool_approval_review", "small"}),
+                id="classifier-on",
             ),
             pytest.param(set(), frozenset(), id="classifier-off"),
         ],

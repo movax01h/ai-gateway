@@ -399,6 +399,9 @@ configurable_unit_primitives:
           - rename
           - unused
       classifier: claude_haiku_5_5_vertex
+      # The auto mode tool-approval reviewer's model, kept apart from the routing tiers so a model added to
+      # `small` for routing doesn't change the reviewer. Change it only with a reviewer eval.
+      tool_approval_review: claude_haiku_5_5_vertex
     selectable_models:
       - "amazon_ergo_1_0_bedrock"
       - "claude_sonnet_4_6"
