@@ -387,3 +387,32 @@ class TestLogServerToolTurn:
         assert card["status"] == ToolStatus.FAILURE
         assert card["tool_info"]["tool_response"] == expected_response
         assert [call.args for call in log_text.call_args_list] == expected_texts
+
+    def test_search_beside_a_client_tool_gets_a_cancelled_card(self):
+        """Anthropic does not run such a search, so the message holds no result: the card is cancelled."""
+        ui_history = Mock()
+        log_text = Mock()
+        message = AIMessage(
+            id="msg_1",
+            content=[
+                {"type": "text", "text": "Checking."},
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtu_1",
+                    "name": "web_search",
+                    "input": {"query": "gitlab duo"},
+                },
+                {"type": "tool_use", "id": "toolu_1", "name": "get_issue", "input": {}},
+            ],
+        )
+
+        assert log_server_tool_turn(
+            ui_history, message, log_text=log_text, component_name="agent"
+        )
+
+        (call,) = ui_history.add.call_args_list
+        assert call.args[0]["message_id"] == "srvtu_1"
+        assert call.args[0]["status"] == ToolStatus.CANCELLED
+        assert [call.args for call in log_text.call_args_list] == [
+            ("Checking.", "msg_1")
+        ]

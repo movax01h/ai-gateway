@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional, cast
 import structlog
 from langchain_core.messages import AIMessage, BaseMessage
 
+from ai_gateway.models.v2._model_compat import streamed_tool_input
 from duo_workflow_service.entities import _openai_web_search as openai_web_search
 from duo_workflow_service.entities.server_tool_blocks import (
     WEB_FETCH_TOOL_NAME,
@@ -187,6 +188,10 @@ def _collect_server_tool_use(block: dict, pending: list[_Pending]) -> None:
     if name not in (WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME):
         return
     tool_input = block.get("input")
+    if not tool_input:
+        # A streamed call keeps its arguments in ``partial_json`` and ``input`` empty. Fill ``input`` (the block is a
+        # copy) so the query is scanned like any other and the skipped-call note can name it.
+        tool_input = block["input"] = streamed_tool_input(block)
     if isinstance(tool_input, dict):
         _queue(name, tool_input, pending)
 
@@ -316,6 +321,27 @@ def _dropped_result_note(tool: str, block: dict) -> Optional[dict]:
         _RESULTS_NOTE_PREFIX.format(tool=_tool_label(tool)),
         [{"title": link["title"], "url": link["url"]} for link in links],
     )
+
+
+def _skipped_call_note(tool: str, block: dict, *, secured: bool) -> dict:
+    """The note for a call that has no result: it did not run, so the model is told, not left to guess why.
+
+    Anthropic skips a server tool that shares a response with a client tool call. The query is the model's own, scanned
+    with the rest of the call when *secured*, so the backstop, which scans nothing, leaves it out.
+    """
+    tool_input = block.get("input")
+    query = (
+        tool_input.get("query") if secured and isinstance(tool_input, dict) else None
+    )
+    target = f" for {json.dumps(query, ensure_ascii=False)}" if query else ""
+    text = (
+        f"{tool}{target} did not run, because it was called together with another tool "
+        "or the response ended first. Call it on its own."
+    )
+    return {
+        "type": "text",
+        "text": f"<{_NOTE_TAG}>{text.replace('<', '&lt;').replace('>', '&gt;')}</{_NOTE_TAG}>",
+    }
 
 
 def _tool_label(tool: str) -> str:
@@ -455,6 +481,12 @@ def _reduce(content: list, *, secured: bool) -> list:
                 first_dropped_at = (
                     len(reduced) if first_dropped_at is None else first_dropped_at
                 )
+                if str(block.get("id") or "") not in keep_result:
+                    notes.append(
+                        _skipped_call_note(
+                            str(block.get("name")), block, secured=secured
+                        )
+                    )
             continue
         if _is_anthropic_server_tool_result_block(block):
             if keep_result.get(str(block.get("tool_use_id") or "")):

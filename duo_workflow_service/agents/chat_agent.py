@@ -42,6 +42,7 @@ from duo_workflow_service.entities.native_web_history import (
 from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolResults,
+    discarded_server_tool_cards,
     warn_unmatched_server_tool_results,
 )
 from duo_workflow_service.entities.state import (
@@ -533,7 +534,7 @@ class ChatAgent:
                     self._make_agent_entry(segment.text, segment.key, seg_tier)
                 )
             else:
-                entries.append(results.build_ui_chat_log(segment.block))
+                entries.append(results.build_ui_chat_log(segment.block, settled=True))
 
         result["ui_chat_log"] = entries
 
@@ -797,6 +798,39 @@ class ChatAgent:
             and not history[-1].tool_calls
         )
 
+    async def _retry_malformed_tool_calls(
+        self,
+        agent_response: AIMessage,
+        validation_errors: list[ToolMessage],
+        state: ChatWorkflowState,
+        discarded_cards: List[UiChatLog],
+    ) -> BaseMessage:
+        """Retry a malformed response, adding the cards of the search results each retried response holds.
+
+        A retried response stays in the history, so no later response brings its cards, and the copy the history
+        stores no longer holds its search results: the cards are built from the response as the model sent it.
+        """
+        retried_response: BaseMessage = agent_response
+
+        async def get_retry_response(retry_state: ChatWorkflowState) -> BaseMessage:
+            nonlocal retried_response
+            discarded_cards.extend(discarded_server_tool_cards(retried_response))
+            retried_response = await self._get_agent_response(retry_state)
+            return retried_response
+
+        kept_response = await retry_malformed_tool_calls(
+            toolset=self.toolset,
+            agent_response=agent_response,
+            validation_errors=validation_errors,
+            state=state,
+            agent_name=self.name,
+            get_agent_response=get_retry_response,
+        )
+        if kept_response is not retried_response:
+            # Every retry failed: the last response is replaced by an error message, so it is thrown away too.
+            discarded_cards.extend(discarded_server_tool_cards(retried_response))
+        return kept_response
+
     async def run(self, state: ChatWorkflowState) -> Dict[str, Any]:
         approval_state = state.get("approval", None)
         operation_type = self._operation_type(state)
@@ -887,6 +921,8 @@ class ChatAgent:
         # history; growth past this point must persist so the stored history
         # matches what the model saw.
         pre_llm_message_count = len(history)
+        # The cards of the search results in a malformed response that was retried.
+        discarded_cards: List[UiChatLog] = []
 
         try:
             with GitLabServiceContext(
@@ -916,19 +952,15 @@ class ChatAgent:
                                         EventEnum.WORKFLOW_TOOL_BLOCKED,
                                         tool_name=call["name"],
                                     )
-                        agent_response = await retry_malformed_tool_calls(
-                            toolset=self.toolset,
-                            agent_response=agent_response,
-                            validation_errors=validation_errors,
-                            state=state,
-                            agent_name=self.name,
-                            get_agent_response=self._get_agent_response,
+                        agent_response = await self._retry_malformed_tool_calls(
+                            agent_response, validation_errors, state, discarded_cards
                         )
 
             history_message = to_history(agent_response)
             response = await self._build_response(
                 agent_response, history_message, state
             )
+            response["ui_chat_log"] = [*discarded_cards, *response["ui_chat_log"]]
             if history_modified or len(history) > pre_llm_message_count:
                 response["conversation_history"] = self._replace_history_update(
                     state, [*history, history_message]

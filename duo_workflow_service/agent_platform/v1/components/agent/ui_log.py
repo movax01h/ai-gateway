@@ -26,6 +26,7 @@ from duo_workflow_service.entities.server_tool_blocks import (
     AgentTextSegment,
     ServerToolBoundary,
     ServerToolResults,
+    discarded_server_tool_cards,
     warn_unmatched_server_tool_results,
 )
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
@@ -37,6 +38,7 @@ __all__ = [
     "agent_tools_ui_log_writer_class",
     "build_server_tool_ui_entries",
     "final_answer_ui_entries_key",
+    "log_discarded_server_tool_turn",
     "log_server_tool_turn",
     "serialize_server_tool_ui_entries",
 ]
@@ -223,6 +225,8 @@ def build_server_tool_ui_entries(
     (see ``AgentNode``'s hand-off to ``FinalResponseNode`` for a schema-less, native web result final
     answer) without redoing the split.
 
+    A call ``content`` holds no result for gets a cancelled card, see ``ServerToolResults.build_ui_chat_log``.
+
     Returns ``None``, having found nothing, when ``content`` made no server-tool call.
     """
     results = ServerToolResults(content)
@@ -237,7 +241,9 @@ def build_server_tool_ui_entries(
             entries.append(segment)
         else:
             entries.append(
-                results.build_ui_chat_log(segment.block, component_name=component_name)
+                results.build_ui_chat_log(
+                    segment.block, component_name=component_name, settled=True
+                )
             )
     return entries
 
@@ -317,3 +323,20 @@ def log_server_tool_turn(
         ui_history.add(entry, event=UILogEventsAgent.ON_TOOL_EXECUTION_SUCCESS)
 
     return True
+
+
+def log_discarded_server_tool_turn(
+    ui_history: UIHistory, message: AIMessage, *, component_name: Optional[str]
+) -> None:
+    """Queue the cards ``message`` holds the results of, for a ``message`` the caller throws away and retries.
+
+    Only the cards are kept, not the text. The retried response cannot bring them: the provider sends a result once.
+
+    Args:
+        ui_history: History the cards are queued on.
+        message: The completion that is not kept as the turn's response.
+        component_name: Stamped on each card, matching the caller's writer.
+    """
+    for card in discarded_server_tool_cards(message, component_name=component_name):
+        card["subsession_id"] = None
+        ui_history.add(card, event=UILogEventsAgent.ON_TOOL_EXECUTION_SUCCESS)

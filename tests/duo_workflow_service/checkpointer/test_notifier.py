@@ -1425,13 +1425,17 @@ class TestMergeUiChatLog:
 
         assert checkpoint_notifier._merge_ui_chat_log(new_log) == new_log
 
+    @pytest.mark.parametrize(
+        "stored_status", [ToolStatus.SUCCESS, ToolStatus.CANCELLED]
+    )
     def test_pending_entry_already_reflected_in_new_log_is_not_duplicated(
-        self, checkpoint_notifier
+        self, checkpoint_notifier, stored_status
     ):
+        """A streamed pending card is replaced in place by its stored card, whatever status state gave it."""
         checkpoint_notifier.ui_chat_log = [
             {"message_id": "call-1", "status": ToolStatus.PENDING}
         ]
-        new_log = [{"message_id": "call-1", "status": ToolStatus.SUCCESS}]
+        new_log = [{"message_id": "call-1", "status": stored_status}]
 
         merged = checkpoint_notifier._merge_ui_chat_log(new_log)
 
