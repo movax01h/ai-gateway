@@ -37,6 +37,9 @@ environment: ambient
 #
 # The research and planner stages include the 1.1.0 question partials: they
 # ask about any gap that changes what gets built instead of assuming it.
+# `resolving_ambiguity/1.1.0` and `asking_a_question/1.1.0` have no stage
+# conditionals, so each prompt names its stage's terms in a "This stage"
+# section at the end of its system prompt.
 #
 # 2.1.0 lets the reviser ask, about a point of the review, blocking or not,
 # that it can't settle from the work item, its comments or the code, or whose
@@ -44,8 +47,9 @@ environment: ambient
 # blocks. It then returns no plan, the verdict answers `ask`, and the run
 # pauses at `revise_gate` before anything is written. The answers come back
 # to the reviser, and its plan is reviewed against the work item as it is
-# then: `re_score_fetch` and `re_score_fetch_notes` read it again. 2.0.0 is
-# frozen.
+# then: `re_score_fetch` and `re_score_fetch_notes` read it again. The
+# reviser asks as the planner does, so its prompt ends with the planner's
+# "This stage" section. 2.0.0 is frozen.
 
 components:
   - name: research
@@ -336,10 +340,6 @@ components:
       # point blocks.
       - from: context:verdict.tool_responses.revision_feedback
         as: review
-      # The question partials read it, and the reviser asks as the planner does.
-      - from: "planner"
-        as: stage
-        literal: true
     toolset:
       - get_current_user
       - get_work_item
@@ -760,6 +760,15 @@ prompts:
         {% include 'workplan/partials/asking_a_question/1.1.0.jinja' %}
 
         {% include 'workspace_agent_skills/base/1.0.0.jinja' %}
+
+        ## This stage
+
+        - You finish this stage with `decision: ready`, which moves the work
+          item on to planning.
+        - Your sources are your codebase research.
+        - Your question decision is `decision: needs_input`.
+        - You record what you decided in `findings`.
+        - Whoever plans the work reads your output.
       user: 'Here is my task - {{goal}}'
       placeholder: history
   - prompt_id: workplan_planner_prompt
@@ -972,6 +981,15 @@ prompts:
         than announcing a plan that was already there. On a run that ends with
         a question instead, that question comment is the notification and
         there is no plan to announce.
+
+        ## This stage
+
+        - You finish this stage by returning the plan with
+          `decision: plan_ready`.
+        - Your sources are the research findings.
+        - Your question decision is `decision: ask_question`.
+        - You record what you decided in the plan's Assumptions section.
+        - Whoever implements the plan reads your output.
       user: 'Here is my task - {{goal}}. Research findings so far: {{research_findings}}'
       placeholder: history
   # The planner's prompt can't be shared: a component must bind every variable
@@ -1263,6 +1281,15 @@ prompts:
         Return an announcement only on a run where you return the plan. On a
         run that ends with a question, the question comment is the
         notification and there is no plan to announce.
+
+        ## This stage
+
+        - You finish this stage by returning the plan with
+          `decision: plan_ready`.
+        - Your sources are the research findings.
+        - Your question decision is `decision: ask_question`.
+        - You record what you decided in the plan's Assumptions section.
+        - Whoever implements the plan reads your output.
       # The planner's history as text. Nothing trims it. The draft is printed as
       # it was written, not as JSON, because the reviser copies most of it. The
       # review comes last, after the draft it is about.
