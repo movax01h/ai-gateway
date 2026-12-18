@@ -6,8 +6,8 @@ Generic ``FlowConfig`` behaviour is covered in ``test_flow_config.py``. These
 tests cover what this config wires together: the ``scan_effort`` dial and its
 fallbacks, the discovery dials, the stage graph and toolsets, the answer
 schemas the pipeline parses, and the joint between the prompts' declared scope
-and ``bl_report.IN_SCOPE_CWES``. Prompt wording is not pinned; only the triage
-schema descriptions that steer the verdict out of ``explanation`` are.
+and ``bl_report.IN_SCOPE_CWES``. Prompt wording is pinned only where a test
+below names a phrase it requires or bans, or requires prompts to share a block.
 """
 
 import asyncio
