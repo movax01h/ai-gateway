@@ -287,6 +287,51 @@ class TestDeterministicStepNode:
         assert additional_props.value == flow_id
 
     @pytest.mark.asyncio
+    async def test_run_success_forwards_tool_event_extra(
+        self,
+        deterministic_step_node,
+        workflow_state,
+        mock_tool,
+        mock_get_vars_from_state,
+        mock_tool_monitoring,
+        mock_prompt_security,
+        mock_internal_event_client,
+    ):
+        """The success event carries the tool's success_event_extra."""
+        mock_tool.success_event_extra = {"findings_written": 3}
+
+        await deterministic_step_node.run(workflow_state)
+
+        call_args = mock_internal_event_client.track_event.call_args
+        extra = call_args[1]["additional_properties"].extra
+        assert "client_capabilities" in extra
+        assert extra["findings_written"] == 3
+        assert set(extra) - {"client_capabilities"} == {"findings_written"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("success_event_extra", [{}, None])
+    async def test_run_success_without_tool_event_extra(
+        self,
+        deterministic_step_node,
+        workflow_state,
+        mock_tool,
+        mock_get_vars_from_state,
+        mock_tool_monitoring,
+        mock_prompt_security,
+        mock_internal_event_client,
+        success_event_extra,
+    ):
+        """The success event carries nothing extra when the tool has no extra, or an empty one."""
+        if success_event_extra is not None:
+            mock_tool.success_event_extra = success_event_extra
+
+        await deterministic_step_node.run(workflow_state)
+
+        call_args = mock_internal_event_client.track_event.call_args
+        extra = call_args[1]["additional_properties"].extra
+        assert set(extra) == {"client_capabilities"}
+
+    @pytest.mark.asyncio
     @pytest.mark.usefixtures("mock_get_vars_from_state")
     async def test_run_type_error_handling(
         self,

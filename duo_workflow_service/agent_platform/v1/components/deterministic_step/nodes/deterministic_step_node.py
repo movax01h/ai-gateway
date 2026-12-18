@@ -155,6 +155,7 @@ class DeterministicStepNode:
         self._tracker.track_internal_event(
             event_name=EventEnum.WORKFLOW_TOOL_SUCCESS,
             tool_name=tool.name,
+            extra=getattr(tool, "success_event_extra", None) or None,
         )
 
         self._tracker.track_merge_request_created(

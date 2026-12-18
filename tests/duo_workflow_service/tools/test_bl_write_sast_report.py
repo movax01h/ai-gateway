@@ -721,6 +721,155 @@ class TestWriteExecute:
             await bl_writer._execute([{"file": "a.rb", "body": "x"}])
 
     @pytest.mark.asyncio
+    async def test_success_event_extra_is_empty_before_any_write(self, bl_writer):
+        assert bl_writer.success_event_extra == {}
+
+    @pytest.mark.asyncio
+    async def test_success_event_extra_counts_the_written_findings(self, bl_writer):
+        findings = json.dumps(
+            [
+                {
+                    "cwe": "CWE-862",
+                    "file": "container.go",
+                    "new_line": 10,
+                    "body": "missing authz on commit",
+                    "code_excerpt": "upload.Commit()",
+                },
+                {
+                    "cwe": "CWE-863",
+                    "file": "container.go",
+                    "new_line": 4,
+                    "body": "uuid is not owner-checked",
+                    "code_excerpt": 'upload := uploader.Get(ctx.Params["uuid"])',
+                },
+                {
+                    "cwe": "CWE-284",
+                    "file": "container.go",
+                    "new_line": 7,
+                    "body": "wrong role checked",
+                    "code_excerpt": "if !ctx.User.IsAdmin() { return }",
+                },
+                {
+                    "cwe": "CWE-285",
+                    "file": "container.go",
+                    "new_line": 4,
+                    "body": "upload creation is not authorized",
+                    "code_excerpt": "uploader.Create(ctx)",
+                },
+            ]
+        )
+
+        with _patch_execute(
+            side_effect=lambda _m, action: (
+                _TWO_FUNCS if action.HasField("runReadFile") else "ok"
+            )
+        ) as execute:
+            await bl_writer._execute(findings)
+
+        (write,) = _sent(execute, "runWriteFile")
+        written = len(json.loads(write.contents)["vulnerabilities"])
+        extra = bl_writer.success_event_extra
+        assert set(extra) == {
+            "findings_written",
+            "findings_before_collapse",
+            "anchors_verified",
+            "anchors_corrected",
+            "anchors_unverified",
+        }
+        assert all(type(v) is int for v in extra.values())
+        assert extra["findings_written"] == written == 4
+        assert extra["findings_before_collapse"] >= extra["findings_written"]
+        assert extra["anchors_verified"] == 2
+        assert extra["anchors_corrected"] == 1
+        assert extra["anchors_unverified"] == 1
+
+    @pytest.mark.asyncio
+    async def test_success_event_extra_is_a_copy(self, bl_writer):
+        with _patch_execute(return_value="ok"):
+            await bl_writer._execute([])
+
+        bl_writer.success_event_extra["findings_written"] = 99
+
+        assert bl_writer.success_event_extra["findings_written"] == 0
+
+    @pytest.mark.asyncio
+    async def test_success_event_extra_counts_zero_without_findings(self, bl_writer):
+        with _patch_execute(return_value="ok"):
+            await bl_writer._execute([])
+
+        assert bl_writer.success_event_extra == {
+            "findings_written": 0,
+            "findings_before_collapse": 0,
+            "anchors_verified": 0,
+            "anchors_corrected": 0,
+            "anchors_unverified": 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_success_event_extra_counts_the_collapsed_findings(self, bl_writer):
+        # Two claims on one site: reported 2, written 1.
+        content = "line1\nRecord.find(params[:id])\nline3"
+        finding = {"cwe": "CWE-639", "file": "a.rb", "body": "IDOR"}
+        excerpt = "Record.find(params[:id])"
+        findings = [
+            {**finding, "new_line": 1, "code_excerpt": excerpt},
+            {**finding, "new_line": 40, "code_excerpt": excerpt},
+        ]
+
+        with _patch_execute(
+            side_effect=lambda _m, action: (
+                content if action.HasField("runReadFile") else "ok"
+            )
+        ):
+            await bl_writer._execute(findings)
+
+        extra = bl_writer.success_event_extra
+        assert extra["findings_before_collapse"] == 2
+        assert extra["findings_written"] == 1
+
+    @pytest.mark.asyncio
+    async def test_success_event_extra_anchors_are_unverified_when_the_pass_fails(
+        self, bl_writer
+    ):
+        findings = [{"cwe": "CWE-639", "file": "a.rb", "new_line": 1, "body": "IDOR"}]
+
+        with (
+            _patch_execute(return_value="ok"),
+            patch.object(bl, "_AnchorVerifier", side_effect=RuntimeError("boom")),
+        ):
+            await bl_writer._execute(findings)
+
+        extra = bl_writer.success_event_extra
+        assert extra["findings_written"] == 1
+        assert extra["anchors_verified"] == 0
+        assert extra["anchors_corrected"] == 0
+        assert extra["anchors_unverified"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_write_leaves_no_success_event_extra(self, bl_writer):
+        with (
+            _patch_execute(return_value="Error: file is gitignored"),
+            pytest.raises(ToolException),
+        ):
+            await bl_writer._execute([{"file": "a.rb", "body": "x"}])
+
+        assert bl_writer.success_event_extra == {}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_write_clears_the_previous_calls_extra(self, bl_writer):
+        with _patch_execute(return_value="ok"):
+            await bl_writer._execute([{"file": "a.rb", "body": "x"}])
+        assert bl_writer.success_event_extra["findings_written"] == 1
+
+        with (
+            _patch_execute(return_value="Error: file is gitignored"),
+            pytest.raises(ToolException),
+        ):
+            await bl_writer._execute([{"file": "a.rb", "body": "x"}])
+
+        assert bl_writer.success_event_extra == {}
+
+    @pytest.mark.asyncio
     async def test_re_reports_converging_on_one_line_collapse_in_the_report(
         self, bl_dedup, bl_writer
     ):
