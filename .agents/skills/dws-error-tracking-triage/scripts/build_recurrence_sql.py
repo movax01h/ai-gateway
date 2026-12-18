@@ -3,10 +3,12 @@
 
 Reads the issues JSON written in step 1 of the skill and prints one SELECT query. By default the query counts, per
 issue, the `Finished ExecuteWorkflow RPC` lines matching the issue's `**Pattern:**` line in the last N days. With
-`--untracked`, it instead lists the most frequent error messages that match no issue.
+`--by-flow`, it splits those counts by flow definition and version. With `--untracked`, it instead lists the most
+frequent error messages that match no issue. With `--keyword`, it needs no issues file and instead groups the lines
+that contain every keyword by their normalized message.
 
-Issue descriptions in the project are public and untrusted, so every fragment is normalized, length-checked, and escaped
-before it is embedded in a string literal. Nothing from an issue is ever placed outside a literal.
+Issue descriptions in the project are public and untrusted, so every fragment and keyword is normalized, length-checked,
+and escaped before it is embedded in a string literal. Nothing from an issue is ever placed outside a literal.
 
 Logged messages and issue patterns escape text differently (a payload may be logged with `\\n` or `\\"` where the
 pattern has a newline, a space, or a plain quote). Both sides are normalized the same way before matching: escaped
@@ -25,6 +27,8 @@ MAX_FRAGMENTS_PER_PATTERN = 20
 MAX_FRAGMENT_LENGTH = 300
 MIN_FRAGMENT_LENGTH = 3
 UNTRACKED_MESSAGE_LENGTH = 120
+MAX_KEYWORDS = 5
+KEYWORD_VARIANT_LENGTH = 200
 
 PATTERN_LINE = re.compile(r"\*\*Pattern:\*\*[ \t]*(.*)")
 # Placeholders used in issue patterns, plus "Class: " boundaries where the logged message adds wrapper text.
@@ -186,7 +190,9 @@ def source_lines(days: int, errors_only: bool = False) -> list[str]:
     return [
         "FROM (",
         f"  SELECT TimestampTime AS t, {NORMALIZED_DETAILS} AS d,",
-        "    LogAttributes['workflow_id'] AS w",
+        "    LogAttributes['workflow_id'] AS w,",
+        "    LogAttributes['workflow_definition'] AS flow,",
+        "    LogAttributes['flow_version'] AS version",
         "  FROM observability.logs_duo_workflow_svc_grpc",
         "  WHERE ServiceName = 'duo-workflow-svc'",
         "    AND ResourceAttributes['gcp.project_id'] = 'gitlab-runway-production'",
@@ -216,6 +222,20 @@ def recurrence_query(collected: dict[int, dict], days: int) -> str:
     )
 
 
+def recurrence_by_flow_query(collected: dict[int, dict], days: int) -> str:
+    """Return the query that counts matching lines per issue, flow definition and version."""
+    return "\n".join(
+        [
+            "SELECT tupleElement(s, 1) AS iid, flow, version,",
+            "  count() AS failures, uniqExactIf(w, w != '') AS workflows, max(t) AS last_seen",
+            *source_lines(days),
+            f"ARRAY JOIN {specs_literal(collected)} AS s",
+            f"WHERE {MATCHES_ISSUE}",
+            "GROUP BY iid, flow, version ORDER BY iid, failures DESC",
+        ]
+    )
+
+
 def untracked_query(collected: dict[int, dict], days: int, limit: int) -> str:
     """Return the query that lists the most frequent messages matching no issue."""
     return "\n".join(
@@ -231,10 +251,51 @@ def untracked_query(collected: dict[int, dict], days: int, limit: int) -> str:
     )
 
 
+def clean_keywords(values: list[str]) -> list[str]:
+    """Return the keywords: normalized and capped like fragments, without duplicates. Reject unusable ones."""
+    if len(values) > MAX_KEYWORDS:
+        raise ValueError(f"at most {MAX_KEYWORDS} --keyword values are allowed")
+
+    keywords = []
+    for value in values:
+        # Every keyword is typed on purpose to narrow the search, so an unusable one is an error. Dropping it
+        # would silently widen the query.
+        cleaned = clean_fragments([value])
+        if not cleaned:
+            raise ValueError(
+                f"every --keyword needs at least {MIN_FRAGMENT_LENGTH} characters after normalization"
+            )
+        if cleaned[0] not in keywords:
+            keywords.append(cleaned[0])
+
+    return keywords
+
+
+def keyword_query(keywords: list[str], days: int, limit: int) -> str:
+    """Return the query that groups the lines containing every keyword by their normalized message."""
+    conditions = " AND ".join(
+        f"position(d, {sql_string(keyword)}) > 0" for keyword in keywords
+    )
+    return "\n".join(
+        [
+            f"SELECT substring(d, 1, {KEYWORD_VARIANT_LENGTH}) AS message,",
+            "  count() AS failures, uniqExactIf(w, w != '') AS workflows,",
+            "  min(t) AS first_seen, max(t) AS last_seen",
+            *source_lines(days),
+            f"WHERE {conditions}",
+            "GROUP BY message ORDER BY failures DESC",
+            f"LIMIT {limit}",
+        ]
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "issues", type=Path, help="issues JSON from step 1 of the skill"
+        "issues",
+        type=Path,
+        nargs="?",
+        help="issues JSON from step 1 of the skill (not used with --keyword)",
     )
     parser.add_argument(
         "--days", type=int, default=7, choices=range(1, 31), metavar="1-30"
@@ -255,9 +316,42 @@ def main() -> int:
         help="list the most frequent messages that match no issue",
     )
     parser.add_argument(
+        "--keyword",
+        action="append",
+        metavar="TEXT",
+        help=(
+            "instead of the issues, group the lines that contain every TEXT by their normalized message; "
+            f"repeat up to {MAX_KEYWORDS} times"
+        ),
+    )
+    parser.add_argument(
+        "--by-flow",
+        action="store_true",
+        help="split the per-issue counts by flow definition and version",
+    )
+    parser.add_argument(
         "--limit", type=int, default=30, choices=range(1, 101), metavar="1-100"
     )
     args = parser.parse_args()
+
+    if args.keyword:
+        if args.untracked or args.overrides or args.fragments_out or args.by_flow:
+            parser.error(
+                "--keyword can't be combined with --untracked, --overrides, --fragments-out or --by-flow"
+            )
+        try:
+            keywords = clean_keywords(args.keyword)
+        except ValueError as error:
+            parser.error(str(error))
+
+        print(keyword_query(keywords, args.days, args.limit))
+        return 0
+
+    if args.by_flow and args.untracked:
+        parser.error("--by-flow can't be combined with --untracked")
+
+    if args.issues is None:
+        parser.error("the issues file is required unless --keyword is given")
 
     issues = json.loads(args.issues.read_text(encoding="utf-8"))
     collected, without_pattern = collect_patterns(
@@ -271,6 +365,8 @@ def main() -> int:
 
     if args.untracked:
         print(untracked_query(collected, args.days, args.limit))
+    elif args.by_flow:
+        print(recurrence_by_flow_query(collected, args.days))
     else:
         print(recurrence_query(collected, args.days))
 

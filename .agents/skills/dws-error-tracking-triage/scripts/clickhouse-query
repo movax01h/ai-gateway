@@ -5,9 +5,12 @@
 #   from/to are Grafana time strings, default now-7d and now.
 #
 # GRAFANA_TOKEN must hold a read-only (Viewer) token. The token is passed to curl on stdin,
-# so it never appears in output, in the command line, or in `ps`.
+# so it never appears in output, in the command line, in `ps`, or in a file. The request body
+# and the response go through files in a private temporary directory, which is removed on exit.
 set -euo pipefail
 
+# The request body is sent from a file, so this limit is not tied to the kernel's limit
+# for a single command-line argument (MAX_ARG_STRLEN, 128 KiB on Linux).
 MAX_SQL_BYTES=262144
 DATASOURCE_UID="clickhouse-runway-production"
 GRAFANA_URL="https://dashboards.gitlab.net"
@@ -35,9 +38,40 @@ if ! LC_ALL=C tr '\n' ' ' < "${SQL_FILE}" | grep -Eqi '^[[:space:]]*SELECT[[:spa
   exit 1
 fi
 
-BODY=$(jq -n --rawfile sql "${SQL_FILE}" --arg from "${FROM}" --arg to "${TO}" --arg uid "${DATASOURCE_UID}" \
-  '{queries: [{refId: "A", datasource: {uid: $uid, type: "gitlab-clickhouse-datasource"}, rawSql: $sql, format: 1}], from: $from, to: $to}')
+WORK=$(mktemp -d)
+trap 'rm -rf "${WORK}"' EXIT
+BODY_FILE="${WORK}/body.json"
+RESP_FILE="${WORK}/response.json"
 
+jq -n --rawfile sql "${SQL_FILE}" --arg from "${FROM}" --arg to "${TO}" --arg uid "${DATASOURCE_UID}" \
+  '{queries: [{refId: "A", datasource: {uid: $uid, type: "gitlab-clickhouse-datasource"}, rawSql: $sql, format: 1}], from: $from, to: $to}' \
+  > "${BODY_FILE}"
+
+# Keep curl's exit status instead of stopping, so that the error body (for example the message of an
+# HTTP 401) can still be read from the response file.
+CURL_STATUS=0
 printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "${GRAFANA_TOKEN}" |
-  curl -sS --fail-with-body --max-time 120 -K - -X POST "${GRAFANA_URL}/api/ds/query" --data-binary "${BODY}" |
-  jq -r '.results.A | if .error then "ERROR: \(.error)" else (.frames[0] | (.schema.fields | map(.name) | @tsv), ((.data.values | transpose)[] | @tsv)) end'
+  curl -sS --fail-with-body --max-time 120 -K - -X POST "${GRAFANA_URL}/api/ds/query" \
+    --data-binary @"${BODY_FILE}" -o "${RESP_FILE}" || CURL_STATUS=$?
+
+# The raw response is never printed: it is not guaranteed to be free of query data.
+if ! jq -e . "${RESP_FILE}" > /dev/null 2>&1; then
+  echo "ERROR: non-JSON response (curl exit ${CURL_STATUS})" >&2
+  exit 1
+fi
+
+# Errors go to stderr through halt_error, which makes jq exit with status 1.
+jq -r '
+  (try .results.A catch null) as $a
+  | if $a == null then
+      "ERROR: \((try .message catch null) // "unexpected response from Grafana")\n" | halt_error(1)
+    elif $a.error then
+      "ERROR: \($a.error)\n" | halt_error(1)
+    elif ($a.frames[0].data.values[0] // []) | length == 0 then
+      # Grafana returns one frame with the column schema and empty values when no row matches.
+      "no rows"
+    else
+      $a.frames[0] | (.schema.fields | map(.name) | @tsv), ((.data.values | transpose)[] | @tsv)
+    end' "${RESP_FILE}"
+
+exit "${CURL_STATUS}"
