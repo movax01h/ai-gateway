@@ -24,6 +24,7 @@ from duo_workflow_service.gitlab.gitlab_api import Project, extract_id_from_glob
 from duo_workflow_service.gitlab.http_client import GitlabHttpClient
 from duo_workflow_service.tracking.source_type import trackable_source_type
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
+from lib.billing_events.service import LLMOperationType
 from lib.context import extract_finish_reason
 from lib.context.model import (
     current_model_metadata_context,
@@ -294,7 +295,8 @@ async def route_default_model_by_classifier(
                     "context": context,
                     "hint_tag": hint_tag,
                     "hint_keyword": hint_keyword,
-                }
+                },
+                operation_type=LLMOperationType.DECISION,
             ),
             CLASSIFIER_TIMEOUT_S,
         )

@@ -27,6 +27,7 @@ from duo_workflow_service.model_routing import (
     track_routing_decision,
 )
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
+from lib.billing_events.service import LLMOperationType
 from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
@@ -315,6 +316,19 @@ async def test_a_long_goal_is_capped_before_the_keyword_hint():
     inputs = prompt.ainvoke.call_args.args[0]
     assert len(inputs["goal"]) == CLASSIFIER_MAX_CHARS
     assert inputs["hint_tag"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("flag_on", "routable_context")
+async def test_the_classifier_call_is_a_decision_operation():
+    # The classifier decides which model serves the request, so it is a decision call.
+    ainvoke = AsyncMock(return_value=AIMessage(content="small"))
+
+    await route_default_model(
+        "Add pagination", Mock(), None, None, Mock(), _registry(ainvoke)
+    )
+
+    assert ainvoke.call_args.kwargs["operation_type"] == LLMOperationType.DECISION
 
 
 @pytest.mark.asyncio
