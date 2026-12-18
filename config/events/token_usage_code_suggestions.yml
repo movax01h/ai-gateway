@@ -2,7 +2,7 @@
 description: Tracks LLM token usage for requests to the code_suggestions unit primitive
 internal_events: true
 action: token_usage_code_suggestions
-product_group: dap_repository_flows
+product_group: dap_adoption
 product_categories:
   - code_suggestions
 additional_properties:
