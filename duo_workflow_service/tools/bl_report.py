@@ -12,6 +12,7 @@ import structlog
 from packaging.version import Version
 from pydantic import BaseModel, Field
 
+from duo_workflow_service.bl_security.code_flow import log_merge
 from duo_workflow_service.bl_security.findings import (
     TRIAGE_CLAUSE_MAX,
     Finding,
@@ -138,11 +139,26 @@ def _second_pass_collapse(findings: List[Finding]) -> List[Finding]:
     """
     dominant = _dominant_cwe_per_statement(findings)
     kept: List[Finding] = []
+    survivors: dict[tuple[str, str], List[Finding]] = {}
+    dropped: dict[tuple[str, str], List[Finding]] = {}
     for f in findings:
         exc = f.norm_excerpt
-        if exc and f.cwe and f.cwe != dominant[(f.file, exc)]:
-            continue
+        if exc and f.cwe:
+            group = (f.file, exc)
+            if f.cwe != dominant[group]:
+                dropped.setdefault(group, []).append(f)
+                continue
+            survivors.setdefault(group, []).append(f)
         kept.append(f)
+    for group, merged in dropped.items():
+        log_merge(
+            _log,
+            "bl_second_pass_collapse group",
+            "cross_cwe_same_excerpt",
+            survivors[group][0],
+            merged,
+            survivors=len(survivors[group]),
+        )
     return kept
 
 
@@ -306,7 +322,8 @@ class BlDedupFindings(DuoBaseTool):
         # DROPped finding. No-op unless a finding carries a verdict.
         findings = _record_triage_verdicts(findings)
         kept: List[Finding] = []
-        seen: set[tuple[str, str, int, str]] = set()
+        first: dict[tuple[str, str, int, str], Finding] = {}
+        absorbed: dict[tuple[str, str, int, str], List[Finding]] = {}
         for f in findings:
             if drop_out_of_scope:
                 if _is_out_of_scope_cwe(f.cwe):
@@ -314,10 +331,15 @@ class BlDedupFindings(DuoBaseTool):
                 if _DROP_KEYWORDS.search(f.body):
                     continue
             key = f.dedup_key()
-            if key in seen:
+            if key in first:
+                absorbed.setdefault(key, []).append(f)
                 continue
-            seen.add(key)
+            first[key] = f
             kept.append(f)
+        for key, merged in absorbed.items():
+            log_merge(
+                _log, "bl_dedup_findings exact group", "exact_key", first[key], merged
+            )
         after_exact = len(kept)
         # Second pass: collapse residual facet explosion (one statement re-reported
         # under a DIFFERENT CWE) within each file. Same-CWE repeats are distinct

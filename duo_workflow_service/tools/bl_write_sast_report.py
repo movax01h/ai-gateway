@@ -22,6 +22,7 @@ from duo_workflow_service.bl_security.code_flow import (
     clear_flow_state,
     code_flows_detail,
     flow_sink,
+    log_merge,
     merge_by_sink,
     verify_fix_line,
     verify_flow,
@@ -154,14 +155,20 @@ def _collapse_contained_excerpts(findings: List[Finding]) -> List[Finding]:
         # Fullest quote first; input order breaks ties, so of two equal line-sets the earlier wins.
         # A finding matched to a known one takes its container's place instead of being dropped; two never merge.
         kept: List[int] = []
-        replaced: list = []  # line sets of hosts a matched quote replaced; they still contain later quotes
+        replaced: list = []  # (line set, survivor) of hosts a matched quote replaced; they still contain later quotes
+        absorbed: dict = {}
         for i in sorted(idxs, key=lambda i: (-len(line_sets[i]), i)):
+            gone = next(
+                (s for r, s in replaced if line_sets[i] <= r),
+                None,
+            )
             if (
-                not _is_known(findings[i])
+                gone is not None
+                and not _is_known(findings[i])
                 and _has_substantive_line(line_sets[i])
-                and any(line_sets[i] <= r for r in replaced)
             ):
                 dropped.add(i)
+                absorbed.setdefault(gone, []).append(i)
                 continue
             host = next((k for k in kept if line_sets[i] <= line_sets[k]), None)
             if host is None or not _has_substantive_line(line_sets[i]):
@@ -171,9 +178,17 @@ def _collapse_contained_excerpts(findings: List[Finding]) -> List[Finding]:
             elif _is_known(findings[i]):
                 kept[kept.index(host)] = i
                 dropped.add(host)
-                replaced.append(line_sets[host])
+                absorbed[i] = absorbed.pop(host, []) + [host]
+                replaced.append((line_sets[host], i))
             else:
                 dropped.add(i)
+                absorbed.setdefault(host, []).append(i)
+        for survivor, merged in absorbed.items():
+            _log_collapse_group(
+                "contained_excerpt",
+                findings[survivor],
+                [findings[i] for i in merged],
+            )
 
     return [f for i, f in enumerate(findings) if i not in dropped]
 
@@ -191,6 +206,7 @@ def _merge_overlapping_spans(findings: List[Finding], contents: dict) -> List[Fi
         if text
     }
     kept: List[Finding] = []
+    members: List[List[Finding]] = []
     owner: dict = {}
     for f in findings:
         keys: set = set()
@@ -207,13 +223,29 @@ def _merge_overlapping_spans(findings: List[Finding], contents: dict) -> List[Fi
         if hit is None:
             hit = len(kept)
             kept.append(f)
+            members.append([f])
         elif _is_known(f) and _is_known(kept[hit]):
             hit = len(kept)
             kept.append(f)
-        elif _merge_rank(f) < _merge_rank(kept[hit]):
-            kept[hit] = f
+            members.append([f])
+        else:
+            members[hit].append(f)
+            if _merge_rank(f) < _merge_rank(kept[hit]):
+                kept[hit] = f
         owner.update(dict.fromkeys(keys, hit))
+    for survivor, group in zip(kept, members):
+        if len(group) > 1:
+            _log_collapse_group(
+                "overlapping_span",
+                survivor,
+                [f for f in group if f is not survivor],
+            )
     return kept
+
+
+def _log_collapse_group(reason: str, survivor: Finding, merged: List[Finding]) -> None:
+    """One log line per merge :func:`_collapse_after_reanchor` makes."""
+    log_merge(_log, "bl_collapse_after_reanchor group", reason, survivor, merged)
 
 
 def _merge_rank(finding: Finding) -> tuple:
@@ -243,6 +275,7 @@ def _collapse_after_reanchor(
     """
     kept: List[Finding] = []
     seen: dict = {}
+    absorbed: dict = {}
     for f in findings:
         key = f.dedup_key()
         if key in seen:
@@ -250,10 +283,15 @@ def _collapse_after_reanchor(
             if _is_known(f) and _is_known(kept[seen[key]]):
                 kept.append(f)
             elif _is_known(f):
+                absorbed.setdefault(key, []).append(kept[seen[key]])
                 kept[seen[key]] = f
+            else:
+                absorbed.setdefault(key, []).append(f)
             continue
         seen[key] = len(kept)
         kept.append(f)
+    for key, merged in absorbed.items():
+        _log_collapse_group("exact_key", kept[seen[key]], merged)
     # Second pass over the exact-key survivors: re-reports that quote a longer or shorter span of
     # the same site keep distinct exact keys, so only line-set containment can see them as one.
     # Running it after (never instead of) the exact pass makes the result strictly more collapsed.

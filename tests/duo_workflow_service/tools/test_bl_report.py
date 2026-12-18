@@ -616,3 +616,48 @@ class TestFormatDisplayMessage:
         args = BlDedupFindingsInput(batches="x" * 10_000)
         message = tool.format_display_message(args, None)
         assert message == "Deduplicated to ? findings"
+
+
+class TestMergeGroupLogging:
+    """Every merge the dedup tool makes logs who survived, who it absorbed, and why; never the excerpt."""
+
+    def test_an_exact_key_merge_names_both_findings(self, tool):
+        findings = [
+            {**_site(0, 100), "title": "first report"},
+            {**_site(0, 101), "title": "second report"},
+        ]
+        with capture_logs() as logs:
+            out = _run(tool, findings)
+        assert len(out) == 1
+        [group] = _events(logs, "bl_dedup_findings exact group")
+        assert group["reason"] == "exact_key"
+        assert group["survivor_title"] == "first report"
+        assert group["survivor_cwe"] == "639"
+        assert group["survivor_site"] == "svc/handlers.py:100"
+        assert group["merged_titles"] == ["second report"]
+        assert group["merged_cwes"] == ["639"]
+        assert group["merged_sites"] == ["svc/handlers.py:101"]
+        assert not _events(logs, "bl_second_pass_collapse group")
+        assert "Widget0" not in repr(logs)
+
+    def test_a_cross_cwe_collapse_names_the_dropped_relabel(self, tool):
+        shared = "return self.queryset"
+        findings = [
+            {**_site(0, 100, cwe="CWE-284", excerpt=shared), "title": "stray"},
+            {**_site(1, 200, excerpt=shared), "title": "site 1"},
+            {**_site(2, 300, excerpt=shared), "title": "site 2"},
+        ]
+        with capture_logs() as logs:
+            out = _run(tool, findings)
+        assert len(out) == 2
+        [group] = _events(logs, "bl_second_pass_collapse group")
+        assert group["reason"] == "cross_cwe_same_excerpt"
+        assert group["survivor_title"] == "site 1"
+        assert group["survivor_cwe"] == "639"
+        assert group["survivor_site"] == "svc/handlers.py:200"
+        assert group["survivors"] == 2
+        assert group["merged_titles"] == ["stray"]
+        assert group["merged_cwes"] == ["284"]
+        assert group["merged_sites"] == ["svc/handlers.py:100"]
+        assert not _events(logs, "bl_dedup_findings exact group")
+        assert shared not in repr(logs)
