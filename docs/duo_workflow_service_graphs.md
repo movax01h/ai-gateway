@@ -1707,7 +1707,7 @@ graph TD;
     classDef last fill:#bfb6fc;
 ```
 
-## Graph: `skillguard_scan 1.0.0 (v1)` (Flow Registry)
+## Graph: `skill_analyzer 1.0.0 (v1)` (Flow Registry)
 
 ```mermaid
 ---

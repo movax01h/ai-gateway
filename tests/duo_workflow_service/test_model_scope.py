@@ -7,6 +7,7 @@ import yaml
 from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 from structlog.testing import capture_logs
 
+from ai.serving.grpc.flows import register_served_flows
 from ai_gateway.config import get_config
 from ai_gateway.model_metadata import FireworksModelMetadata, ModelMetadata
 from ai_gateway.model_selection import ModelSelectionConfig
@@ -570,7 +571,7 @@ class TestLogFlowModelFeature:
 def _shipped_flows() -> set[str]:
     """Every flow that the Duo Workflow Service runs without a client flow config, by name without its version."""
     with patch.dict(flow_config._FEATURE_FLOW_ROOTS):
-        flow_config.discover_feature_flow_configs()
+        register_served_flows()
         flows = {config["flow_identifier"] for config in registry.list_configs()}
     agents = yaml.safe_load(FOUNDATIONAL_AGENTS_PATH.read_text())["agents"]
     return (

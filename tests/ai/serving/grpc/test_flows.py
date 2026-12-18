@@ -1,9 +1,11 @@
 from pathlib import Path
 from typing import Optional
+from unittest.mock import patch
 
 import pytest
 
-from ai.serving.grpc.flows import register_served_flows
+from ai.serving.grpc import flows
+from ai.serving.grpc.flows import RENAMED_FLOW_IDS, register_served_flows
 from duo_workflow_service.agent_platform.v1.flows import flow_config
 from lib.feature_roots import FOUNDATIONAL_AGENTS_DOMAIN
 
@@ -82,4 +84,33 @@ class TestRegisterServedFlows:
         register_served_flows()
 
         assert discovered
-        assert flow_config._FEATURE_FLOW_ROOTS == discovered
+        aliases = {
+            old_id: discovered[new_id]
+            for old_id, new_id in RENAMED_FLOW_IDS.items()
+            if new_id in discovered
+        }
+        assert flow_config._FEATURE_FLOW_ROOTS == {**discovered, **aliases}
+
+    def test_registers_a_renamed_flow_id_to_the_config_of_the_new_id(
+        self, tmp_path: Path
+    ):
+        features = tmp_path / "ai" / "features"
+        _write_flow(features, "insights", "served", _GRPC_DWS)
+
+        with patch.dict(flows.RENAMED_FLOW_IDS, {"old": "served"}, clear=True):
+            register_served_flows(features)
+
+        roots = flow_config._FEATURE_FLOW_ROOTS
+        assert set(roots) == {"served", "old"}
+        assert roots["old"] == roots["served"]
+
+    def test_does_not_register_a_renamed_flow_id_without_the_new_flow(
+        self, tmp_path: Path
+    ):
+        features = tmp_path / "ai" / "features"
+        _write_flow(features, "insights", "served", _GRPC_DWS)
+
+        with patch.dict(flows.RENAMED_FLOW_IDS, {"old": "missing"}, clear=True):
+            register_served_flows(features)
+
+        assert set(flow_config._FEATURE_FLOW_ROOTS) == {"served"}

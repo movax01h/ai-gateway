@@ -313,9 +313,9 @@ prompts:
       - duo_agent_platform
     prompt_template:
       system: |
-        {% include 'skillguard_scan/supervisor_system/1.0.0.jinja' %}
+        {% include 'skill_analyzer/supervisor_system/1.0.0.jinja' %}
       user: |
-        {% include 'skillguard_scan/supervisor_user/1.0.0.jinja' %}
+        {% include 'skill_analyzer/supervisor_user/1.0.0.jinja' %}
     params:
       timeout: 60
 
@@ -328,9 +328,9 @@ prompts:
       - duo_agent_platform
     prompt_template:
       system: |
-        {% include 'skillguard_scan/fact_check_system/1.0.0.jinja' %}
+        {% include 'skill_analyzer/fact_check_system/1.0.0.jinja' %}
       user: |
-        {% include 'skillguard_scan/fact_check_user/1.0.0.jinja' %}
+        {% include 'skill_analyzer/fact_check_user/1.0.0.jinja' %}
     params:
       timeout: 120
 
@@ -343,9 +343,9 @@ prompts:
       - duo_agent_platform
     prompt_template:
       system: |
-        {% include 'skillguard_scan/supervisor_system/1.0.0.jinja' %}
+        {% include 'skill_analyzer/supervisor_system/1.0.0.jinja' %}
       user: |
-        {% include 'skillguard_scan/supervisor_user/1.0.0.jinja' %}
+        {% include 'skill_analyzer/supervisor_user/1.0.0.jinja' %}
     params:
       timeout: 60
 
@@ -358,9 +358,9 @@ prompts:
       - duo_agent_platform
     prompt_template:
       system: |
-        {% include 'skillguard_scan/purpose_system/1.0.0.jinja' %}
+        {% include 'skill_analyzer/purpose_system/1.0.0.jinja' %}
       user: |
-        {% include 'skillguard_scan/purpose_user/1.0.0.jinja' %}
+        {% include 'skill_analyzer/purpose_user/1.0.0.jinja' %}
     params:
       timeout: 60
 
@@ -373,9 +373,9 @@ prompts:
       - duo_agent_platform
     prompt_template:
       system: |
-        {% include 'skillguard_scan/supervisor_system/1.0.0.jinja' %}
+        {% include 'skill_analyzer/supervisor_system/1.0.0.jinja' %}
       user: |
-        {% include 'skillguard_scan/supervisor_user/1.0.0.jinja' %}
+        {% include 'skill_analyzer/supervisor_user/1.0.0.jinja' %}
     params:
       timeout: 120
 
@@ -388,9 +388,9 @@ prompts:
       - duo_agent_platform
     prompt_template:
       system: |
-        {% include 'skillguard_scan/audit_system/1.0.0.jinja' %}
+        {% include 'skill_analyzer/audit_system/1.0.0.jinja' %}
       user: |
-        {% include 'skillguard_scan/audit_user/1.0.0.jinja' %}
+        {% include 'skill_analyzer/audit_user/1.0.0.jinja' %}
     params:
       timeout: 180
 
@@ -403,9 +403,9 @@ prompts:
       - duo_agent_platform
     prompt_template:
       system: |
-        {% include 'skillguard_scan/supervisor_system/1.0.0.jinja' %}
+        {% include 'skill_analyzer/supervisor_system/1.0.0.jinja' %}
       user: |
-        {% include 'skillguard_scan/supervisor_user/1.0.0.jinja' %}
+        {% include 'skill_analyzer/supervisor_user/1.0.0.jinja' %}
     params:
       timeout: 120
 
@@ -418,9 +418,9 @@ prompts:
       - duo_agent_platform
     prompt_template:
       system: |
-        {% include 'skillguard_scan/judge_system/1.0.0.jinja' %}
+        {% include 'skill_analyzer/judge_system/1.0.0.jinja' %}
       user: |
-        {% include 'skillguard_scan/judge_user/1.0.0.jinja' %}
+        {% include 'skill_analyzer/judge_user/1.0.0.jinja' %}
     params:
       timeout: 180
 

@@ -1,9 +1,9 @@
-"""Guards for the shipped skillguard_scan flow config.
+"""Guards for the shipped skill_analyzer flow config.
 
 The Skill Analyzer DAP flow is a security scanner, so a silent regression in the
 shipped config is worse than a loud failure: a broken scan that still reports
 COMPLETED would pass a malicious skill through. These tests pin the structural
-invariants of ``skillguard_scan/1.0.0.yml`` so an accidental edit fails CI here
+invariants of ``skill_analyzer/1.0.0.yml`` so an accidental edit fails CI here
 rather than only in manual GDK validation.
 
 What is guarded:
@@ -18,17 +18,19 @@ tests assert on the shipped config content only.
 
 import re
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
 
+from duo_workflow_service.agent_platform.v1.flows import flow_config
 from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 
-FLOW_ID = "skillguard_scan"
+FLOW_ID = "skill_analyzer"
 FLOW_VERSION = "1.0.0"
 
 # The shipped config lives next to this test's feature dir:
-# ai/features/security/skillguard_scan/{config/1.0.0.yml,tests/<this file>}
+# ai/features/security/skill_analyzer/{config/1.0.0.yml,tests/<this file>}
 FEATURE_DIR = Path(__file__).resolve().parents[1]
 CONFIG_PATH = FEATURE_DIR / "config" / f"{FLOW_VERSION}.yml"
 
@@ -85,6 +87,16 @@ class TestSkillAnalyzerScanConfigLoads:
         config = _config()
         assert config.flow.entry_point == "setup_tools"
         assert config.environment == "ambient"
+
+
+class TestSkillAnalyzerScanFlowId:
+    """The flow registers under ``FLOW_ID``, the name of its feature directory."""
+
+    def test_registers_under_the_flow_id(self):
+        with patch.dict(flow_config._FEATURE_FLOW_ROOTS):
+            flow_config.discover_feature_flow_configs()
+
+            assert flow_config._FEATURE_FLOW_ROOTS[FLOW_ID] == CONFIG_PATH.parent
 
 
 class TestSkillAnalyzerScanAbortsOnFailedStep:

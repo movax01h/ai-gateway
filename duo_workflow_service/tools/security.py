@@ -1339,7 +1339,7 @@ _SCAN_COVERAGE_OTHER_NAMES = {
     "API_FUZZING": "API fuzzing",
     "CLUSTER_IMAGE_SCANNING": "Operational container scanning",
     "BUSINESS_LOGIC": "Business logic scanning",
-    "SKILLGUARD": "SkillGuard",
+    "SKILLGUARD": "Skill Analyzer",
 }
 
 _GET_SECURITY_SCAN_COVERAGE_QUERY = """
