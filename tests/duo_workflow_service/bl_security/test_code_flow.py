@@ -1,6 +1,7 @@
 from itertools import permutations
 
 import pytest
+import structlog
 from structlog.testing import capture_logs
 
 from duo_workflow_service.bl_security.code_flow import (
@@ -15,10 +16,12 @@ from duo_workflow_service.bl_security.code_flow import (
     code_flows_detail,
     cwe_family,
     flow_sink,
+    log_merge,
     merge_by_sink,
     verify_fix_line,
     verify_flow,
 )
+from duo_workflow_service.bl_security.findings import Finding
 from duo_workflow_service.bl_security.model_text import TITLE_MAX
 from duo_workflow_service.tools.bl_write_sast_report import _find_excerpt_line
 
@@ -778,6 +781,16 @@ class TestMergeBySinkLogs:
         assert (second["flow_steps_written"], second["flow_step_statuses"]) == (0, [])
         assert (second["anchor_status"], second["sink"]) == ("unverified", None)
 
+    def test_the_fix_line_quote_is_not_logged(self):
+        quote = "if (!req.user.can('refund', order)) return res.status(403).end()"
+
+        with capture_logs() as logs:
+            merge_by_sink([_fixed(_step("orders.js", 9, quote))])
+
+        (entry,) = self._events(logs, "bl_merge_by_sink finding")
+        assert entry["fix_line"] == "orders.js:9"
+        assert "req.user.can" not in str(logs)
+
     def test_a_secret_in_a_title_is_redacted_before_the_title_is_truncated(self):
         token = "glpat-abcdefghijklmnopqrst12"
         cut = (
@@ -790,6 +803,22 @@ class TestMergeBySinkLogs:
 
         assert self._events(logs, "bl_merge_by_sink group")
         assert "glpat-" not in str(logs)
+
+    def test_a_redaction_warning_names_the_step_that_logged_the_merge(self):
+        token = "glpat-abcdefghijklmnopqrst12"
+        survivor, merged = (Finding.from_dict({"title": f"T {token}"}) for _ in "ab")
+
+        with capture_logs() as logs:
+            log_merge(
+                structlog.get_logger(),
+                "bl_dedup_findings exact group",
+                "r",
+                survivor,
+                [merged],
+            )
+
+        warnings = [e for e in logs if e["log_level"] == "warning"]
+        assert {e["tool_name"] for e in warnings} == {"bl_dedup_findings"}
 
     def test_a_merge_group_names_its_survivor_merged_titles_and_key(self):
         route = _sunk("CWE-639", new_line=1, title="Route lets anyone refund")

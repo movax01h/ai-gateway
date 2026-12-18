@@ -36,6 +36,7 @@ __all__ = [
     "code_flows_detail",
     "cwe_family",
     "flow_sink",
+    "log_merge",
     "log_title",
     "merge_by_sink",
     "verify_fix_line",
@@ -399,14 +400,45 @@ def _merge_by_entry(findings: list[dict], owner: list[int], absorbed: set[int]) 
         )
 
 
-def _log_safe(text: str, limit: int) -> str:
-    """Model-written ``text`` as one plain line with secrets redacted, then truncated for the log."""
-    return str(redact_secrets(plain_line(text), "bl_merge_by_sink"))[:limit]
+def _log_safe(text: str, limit: int, step: str = "bl_merge_by_sink") -> str:
+    """Model-written ``text`` as one plain line with secrets redacted for ``step``, then truncated for the log."""
+    return str(redact_secrets(plain_line(text), step))[:limit]
 
 
-def log_title(finding: dict) -> str:
+def log_title(finding: dict, step: str = "bl_merge_by_sink") -> str:
     """The model's title as one redacted plain line, truncated for the log; ``""`` when it has none."""
-    return _log_safe(str(finding.get("title") or ""), TITLE_MAX)
+    return _log_safe(str(finding.get("title") or ""), TITLE_MAX, step)
+
+
+def log_merge(
+    log: Any,
+    event: str,
+    reason: str,
+    survivor: Finding,
+    merged: list[Finding],
+    **extra: Any,
+) -> None:
+    """One ``log`` line per merge: who survived, who it absorbed, and why.
+
+    Titles, CWEs and ``file:line`` sites only; excerpts are source code and stay out of the log. The first word of
+    ``event`` names the step in any redaction warning.
+    """
+    step = event.split(maxsplit=1)[0]
+
+    def site(f: Finding) -> str:
+        return f"{f.file}:{f.line}"
+
+    log.info(
+        event,
+        reason=reason,
+        survivor_title=log_title(survivor.raw, step),
+        survivor_cwe=survivor.cwe,
+        survivor_site=site(survivor),
+        merged_titles=[log_title(f.raw, step) for f in merged],
+        merged_cwes=[f.cwe for f in merged],
+        merged_sites=[site(f) for f in merged],
+        **extra,
+    )
 
 
 def _log_flow_finding(index: int, finding: dict) -> None:

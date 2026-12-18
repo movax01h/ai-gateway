@@ -3997,3 +3997,172 @@ class TestCodeFlowMerge:
 
         assert len(vulns) == 2
         assert all("details" not in v for v in vulns)
+
+
+class TestCollapseAfterReanchorLogging:
+    """Every merge the post-reanchor collapse makes logs who survived, who it absorbed, and why."""
+
+    ORDERS_PY = TestOverlappingSpanMerge.ORDERS_PY
+
+    @staticmethod
+    def _groups(logs):
+        return [e for e in logs if e["event"] == "bl_collapse_after_reanchor group"]
+
+    @pytest.fixture(autouse=True)
+    def _bind_fixture(self, bl_writer):
+        self.writer = bl_writer
+
+    async def _verified(self, findings, content):
+        verifier = bl._AnchorVerifier(self.writer)
+        with _patch_execute(return_value=content):
+            await _verify_anchors(self.writer, findings, verifier)
+        return verifier.cache
+
+    @pytest.mark.asyncio
+    async def test_an_exact_key_merge_names_both_findings(self):
+        content = "a\nb\nc\ntoken = params[:token]\n"
+        findings = [
+            {
+                "cwe": "CWE-862",
+                "file": "oauth.rb",
+                "new_line": claimed,
+                "code_excerpt": "token = params[:token]",
+                "title": f"Revoke without client auth {claimed}",
+            }
+            for claimed in (196, 379)
+        ]
+        contents = await self._verified(findings, content)
+        with capture_logs() as logs:
+            out = _collapse_after_reanchor(findings, contents)
+        assert len(out) == 1
+        [group] = self._groups(logs)
+        assert group["reason"] == "exact_key"
+        assert group["survivor_title"] == "Revoke without client auth 196"
+        assert group["survivor_cwe"] == "862"
+        assert group["survivor_site"] == "oauth.rb:4"
+        assert group["merged_titles"] == ["Revoke without client auth 379"]
+        assert group["merged_cwes"] == ["862"]
+        assert group["merged_sites"] == ["oauth.rb:4"]
+
+    @staticmethod
+    def _report(title, line, excerpt, **extra):
+        return {
+            "cwe": "CWE-862",
+            "file": "oauth.rb",
+            "new_line": line,
+            "code_excerpt": excerpt,
+            "title": title,
+            **extra,
+        }
+
+    def test_an_exact_key_merge_led_by_a_known_finding_names_what_it_absorbed(self):
+        plain = self._report("plain copy", 4, "a(x)")
+        known = self._report("known copy", 5, "a(x)", _known={"id": "K1"})
+        later = self._report("later copy", 6, "a(x)")
+        with capture_logs() as logs:
+            out = _collapse_after_reanchor([plain, known, later])
+        assert [f["title"] for f in out] == ["known copy"]
+        [group] = self._groups(logs)
+        assert group["reason"] == "exact_key"
+        assert group["survivor_title"] == "known copy"
+        assert group["survivor_site"] == "oauth.rb:5"
+        assert group["merged_titles"] == ["plain copy", "later copy"]
+        assert group["merged_cwes"] == ["862", "862"]
+        assert group["merged_sites"] == ["oauth.rb:4", "oauth.rb:6"]
+
+    def test_a_contained_merge_led_by_a_known_finding_names_its_host_and_later_quote(
+        self,
+    ):
+        host = self._report("host quote", 4, "a\nb\nc")
+        known = self._report("known quote", 5, "a", _known={"id": "K1"})
+        later = self._report("later quote", 6, "b")
+        with capture_logs() as logs:
+            out = _collapse_after_reanchor([host, known, later])
+        assert [f["title"] for f in out] == ["known quote"]
+        [group] = self._groups(logs)
+        assert group["reason"] == "contained_excerpt"
+        assert group["survivor_title"] == "known quote"
+        assert group["survivor_site"] == "oauth.rb:5"
+        assert group["merged_titles"] == ["host quote", "later quote"]
+        assert group["merged_cwes"] == ["862", "862"]
+        assert group["merged_sites"] == ["oauth.rb:4", "oauth.rb:6"]
+
+    @pytest.mark.asyncio
+    async def test_a_contained_excerpt_merge_names_the_fuller_quote_as_survivor(self):
+        content = 'def revoke(conn, params) do\n  token = params["token"]\nend\n'
+        findings = [
+            {
+                "cwe": "CWE-862",
+                "file": "oauth.ex",
+                "new_line": 120,
+                "code_excerpt": 'def revoke(conn, params) do\n  token = params["token"]',
+                "title": "short quote",
+            },
+            {
+                "cwe": "CWE-862",
+                "file": "oauth.ex",
+                "new_line": 260,
+                "code_excerpt": 'def revoke(conn, params) do\n  token = params["token"]\nend',
+                "title": "full quote",
+            },
+        ]
+        contents = await self._verified(findings, content)
+        with capture_logs() as logs:
+            out = _collapse_after_reanchor(findings, contents)
+        assert len(out) == 1
+        [group] = self._groups(logs)
+        assert group["reason"] == "contained_excerpt"
+        assert group["survivor_title"] == "full quote"
+        assert group["merged_titles"] == ["short quote"]
+        assert group["merged_sites"] == ["oauth.ex:1"]
+
+    @pytest.mark.asyncio
+    async def test_an_overlapping_span_merge_names_both_quotes(self):
+        lines = self.ORDERS_PY.splitlines()
+        findings = [
+            {
+                "cwe": "CWE-639",
+                "file": "app/orders.py",
+                "new_line": start,
+                "code_excerpt": "\n".join(lines[start - 1 : end]),
+                "title": f"refund at {start}",
+            }
+            for start, end in ((17, 20), (20, 20))
+        ]
+        contents = await self._verified(findings, self.ORDERS_PY)
+        with capture_logs() as logs:
+            out = _collapse_after_reanchor(findings, contents)
+        assert len(out) == 1
+        [group] = self._groups(logs)
+        assert group["reason"] == "overlapping_span"
+        assert group["survivor_title"] == "refund at 17"
+        assert group["survivor_site"] == "app/orders.py:17"
+        assert group["merged_titles"] == ["refund at 20"]
+        assert group["merged_cwes"] == ["639"]
+        assert group["merged_sites"] == ["app/orders.py:20"]
+
+    @pytest.mark.asyncio
+    async def test_no_merge_logs_no_group_and_no_line_carries_source(self):
+        content = "activate(user)\ndeactivate(user)\n"
+        findings = [
+            {
+                "cwe": "CWE-862",
+                "file": "admin.ex",
+                "new_line": 1,
+                "code_excerpt": "activate(user)",
+                "title": "a",
+            },
+            {
+                "cwe": "CWE-862",
+                "file": "admin.ex",
+                "new_line": 2,
+                "code_excerpt": "deactivate(user)",
+                "title": "b",
+            },
+        ]
+        contents = await self._verified(findings, content)
+        with capture_logs() as logs:
+            out = _collapse_after_reanchor(findings, contents)
+        assert len(out) == 2
+        assert not self._groups(logs)
+        assert "activate(user)" not in repr(logs)
