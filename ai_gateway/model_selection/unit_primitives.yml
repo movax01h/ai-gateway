@@ -752,6 +752,9 @@ flows:
   secrets_fp_detection: [secret_vulnerability_fp_detection]
   security_analyst_agent: [duo_agent_platform_agentic_chat]
   security_review: [security_review]
+  skill_analyzer: [duo_agent_platform]
+  # Old flow id, still sent by GitLab Rails and older instances. Remove with RENAMED_FLOW_IDS
+  # (https://gitlab.com/gitlab-org/gitlab/-/work_items/649445).
   skillguard_scan: [duo_agent_platform]
   slack_assistant: [duo_agent_platform_agentic_chat]
   software_development: [duo_agent_platform_agentic_chat]

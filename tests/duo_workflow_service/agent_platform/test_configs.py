@@ -195,7 +195,7 @@ NON_MCP_ENVIRONMENTS: frozenset[str] = FLOW_ENVIRONMENTS - MCP_AUTO_INJECT_ENVIR
 def _make_local_prompt_registry() -> LocalPromptRegistry:
     # Same path as the DI container: from_local_yaml registers the ai/features prompt
     # roots (it calls discover_feature_prompts() internally), so includes of moved
-    # fragments (e.g. developer/common/...) and SkillGuard's feature-local .jinja
+    # fragments (e.g. developer/common/...) and Skill Analyzer's feature-local .jinja
     # bodies resolve without depending on another test having registered them first.
     return LocalPromptRegistry.from_local_yaml(
         prompt_template_factories={},

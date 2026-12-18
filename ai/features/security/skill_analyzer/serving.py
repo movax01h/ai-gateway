@@ -1,6 +1,6 @@
-"""Serving surface for the skillguard_scan feature.
+"""Serving surface for the skill_analyzer feature.
 
-skillguard_scan is a flow served over gRPC on the Duo Workflow Service. This reproduces its current serving surface
+skill_analyzer is a flow served over gRPC on the Duo Workflow Service. This reproduces its current serving surface
 (baseline).
 """
 

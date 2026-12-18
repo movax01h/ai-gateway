@@ -92,8 +92,8 @@
 # Security Review flow and prompts (Code Security)
 /ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
-# SkillGuard flow and prompts (Code Security)
-/ai/features/security/skillguard_scan/ @mbenayoun @mtolpin @philipcunningham
+# Skill Analyzer flow and prompts (Code Security)
+/ai/features/security/skill_analyzer/ @mbenayoun @mtolpin @philipcunningham
 
 # Vulnerability resolution prompt (Code Security)
 /ai/features/security/resolve_vulnerability/ @mbenayoun @gitlab-org/govern/agentic-security-flows @gitlab-org/secure/static-analysis
@@ -203,8 +203,8 @@
 # Security Review flow and prompts (Code Security)
 /ai/features/security/security_review*/ @mbenayoun @philipcunningham @mtolpin @azaydan
 
-# SkillGuard flow and prompts (Code Security)
-/ai/features/security/skillguard_scan/ @mbenayoun @mtolpin @philipcunningham
+# Skill Analyzer flow and prompts (Code Security)
+/ai/features/security/skill_analyzer/ @mbenayoun @mtolpin @philipcunningham
 
 # Vulnerability resolution prompt (Code Security)
 /ai/features/security/resolve_vulnerability/ @mbenayoun @gitlab-org/govern/agentic-security-flows @gitlab-org/secure/static-analysis
