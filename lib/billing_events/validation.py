@@ -52,6 +52,7 @@ _ENFORCED_FEATURE_QUALIFIED_NAMES: FrozenSet[str] = frozenset(
     {
         "bl_security",
         "business_context_security_guidelines",
+        "ci_expert_agent",
     }
 )
 
