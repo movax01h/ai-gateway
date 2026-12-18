@@ -388,9 +388,11 @@ configurable_unit_primitives:
       medium:
         models:
           - claude_sonnet_5_5_vertex
+          - gpt_6_2_sol
       small:
         models:
           - claude_haiku_5_5_vertex
+          - gemini_4_hydrogen_vertex
         keywords:
           - typo
           - readme

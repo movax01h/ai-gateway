@@ -73,7 +73,7 @@ def test_keywords_need_no_cleanup_at_match_time(duo_developer_tags, tier):
     [
         pytest.param(
             "small",
-            ["claude_haiku_5_5_vertex"],
+            ["claude_haiku_5_5_vertex", "gemini_4_hydrogen_vertex"],
             "typo",
             id="small",
         ),
@@ -98,7 +98,7 @@ def test_shipped_policy_loads_into_tag_entries(tier, model_ids, keyword):
             "large",
             ["claude_opus_5_5", "kimi_k3_1_pro_fireworks", "gemini_4_neon_vertex"],
         ),
-        ("medium", ["claude_sonnet_5_5_vertex"]),
+        ("medium", ["claude_sonnet_5_5_vertex", "gpt_6_2_sol"]),
     ],
 )
 def test_tier_is_reached_only_through_the_classifier(tier, model_ids):
