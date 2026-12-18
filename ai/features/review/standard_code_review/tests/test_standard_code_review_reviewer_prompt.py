@@ -1,9 +1,10 @@
 # pylint: disable=file-naming-for-tests
 """Guards for the standard_code_review_reviewer prompt definitions.
 
-Managed Claude models must run at xhigh effort (gitlab#637410). They resolve to the ``claude`` family version and are
-served through LiteLLM, which reads ``provider_params.litellm.reasoning_effort``. Self-hosted models resolve to
-``base``, which must not set an effort they may not support.
+Managed Claude models served through LiteLLM run at xhigh effort (gitlab#637410), except Opus 5.5, which runs at high
+(gitlab#630138). They resolve to the ``claude`` or ``claude_opus_5_5`` family version, and LiteLLM reads
+``provider_params.litellm.reasoning_effort``. Self-hosted models resolve to ``base``, which must not set an effort they
+may not support.
 
 ``2.0.0-dev`` adds the checkout surface. On a merge request it must read exactly as ``1.0.0`` does, and on a checkout
 it must name only the tools that read the checkout's own history.
@@ -11,19 +12,24 @@ it must name only the tools that read the checkout's own history.
 
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
 
+from ai_gateway.model_selection import ModelSelectionConfig
 from ai_gateway.prompts import feature_roots
 from ai_gateway.prompts.base import jinja_env
 from ai_gateway.prompts.config.base import PromptConfig
+from ai_gateway.prompts.registry import LocalPromptRegistry
 
 _REVIEW_DIR = Path(__file__).parent.parent.parent
 _PROMPTS_DIRS = [_REVIEW_DIR / "standard_code_review_reviewer" / "prompts"]
 _CLAUDE_YAML_FILES = sorted(
     f for d in _PROMPTS_DIRS for f in (d / "claude").glob("*.yml")
+)
+_OPUS_YAML_FILES = sorted(
+    f for d in _PROMPTS_DIRS for f in (d / "claude_opus_5_5").glob("*.yml")
 )
 _BASE_YAML_FILES = sorted(f for d in _PROMPTS_DIRS for f in (d / "base").glob("*.yml"))
 
@@ -53,6 +59,55 @@ def test_claude_reviewer_runs_at_xhigh_effort(yaml_file: Path) -> None:
     assert config.model.provider_params is not None
     assert config.model.provider_params.litellm is not None
     assert config.model.provider_params.litellm.reasoning_effort == "xhigh"
+
+
+@pytest.mark.parametrize(
+    "yaml_file",
+    _OPUS_YAML_FILES,
+    ids=[f"{f.parents[2].name}/{f.name}" for f in _OPUS_YAML_FILES],
+)
+def test_opus_reviewer_runs_at_high_effort(yaml_file: Path) -> None:
+    config = _load(yaml_file)
+
+    assert config.model.provider_params is not None
+    assert config.model.provider_params.litellm is not None
+    assert config.model.provider_params.litellm.reasoning_effort == "high"
+
+
+@pytest.mark.parametrize("prompts_dir", _PROMPTS_DIRS, ids=lambda d: d.parent.name)
+def test_opus_reviewer_has_every_claude_version(prompts_dir: Path) -> None:
+    # A version missing here would leave Opus on an older prompt than the other Claude models.
+    claude = {f.name for f in (prompts_dir / "claude").glob("*.yml")}
+    opus = {f.name for f in (prompts_dir / "claude_opus_5_5").glob("*.yml")}
+
+    assert opus == claude
+
+
+@pytest.mark.usefixtures("feature_prompts")
+@pytest.mark.parametrize(
+    ("identifier", "expected_dir"),
+    [
+        ("claude_opus_5_5", "claude_opus_5_5"),
+        ("claude_opus_5_5_vertex", "claude_opus_5_5"),
+        ("claude_opus_5_5_bedrock", "claude_opus_5_5"),
+        ("claude_sonnet_5_5_vertex", "claude"),
+    ],
+)
+def test_reviewer_prompt_folder_per_model(identifier: str, expected_dir: str) -> None:
+    definitions = ModelSelectionConfig(default_models_override={}).get_llm_definitions()
+    registry = LocalPromptRegistry(
+        prompt_template_factories={},
+        model_factories={},
+        internal_event_client=Mock(),
+        model_limits=Mock(),
+        custom_models_enabled=False,
+    )
+
+    resolved = registry._resolve_id(
+        "standard_code_review_reviewer", definitions[identifier].family
+    )
+
+    assert resolved.name == expected_dir
 
 
 @pytest.mark.parametrize(

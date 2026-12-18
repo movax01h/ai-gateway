@@ -1,0 +1,17 @@
+---
+name: Standard Code Review Reviewer
+unit_primitive: duo_agent_platform
+prompt_template:
+  system: |
+    {% include 'standard_code_review_reviewer/system/2.0.0-dev.jinja' %}
+  user: |
+    {% include 'standard_code_review_reviewer/user/2.0.0-dev.jinja' %}
+  placeholder: history
+# Reasoning: https://gitlab.com/gitlab-org/gitlab/-/work_items/630138
+# Applies via LiteLLM only (Vertex, Bedrock): a direct Anthropic entry would ignore it.
+model:
+  provider_params:
+    litellm:
+      reasoning_effort: high
+params:
+  timeout: 300
