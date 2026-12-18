@@ -102,6 +102,7 @@ from ai_gateway.model_selection.models import (
     ModelClassProvider,
     validate_client_headers,
 )
+from ai_gateway.models.permanent_errors import is_permanent_model_error
 from ai_gateway.prompts.bind_tools_cache import BindToolsCacheProtocol
 from ai_gateway.prompts.caching import (
     CACHE_CONTROL_INJECTION_POINTS_KEY,
@@ -241,7 +242,9 @@ _NON_RETRYABLE_TIMEOUT_ERRORS = (
 
 
 def _is_retryable(exc: BaseException) -> bool:
-    if isinstance(exc, (LiteLLMAPIConnectionError, *_NON_RETRYABLE_TIMEOUT_ERRORS)):
+    if is_permanent_model_error(exc) or isinstance(
+        exc, (LiteLLMAPIConnectionError, *_NON_RETRYABLE_TIMEOUT_ERRORS)
+    ):
         # litellm.exceptions.APIConnectionError subclasses openai.APIConnectionError
         # (litellm's whole exception hierarchy mirrors openai's for compatibility),
         # so without this guard the OpenAIAPIConnectionError entry below would also
