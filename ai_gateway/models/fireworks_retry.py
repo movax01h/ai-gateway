@@ -8,11 +8,13 @@ from tenacity import (
     RetryCallState,
     before_sleep_log,
     retry,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     stop_after_delay,
     wait_exponential,
 )
+
+from ai_gateway.models.permanent_errors import is_permanent_model_error
 
 __all__ = ["create_fireworks_retry_decorator"]
 
@@ -65,15 +67,21 @@ def create_fireworks_retry_decorator(
     - Stop (connection errors): 3 attempts
 
     The stop condition depends on the error class. See ``_stop_by_error_class``.
+
+    Permanent errors are not retried, whatever their class. A deployment that is scaled to
+    zero answers 503 too, but needs minutes to start. See ``is_permanent_model_error``.
     """
     errors = tuple(error_types) if error_types else DEFAULT_FIREWORKS_ERRORS
+
+    def _is_retryable(exc: BaseException) -> bool:
+        return isinstance(exc, errors) and not is_permanent_model_error(exc)
 
     def _decorator(func: Callable) -> Callable:
         return retry(
             reraise=True,
             stop=_stop_by_error_class,
             wait=wait_exponential(multiplier=1, min=1, max=_MAX_BACKOFF_SECONDS),
-            retry=retry_if_exception_type(errors),
+            retry=retry_if_exception(_is_retryable),
             before_sleep=before_sleep_log(logger, logging.WARNING),
         )(func)
 
