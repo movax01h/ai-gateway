@@ -2,7 +2,7 @@ version: "v1"
 environment: ambient
 
 components:
-  # Step 0: Install skillguard + ast-grep binaries via ORAS
+  # Step 0: Install skill-analyzer + ast-grep binaries via ORAS
   - name: "setup_tools"
     type: DeterministicStepComponent
     tool_name: "run_command"
@@ -12,21 +12,21 @@ components:
           # so this runs under dash/busybox sh as well as bash.
           set -eu
 
-          # Default to the major-version alias (e.g. "1"), which skillguard CI
+          # Default to the major-version alias (e.g. "2"), which skill-analyzer CI
           # re-points to the latest release in that major series. A new major
           # (breaking) release requires an explicit bump here. Override with the
-          # SKILLGUARD_VERSION env var to pin an exact version (e.g. "1.2.0").
-          SKILLGUARD_VERSION="${SKILLGUARD_VERSION:-1}"
+          # SKILL_ANALYZER_VERSION env var to pin an exact version (e.g. "2.1.0").
+          SKILL_ANALYZER_VERSION="${SKILL_ANALYZER_VERSION:-2}"
 
           # Detect architecture.
           ARCH=$(uname -m)
           case "$ARCH" in
             x86_64)
-              SG_BINARY="skillguard-linux-amd64"
+              SA_BINARY="skill-analyzer-linux-amd64"
               AST_BINARY="ast-grep-linux-amd64"
               ;;
             aarch64)
-              SG_BINARY="skillguard-linux-arm64"
+              SA_BINARY="skill-analyzer-linux-arm64"
               AST_BINARY="ast-grep-linux-arm64"
               ;;
             *)
@@ -39,23 +39,23 @@ components:
           export PATH="/tmp/bin:$PATH"
 
           # oras ships pre-installed on the DAP executor image (/usr/local/bin/oras);
-          # pull skillguard + ast-grep from the public registry with it directly.
+          # pull skill-analyzer + ast-grep from the public registry with it directly.
           DIST=$(mktemp -d)
           oras pull -o "$DIST" \
-            "registry.gitlab.com/security-products/skillguard:${SKILLGUARD_VERSION}"
+            "registry.gitlab.com/security-products/skill-analyzer:${SKILL_ANALYZER_VERSION}"
 
-          install -m 755 "$DIST/$SG_BINARY"  /tmp/bin/skillguard
+          install -m 755 "$DIST/$SA_BINARY"  /tmp/bin/skill-analyzer
           install -m 755 "$DIST/$AST_BINARY" /tmp/bin/ast-grep
           rm -rf "$DIST"
 
           # Verify.
-          export SKILLGUARD_SG_PATH=/tmp/bin/ast-grep
-          skillguard --version
+          export SKILL_ANALYZER_SG_PATH=/tmp/bin/ast-grep
+          skill-analyzer --version
           ast-grep --version
-          echo "Tools installed (skillguard ${SKILLGUARD_VERSION}, arch ${ARCH})"
+          echo "Tools installed (skill-analyzer ${SKILL_ANALYZER_VERSION}, arch ${ARCH})"
         as: "command"
         literal: true
-      # Pulls ~70 MB of skillguard/ast-grep binaries from the container registry
+      # Pulls ~70 MB of skill-analyzer/ast-grep binaries from the container registry
       # over the network; override the default 120 s timeout to tolerate slow
       # registries.
       - from: "300"
@@ -70,7 +70,7 @@ components:
     type: DeterministicStepComponent
     tool_name: "run_command"
     inputs:
-      - from: "PATH=/tmp/bin:$PATH SKILLGUARD_SG_PATH=/tmp/bin/ast-grep skillguard --step deterministic-all --project-dir . --manifest .skillguard/manifest.json --tmp-dir .skillguard"
+      - from: "PATH=/tmp/bin:$PATH SKILL_ANALYZER_SG_PATH=/tmp/bin/ast-grep skill-analyzer --step deterministic-all --project-dir . --manifest .skill-analyzer/manifest.json --tmp-dir .skill-analyzer"
         as: "command"
         literal: true
       # Static scan time scales with the number of skills in the repo;
@@ -139,7 +139,7 @@ components:
     type: DeterministicStepComponent
     tool_name: "run_command"
     inputs:
-      - from: "PATH=/tmp/bin:$PATH SKILLGUARD_SG_PATH=/tmp/bin/ast-grep skillguard --step companion-all --manifest .skillguard/manifest.json"
+      - from: "PATH=/tmp/bin:$PATH SKILL_ANALYZER_SG_PATH=/tmp/bin/ast-grep skill-analyzer --step companion-all --manifest .skill-analyzer/manifest.json"
         as: "command"
         literal: true
       # companion-all loops over every tmp file, so scan time scales with the
@@ -287,7 +287,7 @@ components:
     type: DeterministicStepComponent
     tool_name: "run_command"
     inputs:
-      - from: "PATH=/tmp/bin:$PATH skillguard --step report --manifest .skillguard/manifest.json"
+      - from: "PATH=/tmp/bin:$PATH skill-analyzer --step report --manifest .skill-analyzer/manifest.json"
         as: "command"
         literal: true
       # Report generation reads every tmp file + sidecar, so it scales with the
