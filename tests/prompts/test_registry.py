@@ -1427,6 +1427,54 @@ class TestLocalPromptRegistry:  # pylint: disable=too-many-public-methods
         assert unrecognized_provider in str(exc_info.value)
 
     @pytest.mark.usefixtures("mock_fs")
+    @pytest.mark.parametrize("prompt_id", ["chat/react", "test"])
+    @pytest.mark.parametrize(
+        "custom_models_enabled,custom_models_max_tokens,duo_chat_max_tokens,use_model_max_tokens,expected_override",
+        [
+            (True, 16_384, None, False, 16_384),
+            (False, 16_384, None, False, None),
+            (True, None, None, False, None),
+            (True, None, None, True, 4096),
+            (True, 16_384, 4096, False, 16_384),
+            (True, 16_384, None, True, 16_384),
+        ],
+    )
+    def test_custom_models_max_tokens_override(
+        self,
+        model_factories: dict[ModelClassProvider, TypeModelFactory],
+        internal_event_client: Mock,
+        model_limits: ConfigModelLimits,
+        model_metadata: ModelMetadata,
+        prompt_id: str,
+        custom_models_enabled: bool,
+        custom_models_max_tokens: int | None,
+        duo_chat_max_tokens: int | None,
+        use_model_max_tokens: bool,
+        expected_override: int | None,
+    ):
+        registry = LocalPromptRegistry.from_local_yaml(
+            prompt_template_factories={},
+            model_factories=model_factories,
+            internal_event_client=internal_event_client,
+            model_limits=model_limits,
+            custom_models_enabled=custom_models_enabled,
+            custom_models_max_tokens=custom_models_max_tokens,
+            disable_streaming=False,
+            duo_chat_max_tokens=duo_chat_max_tokens,
+        )
+        model_metadata.llm_definition.use_model_max_tokens = use_model_max_tokens
+
+        with patch("ai_gateway.prompts.registry.Prompt") as prompt_class:
+            registry.get(
+                prompt_id=prompt_id,
+                prompt_version="^1.0.0",
+                model_metadata=model_metadata,
+            )
+
+        kwargs = prompt_class.call_args.kwargs
+        assert kwargs.get("max_tokens_override") == expected_override
+
+    @pytest.mark.usefixtures("mock_fs")
     def test_duo_chat_max_tokens_override_applied_to_chat_prompts(
         self,
         model_factories: dict[ModelClassProvider, TypeModelFactory],

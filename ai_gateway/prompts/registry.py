@@ -218,6 +218,7 @@ class LocalPromptRegistry(BasePromptRegistry):
         decision_model_factories: Optional[
             dict[ModelClassProvider, TypeModelFactory]
         ] = None,
+        custom_models_max_tokens: Optional[int] = None,
     ):
         super().__init__(internal_event_client, model_limits)
         self.prompt_template_factories = prompt_template_factories
@@ -227,6 +228,7 @@ class LocalPromptRegistry(BasePromptRegistry):
         self.custom_models_enabled = custom_models_enabled
         self.disable_streaming = disable_streaming
         self.custom_models_extra_headers = custom_models_extra_headers
+        self.custom_models_max_tokens = custom_models_max_tokens
         self.bind_tools_cache = bind_tools_cache
         self.duo_chat_max_tokens = duo_chat_max_tokens
 
@@ -429,15 +431,15 @@ class LocalPromptRegistry(BasePromptRegistry):
         )
 
         max_tokens_override = None
-        if prompt_id.startswith("chat/") and self.duo_chat_max_tokens is not None:
+        if self.custom_models_enabled and self.custom_models_max_tokens is not None:
+            max_tokens_override = self.custom_models_max_tokens
+
+        elif prompt_id.startswith("chat/") and self.duo_chat_max_tokens is not None:
             max_tokens_override = self.duo_chat_max_tokens
 
         elif (
-            # Some models (e.g. kimi-k2p6 on Fireworks) return an empty 404 on streaming
-            # requests when max_tokens is at the model's max. When use_model_max_tokens is
-            # set, use the model's max_tokens from models.yml.
-            # We only apply this when duo_chat_max_tokens is not set, an operator-configured
-            # global cap takes precedence.
+            # Some models reject streaming requests at their maximum token limit.
+            # Operator-configured overrides take precedence over this per-model value.
             model_metadata
             and model_metadata.llm_definition.use_model_max_tokens
             and model_metadata.llm_definition.params.max_tokens is not None
@@ -545,6 +547,7 @@ class LocalPromptRegistry(BasePromptRegistry):
         decision_model_factories: Optional[
             dict[ModelClassProvider, TypeModelFactory]
         ] = None,
+        custom_models_max_tokens: Optional[int] = None,
     ) -> "LocalPromptRegistry":
         """Create a LocalPromptRegistry with lazy loading enabled.
 
@@ -571,6 +574,7 @@ class LocalPromptRegistry(BasePromptRegistry):
             bind_tools_cache,
             duo_chat_max_tokens,
             decision_model_factories,
+            custom_models_max_tokens=custom_models_max_tokens,
         )
 
     @classmethod

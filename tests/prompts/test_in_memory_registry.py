@@ -43,6 +43,8 @@ class TestInMemoryPromptRegistry:
         registry = Mock(spec=LocalPromptRegistry)
         registry.internal_event_client = internal_event_client
         registry.model_limits = model_limits
+        registry.custom_models_enabled = False
+        registry.custom_models_max_tokens = None
         registry._build_prompt.return_value = prompt
         registry.get.return_value = prompt
         return registry
@@ -175,6 +177,32 @@ class TestInMemoryPromptRegistry:
 
         mock_shared_registry._build_prompt.assert_called_once()
         assert result == prompt
+
+    @pytest.mark.parametrize(
+        "custom_models_enabled,max_tokens,expected_override",
+        [
+            (True, 16_384, 16_384),
+            (False, 16_384, None),
+            (True, None, None),
+        ],
+    )
+    def test_custom_models_max_tokens_override(
+        self,
+        in_memory_registry,
+        mock_shared_registry,
+        sample_prompt_data,
+        custom_models_enabled,
+        max_tokens,
+        expected_override,
+    ):
+        mock_shared_registry.custom_models_enabled = custom_models_enabled
+        mock_shared_registry.custom_models_max_tokens = max_tokens
+        in_memory_registry.register_prompt("test_prompt", sample_prompt_data)
+
+        in_memory_registry.get("test_prompt", prompt_version=None)
+
+        kwargs = mock_shared_registry._build_prompt.call_args.kwargs
+        assert kwargs.get("max_tokens_override") == expected_override
 
     @pytest.mark.parametrize(
         "declared",

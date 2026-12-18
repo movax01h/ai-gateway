@@ -40,7 +40,11 @@ def patch_env():
 @pytest.fixture(name="config_values")
 def config_values_fixture(assets_dir):
     return {
-        "custom_models": {"enabled": True, "disable_streaming": True},
+        "custom_models": {
+            "enabled": True,
+            "disable_streaming": True,
+            "max_tokens": 16_384,
+        },
         "self_signed_jwt": {
             "signing_key": open(assets_dir / "keys" / "signing_key.pem").read()
         },
@@ -66,6 +70,7 @@ def test_container(
     prompts = cast(providers.Container, mock_ai_gateway_container.pkg_prompts)
     registry = cast(LocalPromptRegistry, prompts.prompt_registry())
 
+    assert registry.custom_models_max_tokens == 16_384
     assert registry.model_limits == ConfigModelLimits(
         {
             "anthropic-chat": {

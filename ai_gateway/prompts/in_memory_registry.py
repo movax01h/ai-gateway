@@ -149,6 +149,11 @@ class InMemoryPromptRegistry(BasePromptRegistry):
             tool_output_security=raw_data.get("tool_output_security", True),
         )
 
+        if self.shared_registry.custom_models_enabled:
+            max_tokens = self.shared_registry.custom_models_max_tokens
+            if max_tokens is not None:
+                kwargs["max_tokens_override"] = max_tokens
+
         return self.shared_registry._build_prompt(
             model_class_provider=model_class_provider,
             config=prompt_config,
