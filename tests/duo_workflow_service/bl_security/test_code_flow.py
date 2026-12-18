@@ -14,6 +14,7 @@ from duo_workflow_service.bl_security.code_flow import (
     _pinning_lines,
     code_flows_detail,
     cwe_family,
+    flow_sink,
     merge_by_sink,
     verify_fix_line,
     verify_flow,
@@ -258,6 +259,15 @@ class TestVerifyFixLine:
 
         assert f[FIX_LINE_KEY] == {"file": "orders.js", "line": 3}
 
+    @pytest.mark.parametrize("pin", ["policies: [x]", "handler: order.refund()"])
+    def test_a_vague_line_beside_a_wrong_pinning_line_is_not_a_fix_line_key(self, pin):
+        f = {"file": "r.js", "new_line": 1, "anchor_status": "verified"}
+        f["fix_line"] = _step("r.js", 1, f"config: {{\n{pin}")
+        verify_fix_line(f, {"r.js": ROUTE_CONFIG}.get, _find_excerpt_line)
+
+        assert FIX_LINE_KEY not in f
+        assert f[FIX_LINE_STATUS_KEY] == "not_found"
+
 
 class TestCweFamily:
     def test_access_control_cwes_share_one_family_and_every_other_is_its_own(self):
@@ -483,6 +493,208 @@ class TestMergeBySink:
         assert len(merge_by_sink([_sunk(file=["a.js"]), _sunk(file="b.js")])) == 1
 
 
+def _entered(entry_line, sink_line=3, **finding):
+    """A finding whose verified flow starts at ``routes.js:<entry_line>`` and ends at ``orders.js:<sink_line>``."""
+    f = _sunk(sink_line=sink_line, **finding)
+    f[FLOW_STEPS_KEY][0]["line"] = entry_line
+    return f
+
+
+def _flowless(line, cwe="CWE-862", **finding):
+    """A finding with no flow, anchored (and located) at ``routes.js:<line>``."""
+    return {
+        "cwe": cwe,
+        "file": "routes.js",
+        "new_line": line,
+        "anchor_status": "verified",
+        **finding,
+    }
+
+
+class TestMergeByEntry:
+    def test_a_flowless_finding_within_three_lines_of_an_entry_joins_that_flow(self):
+        flow = _entered(10)
+        above, below = _flowless(7), _flowless(13, anchor_status="corrected")
+
+        assert merge_by_sink([above, flow, below]) == [flow]
+
+    def test_four_lines_away_stays_apart(self):
+        flow, near = _entered(10), _flowless(14)
+
+        assert merge_by_sink([flow, near]) == [flow, near]
+
+    def test_another_file_stays_apart(self):
+        flow, other = _entered(10), {**_flowless(10), "file": "orders.js"}
+
+        assert merge_by_sink([flow, other]) == [flow, other]
+
+    def test_a_different_cwe_family_stays_apart(self):
+        flow, injection = _entered(10), _flowless(10, cwe="CWE-89")
+
+        assert merge_by_sink([flow, injection]) == [flow, injection]
+
+    def test_an_unverified_anchor_never_merges(self):
+        flow, unlocated = _entered(10), _flowless(10, anchor_status="unverified")
+
+        assert merge_by_sink([flow, unlocated]) == [flow, unlocated]
+
+    def test_a_finding_whose_sink_was_not_located_counts_as_flowless(self):
+        flow = _entered(10)
+        lost = {**_flowless(10), FLOW_STEPS_KEY: [{"status": "unverified"}]}
+
+        assert merge_by_sink([flow, lost]) == [flow]
+
+    def test_the_nearest_entry_wins(self):
+        far, near = _entered(8, sink_line=3), _entered(11, sink_line=4)
+        anchored = _flowless(10, severity="Critical")
+
+        assert merge_by_sink([far, near, anchored]) == [far, anchored]
+        assert flow_sink(anchored) == ("orders.js", 4)
+
+    def test_two_flows_equally_near_merge_nothing(self):
+        a, b = _entered(9, sink_line=3), _entered(11, sink_line=4)
+        anchored = _flowless(10)
+
+        assert merge_by_sink([a, b, anchored]) == [a, b, anchored]
+
+    def test_two_entries_of_one_sink_group_are_not_a_tie(self):
+        route, handler = _entered(9), _entered(11)
+        anchored = _flowless(10)
+
+        assert merge_by_sink([route, handler, anchored]) == [route]
+
+    def test_a_known_flowless_finding_survives_and_takes_the_flows(self):
+        flow, known = _entered(10), _flowless(10, known_finding_id="k1")
+
+        assert merge_by_sink([flow, known]) == [known]
+        assert known[CODE_FLOWS_KEY] == [[("routes.js", 10), ("orders.js", 3)]]
+        assert code_flows_detail(known)["items"][0][0]["file_location"] == {
+            "type": "file-location",
+            "file_name": "routes.js",
+            "line_start": 10,
+        }
+
+    def test_a_known_flowless_survivor_is_not_moved_to_the_sink(self):
+        known = _flowless(10, known_finding_id="k1")
+
+        merge_by_sink([_entered(10), known])
+
+        assert flow_sink(known) is None
+
+    def test_a_higher_severity_flowless_finding_survives_and_takes_the_flows(self):
+        flow = _entered(10, severity="High")
+        higher = _flowless(10, severity="Critical")
+
+        for order in ([flow, higher], [higher, flow]):
+            kept = merge_by_sink([dict(f) for f in order])
+            (survivor,) = kept
+            assert survivor["severity"] == "Critical"
+            assert survivor[CODE_FLOWS_KEY] == [[("routes.js", 10), ("orders.js", 3)]]
+
+    def test_a_flowless_survivor_keeps_the_flows_sink_for_tracking(self):
+        flow = _entered(10, severity="High")
+        higher = _flowless(10, severity="Critical")
+
+        for order in ([flow, higher], [higher, flow]):
+            (survivor,) = merge_by_sink([dict(f) for f in order])
+            assert flow_sink(survivor) == flow_sink(flow) == ("orders.js", 3)
+
+    def test_a_higher_severity_flow_finding_survives_with_its_own_flows(self):
+        flow = _entered(10, severity="Critical")
+        lower = _flowless(10, severity="high")
+
+        for order in ([flow, lower], [lower, flow]):
+            (survivor,) = merge_by_sink([dict(f) for f in order])
+            assert survivor["severity"] == "Critical"
+            assert FLOW_SINK_KEY in survivor
+            assert CODE_FLOWS_KEY not in survivor
+
+    def test_an_equal_severity_keeps_the_flow_finding(self):
+        flow, flowless = _entered(10, severity="High"), _flowless(10, severity="HIGH")
+
+        assert merge_by_sink([flowless, flow]) == [flow]
+
+    def test_an_unrated_flow_finding_loses_to_a_rated_flowless_one(self):
+        flow, flowless = _entered(10), _flowless(10, severity="Info")
+
+        (survivor,) = merge_by_sink([flow, flowless])
+        assert survivor["severity"] == "Info"
+
+    def test_a_known_flow_finding_beats_a_higher_severity_flowless_one(self):
+        flow = _entered(10, severity="Low", known_finding_id="k1")
+        higher = _flowless(10, severity="Critical")
+
+        (survivor,) = merge_by_sink([higher, flow])
+        assert survivor["known_finding_id"] == "k1"
+
+    def test_a_known_flowless_finding_beats_a_higher_severity_flow_finding(self):
+        flow = _entered(10, severity="Critical")
+        known = _flowless(10, severity="Low", known_finding_id="k1")
+
+        (survivor,) = merge_by_sink([flow, known])
+        assert survivor["known_finding_id"] == "k1"
+        assert CODE_FLOWS_KEY in survivor
+
+    def test_a_flowless_survivor_collects_every_flow_of_the_group_up_to_the_cap(self):
+        group = []
+        for n in range(MAX_CODE_FLOWS + 3):
+            f = _sunk(fix_line=1, severity="High")
+            f[FLOW_STEPS_KEY][0] = {
+                "file": f"e{n}.js",
+                "line": 50,
+                "status": "verified",
+            }
+            group.append(f)
+        flowless = _flowless(50, severity="Critical")
+        flowless["file"] = "e0.js"
+
+        (survivor,) = merge_by_sink([*group, flowless])
+
+        assert survivor["severity"] == "Critical"
+        assert len(survivor[CODE_FLOWS_KEY]) == MAX_CODE_FLOWS
+
+    def test_a_known_flowless_finding_never_absorbs_a_known_flow(self):
+        flow = _entered(10, known_finding_id="k1")
+        known = _flowless(10, known_finding_id="k2")
+
+        assert merge_by_sink([flow, known]) == [flow, known]
+
+    def test_the_known_finding_that_takes_a_flow_does_not_depend_on_input_order(
+        self,
+    ):
+        group = [
+            _entered(10),
+            _flowless(10, cwe="CWE-862", known_finding_id="k1"),
+            _flowless(10, cwe="CWE-639", known_finding_id="k2"),
+        ]
+
+        for order in permutations(group):
+            kept = merge_by_sink([dict(f) for f in order])
+            (taker,) = [f for f in kept if CODE_FLOWS_KEY in f]
+            assert taker["cwe"] == "CWE-639"
+
+    def test_the_merge_is_logged_with_its_reason_and_entry(self):
+        flow = _entered(10, title="Refund has no owner check")
+        anchored = _flowless(11, title="Refund route has no auth")
+
+        with capture_logs() as logs:
+            merge_by_sink([flow, anchored])
+
+        (group,) = [e for e in logs if e["event"] == "bl_merge_by_sink group"]
+        assert {k: v for k, v in group.items() if k != "log_level"} == {
+            "event": "bl_merge_by_sink group",
+            "reason": "entry_anchor",
+            "sink": "orders.js:3",
+            "entry": "routes.js:10",
+            "cwe_family": "authz",
+            "survivor_index": 0,
+            "survivor_title": "Refund has no owner check",
+            "merged_indexes": [1],
+            "merged_titles": ["Refund route has no auth"],
+            "flows_kept": 1,
+        }
+
+
 class TestCodeFlowsDetail:
     def test_steps_become_source_propagation_and_sink_nodes(self):
         f = _sunk()
@@ -629,3 +841,39 @@ class TestMergeBySinkLogs:
             "merged": 1,
             "findings_out": 3,
         }
+
+    def test_the_summary_counts_a_sink_once_when_a_flowless_finding_takes_over(self):
+        flow, flowless = _entered(10, severity="Low"), _flowless(10, severity="High")
+
+        with capture_logs() as logs:
+            assert merge_by_sink([flow, flowless]) == [flowless]
+
+        (summary,) = self._events(logs, "bl_merge_by_sink summary")
+        assert (summary["with_flow"], summary["sink_located"]) == (1, 1)
+
+    def test_a_fold_into_a_known_flowless_finding_still_logs_the_flow_s_sink(self):
+        flow, known, late = (
+            _entered(10),
+            _flowless(10, known_finding_id="k"),
+            _flowless(11),
+        )
+
+        with capture_logs() as logs:
+            assert merge_by_sink([flow, known, late]) == [known]
+
+        sinks = [e["sink"] for e in logs if e.get("reason") == "entry_anchor"]
+        assert sinks == ["orders.js:3"] * 2
+
+    @pytest.mark.parametrize("handler_first", [False, True])
+    def test_the_logged_entry_is_in_the_anchor_s_file_whatever_the_input_order(
+        self, handler_first
+    ):
+        route, handler = _entered(9), _entered(11)
+        handler[FLOW_STEPS_KEY][0]["file"] = "handlers.js"
+        group = [handler, route] if handler_first else [route, handler]
+
+        with capture_logs() as logs:
+            merge_by_sink([*group, _flowless(10)])
+
+        entries = [e["entry"] for e in logs if e.get("reason") == "entry_anchor"]
+        assert entries == ["routes.js:9"]

@@ -3627,11 +3627,12 @@ class TestCodeFlowMerge:
     def _bind_fixture(self, bl_writer):
         self.writer = bl_writer
 
-    async def _write(self, monkeypatch, findings):
+    async def _write(self, monkeypatch, findings, **extra_files):
         files = {
             "routes.js": self.ROUTES,
             "orders.js": self.ORDERS,
             "queries.js": self.QUERIES,
+            **extra_files,
         }
         writes = {}
 
@@ -3710,6 +3711,93 @@ class TestCodeFlowMerge:
 
         assert vuln["severity"] == "Critical"
         assert vuln["location"] == {"file": "routes.js", "start_line": 1}
+
+    async def test_a_folded_report_is_tracked_at_the_sink_whichever_severity_wins(
+        self, monkeypatch
+    ):
+        tracked = []
+        for flowless_severity, flow_severity in (("Critical", "Low"), ("Low", "High")):
+            route, handler = self._findings()
+            handler["flow"][0] = route["flow"][0]
+            handler["severity"] = flow_severity
+            flowless = {k: v for k, v in route.items() if k != "flow"}
+            flowless["severity"] = flowless_severity
+
+            (vuln,) = await self._write(monkeypatch, [handler, flowless])
+
+            (item,) = vuln["tracking"]["items"]
+            tracked.append((item["file"], item["start_line"]))
+        assert tracked == [("orders.js", 3)] * 2
+
+    async def test_a_flowless_report_of_the_route_folds_into_the_flow_from_it(
+        self, monkeypatch
+    ):
+        route, handler = self._findings()
+        handler["flow"][0] = route["flow"][0]
+        flowless = {k: v for k, v in route.items() if k != "flow"}
+        flowless["cwe"] = "CWE-285"
+
+        (vuln,) = await self._write(monkeypatch, [handler, flowless])
+
+        assert vuln["severity"] == "Critical"
+        assert vuln["location"] == {"file": "orders.js", "start_line": 2}
+        (flow,) = vuln["details"]["code_flows"]["items"]
+        assert [n["file_location"]["file_name"] for n in flow] == [
+            "routes.js",
+            "orders.js",
+        ]
+
+    async def test_a_higher_severity_flowless_report_survives_and_keeps_the_flow(
+        self, monkeypatch
+    ):
+        route, handler = self._findings()
+        handler["flow"][0] = route["flow"][0]
+        handler["severity"] = "low"
+        flowless = {k: v for k, v in route.items() if k != "flow"}
+        flowless["cwe"] = "CWE-285"
+        flowless["severity"] = "CRITICAL"
+
+        (vuln,) = await self._write(monkeypatch, [handler, flowless])
+
+        assert vuln["severity"] == "Critical"
+        assert vuln["location"] == {"file": "routes.js", "start_line": 1}
+        (flow,) = vuln["details"]["code_flows"]["items"]
+        assert len(flow) == 2
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    async def test_unmerged_findings_at_one_sink_are_numbered_by_anchor_line(
+        self, monkeypatch, reverse
+    ):
+        """Same sink, function, CWE and anchor quote: only the anchor line tells them apart, not the output order."""
+        handler = (
+            "function refund(req) {\n  audit(req)\n  const order = Order.find(req.id)\n  order.refund()\n"
+            "  a = 1\n  b = 2\n  c = 3\n  audit(req)\n}\n"
+        )
+        sink = {"file": "audit.js", "line": 4, "code_excerpt": "order.refund()"}
+        findings = [
+            {
+                "cwe": "CWE-862",
+                "file": "audit.js",
+                "new_line": line,
+                "code_excerpt": "audit(req)",
+                "body": f"Missing check {line}.",
+                "flow": [sink],
+            }
+            for line in (2, 8)
+        ]
+
+        vulns = await self._write(
+            monkeypatch,
+            findings[::-1] if reverse else findings,
+            **{"audit.js": handler},
+        )
+
+        assert {
+            v["location"]["start_line"]: v["tracking"]["items"][0]["signatures"][0][
+                "value"
+            ]
+            for v in vulns
+        } == {2: "audit.js|refund[0]:862", 8: "audit.js|refund[1]:862"}
 
     async def test_a_fix_line_off_one_flow_merges_when_other_has_it(self, monkeypatch):
         """The query line is the handler's anchor, off the route's flow: the handler vouches for it."""
