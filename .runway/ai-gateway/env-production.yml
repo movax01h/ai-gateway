@@ -46,3 +46,8 @@ AIGW_PROXY_ENDPOINTS__USER_LIMIT: "10"
 # Paid credit models gate, enforce: reject models marked requires_paid_credits for
 # self-managed trials without purchased GitLab Credits. Keep AI Gateway and DWS in sync.
 AIGW_MODEL_SELECTION__PAID_CREDIT_MODELS_GATE_MODE: "enforce"
+# Model catalog from the catalog repository (gitlab-org/modelops/applied-ml/model-catalog). Its activate job writes
+# AIGW_MODEL_SELECTION__CATALOG__CONTENT to Vault. Served only to requests with the ai_model_catalog feature flag;
+# every other request gets the files shipped in the image. Keep AI Gateway and DWS in sync.
+AIGW_MODEL_SELECTION__CATALOG__STORAGE: "env"
+AIGW_MODEL_SELECTION__CATALOG__FEATURE_FLAG_ROLLOUT: "true"
