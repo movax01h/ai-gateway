@@ -12,6 +12,16 @@ additional_properties:
     description: Workflow tool name
   value:
     description: Workflow Id that can be used to connect this event to others that happen when the workflow is completed.
+  findings_written:
+    description: "Number of vulnerabilities written to gl-sast-report.json by this write. Sent only for bl_write_sast_report, and only by the deterministic step nodes; other rows have no value, not 0."
+  findings_before_collapse:
+    description: "Number of findings before the final collapse, which merges findings that are one issue: identical after line correction, longer or shorter quotes of one site, overlapping quotes in one file, or the same sink and CWE family. Sent only for bl_write_sast_report, and only by the deterministic step nodes; other rows have no value, not 0."
+  anchors_verified:
+    description: "Number of written findings whose quoted code was found at the line they claimed, in the file they claimed or, when that file could not be read, in the file that path repair found instead. Sent only for bl_write_sast_report, and only by the deterministic step nodes; other rows have no value, not 0."
+  anchors_corrected:
+    description: "Number of written findings whose quoted code was found on a different line than the one claimed, or that claimed no line; the line was set to where the code is. The code is in the claimed file or, when that file could not be read, in the file that path repair found instead. Sent only for bl_write_sast_report, and only by the deterministic step nodes; other rows have no value, not 0."
+  anchors_unverified:
+    description: "Number of written findings whose line could not be confirmed: the quoted code was not found in the file, or the line could not be checked (no file path, no code excerpt, file excluded or unreadable, or the check raised). If the whole anchor check fails, every finding counts here. Sent only for bl_write_sast_report, and only by the deterministic step nodes; other rows have no value, not 0."
 milestone: '17.7'
 introduced_by_url: https://gitlab.com/gitlab-org/duo-workflow/duo-workflow-service/-/merge_requests/175
 tiers:
