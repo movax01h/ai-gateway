@@ -348,9 +348,11 @@ def test_config_google_cloud_platform(
         (
             {
                 "AIGW_CUSTOM_MODELS__ENABLED": "True",
+                "AIGW_CUSTOM_MODELS__MAX_TOKENS": "16384",
             },
             ConfigCustomModels(
                 enabled=True,
+                max_tokens=16_384,
             ),
         ),
     ],
@@ -360,6 +362,12 @@ def test_custom_models(values: dict, expected: ConfigCustomModels):
         config = Config(_env_file=None)
 
         assert config.custom_models == expected
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_custom_models_max_tokens_must_be_positive(value: int):
+    with pytest.raises(ValidationError):
+        ConfigCustomModels(max_tokens=value)
 
 
 @pytest.mark.parametrize(

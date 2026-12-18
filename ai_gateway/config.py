@@ -279,6 +279,15 @@ class ConfigCustomModels(BaseModel):
     enabled: bool = False
     disable_streaming: bool = False
     extra_headers: dict[str, str] | None = None
+    max_tokens: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Maximum output tokens for every prompt when custom models are enabled. "
+            "Overrides prompt and model definition values. "
+            "Set via AIGW_CUSTOM_MODELS__MAX_TOKENS."
+        ),
+    )
     user_id_header: str | None = Field(
         default=None,
         description=(
