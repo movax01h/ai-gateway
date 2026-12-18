@@ -2,7 +2,7 @@
 description: Tracks requests to the generate_embeddings_codebase unit primitive
 internal_events: true
 action: request_generate_embeddings_codebase
-product_group: dap_repository_flows
+product_group: dap_adoption
 product_categories:
   - code_suggestions
 milestone: '19.5'
