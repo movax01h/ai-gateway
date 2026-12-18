@@ -581,3 +581,45 @@ def test_an_exact_re_report_claims_only_one_of_two_hash_only_entries():
     dup = _finding(4, "db.delete(order_id)")
     got = _matched([dup, dup], [_hashed("K1", k=0), _hashed("K2", k=1)])
     assert [f.raw.get("known_finding_id") for f in got] == ["K1", None]
+
+
+def _step(line, quote):
+    return {"file": FILE, "line": line, "code_excerpt": quote}
+
+
+_SINK = _step(4, "db.delete(order_id)")
+_TRIAGED = {"flow": [_SINK], "fix_line": _SINK, "verdict": "KEEP"}
+
+
+@pytest.mark.asyncio
+async def test_a_known_flowless_finding_that_takes_a_flow_stays_at_its_anchor(
+    monkeypatch,
+):
+    flow = _finding(
+        4, "db.delete(order_id)", flow=[_step(8, "db.update(order_id)"), _SINK]
+    )
+    flowless = _finding(8, "db.update(order_id)")
+    known = [_known("K1", "db.update(order_id)", 0, fn="other")]
+    (v,) = await _run(monkeypatch, [flow, flowless], known_findings=known)
+    assert v["id"] == "K1"
+    assert len(v["details"]["code_flows"]["items"]) == 1
+    assert _sig(v) == f"{FILE}|other[0]:639"
+
+
+@pytest.mark.asyncio
+async def test_a_known_finding_keeps_its_severity_over_a_critical_duplicate(
+    monkeypatch,
+):
+    known_side = _finding(2, "db.update(order_id)", **_TRIAGED)
+    critical = _finding(4, "db.delete(order_id)", severity="critical", **_TRIAGED)
+    known = [_known("K1", "db.update(order_id)", 0, severity="Low")]
+    (v,) = await _run(monkeypatch, [critical, known_side], known_findings=known)
+    assert (v["id"], v["severity"]) == ("K1", "Low")
+
+
+def test_a_flow_finding_is_matched_by_its_sink_function_and_keeps_its_number():
+    flow = _finding(8, "db.update(order_id)", flow=[_SINK])
+    flow.raw["flow_sink"] = {"file": FILE, "line": 4}
+    known = [_known("K1", "db.update(order_id)", 3, fn="refund")]
+    (v,) = _report([flow], known)
+    assert (v["id"], _sig(v)) == ("K1", f"{FILE}|refund[3]:639")

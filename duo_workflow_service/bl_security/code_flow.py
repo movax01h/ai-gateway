@@ -3,7 +3,8 @@
 The model writes an optional ``flow`` per finding, entry first and sink last, where the sink is the operation the
 missing check should protect. Two reports of one missing check usually differ only in where they start (a route, then
 its handler) and end at the same sink, so a located sink is a sharper duplicate key than the anchor. Nothing here
-trusts a step the source did not confirm: a finding whose sink is not located keeps today's dedup only.
+trusts a step the source did not confirm: a finding whose sink is not located keeps today's dedup, and may
+fold into a flow only through :func:`merge_by_sink`'s entry fold.
 
 Located sinks alone over-merge: two different missing checks can feed one generic query. So two findings merge by
 sink only when triage cited the same fix line for both and the source confirmed it (:func:`verify_fix_line`).
@@ -49,7 +50,7 @@ FLOW_STEPS_KEY = "flow_steps"
 #: ``{"file", "line"}`` of the last step, set only when that step was located in the source.
 FLOW_SINK_KEY = "flow_sink"
 
-#: The distinct located flows of a merge group, survivor's own first.
+#: The distinct located flows of a merge group, the survivor's own first when it has one.
 CODE_FLOWS_KEY = "code_flows"
 
 #: The fix line triage cited, located at a flow step or the anchor; off both, it is under ``FIX_LINE_OFF_FLOW_KEY`` and
@@ -214,7 +215,8 @@ def _located_anchor(finding: dict) -> Optional[tuple[str, int]]:
 
 
 def merge_by_sink(findings: list[dict]) -> list[dict]:
-    """Merge findings with the same located sink and CWE family; keeps input order.
+    """Merge findings with the same located sink and CWE family, then fold each flow-less finding into the flow that
+    starts at its anchor; keeps input order.
 
     A sink group also shares one verified fix line (:data:`FIX_LINE_KEY`): triage named the same line as the one change
     that fixes each finding. A finding whose fix line was found off its own flow (:data:`FIX_LINE_OFF_FLOW_KEY`) joins
@@ -226,6 +228,10 @@ def merge_by_sink(findings: list[dict]) -> list[dict]:
     group's severity is never lowered, except when a known finding survives; ties go to the finding anchored at the
     sink, then the lowest CWE number, then the lowest ``file:line``. It keeps its own fields; it gains every distinct
     located flow of the group (its own first, at most :data:`MAX_CODE_FLOWS`).
+
+    A finding without a located sink but with a located anchor then joins the flow whose entry (first located step) is
+    in its file within :data:`_ENTRY_WINDOW` lines of that anchor and shares its CWE family; see
+    :func:`_merge_by_entry`.
     """
     groups: dict[tuple[str, int, str, str, int], list[int]] = {}
     off_flow: dict[tuple[str, int, str, str, int], list[int]] = {}
@@ -243,6 +249,8 @@ def merge_by_sink(findings: list[dict]) -> list[dict]:
             groups[key] = sorted(groups[key] + idxs)
             accepted.update(idxs)
     absorbed: set[int] = set()
+    # Where each finding now lives: itself, or the survivor that absorbed it.
+    owner = list(range(len(findings)))
     for (file, line, family, fix_file, fix_line), idxs in groups.items():
         if len(idxs) < 2:
             continue
@@ -265,6 +273,8 @@ def merge_by_sink(findings: list[dict]) -> list[dict]:
                 flows.append(flow)
         findings[survivor][CODE_FLOWS_KEY] = [list(flow) for flow in flows]
         absorbed.update(merged)
+        for i in merged:
+            owner[i] = survivor
         _log.info(
             "bl_merge_by_sink group",
             reason="sink",
@@ -278,16 +288,115 @@ def merge_by_sink(findings: list[dict]) -> list[dict]:
             flows_kept=len(flows),
             accepted_via_group=[i for i in [survivor, *merged] if i in accepted],
         )
+    # Counted before the entry fold, which copies a sink onto a flow-less survivor.
+    with_flow = sum(1 for f in findings if f.get(FLOW_STEPS_KEY))
+    sink_located = sum(1 for f in findings if flow_sink(f))
+    _merge_by_entry(findings, owner, absorbed)
     kept = [f for i, f in enumerate(findings) if i not in absorbed]
     _log.info(
         "bl_merge_by_sink summary",
         findings_in=len(findings),
-        with_flow=sum(1 for f in findings if f.get(FLOW_STEPS_KEY)),
-        sink_located=sum(1 for f in findings if flow_sink(f)),
+        with_flow=with_flow,
+        sink_located=sink_located,
         merged=len(absorbed),
         findings_out=len(kept),
     )
     return kept
+
+
+#: How far, in lines, a flow-less finding's anchor may sit from a flow's entry and still be that flow's report.
+_ENTRY_WINDOW = 3
+
+
+def _merge_by_entry(findings: list[dict], owner: list[int], absorbed: set[int]) -> None:
+    """Fold each finding without a located sink into the flow that starts at its anchor.
+
+    A model often reports a missing check twice: once with a flow from the route to the sink, once anchored at the
+    route alone. The flow-less one joins the flow whose entry is in its file within :data:`_ENTRY_WINDOW` lines of its
+    located anchor and whose CWE family matches. The nearest entry wins; a tie between two groups merges nothing. The
+    survivor is the known one, else the higher-severity one (the flow's survivor on a tie); a flow-less survivor takes
+    the group's flows. Of two known findings near one flow, the lower CWE number, then ``file:line``, takes it. Two
+    known findings never merge. ``owner`` and ``absorbed`` are updated in place.
+    """
+
+    def root(i: int) -> int:
+        while owner[i] != i:
+            i = owner[i]
+        return i
+
+    entries = []
+    for i, f in enumerate(findings):
+        flow, cwe = _located_flow(f), Finding.from_dict(f).cwe
+        if flow and cwe:
+            entries.append((i, flow[0], cwe_family(cwe)))
+    # In tie-break order, so which of two known findings takes a flow does not depend on input order.
+    for a in sorted(range(len(findings)), key=lambda i: _tie_break(findings, i)):
+        f = findings[a]
+        cwe = Finding.from_dict(f).cwe
+        if flow_sink(f) or not cwe or f.get("anchor_status") not in _LOCATED:
+            continue
+        file, line, family = (
+            f.get("file") or f.get("path") or "",
+            Finding.from_dict(f).line,
+            cwe_family(cwe),
+        )
+        near = [
+            (abs(line - entry[1]), i)
+            for i, entry, fam in entries
+            if fam == family
+            and entry[0] == file
+            and abs(line - entry[1]) <= _ENTRY_WINDOW
+        ]
+        if not near:
+            continue
+        best = min(d for d, _ in near)
+        targets = {root(i) for d, i in near if d == best}
+        if len(targets) != 1:
+            continue
+        (target,) = targets
+        if _known_id(findings[target]) and _known_id(f):
+            continue
+        from_flow, entry_at = next(
+            (i, entry)
+            for i, entry, fam in entries
+            if fam == family
+            and entry[0] == file
+            and root(i) == target
+            and abs(line - entry[1]) == best
+        )
+        survivor, merged = target, a
+        if (
+            bool(_known_id(f))
+            if _known_id(f) or _known_id(findings[target])
+            else assessed_severity_rank(f.get("severity"))
+            < assessed_severity_rank(findings[target].get("severity"))
+        ):
+            survivor, merged = a, target
+            flows = findings[target].pop(CODE_FLOWS_KEY, None) or [
+                list(_located_flow(findings[target]))
+            ]
+            f[CODE_FLOWS_KEY] = flows
+            # Tracking stays at the sink, except a known finding, whose signature stays pinned at its anchor.
+            if not _known_id(f):
+                f[FLOW_SINK_KEY] = findings[target].get(FLOW_SINK_KEY)
+        owner[merged] = survivor
+        absorbed.add(merged)
+        sink = flow_sink(findings[from_flow])
+        _log.info(
+            "bl_merge_by_sink group",
+            reason="entry_anchor",
+            sink=f"{sink[0]}:{sink[1]}" if sink else None,
+            entry=f"{entry_at[0]}:{entry_at[1]}",
+            cwe_family=family,
+            survivor_index=survivor,
+            survivor_title=log_title(findings[survivor]),
+            merged_indexes=[merged],
+            merged_titles=[log_title(findings[merged])],
+            flows_kept=len(
+                findings[survivor].get(CODE_FLOWS_KEY)
+                or [_located_flow(findings[target])]
+            ),
+        )
 
 
 def _log_safe(text: str, limit: int) -> str:
@@ -333,7 +442,7 @@ def _node(file: str, line: int, node_type: str) -> dict:
 
 
 def code_flows_detail(finding: dict) -> Optional[dict]:
-    """The finding's flows as a ``code-flows`` vulnerability detail; ``None`` without a located sink.
+    """The finding's flows as a ``code-flows`` vulnerability detail; ``None`` without a flow whose sink is located.
 
     The first node is the ``source`` and the last the ``sink``; a one-step flow is its sink alone.
     """
