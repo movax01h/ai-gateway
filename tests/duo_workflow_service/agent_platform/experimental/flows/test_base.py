@@ -36,13 +36,19 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
 )
 from duo_workflow_service.checkpointer.gitlab_workflow import WorkflowStatusEventEnum
 from duo_workflow_service.checkpointer.notifier import UserInterface
-from duo_workflow_service.components.tools_registry import ToolSelector
+from duo_workflow_service.components.tools_registry import (
+    _AGENT_PRIVILEGES,
+    ToolSelector,
+    ToolsRegistry,
+)
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     ToolStatus,
     WorkflowStatusEnum,
 )
+from duo_workflow_service.errors.typing import RequiredToolBlockedByAdministratorError
 from duo_workflow_service.flow_request import RegistryFlowRequest
+from duo_workflow_service.tools import Toolset
 from duo_workflow_service.workflows import abstract_workflow
 from duo_workflow_service.workflows.abstract_workflow import TraceableException
 from duo_workflow_service.workflows.registry import (
@@ -53,6 +59,8 @@ from duo_workflow_service.workflows.registry import (
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
 from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
+from lib.internal_events.client import InternalEventsClient
+from lib.internal_events.event_enum import EventEnum
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
@@ -150,7 +158,9 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             "duo_workflow_service.workflows.abstract_workflow.ToolsRegistry"
         ) as mock_tools_registry_class:
             mock_tools_registry = Mock()
-            mock_tools_registry.toolset.return_value = []
+            mock_tools_registry.toolset.return_value = Toolset(
+                pre_approved=set(), all_tools={}
+            )
             mock_tools_registry.mcp_tool_names.return_value = []
             mock_tools_registry.pre_approvals_allowed_by_policy.side_effect = set
             mock_tools_registry_class.configure = AsyncMock(
@@ -899,9 +909,6 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             version="experimental",
         )
 
-        # Mock the toolset return value
-        mock_tools_registry.toolset.return_value = want_toolset or []
-
         with (
             self.mock_components(["DeterministicStepComponent"]),
             patch("duo_workflow_service.agent_platform.experimental.flows.base.Router"),
@@ -929,6 +936,68 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             else:
                 # When neither toolset nor tool_name is specified, toolset shouldn't be called
                 mock_tools_registry.toolset.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "declared",
+        [
+            {},
+            {"tools": [{"server": "gitlab", "name": ["read_file"]}]},
+            {"toolset": ["read_file"]},
+        ],
+        ids=["tool_name_only", "tools_selectors", "toolset"],
+    )
+    def test_a_step_whose_tool_an_administrator_blocked_stops_the_build(
+        self, flow_instance, declared
+    ):
+        flow_instance._internal_event_client = Mock(spec=InternalEventsClient)
+        registry = ToolsRegistry(
+            enabled_tools=list(_AGENT_PRIVILEGES),
+            preapproved_tools=[],
+            tool_metadata={},
+            denied_tools=["read_file"],
+        )
+
+        with pytest.raises(RequiredToolBlockedByAdministratorError) as exc_info:
+            flow_instance._prepare_component_params(
+                {
+                    "name": "step",
+                    "type": "DeterministicStepComponent",
+                    "tool_name": "read_file",
+                    **declared,
+                },
+                registry,
+            )
+
+        assert exc_info.value.tool_names == ["read_file"]
+        flow_instance._internal_event_client.track_event.assert_called_once()
+        tracked = flow_instance._internal_event_client.track_event.call_args.kwargs
+        assert tracked["event_name"] == EventEnum.WORKFLOW_TOOL_BLOCKED.value
+        assert tracked["additional_properties"].value == "test-workflow-123"
+
+    @pytest.mark.parametrize("denied_tools", [[], ["read_file"]])
+    def test_a_step_without_the_privilege_for_its_tool_is_not_reported_as_blocked(
+        self, flow_instance, denied_tools
+    ):
+        """A deny rule on a tool the session never had is not what stops the step."""
+        flow_instance._internal_event_client = Mock(spec=InternalEventsClient)
+        registry = ToolsRegistry(
+            enabled_tools=[],
+            preapproved_tools=[],
+            tool_metadata={},
+            denied_tools=denied_tools,
+        )
+
+        params = flow_instance._prepare_component_params(
+            {
+                "name": "step",
+                "type": "DeterministicStepComponent",
+                "tool_name": "read_file",
+            },
+            registry,
+        )
+
+        assert not params["toolset"]
+        flow_instance._internal_event_client.track_event.assert_not_called()
 
     @pytest.mark.parametrize(
         "environment", ["chat", "chat-partial", "ide", "ambient", "local"]

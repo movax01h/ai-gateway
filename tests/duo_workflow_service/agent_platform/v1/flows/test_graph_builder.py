@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 import pytest
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import StateGraph
+from pydantic import ValidationError
 
 from ai_gateway.prompts import BasePromptRegistry
 from ai_gateway.response_schemas.base import BaseResponseSchemaRegistry
@@ -33,12 +34,15 @@ from duo_workflow_service.agent_platform.v1.flows.flow_config import FlowConfig
 from duo_workflow_service.agent_platform.v1.flows.graph_builder import FlowGraphBuilder
 from duo_workflow_service.agent_platform.v1.routers.router import Router
 from duo_workflow_service.components.tools_registry import (
+    _AGENT_PRIVILEGES,
     ToolSelector,
     ToolsRegistry,
 )
+from duo_workflow_service.errors.typing import RequiredToolBlockedByAdministratorError
 from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag
 from lib.internal_events.client import InternalEventsClient
+from lib.internal_events.event_enum import EventEnum
 
 _MODULE = "duo_workflow_service.agent_platform.v1.flows.graph_builder"
 
@@ -121,6 +125,35 @@ def _router_stub() -> Mock:
     )
 
 
+def _governed_registry(
+    *, privileges: list[str], denied_tools: list[str]
+) -> ToolsRegistry:
+    """A real registry, so the toolsets it hands out say which tools a rule removed."""
+    return ToolsRegistry(
+        enabled_tools=privileges,
+        preapproved_tools=[],
+        tool_metadata={},  # type: ignore[typeddict-item]
+        denied_tools=denied_tools,
+    )
+
+
+def _step_config(**declared: Any) -> FlowConfig:
+    """A flow whose only component is a step that runs ``read_file``."""
+    return _config(
+        flow={"entry_point": "step"},
+        components=[
+            {
+                "name": "step",
+                "type": "DeterministicStepComponent",
+                "tool_name": "read_file",
+                "inputs": [{"from": "context:goal", "as": "file_path"}],
+                **declared,
+            }
+        ],
+        routers=[{"from": "step", "to": "end"}],
+    )
+
+
 def _config(**overrides: Any) -> FlowConfig:
     """A minimal single-component config, overridable per test."""
     params: dict[str, Any] = {
@@ -151,7 +184,7 @@ class TestFlowGraphBuilder:
     @pytest.fixture(name="mock_tools_registry")
     def mock_tools_registry_fixture(self) -> Mock:
         tools_registry = Mock(spec=ToolsRegistry)
-        tools_registry.toolset.return_value = Mock(name="toolset")
+        tools_registry.toolset.return_value = Mock(name="toolset", denied_tools=set())
         tools_registry.mcp_tool_names.return_value = ["mcp_tool"]
         tools_registry.ask_listed_tool_names.return_value = set()
         tools_registry.pre_approvals_allowed_by_policy.side_effect = set
@@ -773,6 +806,52 @@ class TestFlowGraphBuilder:
         )
 
         mock_tools_registry.toolset.assert_called_once_with([])
+
+    @pytest.mark.parametrize(
+        "declared",
+        [
+            {},
+            {"tools": [{"server": "gitlab", "name": ["read_file"]}]},
+            {"toolset": ["read_file"]},
+        ],
+        ids=["tool_name_only", "tools_selectors", "toolset"],
+    )
+    def test_a_step_whose_tool_an_administrator_blocked_stops_the_build(
+        self, builder, mock_internal_event_client, declared
+    ):
+        builder._tools_registry = _governed_registry(
+            privileges=list(_AGENT_PRIVILEGES), denied_tools=["read_file"]
+        )
+
+        with pytest.raises(RequiredToolBlockedByAdministratorError) as exc_info:
+            builder.build(_step_config(**declared))
+
+        assert exc_info.value.tool_names == ["read_file"]
+        assert (
+            exc_info.value.ui_message
+            == "This flow stopped because an administrator blocked a tool it needs."
+        )
+        mock_internal_event_client.track_event.assert_called_once()
+        tracked = mock_internal_event_client.track_event.call_args.kwargs
+        assert tracked["event_name"] == EventEnum.WORKFLOW_TOOL_BLOCKED.value
+        assert tracked["additional_properties"].value == "test-workflow-123"
+
+    @pytest.mark.parametrize("denied_tools", [[], ["read_file"]])
+    def test_a_step_without_the_privilege_for_its_tool_keeps_the_privilege_hint(
+        self, builder, mock_internal_event_client, denied_tools
+    ):
+        """A deny rule on a tool the session never had is not what stops the step."""
+        builder._tools_registry = _governed_registry(
+            privileges=[], denied_tools=denied_tools
+        )
+
+        with pytest.raises(
+            ValidationError,
+            match="Grant one of these agent privileges: read_only_files.",
+        ):
+            builder.build(_step_config())
+
+        mock_internal_event_client.track_event.assert_not_called()
 
     @pytest.mark.usefixtures("mock_graph")
     def test_a_component_whose_subagents_are_not_built_yet_is_deferred(self, builder):

@@ -80,6 +80,10 @@ from duo_workflow_service.checkpointer.gitlab_workflow import (
     WorkflowStatusEventEnum,
 )
 from duo_workflow_service.checkpointer.notifier import UserInterface
+from duo_workflow_service.components.tools_registry import (
+    _AGENT_PRIVILEGES,
+    ToolsRegistry,
+)
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
     ToolStatus,
@@ -91,6 +95,7 @@ from duo_workflow_service.errors.typing import (
     CheckpointFetchError,
     EnvelopeVersionMismatchException,
     InvalidRequestException,
+    RequiredToolBlockedByAdministratorError,
     RunNotAdmittedError,
 )
 from duo_workflow_service.gitlab.gitlab_api import Namespace
@@ -99,6 +104,7 @@ from duo_workflow_service.gitlab.mailbox import MAILBOX_CAPABILITY
 from duo_workflow_service.interceptors.route.usage_billing import (
     PromptRegistrySelfHostedBillingSupport,
 )
+from duo_workflow_service.workflows import abstract_workflow
 from duo_workflow_service.workflows.abstract_workflow import (
     AbstractWorkflow,
     GraphInvocation,
@@ -2494,6 +2500,59 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             == "The workflow reached its maximum step limit and could not complete. "
             "Please try again with a more focused goal, or break the task into smaller steps."
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures(
+        "mock_checkpointer",
+        "mock_tools_registry",
+        "mock_fetch_workflow_and_container_data",
+    )
+    async def test_run_tells_the_client_when_an_administrator_blocked_a_steps_tool(
+        self, mock_flow_metadata, user, flow_type
+    ):
+        """The flow fails while it is built, so the notice reaches the client in the failure event only."""
+        abstract_workflow.ToolsRegistry.configure.return_value = ToolsRegistry(
+            enabled_tools=list(_AGENT_PRIVILEGES),
+            preapproved_tools=[],
+            tool_metadata={},
+            denied_tools=["read_file"],
+        )
+        flow = Flow(
+            workflow_id="test-workflow-123",
+            workflow_metadata=mock_flow_metadata,
+            workflow_type=flow_type,
+            user=user,
+            config=FlowConfig(
+                flow={"entry_point": "step"},
+                components=[
+                    {
+                        "name": "step",
+                        "type": "DeterministicStepComponent",
+                        "tool_name": "read_file",
+                        "inputs": [{"from": "context:goal", "as": "file_path"}],
+                    }
+                ],
+                routers=[{"from": "step", "to": "end"}],
+                environment="ambient",
+                version="v1",
+            ),
+        )
+
+        with patch(
+            "duo_workflow_service.workflows.abstract_workflow.UserInterface",
+            return_value=MagicMock(spec=UserInterface, ui_chat_log=[]),
+        ) as user_interface:
+            await flow.run("test goal")
+
+        assert isinstance(flow.last_error, RequiredToolBlockedByAdministratorError)
+        state = user_interface.return_value.send_event.call_args.kwargs["state"]
+        assert state["status"] == WorkflowStatusEnum.ERROR
+        (notice,) = state["ui_chat_log"]
+        assert (
+            notice["content"]
+            == "This flow stopped because an administrator blocked a tool it needs."
+        )
+        assert notice["message_id"].startswith(ERROR_NOTICE_ID_PREFIX)
 
     # ---------------------------------------------------------------------------
     # Envelope version validation tests

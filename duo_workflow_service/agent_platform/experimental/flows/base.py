@@ -50,6 +50,9 @@ from duo_workflow_service.agent_platform.utils.flow import (
 from duo_workflow_service.agent_platform.v1.components.base import (
     BaseComponent as V1BaseComponent,
 )
+from duo_workflow_service.agent_platform.v1.components.deterministic_step.validation import (
+    halt_if_blocked_by_administrator,
+)
 from duo_workflow_service.agent_platform.v1.flows.base import (
     persist_error_to_ui_chat_log,
 )
@@ -396,6 +399,15 @@ class Flow(AbstractWorkflow):
             )
         elif "tool_name" in comp_params:
             comp_params["toolset"] = tools_registry.toolset([comp_params["tool_name"]])
+
+        if "tool_name" in comp_params and "toolset" in comp_params:
+            halt_if_blocked_by_administrator(
+                comp_params["tool_name"],
+                comp_params["toolset"],
+                internal_event_client=self._internal_event_client,
+                flow_id=self._workflow_id,
+                flow_type=self._workflow_type,
+            )
 
         return comp_params
 

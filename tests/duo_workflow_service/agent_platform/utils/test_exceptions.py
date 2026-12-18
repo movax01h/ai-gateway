@@ -1,5 +1,9 @@
+import pytest
+
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
+    RequiredToolBlockedByAdministratorError,
+    ToolBlockedByAdministratorError,
 )
 
 
@@ -39,3 +43,35 @@ class TestNotifiableAgentException:
         exc = NotifiableAgentException("user-facing message")
         exc.__cause__ = original
         assert exc.__cause__ is original
+
+
+class TestToolBlockedByAdministratorError:
+    @pytest.mark.parametrize(
+        ("error_class", "ui_message", "internal_detail"),
+        [
+            (
+                ToolBlockedByAdministratorError,
+                "This flow stopped because an administrator blocked a tool it tried to use.",
+                "Denied tools called: read_file, grep",
+            ),
+            (
+                RequiredToolBlockedByAdministratorError,
+                "This flow stopped because an administrator blocked a tool it needs.",
+                "Denied tools required by a step: read_file, grep",
+            ),
+        ],
+    )
+    def test_names_the_tools_server_side_only(
+        self, error_class, ui_message, internal_detail
+    ):
+        exc = error_class(["read_file", "grep"])
+
+        assert exc.ui_message == ui_message
+        assert exc.internal_detail == internal_detail
+        assert exc.tool_names == ["read_file", "grep"]
+
+    def test_a_required_tool_block_is_a_tool_block(self):
+        assert isinstance(
+            RequiredToolBlockedByAdministratorError(["read_file"]),
+            ToolBlockedByAdministratorError,
+        )
