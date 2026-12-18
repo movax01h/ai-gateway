@@ -670,6 +670,7 @@ The models in each tier live in `unit_primitives.yml`, not on this page, because
 - Back the change with a SWE Bench Pro run on the [DAP model eval dashboard](https://dap-model-eval-ac274e.gitlab.io/), compared against the feature's default model.
 - Keep at least one model in every tier that doesn't require paid credits, so trials still route. `ModelSelectionConfig.validate()` rejects a tag where every model requires paid credits.
 - Mix vendors within a tier where the evals allow it, so a team that turns off one provider or model family still has a model in each tier.
+- Add an entry to the [Auto routing changelog](model_routing/changelog.md) in the same merge request.
 
 If a tier has no usable model for a request, routing keeps the default model. It never moves the request to a different tier.
 
