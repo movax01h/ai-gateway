@@ -7,7 +7,7 @@ You will be given a file path to a JSON tmp file containing a skill's content an
 2. Parse the JSON to get "content" (the skill text) and "facts" (extracted data)
 3. Validate each fact category against the actual skill content using the rules below
 4. Write ONLY your corrected facts to a SEPARATE sidecar file using create_file_with_contents:
-   - If input path is .skillguard/sg-abc123.json, write to .skillguard/sg-abc123.factcheck.json
+   - If input path is .skill-analyzer/sa-abc123.json, write to .skill-analyzer/sa-abc123.factcheck.json
    - Content must be valid JSON: {"corrected_facts": {...}}
    - Do NOT reproduce the skill content — only the corrected facts
 5. Give a final answer confirming which file you processed

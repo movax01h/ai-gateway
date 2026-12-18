@@ -189,6 +189,36 @@ class TestSkillAnalyzerScanSetupScriptIsPosixSafe:
         )
 
 
+class TestSkillAnalyzerScanUsesTheAnalyzerNames:
+    """The flow calls the analyzer by its v2 names.
+
+    Analyzer v2 renamed the binary, the environment variables and the work folder, with no fallback to the old
+    names. The registry path is the new ``skill-analyzer`` release project. A leftover old name
+    in the flow would fail at runtime only, so the shipped files are checked here.
+    """
+
+    def _shipped_text(self) -> str:
+        files = [CONFIG_PATH, *FEATURE_DIR.glob("prompts/*/*.jinja")]
+        return "\n".join(path.read_text() for path in files)
+
+    def test_setup_pulls_the_v2_binaries(self):
+        command = _literal_input(_component(_config(), "setup_tools"), "command")
+
+        assert 'SKILL_ANALYZER_VERSION="${SKILL_ANALYZER_VERSION:-2}"' in command
+        assert "skill-analyzer-linux-amd64" in command
+        assert "skill-analyzer-linux-arm64" in command
+
+    def test_setup_pulls_from_the_new_registry_path(self):
+        command = _literal_input(_component(_config(), "setup_tools"), "command")
+
+        assert "registry.gitlab.com/security-products/skill-analyzer:" in command
+
+    def test_no_old_name_is_left(self):
+        text = self._shipped_text()
+
+        assert not re.search(r"skillguard|\bsg-", text, re.IGNORECASE)
+
+
 class TestSkillAnalyzerScanSupervisorsAreWired:
     """Guard 6 — each supervisor delegates to its subagent with a cap.
 
