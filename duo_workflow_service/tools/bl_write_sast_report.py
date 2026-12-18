@@ -15,7 +15,7 @@ from typing import Any, ClassVar, List, Optional, Type
 import structlog
 from langchain_core.tools import ToolException
 from packaging.version import Version
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from contract import contract_pb2
 from duo_workflow_service.bl_security.code_flow import (
@@ -1370,6 +1370,21 @@ class BlWriteSastReport(DuoBaseTool):
     trust_level: ToolTrustLevel = ToolTrustLevel.TRUSTED_INTERNAL
 
     _PINNED = "gl-sast-report.json"
+    # Integer-only counts for the tool-success event; set at the end of a successful write.
+    _success_event_extra: dict[str, int] = PrivateAttr(default_factory=dict)
+
+    @property
+    def success_event_extra(self) -> dict[str, int]:
+        """Integer counts that describe the last successful write.
+
+        The deterministic step nodes read this property by name and forward it as ``extra`` on the
+        ``duo_workflow_tool_success`` event, so keep the name and keep every value an ``int``.
+
+        Returns:
+            A copy of the counts, so a caller cannot change the tool's state. It is empty until a write succeeds, and
+            again after a call that fails.
+        """
+        return dict(self._success_event_extra)
 
     def format_display_message(
         self, args: Any, _tool_response: Any = None
@@ -1628,6 +1643,8 @@ class BlWriteSastReport(DuoBaseTool):
         scan_effort: Optional[str] = None,
         tuner_answer: Optional[Any] = None,
     ) -> str:
+        # A reused tool instance must never carry a previous call's counts.
+        self._success_event_extra = {}
         known = _usable_known(known_findings)
         # Only the writer's own pinning may set these; the model's copies are not trusted.
         untrusted = ("known_finding_id", "_pinned_k", "_known", "cwe_change_reason")
@@ -1733,6 +1750,16 @@ class BlWriteSastReport(DuoBaseTool):
         )
         if str(result).lstrip().lower().startswith("error"):
             raise ToolException(f"Writing {self._PINNED} failed: {result}")
+        # Counted over the written findings, as the report's `Location check:` message
+        # is, so a failed anchor pass reads as unverified rather than as zero.
+        statuses = Counter(_anchor_status_of(f) for f in parsed)
+        self._success_event_extra = {
+            "findings_written": len(report["vulnerabilities"]),
+            "findings_before_collapse": before_collapse,
+            "anchors_verified": statuses[_ANCHOR_VERIFIED],
+            "anchors_corrected": statuses[_ANCHOR_CORRECTED],
+            "anchors_unverified": statuses[_ANCHOR_UNVERIFIED],
+        }
         return (
             f"Wrote {len(report['vulnerabilities'])} vulnerabilities to "
             f"{self._PINNED} (analyzer={_ANALYZER_ID})."
