@@ -934,27 +934,47 @@ class TestInternalEventsClientProxyRouting:
         assert tracked == {"proxy_ok_event"}
         assert _count("proxy_ok_event", "accepted") == before + 1
 
-    @pytest.mark.parametrize(
-        ("service_enabled", "client_enabled", "expected_text"),
-        [
-            (False, True, "events sidecar is disabled"),
-            (True, False, "internal events are disabled"),
-        ],
-    )
-    def test_startup_warns_when_routing_is_inactive(
-        self, make_client, service, service_enabled, client_enabled, expected_text
-    ):
-        service.enabled = service_enabled
+    def test_startup_logs_info_when_the_sidecar_is_disabled(self, make_client, service):
+        service.enabled = False
         with patch("lib.internal_events.client.structlog.stdlib.get_logger") as get:
             make_client(
-                enabled=client_enabled,
+                unified_event_service=service, proxy_routed_events=[self.ROUTED]
+            )
+
+        logger = get.return_value
+        logger.info.assert_called_once()
+        assert "events sidecar is disabled" in logger.info.call_args.args[0]
+        logger.warning.assert_not_called()
+
+    def test_startup_logs_info_when_events_and_the_sidecar_are_disabled(
+        self, make_client, service
+    ):
+        service.enabled = False
+        with patch("lib.internal_events.client.structlog.stdlib.get_logger") as get:
+            make_client(
+                enabled=False,
+                unified_event_service=service,
+                proxy_routed_events=[self.ROUTED],
+            )
+
+        logger = get.return_value
+        logger.info.assert_called_once()
+        assert "no events are sent" in logger.info.call_args.args[0]
+        logger.warning.assert_not_called()
+
+    def test_startup_warns_when_only_internal_events_are_disabled(
+        self, make_client, service
+    ):
+        with patch("lib.internal_events.client.structlog.stdlib.get_logger") as get:
+            make_client(
+                enabled=False,
                 unified_event_service=service,
                 proxy_routed_events=[self.ROUTED],
             )
 
         logger = get.return_value
         logger.warning.assert_called_once()
-        assert expected_text in logger.warning.call_args.args[0]
+        assert "internal events are disabled" in logger.warning.call_args.args[0]
         logger.info.assert_not_called()
 
     def test_startup_logs_when_routing_is_effective(self, make_client, service):

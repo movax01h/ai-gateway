@@ -57,16 +57,20 @@ class InternalEventsClient:
 
         if self._proxy_routed_events:
             routed = sorted(self._proxy_routed_events)
-            if unified_event_service is None or not unified_event_service.enabled:
-                self._logger.warning(
-                    "proxy_routed_events is set but the events sidecar is disabled, "
-                    "so events still go through Snowplow",
-                    proxy_routed_events=routed,
-                )
-            elif not enabled:
-                self._logger.warning(
+            sidecar_enabled = (
+                unified_event_service is not None and unified_event_service.enabled
+            )
+            if not enabled:
+                log = self._logger.warning if sidecar_enabled else self._logger.info
+                log(
                     "proxy_routed_events is set but internal events are disabled, "
                     "so no events are sent",
+                    proxy_routed_events=routed,
+                )
+            elif not sidecar_enabled:
+                self._logger.info(
+                    "proxy_routed_events is set but the events sidecar is disabled, "
+                    "so events still go through Snowplow",
                     proxy_routed_events=routed,
                 )
             else:
