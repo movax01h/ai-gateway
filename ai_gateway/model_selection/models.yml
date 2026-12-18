@@ -649,6 +649,7 @@ models:
     model_class_provider: anthropic
     uses_cache_breakpoints: true
     family:
+      - claude_opus_5_5
       - claude
     effort_levels: *claude_adaptive_effort
     params:
@@ -665,6 +666,7 @@ models:
     model_class_provider: litellm
     uses_cache_breakpoints: true
     family:
+      - claude_opus_5_5
       - claude
     effort_levels: *claude_adaptive_effort
     params:
@@ -685,6 +687,7 @@ models:
     model_class_provider: litellm
     uses_cache_breakpoints: true
     family:
+      - claude_opus_5_5
       - claude
     effort_levels: *claude_adaptive_bedrock_effort
     params:
