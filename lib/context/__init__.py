@@ -17,6 +17,7 @@ from lib.context.llm_operations import (
     LlmOperations,
     TokenUsage,
     get_llm_operations,
+    has_llm_operations,
     init_llm_operations,
     init_token_usage,
     llm_operations,
@@ -94,6 +95,7 @@ __all__ = [  # noqa: RUF022  # grouped by category, not alphabetical
     "init_token_usage",
     "init_llm_operations",
     "get_llm_operations",
+    "has_llm_operations",
     # tool_executions
     "tool_executions",
     "init_tool_executions",

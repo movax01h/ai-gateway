@@ -39,3 +39,8 @@ def get_llm_operations() -> LlmOperations | None:
     # Reset the operations so multiple requests don't return the same values
     llm_operations.set(None)
     return current_operations
+
+
+def has_llm_operations() -> bool:
+    """Report whether the current context recorded any LLM operation, without resetting them."""
+    return bool(llm_operations.get())

@@ -6,6 +6,7 @@ from pydantic import BaseModel
 __all__ = [
     "AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED",
     "AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST",
+    "AIO_CANCEL_SERVICE_ERROR",
     "AIO_CANCEL_STOP_WORKFLOW_REQUEST",
     "BOUNDARY_TOKEN_EXPIRED_DROP_REASON",
     "DWS_SERVER_SHUTDOWN_STOP_REASON",
@@ -35,6 +36,9 @@ AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST = "AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST
 # The token the stream opened with expired while a model boundary governs it. The boundary is read from that
 # token once, so the run stops rather than keep running on rules that may have changed since.
 AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED = "AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED"
+# Prefixes the message the server cancels a run with when the RPC failed on the GitLab side, so teardown can tell it
+# from a client that ended the session.
+AIO_CANCEL_SERVICE_ERROR = "AIO_CANCEL_SERVICE_ERROR"
 # The `drop_reason` such a run ends its Rails session with, so Rails shows why it ended. A Rails that doesn't know the
 # reason records `api_reported`.
 BOUNDARY_TOKEN_EXPIRED_DROP_REASON = "token_expired"

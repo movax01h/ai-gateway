@@ -171,6 +171,7 @@ from duo_workflow_service.workflows.registry import ResolvedFlow, resolve_flow
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+    AIO_CANCEL_SERVICE_ERROR,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     DWS_SERVER_SHUTDOWN_STOP_REASON,
     DWS_STREAM_LIMIT_STOP_REASON,
@@ -1388,9 +1389,13 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         ):
             if workflow_task and not workflow_task.done():
                 log.info("Aborting workflow...")
-                workflow_task.cancel(
-                    f"Terminated workflow {workflow_id} execution due to an {type(err).__name__}: {err}"
-                )
+                message = f"Terminated workflow {workflow_id} execution due to an {type(err).__name__}: {err}"
+                if isinstance(err, Exception):
+                    # The RPC failed on the GitLab side. A `BaseException` such as `CancelledError`, or the
+                    # `GeneratorExit` gRPC raises when it closes the response stream, means the RPC was ended from
+                    # outside.
+                    message = f"{AIO_CANCEL_SERVICE_ERROR}: {message}"
+                workflow_task.cancel(message)
                 # https://docs.python.org/3/library/asyncio-task.html#asyncio.Task.cancel
                 # The asyncio documentation states that cancel() only "arranges for a CancelledError
                 # to be thrown into the wrapped coroutine on the next cycle through the event loop."

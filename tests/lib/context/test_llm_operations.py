@@ -4,6 +4,7 @@ import unittest
 
 from lib.context.llm_operations import (
     get_llm_operations,
+    has_llm_operations,
     init_llm_operations,
     init_token_usage,
     llm_operations,
@@ -47,6 +48,17 @@ class TestLlmOperations(unittest.TestCase):
     def test_init_llm_operations(self):
         init_llm_operations()
         self.assertEqual(llm_operations.get(), [])
+
+    def test_has_llm_operations_does_not_reset(self):
+        for operations, expected in [
+            (None, False),
+            ([], False),
+            ([{"model_id": "m"}], True),
+        ]:
+            with self.subTest(operations=operations):
+                llm_operations.set(operations)
+                self.assertIs(has_llm_operations(), expected)
+                self.assertEqual(llm_operations.get(), operations)
 
     def test_get_llm_operations_returns_and_resets(self):
         init_llm_operations()
