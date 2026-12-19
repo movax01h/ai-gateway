@@ -120,6 +120,7 @@ from duo_workflow_service.tracking.response_schema_tracking_context import (
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+    AIO_CANCEL_SERVICE_ERROR,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     BOUNDARY_TOKEN_EXPIRED_DROP_REASON,
     cancel_message,
@@ -129,11 +130,11 @@ from lib.context import (
     build_orbit_session_summary_extras,
     build_tool_loop_session_summary_extras,
     current_model_metadata_context,
+    has_llm_operations,
     init_llm_operations,
     init_orbit_counters,
     init_tool_loop_counters,
     is_orbit_tool,
-    llm_operations,
 )
 from lib.context.approval_sources import init_approval_sources
 from lib.context.tool_executions import get_tool_executions, init_tool_executions
@@ -561,6 +562,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         ],
     ):
         self._offline_mode = os.getenv("USE_MEMSAVER")
+        self._billing_event_emitted = False
         self._client = client
         self._workflow_id = workflow_id
         self._status_handler = GitLabStatusUpdater(
@@ -1213,6 +1215,15 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
                 if isinstance(exc_value, asyncio.exceptions.CancelledError):
                     # When this workflow task is cancelled by `workflow_task.cancel`, `CancelledError` is raised.
                     event = EventEnum.WORKFLOW_ABORTED
+                    service_error = (cancel_message(exc_value) or "").startswith(
+                        AIO_CANCEL_SERVICE_ERROR
+                    )
+                    if (
+                        not service_error
+                        and not self._offline_mode
+                        and has_llm_operations()
+                    ):
+                        self._track_billing_event()
                 else:
                     event = EventEnum.WORKFLOW_FINISH_FAILURE
 
@@ -1367,8 +1378,7 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         keeps its reason: the run never started, so no start was tracked for it. An entry the flow refused is an
         ``InvalidRequestException``, which the server answers ``INVALID_ARGUMENT``. A transition Rails refused is
         tracked as a rejection, as on entry, and a session Rails already stopped is left ``stopped``. Every error
-        propagates. A stop, a user's or an infrastructure's, bills the LLM calls the run already made, such as the one
-        that routes the model, as it does after admission; a run that made none emits no billing event.
+        propagates.
         """
         if exc_type is None or exc_value is None:
             self._logger.info(
@@ -1386,14 +1396,11 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
             # The cancel message in the property tells a user stop from an infrastructure stop or a client that left.
             self._track_rejection_before_admission(exc_value)
             stop_kind = self._stop_kind(exc_value)
-            if stop_kind in (
-                AIO_CANCEL_STOP_WORKFLOW_REQUEST,
-                AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
-            ):
-                # Model routing runs before admission and makes an LLM call, which a stop bills as it does after
-                # admission. A run that made no call has nothing to bill.
-                if llm_operations.get():
-                    self._track_billing_event()
+            billable = stop_kind != AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED and not (
+                stop_kind or ""
+            ).startswith(AIO_CANCEL_SERVICE_ERROR)
+            if billable and has_llm_operations():
+                self._track_billing_event()
             if stop_kind == AIO_CANCEL_STOP_WORKFLOW_REQUEST:
                 # The user asked to stop, which is a different question from whether the status claims a run: the
                 # stop is sent from a paused or idle session too, so the client and Rails both show it stopped.
@@ -1730,6 +1737,10 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
 
     def _track_billing_event(self) -> None:
         """Emit the billing event for the LLM operations consumed in this session."""
+        if self._billing_event_emitted:
+            return
+        self._billing_event_emitted = True
+
         try:
             user: CloudConnectorUser = current_user.get()
             tool_executions = get_tool_executions() or []

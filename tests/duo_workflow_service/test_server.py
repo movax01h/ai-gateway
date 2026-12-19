@@ -173,11 +173,13 @@ from duo_workflow_service.workflows.registry import ResolvedFlow
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+    AIO_CANCEL_SERVICE_ERROR,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     DWS_SERVER_SHUTDOWN_STOP_REASON,
     DWS_STREAM_LIMIT_STOP_REASON,
     OUTGOING_MESSAGE_TOO_LARGE,
     AdditionalContext,
+    cancel_message,
 )
 from lib.billing_events import BillingEvent, ExecutionEnvironment
 from lib.context import agent_mode, client_capabilities, gitlab_version
@@ -2238,6 +2240,72 @@ async def test_execute_workflow_cancellation_handling(
 
     # Neither the RPC cancellation nor the workflow task honouring it is an error
     mock_log_exception.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outbox_error,service_error",
+    [
+        (RuntimeError("boom"), True),
+        (asyncio.CancelledError("Some other cancellation"), False),
+        # gRPC closed the response stream, for example after the client went away.
+        (GeneratorExit(), False),
+    ],
+    ids=["gitlab_side_failure", "client_cancellation", "response_stream_closed"],
+)
+@patch("duo_workflow_service.server.AbstractWorkflow")
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_abort_marks_gitlab_side_failures(
+    mock_resolve_flow,
+    mock_abstract_workflow_class,
+    outbox_error,
+    service_error,
+    start_workflow_client_event,
+    mock_context,
+    servicer,
+):
+    """The run is cancelled with a message that tells a GitLab-side failure of the RPC from a client cancellation."""
+
+    async def open_request_iterator() -> AsyncIterable[contract_pb2.ClientEvent]:
+        yield start_workflow_client_event
+        # The client stream stays open, so only the outbox error can abort the run.
+        await asyncio.Event().wait()
+
+    run_started = asyncio.Event()
+    run_cancelled: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    async def run(*_args, **_kwargs):
+        run_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as err:
+            run_cancelled.set_result(err)
+            raise
+
+    async def get_from_outbox():
+        await run_started.wait()
+        raise outbox_error
+
+    mock_workflow = mock_abstract_workflow_class.return_value
+    mock_workflow.is_done = False
+    mock_workflow.run = run
+    mock_workflow.cleanup = AsyncMock()
+    mock_workflow.last_gitlab_status = "running"
+    mock_workflow.get_from_outbox = get_from_outbox
+    mock_resolve_flow.return_value = ResolvedFlow(factory=mock_abstract_workflow_class)
+
+    result = servicer.ExecuteWorkflow(
+        open_request_iterator(),
+        mock_context,
+        internal_event_client=create_mock_internal_event_client(),
+    )
+    with pytest.raises((StopAsyncIteration, asyncio.CancelledError)):
+        await anext(result)
+
+    message = cancel_message(run_cancelled.result())
+    assert message is not None
+    assert message.startswith(AIO_CANCEL_SERVICE_ERROR) is service_error
+    assert type(outbox_error).__name__ in message
 
 
 @pytest.mark.asyncio

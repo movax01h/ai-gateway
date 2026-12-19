@@ -88,7 +88,11 @@ from duo_workflow_service.errors.typing import (
     WorkflowAlreadyFinishedException,
 )
 from duo_workflow_service.executor.action import ToolExceptionWithResponse
-from duo_workflow_service.executor.outbox import Outbox, OutgoingMessageTooLargeError
+from duo_workflow_service.executor.outbox import (
+    ClientStreamClosedError,
+    Outbox,
+    OutgoingMessageTooLargeError,
+)
 from duo_workflow_service.gitlab.executor_http_client import (
     ExecutorGitLabHttpClient,
     ExecutorRequestTimeoutError,
@@ -113,6 +117,7 @@ from duo_workflow_service.workflows.abstract_workflow import TraceableException
 from duo_workflow_service.workflows.type_definitions import (
     AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED,
     AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST,
+    AIO_CANCEL_SERVICE_ERROR,
     AIO_CANCEL_STOP_WORKFLOW_REQUEST,
     BOUNDARY_TOKEN_EXPIRED_DROP_REASON,
     OUTGOING_MESSAGE_TOO_LARGE,
@@ -3634,18 +3639,14 @@ async def test_aexit_bills_interrupted_turn_when_drop_patch_never_answers(
     ],
     ids=["start", "resume", "retry", "pause"],
 )
-async def test_aexit_client_cancel_without_billable_status_falls_back_to_remote(
+async def test_aexit_client_cancel_without_billable_status_bills_llm_calls_made(
     billing_workflow: GitLabWorkflow,
     billing_event_client: Mock,
     status_handler: AsyncMock,
     workflow_id: str,
     last_status_event: WorkflowStatusEventEnum,
 ):
-    """A cancel with no billable status reached bills nothing from the cache and falls back to the remote GET.
-
-    RESUME/RETRY are what __aenter__ sends for a fresh resume, so a stale pause status from a previous turn
-    cannot be re-billed by an immediate cancel: the cache holds only what this session sent.
-    """
+    """A cancel before any billable status bills the LLM calls made so far, once, and still sends DROP."""
     status_handler.get_workflow_status.return_value = "running"
     billing_workflow._deferred_statuses = {}
     billing_workflow._last_status_event = last_status_event
@@ -3654,11 +3655,87 @@ async def test_aexit_client_cancel_without_billable_status_falls_back_to_remote(
         asyncio.CancelledError, asyncio.CancelledError(), None
     )
 
-    billing_event_client.send_billing_event.assert_not_called()
+    billing_event_client.send_billing_event.assert_called_once()
     status_handler.update_workflow_status.assert_awaited_once_with(
         workflow_id, WorkflowStatusEventEnum.DROP
     )
     status_handler.get_workflow_status.assert_awaited_once_with(workflow_id=workflow_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_value,with_llm_operations,drop_patch_error,rails_status,billed",
+    [
+        pytest.param(
+            asyncio.CancelledError("Client-side streaming has been closed."),
+            True,
+            None,
+            "running",
+            True,
+            id="client_stream_closed",
+        ),
+        pytest.param(
+            asyncio.CancelledError("Client-side streaming has been closed."),
+            True,
+            ClientStreamClosedError(),
+            "running",
+            True,
+            id="client_stream_closed_drop_patch_fails",
+        ),
+        pytest.param(
+            asyncio.CancelledError(
+                f"{AIO_CANCEL_SERVICE_ERROR}: Terminated workflow 1234 execution due to an RuntimeError: boom"
+            ),
+            True,
+            None,
+            "running",
+            False,
+            id="rpc_failed",
+        ),
+        pytest.param(
+            asyncio.CancelledError("Client-side streaming has been closed."),
+            True,
+            None,
+            "input_required",
+            True,
+            id="billable_remote_status_bills_once",
+        ),
+        pytest.param(
+            asyncio.CancelledError("Client-side streaming has been closed."),
+            False,
+            None,
+            "running",
+            False,
+            id="no_llm_calls",
+        ),
+        pytest.param(ValueError("boom"), True, None, "failed", False, id="run_failed"),
+    ],
+)
+async def test_aexit_drop_bills_only_client_endings(
+    billing_workflow: GitLabWorkflow,
+    billing_event_client: Mock,
+    status_handler: AsyncMock,
+    workflow_id: str,
+    exc_value: BaseException,
+    with_llm_operations: bool,
+    drop_patch_error: Optional[Exception],
+    rails_status: str,
+    billed: bool,
+):
+    """A session dropped mid-run bills its LLM calls when the client ended it, not on a GitLab-side failure."""
+    if not with_llm_operations:
+        llm_operations.set([])
+    billing_workflow._deferred_statuses = {}
+    billing_workflow._last_status_event = WorkflowStatusEventEnum.RESUME
+    status_handler.update_workflow_status.side_effect = drop_patch_error
+    status_handler.get_workflow_status.return_value = rails_status
+
+    await billing_workflow.__aexit__(type(exc_value), exc_value, None)
+
+    assert billing_event_client.send_billing_event.call_count == (1 if billed else 0)
+    status_handler.update_workflow_status.assert_awaited_once_with(
+        workflow_id, WorkflowStatusEventEnum.DROP
+    )
 
 
 async def _expire(billing_workflow, status_handler, last_status_event):
@@ -11430,6 +11507,13 @@ class TestTheEntryStatusIsSentOnceTheRunIsAdmitted:
             (AIO_CANCEL_STOP_WORKFLOW_REQUEST, False, False),
             (AIO_CANCEL_INFRA_STOP_WORKFLOW_REQUEST, False, False),
             (AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED, True, False),
+            ("Client-side streaming has been closed.", True, True),
+            ("Client-side streaming has been closed.", False, False),
+            (
+                f"{AIO_CANCEL_SERVICE_ERROR}: Terminated workflow 1234 execution due to an RuntimeError: boom",
+                True,
+                False,
+            ),
         ],
         ids=[
             "a_user_stop_after_a_call",
@@ -11437,6 +11521,9 @@ class TestTheEntryStatusIsSentOnceTheRunIsAdmitted:
             "a_user_stop_with_no_call",
             "an_infrastructure_stop_with_no_call",
             "a_token_expiry_after_a_call",
+            "a_client_that_left_after_a_call",
+            "a_client_that_left_with_no_call",
+            "a_gitlab_side_failure_after_a_call",
         ],
     )
     async def test_a_stop_before_admission_bills_the_calls_the_run_already_made(
@@ -11450,7 +11537,7 @@ class TestTheEntryStatusIsSentOnceTheRunIsAdmitted:
         made_a_call,
         billed,
     ):
-        """Model routing makes an LLM call before admission, and a stop bills the calls a run made, as it does after."""
+        """Model routing makes an LLM call before admission, and a stop or a client that left bills it, as after."""
         current_user.set(mock_user)
         stopped_session._billing_event_service = billing_event_service
 
