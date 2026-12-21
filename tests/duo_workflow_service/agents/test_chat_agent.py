@@ -209,6 +209,93 @@ async def test_run(chat_agent, input):
 
 
 @pytest.mark.asyncio
+async def test_run_says_when_output_limit_left_no_text(chat_agent, input):
+    chat_agent.prompt_adapter.get_response = AsyncMock(
+        return_value=AIMessage(
+            content=[{"type": "thinking", "thinking": "Still planning."}],
+            id="agent-msg-id",
+            response_metadata={"stop_reason": "max_tokens"},
+        )
+    )
+
+    result = await chat_agent.run(input)
+
+    assert result["status"] == WorkflowStatusEnum.INPUT_REQUIRED
+    assert result["ui_chat_log"] == [
+        UiChatLog(
+            message_type=MessageTypeEnum.AGENT,
+            message_sub_type=None,
+            content=(
+                "GitLab Duo stopped without an answer: the model used its whole output limit on reasoning. "
+                "Sending the same message again is likely to end the same way and uses the same tokens. "
+                "Pick a lower effort level or another model first."
+            ),
+            timestamp=ANY,
+            status=ToolStatus.FAILURE,
+            correlation_id=None,
+            tool_info=None,
+            additional_context=None,
+            message_id=ANY,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_says_when_output_limit_cut_text_off(chat_agent, input):
+    chat_agent.prompt_adapter.get_response = AsyncMock(
+        return_value=AIMessage(
+            content="Half an answer",
+            id="agent-msg-id",
+            response_metadata={"finish_reason": "length"},
+        )
+    )
+
+    result = await chat_agent.run(input)
+
+    assert [entry["content"] for entry in result["ui_chat_log"]] == [
+        "Half an answer",
+        "This response was cut off because it reached the model's output limit.",
+    ]
+    assert [entry["status"] for entry in result["ui_chat_log"]] == [
+        ToolStatus.SUCCESS,
+        ToolStatus.FAILURE,
+    ]
+
+
+@pytest.mark.parametrize(
+    "agent_response",
+    [
+        AIMessage(
+            content="",
+            id="agent-msg-id",
+            tool_calls=[
+                {"name": "read_file", "args": {"file_path": "a.py"}, "id": "call-1"}
+            ],
+            response_metadata={"stop_reason": "max_tokens"},
+        ),
+        AIMessage(
+            content="",
+            id="agent-msg-id",
+            invalid_tool_calls=[
+                {
+                    "name": "read_file",
+                    "args": '{"file_path": "a.',
+                    "id": "call-1",
+                    "error": "cut off",
+                }
+            ],
+            response_metadata={"stop_reason": "max_tokens"},
+        ),
+    ],
+    ids=["tool call", "tool call cut off inside its arguments"],
+)
+def test_truncation_notice_is_none_for_a_response_with_a_tool_call(
+    chat_agent, agent_response
+):
+    assert chat_agent._truncation_notice(agent_response) is None
+
+
+@pytest.mark.asyncio
 async def test_run_tags_agent_message_after_tier_access_denied(chat_agent, input):
     tier_denied_payload = json.dumps(
         {
