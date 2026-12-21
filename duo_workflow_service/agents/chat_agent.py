@@ -538,6 +538,44 @@ class ChatAgent:
 
         result["ui_chat_log"] = entries
 
+    def _truncation_notice(self, agent_response: BaseMessage) -> Optional[UiChatLog]:
+        """Say that the output token limit cut the turn's last response short.
+
+        A response that ends on the limit while the model is still thinking holds no text, so nothing else in
+        ``ui_chat_log`` tells the user why the turn ended. A response with a tool call, also one cut off inside its
+        arguments (``invalid_tool_calls``), gets no notice: the workflow routes it to the tools and the turn goes on.
+        """
+        finish_reason = extract_finish_reason(agent_response.response_metadata)
+        if finish_reason not in LLMFinishReason.truncation_values():
+            return None
+        if isinstance(agent_response, AIMessage) and (
+            agent_response.tool_calls or agent_response.invalid_tool_calls
+        ):
+            return None
+
+        if agent_response.text():
+            content = (
+                "This response was cut off because it reached the model's output limit."
+            )
+        else:
+            content = (
+                "GitLab Duo stopped without an answer: the model used its whole output limit on reasoning. "
+                "Sending the same message again is likely to end the same way and uses the same tokens. "
+                "Pick a lower effort level or another model first."
+            )
+
+        return UiChatLog(
+            message_type=MessageTypeEnum.AGENT,
+            message_sub_type=None,
+            content=content,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            status=ToolStatus.FAILURE,
+            correlation_id=None,
+            tool_info=None,
+            additional_context=None,
+            message_id=f"error-{uuid4()!s}",
+        )
+
     def _make_agent_entry(
         self,
         text: str,
@@ -961,6 +999,9 @@ class ChatAgent:
                 agent_response, history_message, state
             )
             response["ui_chat_log"] = [*discarded_cards, *response["ui_chat_log"]]
+            truncation_notice = self._truncation_notice(agent_response)
+            if truncation_notice:
+                response["ui_chat_log"].append(truncation_notice)
             if history_modified or len(history) > pre_llm_message_count:
                 response["conversation_history"] = self._replace_history_update(
                     state, [*history, history_message]
