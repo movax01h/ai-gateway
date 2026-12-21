@@ -17,6 +17,9 @@ from pydantic import ValidationError
 from ai_gateway.container import ContainerApplication
 from duo_workflow_service.agents.project_utils import resolve_project_name_for_tool
 from duo_workflow_service.entities import WorkflowStatusEnum
+from duo_workflow_service.entities.server_tool_blocks import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+)
 from duo_workflow_service.entities.state import (
     TIER_ACCESS_DENIED_SUB_TYPE,
     DuoWorkflowStateType,
@@ -38,7 +41,6 @@ from duo_workflow_service.policies.target_tool_governance import (
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.tools import (
-    SEARCH_LIMIT_REACHED_CARD_TEXT,
     SEARCH_LIMIT_REACHED_NOTICE,
     DuoBaseTool,
     RunCommand,

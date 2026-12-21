@@ -24,13 +24,15 @@ from duo_workflow_service.agent_platform.v1.state import (
 )
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities.native_web_history import answer_text
+from duo_workflow_service.entities.server_tool_blocks import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+)
 from duo_workflow_service.entities.state import ApprovalSource
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
 from duo_workflow_service.tools.toolset import Toolset
 from duo_workflow_service.tools.web_search import (
-    SEARCH_LIMIT_REACHED_CARD_TEXT,
     SEARCH_LIMIT_REACHED_NOTICE,
     searches_over_limit,
 )

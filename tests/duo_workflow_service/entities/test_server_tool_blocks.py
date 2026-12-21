@@ -2,8 +2,12 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from structlog.testing import capture_logs
 
+from ai_gateway.models.v2.web_search_support import WEB_SEARCH_MAX_PER_REQUEST
 from duo_workflow_service.entities.server_tool_blocks import (
+    _MAX_USES_EXCEEDED_ERROR_CODE,
+    _SEARCH_UNFINISHED_CARD_TEXT,
     BLOCKED_WEBSITE_MESSAGE,
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
     AgentTextSegment,
     ServerToolBoundary,
     ServerToolResults,
@@ -305,17 +309,94 @@ def test_build_ui_chat_log_redacts_secrets_in_the_query_and_sources():
     ]
 
 
-def test_build_ui_chat_log_has_no_sources_for_a_failed_search():
-    """Anthropic returns one error object, not a list, when a search fails."""
-    error = {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}
+@pytest.mark.parametrize(
+    ("tool", "error_code", "expected"),
+    [
+        ("web_search", _MAX_USES_EXCEEDED_ERROR_CODE, SEARCH_LIMIT_REACHED_CARD_TEXT),
+        ("web_fetch", _MAX_USES_EXCEEDED_ERROR_CODE, SEARCH_LIMIT_REACHED_CARD_TEXT),
+        ("web_search", "too_many_requests", "too_many_requests"),
+    ],
+)
+def test_build_ui_chat_log_maps_only_the_limit_error(tool, error_code, expected):
     content = [
-        {"type": "server_tool_use", "id": "srvtu_1", "name": "web_search"},
-        {"type": "web_search_tool_result", "tool_use_id": "srvtu_1", "content": error},
+        {"type": "server_tool_use", "id": "srvtu_1", "name": tool},
+        {
+            "type": f"{tool}_tool_result",
+            "tool_use_id": "srvtu_1",
+            "content": {"type": f"{tool}_tool_result_error", "error_code": error_code},
+        },
     ]
 
     entry = ServerToolResults(content).build_ui_chat_log(content[0])
 
+    assert entry["status"] == ToolStatus.FAILURE
+    assert entry["tool_info"]["tool_response"] == expected
     assert "sources" not in entry["tool_info"]
+    assert_client_valid_tool_info(entry["tool_info"])
+
+
+def _openai_call(status):
+    block = {"type": "web_search_call", "id": "ws_1", "action": {"type": "search"}}
+    if status is not None:
+        block["status"] = status
+    return block
+
+
+def _finished_openai_calls(count, status="completed"):
+    return [
+        {**_openai_call(status), "id": f"ws_done_{index}"} for index in range(count)
+    ]
+
+
+@pytest.mark.parametrize("status", ["searching", "in_progress", None])
+def test_build_ui_chat_log_openai_unfinished_call(status):
+    block = _openai_call(status)
+    results = ServerToolResults([block])
+
+    streaming = results.build_ui_chat_log(block)
+    final = results.build_ui_chat_log(block, settled=True)
+
+    assert streaming["status"] == ToolStatus.PENDING
+    assert "tool_response" not in streaming["tool_info"]
+    assert final["status"] == ToolStatus.FAILURE
+    assert "sources" not in final["tool_info"]
+    assert_client_valid_tool_info(final["tool_info"])
+
+
+@pytest.mark.parametrize(
+    ("finished_count", "finished_status", "expected"),
+    [
+        (0, "completed", _SEARCH_UNFINISHED_CARD_TEXT),
+        (WEB_SEARCH_MAX_PER_REQUEST - 1, "completed", _SEARCH_UNFINISHED_CARD_TEXT),
+        (WEB_SEARCH_MAX_PER_REQUEST, "completed", SEARCH_LIMIT_REACHED_CARD_TEXT),
+        (WEB_SEARCH_MAX_PER_REQUEST, "failed", SEARCH_LIMIT_REACHED_CARD_TEXT),
+    ],
+)
+def test_build_ui_chat_log_openai_unfinished_call_text(
+    finished_count, finished_status, expected
+):
+    block = _openai_call("searching")
+    content = [*_finished_openai_calls(finished_count, finished_status), block]
+
+    final = ServerToolResults(content).build_ui_chat_log(block, settled=True)
+
+    assert final["tool_info"]["tool_response"] == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("completed", ToolStatus.SUCCESS), ("failed", ToolStatus.FAILURE)],
+)
+def test_build_ui_chat_log_openai_final_status_is_kept_when_finished(status, expected):
+    block = _openai_call(status)
+
+    entry = ServerToolResults([block]).build_ui_chat_log(block, settled=True)
+
+    assert entry["status"] == expected
+    assert entry["tool_info"].get("tool_response") not in (
+        SEARCH_LIMIT_REACHED_CARD_TEXT,
+        _SEARCH_UNFINISHED_CARD_TEXT,
+    )
 
 
 @pytest.mark.parametrize(

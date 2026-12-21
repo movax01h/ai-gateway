@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import structlog
 
 from ai_gateway.models.v2._model_compat import streamed_tool_input
+from ai_gateway.models.v2.web_search_support import WEB_SEARCH_MAX_PER_REQUEST
 from duo_workflow_service.entities import _openai_web_search as openai_web_search
 from duo_workflow_service.entities.state import (
     MessageTypeEnum,
@@ -27,6 +28,10 @@ WEB_SEARCH_TOOL_NAME = "web_search"
 WEB_FETCH_TOOL_NAME = "web_fetch"
 FIND_IN_PAGE_TOOL_NAME = "find_in_page"
 BLOCKED_WEBSITE_MESSAGE = "Blocked for web search"
+SEARCH_LIMIT_REACHED_CARD_TEXT = "Skipped: the web search limit was reached."
+_SEARCH_UNFINISHED_CARD_TEXT = "Skipped: the web search did not finish."
+# Anthropic's error code for a web tool past its ``max_uses``.
+_MAX_USES_EXCEEDED_ERROR_CODE = "max_uses_exceeded"
 
 # Set by the workflow from its config.
 web_search_denied_domains: ContextVar[Sequence[str]] = ContextVar(
@@ -257,13 +262,28 @@ class ServerToolResults:
         """The card for ``call_block``.
 
         ``settled`` says the message is complete, so no result will follow. An Anthropic call without a result is then
-        ``CANCELLED``: the provider does not run a server tool that shares a response with a client tool call. While
-        the message streams (not ``settled``) the call stays ``PENDING``, since its result can still arrive.
+        ``CANCELLED``: the provider does not run a server tool that shares a response with a client tool call. An OpenAI
+        call that is still ``PENDING`` will never run, so it becomes a ``FAILURE`` card. While the message streams (not
+        ``settled``) a call stays ``PENDING``, since its result can still arrive.
+
+        Args:
+            call_block: The server-tool call block.
+            component_name: Stamped on the card.
+            settled: The message is complete, so no result will follow.
         """
         tool_response: Any
         if openai_web_search.is_call_block(call_block):
             name, args, status = openai_web_search.card_fields(call_block)
             tool_response = self._openai.get(call_block.get("id", ""))
+            if settled and status == ToolStatus.PENDING:
+                # ``max_tool_calls`` is per response; fewer finished calls means it was cut off for another reason.
+                status = ToolStatus.FAILURE
+                tool_response = (
+                    SEARCH_LIMIT_REACHED_CARD_TEXT
+                    if openai_web_search.finished_call_count(self._blocks)
+                    >= WEB_SEARCH_MAX_PER_REQUEST
+                    else _SEARCH_UNFINISHED_CARD_TEXT
+                )
         else:
             result = self._anthropic.get(call_block.get("id", ""))
             name = call_block.get("name") or "server_tool"
@@ -275,7 +295,14 @@ class ServerToolResults:
             tool_response = (result or {}).get("content")
             if _is_result_error(tool_response):
                 status = ToolStatus.FAILURE
-                tool_response = tool_response.get("error_code")
+                error_code = tool_response.get("error_code")
+                if (
+                    name in (WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME)
+                    and error_code == _MAX_USES_EXCEEDED_ERROR_CODE
+                ):
+                    tool_response = SEARCH_LIMIT_REACHED_CARD_TEXT
+                else:
+                    tool_response = error_code
 
         if self.blocked_url(call_block) is not None:
             status, tool_response = ToolStatus.FAILURE, BLOCKED_WEBSITE_MESSAGE

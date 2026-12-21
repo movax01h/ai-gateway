@@ -32,10 +32,12 @@ from duo_workflow_service.agent_platform.v1.components.one_off.ui_log import (
 from duo_workflow_service.agent_platform.v1.state import FlowStateKeys, IOKey
 from duo_workflow_service.agent_platform.v1.ui_log import UIHistory
 from duo_workflow_service.entities.native_web_history import to_history
+from duo_workflow_service.entities.server_tool_blocks import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+)
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Toolset
 from duo_workflow_service.tools.web_search import (
-    SEARCH_LIMIT_REACHED_CARD_TEXT,
     SEARCH_LIMIT_REACHED_NOTICE,
     AgentCoreWebSearch,
 )
