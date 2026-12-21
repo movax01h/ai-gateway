@@ -519,6 +519,7 @@ class TestChatAgentToolCallMessageOrdering:
                 "approval": None,
             },
             system_template_override=system_template_override,
+            memory_block=None,
             web_search=WebSearchState(),
             operation_type=None,
         )

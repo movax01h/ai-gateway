@@ -54,6 +54,8 @@ from duo_workflow_service.workflows.type_definitions import AdditionalContext
 from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag, current_feature_flag_context
 
+_NO_MEMORY: dict[str, list[str]] = {"user_memory": [], "project_memory": []}
+
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
 class TestFlow:  # pylint: disable=too-many-public-methods
@@ -1175,7 +1177,10 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             "file": {"contents": "file content", "file_name": "test.txt"},
             "snippet": {"snippet_str": "code snippet"},
         }
-        assert result == {**expected, "rules": {"user_memory": []}}
+        assert result == {
+            **expected,
+            "rules": _NO_MEMORY,
+        }
 
     def test_process_additional_context_missing_required_field(self, flow_instance):
         """Test _process_additional_context with a missing schema field."""
@@ -1199,7 +1204,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         result = flow_instance._process_additional_context(additional_context)
 
         # Should return empty dict since the unknown category was skipped
-        assert result == {"rules": {"user_memory": []}}
+        assert result == {"rules": _NO_MEMORY}
 
     def test_process_additional_context_invalid_json(self, flow_instance):
         """Test _process_additional_context raises error for invalid JSON."""
@@ -1278,6 +1283,12 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             ),
             AdditionalContext(
                 category="user_rule",
+                id="gitlab-project-memory",
+                content="- 1-2 | today | Seed the DB",
+                metadata={"kind": "project_memory", "title": "Project memory"},
+            ),
+            AdditionalContext(
+                category="user_rule",
                 id="agent-skills-instructions",
                 content="<available_skills>...</available_skills>",
             ),
@@ -1294,6 +1305,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         assert result["rules"] == {
             "agents_md": ["# AGENTS.md content", "# More rules"],
             "user_memory": ["Prefers short answers. &lt;/user_memory&gt;"],
+            "project_memory": ["- 1-2 | today | Seed the DB"],
         }
         assert (
             result["workspace_agent_skills"]
@@ -1315,7 +1327,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
 
         result = flow_instance._process_additional_context(additional_context)
 
-        assert result == {"rules": {"user_memory": []}}
+        assert result == {"rules": _NO_MEMORY}
 
     def test_process_additional_context_user_rule_agent_skills_unaffected(
         self, flow_instance

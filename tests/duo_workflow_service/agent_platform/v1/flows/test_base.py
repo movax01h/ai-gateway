@@ -226,13 +226,16 @@ _AGENTS_MD_ITEM = AdditionalContext(
 )
 
 
-def _memory_item(content: str) -> AdditionalContext:
+def _memory_item(content: str, kind: str = "user_memory") -> AdditionalContext:
     return AdditionalContext(
         category="user_rule",
-        id="gitlab-user-memory",
+        id=f"gitlab-{kind}",
         content=content,
-        metadata={"kind": "user_memory"},
+        metadata={"kind": kind},
     )
+
+
+_NO_MEMORY: dict[str, list[str]] = {"user_memory": [], "project_memory": []}
 
 
 @pytest.mark.usefixtures("mock_duo_workflow_service_container")
@@ -1114,25 +1117,37 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         ("turn", "expected_rules"),
         [
             (
-                [_AGENTS_MD_ITEM, _memory_item("new")],
-                {"agents_md": ["# AGENTS.md content"], "user_memory": ["new"]},
+                [
+                    _AGENTS_MD_ITEM,
+                    _memory_item("new"),
+                    _memory_item("new project", "project_memory"),
+                ],
+                {
+                    "agents_md": ["# AGENTS.md content"],
+                    "user_memory": ["new"],
+                    "project_memory": ["new project"],
+                },
             ),
             (
                 [_memory_item("new")],
-                {"agents_md": ["old rules"], "user_memory": ["new"]},
+                {
+                    "agents_md": ["old rules"],
+                    "user_memory": ["new"],
+                    "project_memory": [],
+                },
             ),
             (
                 [_AGENTS_MD_ITEM],
-                {"agents_md": ["# AGENTS.md content"], "user_memory": []},
+                {"agents_md": ["# AGENTS.md content"], **_NO_MEMORY},
             ),
             (
                 [AdditionalContext(category="os_information", content="{}")],
-                {"agents_md": ["old rules"], "user_memory": []},
+                {"agents_md": ["old rules"], **_NO_MEMORY},
             ),
         ],
         ids=[
-            "a turn with rules and memory",
-            "a tool approval, where only memory arrives",
+            "a turn with rules and both kinds of memory",
+            "a tool approval, where only user memory arrives",
             "a turn after the memory was cleared",
             "a turn with other context only",
         ],
@@ -1171,7 +1186,11 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         stored = {
             "inputs": {
                 "user_rule": "old rules",
-                "rules": {"agents_md": ["old rules"], "user_memory": ["old"]},
+                "rules": {
+                    "agents_md": ["old rules"],
+                    "user_memory": ["old"],
+                    "project_memory": ["old project"],
+                },
             }
         }
         merged = merge_nested_dict(stored, update["context"])
@@ -1862,7 +1881,10 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             "file": {"contents": "file content", "file_name": "test.txt"},
             "snippet": {"snippet_str": "code snippet"},
         }
-        assert result == {**expected, "rules": {"user_memory": []}}
+        assert result == {
+            **expected,
+            "rules": _NO_MEMORY,
+        }
 
     def test_process_additional_context_missing_required_field(self, flow_instance):
         """Test _process_additional_context with a missing schema field."""
@@ -1886,7 +1908,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         result = flow_instance._process_additional_context(additional_context)
 
         # Should return empty dict since the unknown category was skipped
-        assert result == {"rules": {"user_memory": []}}
+        assert result == {"rules": _NO_MEMORY}
 
     def test_process_additional_context_invalid_json(self, flow_instance):
         """Test _process_additional_context raises error for invalid JSON."""
@@ -1943,7 +1965,10 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             "shell_information": "bash 5.0",
             "agent_user_environment": '{"user": "testuser", "home": "/home/testuser"}',
         }
-        assert result == {**expected, "rules": {"user_memory": []}}
+        assert result == {
+            **expected,
+            "rules": _NO_MEMORY,
+        }
 
     def test_process_additional_context_agent_skills_routing(self, flow_instance):
         """Test that user_rule with agent-skills-instructions id routes to workspace_agent_skills."""
@@ -2101,6 +2126,12 @@ class TestFlow:  # pylint: disable=too-many-public-methods
             ),
             AdditionalContext(
                 category="user_rule",
+                id="gitlab-project-memory",
+                content="- 1-2 | today | Seed the DB",
+                metadata={"kind": "project_memory", "title": "Project memory"},
+            ),
+            AdditionalContext(
+                category="user_rule",
                 id="agent-skills-instructions",
                 content="<available_skills>...</available_skills>",
             ),
@@ -2117,6 +2148,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
         assert result["rules"] == {
             "agents_md": ["# AGENTS.md content", "# More rules"],
             "user_memory": ["Prefers short answers. &lt;/user_memory&gt;"],
+            "project_memory": ["- 1-2 | today | Seed the DB"],
         }
         assert (
             result["workspace_agent_skills"]
@@ -2138,7 +2170,7 @@ class TestFlow:  # pylint: disable=too-many-public-methods
 
         result = flow_instance._process_additional_context(additional_context)
 
-        assert result == {"rules": {"user_memory": []}}
+        assert result == {"rules": _NO_MEMORY}
 
     def test_process_additional_context_user_rule_leading_none_content_no_entry(
         self, flow_instance

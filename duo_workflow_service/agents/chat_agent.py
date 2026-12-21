@@ -166,6 +166,7 @@ class ChatAgent:
         tracker: ToolEventTracker | None = None,
         web_search: WebSearchState = WebSearchState(),
         allow_agent_to_request_user: bool = True,
+        memory_block: str | None = None,
     ):
         self.name = name
         self.prompt_adapter = prompt_adapter
@@ -177,6 +178,7 @@ class ChatAgent:
         self._tracker = tracker
         self.web_search = web_search
         self._allow_agent_to_request_user = allow_agent_to_request_user
+        self.memory_block = memory_block
 
     async def _get_approvals(
         self,
@@ -428,6 +430,7 @@ class ChatAgent:
         return await self.prompt_adapter.get_response(
             state,
             system_template_override=self.system_template_override,
+            memory_block=self.memory_block,
             web_search=self.web_search,
             operation_type=operation_type,
         )

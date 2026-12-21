@@ -1,0 +1,5 @@
+{%- for memory in (rules.project_memory if rules else none) or [] %}
+<project_memory>
+{{ memory }}
+</project_memory>
+{%- endfor %}
