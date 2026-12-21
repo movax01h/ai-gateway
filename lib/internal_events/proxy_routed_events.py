@@ -74,7 +74,40 @@ PROXY_ROUTED_EVENTS: dict[str, frozenset[str]] = {
             "request_write_tests",
         }
     ),
-    "production": frozenset({"request_duo_classic_chat"}),
+    "production": frozenset(
+        {
+            "request_amazon_q_integration_complete_code",
+            "request_amazon_q_integration_generate_code",
+            "request_ask_build",
+            "request_ask_commit",
+            "request_ask_epic",
+            "request_ask_issue",
+            "request_ask_merge_request",
+            "request_ask_work_item",
+            "request_documentation_search",
+            "request_duo_chat",
+            "request_duo_classic_chat",
+            "request_explain_code",
+            "request_explain_vulnerability",
+            "request_fix_code",
+            "request_generate_commit_message",
+            "request_generate_issue_description",
+            "request_glab_ask_git_command",
+            "request_include_directory_context",
+            "request_include_issue_context",
+            "request_include_merge_request_context",
+            "request_include_repository_context",
+            "request_include_snippet_context",
+            "request_include_terminal_context",
+            "request_refactor_code",
+            "request_resolve_vulnerability",
+            "request_review_merge_request",
+            "request_summarize_new_merge_request",
+            "request_summarize_review",
+            "request_troubleshoot_job",
+            "request_write_tests",
+        }
+    ),
 }
 
 
