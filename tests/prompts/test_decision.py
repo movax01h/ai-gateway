@@ -170,6 +170,7 @@ async def test_records_a_decision_billing_entry(prompt: Prompt):
             "cache_read_tokens": 0,
             "cache_write_tokens": 0,
             "operation_type": "decision",
+            "completed_at": mock.ANY,
         }
     ]
 

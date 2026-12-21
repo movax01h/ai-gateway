@@ -1,7 +1,7 @@
 # pylint: disable=line-too-long
 import json
 from typing import Any, Optional
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import fastapi
 import httpx
@@ -124,6 +124,7 @@ async def test_valid_proxy_request(
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
                     "operation_type": "standard",
+                    "completed_at": ANY,
                 }
             ],
         ),
@@ -144,6 +145,7 @@ async def test_valid_proxy_request(
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
                     "operation_type": "standard",
+                    "completed_at": ANY,
                 }
             ],
         ),

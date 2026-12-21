@@ -1,5 +1,7 @@
 import asyncio
 import contextvars
+import re
+from datetime import datetime, timezone
 from unittest import mock
 
 import anthropic
@@ -123,12 +125,43 @@ class TestWatchContainer:
                 "cache_read_tokens": 0,
                 "cache_write_tokens": 0,
                 "operation_type": "compaction_auto",
+                "completed_at": mock.ANY,
             }
         ]
         # No accumulator update, no counters, no internal event
         assert token_usage.get() == {}
         assert mock_counters.mock_calls == []
         internal_event_client.track_event.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "method", ["register_token_usage", "register_llm_operation"]
+    )
+    def test_completed_at_is_recorded_per_call(self, container, method):
+        init_token_usage()
+        init_llm_operations()
+        usage = {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}
+
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        with mock.patch("prometheus_client.Counter.labels"):
+            getattr(container, method)("test_model", usage)
+            getattr(container, method)("test_model", usage)
+        after = datetime.now(timezone.utc)
+
+        operations = llm_operations.get()
+        assert operations is not None and len(operations) == 2
+
+        completed = []
+        for operation in operations:
+            raw = operation["completed_at"]
+            # UTC ISO 8601 with millisecond precision
+            assert re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+00:00", raw
+            )
+            parsed = datetime.fromisoformat(raw)
+            assert before <= parsed <= after
+            completed.append(parsed)
+
+        assert completed[0] <= completed[1]
 
     @mock.patch("prometheus_client.Counter.labels")
     def test_register_token_usage(self, mock_counters, container):
@@ -190,6 +223,7 @@ class TestWatchContainer:
                 "cache_read_tokens": 0,
                 "cache_write_tokens": 0,
                 "operation_type": "standard",
+                "completed_at": mock.ANY,
             },
             {
                 "token_count": 15,
@@ -203,6 +237,7 @@ class TestWatchContainer:
                 "cache_read_tokens": 0,
                 "cache_write_tokens": 0,
                 "operation_type": "standard",
+                "completed_at": mock.ANY,
             },
             {
                 "token_count": 3,
@@ -216,6 +251,7 @@ class TestWatchContainer:
                 "cache_read_tokens": 0,
                 "cache_write_tokens": 0,
                 "operation_type": "standard",
+                "completed_at": mock.ANY,
             },
         ]
 
@@ -421,6 +457,7 @@ class TestWatchContainer:
                 "cache_read_tokens": 4,
                 "cache_write_tokens": 5,
                 "operation_type": expected_operation_type,
+                "completed_at": mock.ANY,
             }
         ]
 
@@ -577,6 +614,7 @@ class TestWatchContainer:
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
                     "operation_type": "standard",
+                    "completed_at": mock.ANY,
                 }
             ]
 
@@ -609,6 +647,7 @@ class TestWatchContainer:
                 "cache_read_tokens": 0,
                 "cache_write_tokens": 0,
                 "operation_type": "standard",
+                "completed_at": mock.ANY,
             }
         ]
 
@@ -642,6 +681,7 @@ class TestWatchContainer:
                 "cache_read_tokens": 0,
                 "cache_write_tokens": 0,
                 "operation_type": "compaction_auto",
+                "completed_at": mock.ANY,
             }
         ]
 

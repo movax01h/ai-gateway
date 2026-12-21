@@ -68,7 +68,7 @@ Each billing event automatically includes context from the current request throu
 
 ## Data Schema
 
-Billing events follow the GitLab billable usage schema (`iglu:com.gitlab/billable_usage/jsonschema/1-0-2`):
+Billing events follow the GitLab billable usage schema (`iglu:com.gitlab/billable_usage/jsonschema/1-0-3`):
 
 ```python
 class BillingEventContext:
@@ -90,6 +90,10 @@ class BillingEventContext:
     metadata: Optional[Dict[str, Any]] # Additional metadata
     organization_id: Optional[int]   # Organization ID
 ```
+
+Each entry of `metadata["llm_operations"]` can carry an optional `completed_at` field: the UTC time the LLM call
+completed, as an ISO 8601 string with millisecond precision (for example `2026-01-02T03:04:05.678+00:00`). It is
+`null` for operations that don't record one, such as the self-hosted placeholder operation.
 
 ## Test locally
 

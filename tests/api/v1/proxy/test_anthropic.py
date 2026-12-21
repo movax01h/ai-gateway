@@ -178,6 +178,7 @@ class TestProxyAnthropic:
                         "cache_read_tokens": 3,
                         "cache_write_tokens": 2,
                         "operation_type": "standard",
+                        "completed_at": ANY,
                     }
                 ],
                 "tool_names": [],
