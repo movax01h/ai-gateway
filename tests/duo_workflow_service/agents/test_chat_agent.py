@@ -41,7 +41,10 @@ from duo_workflow_service.conversation.history_optimizer.schema import (
 )
 from duo_workflow_service.entities import WorkflowStatusEnum
 from duo_workflow_service.entities.native_web_history import to_history, was_secured
-from duo_workflow_service.entities.server_tool_blocks import BLOCKED_WEBSITE_MESSAGE
+from duo_workflow_service.entities.server_tool_blocks import (
+    BLOCKED_WEBSITE_MESSAGE,
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+)
 from duo_workflow_service.entities.state import (
     ApprovalSource,
     ApprovalStateRejection,
@@ -3241,6 +3244,25 @@ class TestServerToolResponse:
             (f"srvtu_{index}", ToolStatus.SUCCESS) for index in range(attempts)
         ]
         assert error["message_type"] == MessageTypeEnum.AGENT
+
+    def test_web_search_past_the_limit_gets_the_skipped_card(self, chat_agent):
+        call = {"type": "web_search_call", "action": {"type": "search", "query": "q"}}
+        content = [
+            *(
+                {**call, "id": f"ws_{index}", "status": "completed"}
+                for index in range(WEB_SEARCH_MAX_PER_REQUEST)
+            ),
+            {**call, "id": "ws_over", "status": "searching"},
+        ]
+        msg = AIMessage(content=content, id="agent-msg-id")
+        result = {}
+
+        chat_agent._build_ui_chat_log(msg, {"conversation_history": {}}, result)
+
+        card = result["ui_chat_log"][-1]
+        assert card["status"] == ToolStatus.FAILURE
+        assert card["tool_info"]["tool_response"] == SEARCH_LIMIT_REACHED_CARD_TEXT
+        assert_client_valid_tool_info(card["tool_info"])
 
     def test_openai_web_search_call_splits_text_and_carries_citations(self, chat_agent):
         msg = AIMessage(

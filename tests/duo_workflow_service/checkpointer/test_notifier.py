@@ -2194,6 +2194,17 @@ def _openai_web_search_chunk(msg_id="resp_1", call_id="ws_1", query="q", index=0
     )
 
 
+def test_openai_searching_card_stays_pending_while_streaming(checkpoint_notifier):
+    chunk = _openai_web_search_chunk()
+    chunk.content[0]["status"] = "searching"
+
+    checkpoint_notifier._append_chunk_to_ui_chat_log(chunk)
+
+    entry = _tool_entries(checkpoint_notifier)[0]
+    assert entry["status"] == ToolStatus.PENDING
+    assert "tool_response" not in entry["tool_info"]
+
+
 def test_openai_web_search_card_gains_citations_as_text_streams(checkpoint_notifier):
     checkpoint_notifier._append_chunk_to_ui_chat_log(_openai_web_search_chunk())
 

@@ -5,6 +5,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
 
+from ai_gateway.models.v2.web_search_support import WEB_SEARCH_MAX_PER_REQUEST
 from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     UILogEventsAgent,
     UILogWriterAgentTools,
@@ -12,7 +13,10 @@ from duo_workflow_service.agent_platform.v1.components.agent.ui_log import (
     log_server_tool_turn,
 )
 from duo_workflow_service.entities import MessageTypeEnum, ToolInfo, ToolStatus
-from duo_workflow_service.entities.server_tool_blocks import BLOCKED_WEBSITE_MESSAGE
+from duo_workflow_service.entities.server_tool_blocks import (
+    BLOCKED_WEBSITE_MESSAGE,
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+)
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 
 
@@ -387,6 +391,26 @@ class TestLogServerToolTurn:
         assert card["status"] == ToolStatus.FAILURE
         assert card["tool_info"]["tool_response"] == expected_response
         assert [call.args for call in log_text.call_args_list] == expected_texts
+
+    def test_search_past_the_limit_gets_the_skipped_card(self):
+        call = {"type": "web_search_call", "action": {"type": "search", "query": "q"}}
+        content = [
+            *(
+                {**call, "id": f"ws_{index}", "status": "completed"}
+                for index in range(WEB_SEARCH_MAX_PER_REQUEST)
+            ),
+            {**call, "id": "ws_over", "status": "searching"},
+        ]
+        ui_history = Mock()
+        message = AIMessage(id="msg_1", content=content)
+
+        assert log_server_tool_turn(
+            ui_history, message, log_text=Mock(), component_name=None
+        )
+
+        card = ui_history.add.call_args.args[0]
+        assert card["status"] == ToolStatus.FAILURE
+        assert card["tool_info"]["tool_response"] == SEARCH_LIMIT_REACHED_CARD_TEXT
 
     def test_search_beside_a_client_tool_gets_a_cancelled_card(self):
         """Anthropic does not run such a search, so the message holds no result: the card is cancelled."""

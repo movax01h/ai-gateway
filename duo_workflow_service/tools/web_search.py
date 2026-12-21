@@ -98,8 +98,6 @@ SEARCH_LIMIT_REACHED_NOTICE = (
     "Answer from the results you already have."
 )
 
-SEARCH_LIMIT_REACHED_CARD_TEXT = "Skipped: the web search limit was reached."
-
 
 class WebSearchSettings(BaseSettings):
     """Connection settings for the AgentCore gateway hosting the Web Search connector.

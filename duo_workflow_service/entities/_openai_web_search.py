@@ -11,6 +11,7 @@ from duo_workflow_service.entities.state import ToolStatus
 
 __all__ = [
     "card_fields",
+    "finished_call_count",
     "is_call_block",
     "is_known_action",
     "read_urls",
@@ -33,6 +34,15 @@ _ACTION_TOOL_NAMES: dict[str, str] = {
 
 def is_call_block(block: Any) -> TypeGuard[dict]:
     return isinstance(block, dict) and block.get("type") == "web_search_call"
+
+
+def finished_call_count(content: list) -> int:
+    """How many calls ended, as ``completed`` or ``failed``."""
+    return sum(
+        1
+        for block in content
+        if is_call_block(block) and block.get("status") in _STATUSES
+    )
 
 
 def is_known_action(call_block: dict) -> bool:

@@ -27,6 +27,9 @@ from duo_workflow_service.agents.tools_executor import (
     SKIPPED_TOOL_CALL_CARD_TEXT,
     SKIPPED_TOOL_CALL_TEMPLATE,
 )
+from duo_workflow_service.entities.server_tool_blocks import (
+    SEARCH_LIMIT_REACHED_CARD_TEXT,
+)
 from duo_workflow_service.entities.state import (
     TOOL_RESPONSE_MAX_DISPLAY_MSG,
     MessageTypeEnum,
@@ -64,7 +67,6 @@ from duo_workflow_service.tools.start_flow import (
 )
 from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, ToolType
 from duo_workflow_service.tools.web_search import (
-    SEARCH_LIMIT_REACHED_CARD_TEXT,
     SEARCH_LIMIT_REACHED_NOTICE,
     AgentCoreWebSearch,
 )
