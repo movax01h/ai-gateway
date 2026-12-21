@@ -52,7 +52,7 @@ from duo_workflow_service.entities.attachments import (
     with_attachment_references,
 )
 from duo_workflow_service.entities.message_ingestion import assemble_user_message
-from duo_workflow_service.entities.rules import is_memory, sanitize_memory
+from duo_workflow_service.entities.rules import build_rules, is_memory
 from duo_workflow_service.entities.state import (
     MAX_TOOL_CALLS_PER_USER_MESSAGE,
     ApprovalStateRejection,
@@ -145,30 +145,30 @@ def _resolve_additional_context_vars(
     return template_vars
 
 
-_MEMORY_TEMPLATE = "rules/user_memory/1.0.0.jinja"
+_MEMORY_TEMPLATE = "rules/base/1.0.0.jinja"
 
 
-def _render_memory_items(
+def _render_memory(
     additional_context: Optional[list[AdditionalContext]],
-) -> Optional[list[AdditionalContext]]:
-    """Replace each memory item's content with its rendered ``<user_memory>`` block.
+) -> Optional[str]:
+    """Render the session's memory items as one ``<memory>`` block, or None when there are none.
 
-    The chat prompt renders every item raw into the user message, so the memory needs its wrapper and sanitizing
-    here. ``id`` and ``metadata`` stay, so the web chat chip keeps its label.
+    The block goes into the system prompt, so memory is not repeated in every user message.
     """
-    if not additional_context or not any(map(is_memory, additional_context)):
-        return additional_context
-
     # The prompt registry, which the container builds before this workflow, has registered ai/shared/.
     template = jinja_env.get_template(_MEMORY_TEMPLATE)
-    rendered = []
-    for item in additional_context:
-        if is_memory(item) and item.content:
-            memory = sanitize_memory(item.content)
-            content = template.render(rules={"user_memory": [memory]}).strip()
-            item = item.model_copy(update={"content": content})
-        rendered.append(item)
-    return rendered
+    rules = build_rules([item for item in additional_context or [] if is_memory(item)])
+    return template.render(rules=rules).strip() or None
+
+
+def _without_memory(
+    additional_context: Optional[list[AdditionalContext]],
+) -> Optional[list[AdditionalContext]]:
+    """The items for the user message.
+
+    Memory stays in the transcript's context, so web chat keeps its chip.
+    """
+    return [item for item in additional_context or [] if not is_memory(item)] or None
 
 
 class Routes(StrEnum):
@@ -380,9 +380,8 @@ class Workflow(AbstractWorkflow):
         # parsed: a malformed one is the case that most needs removing, since Rails
         # cannot serialise the category and a persisted one breaks reading the session
         # back.
-        self._additional_context = _render_memory_items(
-            strip_command_context(self._additional_context)
-        )
+        self._additional_context = strip_command_context(self._additional_context)
+        self._memory_block = _render_memory(self._additional_context)
 
     @override
     def _registry_flow_id(self) -> Optional[str]:
@@ -810,7 +809,7 @@ class Workflow(AbstractWorkflow):
         conversation_history.append(
             assemble_user_message(
                 goal,
-                additional_context,
+                _without_memory(additional_context),
                 self._attachment_blocks(attachments, rejection),
                 session_file_records(attachments),
             ),
@@ -932,7 +931,7 @@ class Workflow(AbstractWorkflow):
                             new_messages: List[BaseMessage] = [
                                 assemble_user_message(
                                     goal,
-                                    additional_context,
+                                    _without_memory(additional_context),
                                     self._attachment_blocks(attachments, rejection),
                                     session_file_records(attachments),
                                 )
@@ -1268,6 +1267,7 @@ class Workflow(AbstractWorkflow):
             workflow_id=self._workflow_id,
             workflow_type=self._workflow_type,
             system_template_override=self.system_template_override,
+            memory_block=self._memory_block,
             agent_name_override=self._agent_name_override,
             compaction=CompactionConfig(trim_threshold=0.7),
             web_search_enabled=web_search_enabled,

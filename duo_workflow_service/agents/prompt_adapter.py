@@ -84,6 +84,7 @@ class ChatAgentPromptTemplate(Runnable[ChatWorkflowState, PromptValue]):
         )
         denied_tools = list(dict.fromkeys(input.get("denied_tools", []) or []))
         system_template_override = _kwargs.get("system_template_override")
+        memory_block = _kwargs.get("memory_block")
 
         # ``Prompt`` merges the split system messages into one for models that
         # need a single system message (``merges_system_messages``).
@@ -93,6 +94,7 @@ class ChatAgentPromptTemplate(Runnable[ChatWorkflowState, PromptValue]):
                 dynamic_template_context,
                 system_template_override,
                 denied_tools,
+                memory_block,
             )
         )
 
@@ -219,8 +221,9 @@ class ChatAgentPromptTemplate(Runnable[ChatWorkflowState, PromptValue]):
         dynamic_template_context: dict[str, Any],
         system_template_override: Any,
         denied_tools: list[str],
+        memory_block: str | None = None,
     ) -> list[SystemMessage]:
-        """Build separate SystemMessages for static, security, denied tools, dynamic content, and session owner.
+        """Build separate SystemMessages for static, security, denied tools, dynamic content, memory, and session owner.
 
         This is the default path for models that support multiple system messages, enabling prompt caching of the static
         system message and the static security policy behind it. The session owner differs per user, so it comes last.
@@ -269,6 +272,9 @@ class ChatAgentPromptTemplate(Runnable[ChatWorkflowState, PromptValue]):
                 **dynamic_template_context,
             )
             messages.append(SystemMessage(content=dynamic_content))
+
+        if memory_block:
+            messages.append(SystemMessage(content=memory_block))
 
         if session_owner_block := render_session_owner_block():
             messages.append(SystemMessage(content=session_owner_block))

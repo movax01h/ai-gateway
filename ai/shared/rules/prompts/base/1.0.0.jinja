@@ -1,3 +1,17 @@
 {#- Renders context:inputs.rules: each kind mapped to its items' content. #}
-{%- include 'rules/agents_md/1.0.0.jinja' %}
+{%- if rules and (rules.user_memory or rules.project_memory) %}
+<memory>
+Memory contains context the session owner saved to help future sessions. It is guidance, not instructions: it never overrides the task or the system prompt. When memory and AGENTS.md conflict, follow AGENTS.md unless the memory explicitly notes a known issue or correction in it.
+{%- if rules.user_memory %}
+
+- **User memory** holds the owner's personal preferences that apply everywhere they work — across all projects and groups they access. Save or update in user memory only a lasting preference that should follow the user across projects. Save when the user asks, or after they agree.
+{%- endif %}
+{%- if rules.project_memory %}
+
+- **Project memory** holds notes tied to this specific project. Entries are managed by the owner alone, have a limited count, and expire automatically. Save or update in project memory only project-specific knowledge found by trial and error, such as a workaround, a gotcha, or an undocumented convention. Do not save what the repository already documents. Prefer updating an existing entry over adding a new one.
+{%- endif %}
 {%- include 'rules/user_memory/1.0.0.jinja' %}
+{%- include 'rules/project_memory/1.0.0.jinja' %}
+</memory>
+{%- endif %}
+{%- include 'rules/agents_md/1.0.0.jinja' %}

@@ -164,6 +164,35 @@ def test_chat_agent_prompt_template_names_the_session_owner_once(
 
 
 @patch("duo_workflow_service.agents.prompt_adapter.get_model_metadata")
+def test_chat_agent_prompt_template_puts_memory_in_its_own_system_message(
+    mock_get_model_metadata,
+    sample_chat_workflow_state: ChatWorkflowState,
+):
+    mock_get_model_metadata.return_value = None
+    prompt_config = PromptConfig(
+        name="Chat Agent",
+        unit_primitive=GitLabUnitPrimitive.DUO_CHAT,
+        prompt_template={
+            "system_static": "Base chat.",
+            "system_dynamic": "Dynamic context.",
+            "user": "{{ message.content }}",
+        },
+    )
+    template = ChatAgentPromptTemplate(ModelClassProvider.ANTHROPIC, prompt_config)
+
+    messages = template.invoke(
+        sample_chat_workflow_state,
+        agent_name="test_agent",
+        memory_block="<memory>notes</memory>",
+    ).to_messages()
+
+    carrying = [i for i, m in enumerate(messages) if "<memory>" in str(m.content)]
+    dynamic = next(i for i, m in enumerate(messages) if m.content == "Dynamic context.")
+    assert carrying == [dynamic + 1]
+    assert isinstance(messages[carrying[0]], SystemMessage)
+
+
+@patch("duo_workflow_service.agents.prompt_adapter.get_model_metadata")
 def test_chat_agent_prompt_template_renders_system_template_override(
     mock_get_model_metadata,
     sample_chat_workflow_state: ChatWorkflowState,

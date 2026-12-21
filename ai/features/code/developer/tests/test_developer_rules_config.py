@@ -19,6 +19,7 @@ _AGENTS_MD = "Run bin/rspec for tests."
 _RULES = {
     "agents_md": [_AGENTS_MD],
     "user_memory": ["Prefers short answers."],
+    "project_memory": ["- 1-2 | today | Seed the DB"],
 }
 _OPTED_IN = ["2.0.0-interactive", "2.1.0-interactive", "3.0.0", "4.0.0"]
 
@@ -53,7 +54,7 @@ def _session_context(version: str) -> str:
 
 
 @pytest.mark.parametrize("version", _OPTED_IN)
-def test_memory_renders_after_agents_md(version):
+def test_agents_md_renders_after_memory(version):
     rendered = jinja_env.from_string(_session_context(version)).render(
         today="2026-12-14", rules=_RULES
     )
@@ -61,8 +62,8 @@ def test_memory_renders_after_agents_md(version):
     assert rendered.count("<AGENTS.md>") == 1
     agents_md = rendered.split("<AGENTS.md>", 1)[1].split("</AGENTS.md>", 1)[0]
     assert agents_md.strip() == _AGENTS_MD
-    assert "<user_memory>\n    Prefers short answers.\n</user_memory>" in rendered
-    assert rendered.index("</AGENTS.md>") < rendered.index("The session owner")
+    assert rendered.count("<memory>") == 1
+    assert rendered.index("</memory>") < rendered.index("<AGENTS.md>")
 
 
 def _reading_agents_dot_md(text: str):
@@ -90,4 +91,4 @@ def test_without_memory_renders_as_before(version):
 
     assert rendered == before
     assert "<AGENTS.md>" in rendered
-    assert "The session owner" not in rendered
+    assert "<memory>" not in rendered
