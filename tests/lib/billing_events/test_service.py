@@ -1,3 +1,5 @@
+import json
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pydantic
@@ -115,6 +117,7 @@ class TestBillingEventService:
                         "cache_read_tokens": 0,
                         "cache_write_tokens": 0,
                         "operation_type": "standard",
+                        "completed_at": None,
                     }
                 ],
                 "tool_names": [],
@@ -383,6 +386,96 @@ class TestBillingEventService:
         metadata = get_call_metadata(billing_event_client)
         assert metadata["llm_operations"][0]["cache_read_tokens"] == 30
         assert metadata["llm_operations"][0]["cache_write_tokens"] == 20
+
+    @pytest.mark.parametrize(
+        ("completed_at", "expected"),
+        [
+            (None, None),
+            (
+                datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc),
+                "2026-01-02T03:04:05.678+00:00",
+            ),
+            ("2026-01-02T03:04:05.678Z", "2026-01-02T03:04:05.678+00:00"),
+            ("2026-01-02T03:04:05+00:00", "2026-01-02T03:04:05.000+00:00"),
+            (
+                datetime(
+                    2026, 1, 2, 5, 4, 5, 678000, tzinfo=timezone(timedelta(hours=2))
+                ),
+                "2026-01-02T03:04:05.678+00:00",
+            ),
+            (datetime(2026, 1, 2, 3, 4, 5), "2026-01-02T03:04:05.000+00:00"),
+        ],
+    )
+    def test_track_billing_serializes_completed_at(
+        self,
+        billing_event_service,
+        billing_event_client,
+        user,
+        gl_context,
+        completed_at,
+        expected,
+    ):
+        """Test completed_at is optional and dumped as a JSON-safe UTC ISO 8601 string with milliseconds."""
+        op = LLMOperation(
+            model_id="claude-3-5-sonnet",
+            model_engine="anthropic",
+            model_provider="anthropic",
+            token_count=150,
+            prompt_tokens=100,
+            completion_tokens=50,
+            completed_at=completed_at,
+        )
+
+        billing_event_service.track_billing(
+            user,
+            gl_context,
+            workflow_id="workflow-completed-at",
+            event=BillingEvent.DAP_FLOW_ON_COMPLETION,
+            execution_env=ExecutionEnvironment.DAP,
+            category="test_category",
+            llm_ops=[op],
+        )
+
+        metadata = get_call_metadata(billing_event_client)
+        assert metadata["llm_operations"][0]["completed_at"] == expected
+        json.dumps(metadata)
+
+    def test_track_billing_context_operations_with_and_without_completed_at(
+        self, billing_event_service, billing_event_client, user, gl_context
+    ):
+        """Test operations from the context validate with and without completed_at."""
+        base = {
+            "token_count": 15,
+            "model_id": "claude-3-5-sonnet",
+            "model_engine": "anthropic",
+            "model_provider": "anthropic",
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+        }
+        context_ops = [
+            base,
+            {**base, "completed_at": "2026-01-02T03:04:05.678+00:00"},
+        ]
+
+        with patch(
+            "lib.billing_events.service.get_llm_operations",
+            return_value=context_ops,
+        ):
+            billing_event_service.track_billing(
+                user,
+                gl_context,
+                workflow_id="workflow-context",
+                event=BillingEvent.DAP_FLOW_ON_COMPLETION,
+                execution_env=ExecutionEnvironment.DAP,
+                category="test_category",
+            )
+
+        metadata = get_call_metadata(billing_event_client)
+        assert [op["completed_at"] for op in metadata["llm_operations"]] == [
+            None,
+            "2026-01-02T03:04:05.678+00:00",
+        ]
+        json.dumps(metadata)
 
     def test_track_billing_includes_tool_names(
         self,
@@ -710,6 +803,7 @@ class TestSelfHostedLLMOperations:
         assert op.token_count == 1
         assert op.prompt_tokens == 1
         assert op.completion_tokens == 1
+        assert op.completed_at is None
 
 
 @pytest.fixture(name="metered_service")

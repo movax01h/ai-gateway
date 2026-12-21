@@ -1,5 +1,6 @@
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
@@ -537,6 +538,9 @@ class ModelRequestInstrumentator:
                     "cache_read_tokens": cache_read_tokens,
                     "cache_write_tokens": cache_write_tokens,
                     "operation_type": operation_type,
+                    "completed_at": datetime.now(timezone.utc).isoformat(
+                        timespec="milliseconds"
+                    ),
                 }
             )
 

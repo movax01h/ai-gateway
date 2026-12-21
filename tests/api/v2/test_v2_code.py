@@ -2520,6 +2520,7 @@ class TestCodeGenerations:
                         "cache_read_tokens": 0,
                         "cache_write_tokens": 0,
                         "operation_type": "standard",
+                        "completed_at": None,
                     }
                 ],
                 "tool_names": [],
@@ -2670,6 +2671,7 @@ class TestCodeGenerations:
                 "cache_read_tokens": 0,
                 "cache_write_tokens": 0,
                 "operation_type": "standard",
+                "completed_at": None,
             }
         ]
 

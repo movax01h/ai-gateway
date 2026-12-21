@@ -60,6 +60,7 @@ def expected_llm_ops_fixture(llm_ops_from_context):
             "cache_read_tokens": 0,
             "cache_write_tokens": 0,
             "operation_type": "standard",
+            "completed_at": None,
         }
     ]
 

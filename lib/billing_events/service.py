@@ -1,8 +1,9 @@
+from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
 
 from gitlab_cloud_connector import CloudConnectorUser
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 
 from lib.billing_events.client import BillingEvent, BillingEventsClient
 from lib.billing_events.metrics import BillingEventDropReason
@@ -64,6 +65,7 @@ class LLMOperation(BaseModel):
         cache_read_tokens: Number of (read) tokens in the cache
         cache_write_tokens: Number of (write) tokens in the cache
         operation_type: Categorizes the LLM call (e.g., 'standard', 'compaction_auto', 'compaction_manual')
+        completed_at: UTC time the call completed, serialized as ISO 8601 with millisecond precision, if known
     """
 
     token_count: int
@@ -77,6 +79,18 @@ class LLMOperation(BaseModel):
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     operation_type: LLMOperationType = LLMOperationType.STANDARD
+    completed_at: datetime | None = None
+
+    @field_serializer("completed_at")
+    def _serialize_completed_at(self, value: datetime | None) -> str | None:
+        if value is None:
+            return None
+
+        # A naive datetime is taken as UTC, since `astimezone` would assume local time.
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+
+        return value.astimezone(timezone.utc).isoformat(timespec="milliseconds")
 
 
 class SelfHostedLLMOperations:
