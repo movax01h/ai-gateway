@@ -2005,3 +2005,23 @@ class TestModelBoundary:
                 "acme/platform",
                 9,
             )
+
+        @pytest.mark.usefixtures("custom_models_gateway")
+        def test_a_models_block_leaves_litellm_alone_on_a_custom_models_gateway(self):
+            model_boundary_ctx.set(
+                parse_model_boundary(
+                    _boundary_claim(
+                        {
+                            "set_by": "acme",
+                            "policy_version": 7,
+                            "models": ["claude_opus_5"],
+                        }
+                    )
+                )
+            )
+            try:
+                factories = self._build(KindModelProvider.LITELLM, "mistral")
+            finally:
+                model_boundary_ctx.set(None)
+
+            factories["litellm"].assert_called_once()

@@ -63,7 +63,13 @@ from ai_gateway.model_metadata import (
     create_model_metadata,
 )
 from ai_gateway.model_selection import LLMDefinition
-from ai_gateway.model_selection.boundary import check_model, check_self_hosted_model
+from ai_gateway.model_selection.boundary import (
+    SELF_HOSTED_PROVIDER,
+    check_model,
+    check_self_hosted_model,
+    record_uncatalogued_model,
+    serves_custom_models,
+)
 from ai_gateway.models import KindLiteLlmModel, KindModelProvider
 from ai_gateway.models.base import TokensConsumptionMetadata
 from ai_gateway.prompts import BasePromptRegistry
@@ -422,26 +428,50 @@ def _build_code_generations(
     # If we didn't use the prompt registry, we have to track the internal event manually
     _track_code_suggestions_event(tracking_event, internal_event_client)
 
-    # These branches build no Prompt, so the model boundary is checked here. Their models have no catalog entry.
+    # These branches build no Prompt, so the model boundary is checked and what ran is recorded here. Their models
+    # have no catalog entry, so the record is the built model's own name, with its engine named as the catalog names
+    # the provider.
     if payload.model_provider == KindModelProvider.ANTHROPIC:
         check_model(None, payload.model_name, uncatalogued=True)
-        return _resolve_code_generations_anthropic_chat(
+        code_generations = _resolve_code_generations_anthropic_chat(
             payload,
             generations_anthropic_chat_factory,
         )
+        _record_legacy_model(code_generations)
+        return code_generations
 
     if payload.model_provider == KindModelProvider.LITELLM:
         check_self_hosted_model(None, payload.model_name, uncatalogued=True)
-        return generations_litellm_factory(
+        code_generations = generations_litellm_factory(
             model__name=payload.model_name,
             model__endpoint=payload.model_endpoint,
             model__api_key=payload.model_api_key,
         )
+        if serves_custom_models():
+            _record_legacy_model(code_generations, SELF_HOSTED_PROVIDER)
+        return code_generations
 
     raise HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail="Unsupported model provider for code generations; provide a prompt_id, "
         "or use model_provider anthropic or litellm",
+    )
+
+
+_CATALOG_PROVIDER_BY_ENGINE = {
+    KindModelProvider.ANTHROPIC.value: "Anthropic",
+    KindModelProvider.VERTEX_AI.value: "Gemini Enterprise Agent Platform",
+}
+
+
+def _record_legacy_model(
+    code_generations: CodeGenerations, provider: Optional[str] = None
+) -> None:
+    metadata = getattr(getattr(code_generations, "model", None), "metadata", None)
+    record_uncatalogued_model(
+        getattr(metadata, "name", None),
+        provider
+        or _CATALOG_PROVIDER_BY_ENGINE.get(getattr(metadata, "engine", None) or ""),
     )
 
 

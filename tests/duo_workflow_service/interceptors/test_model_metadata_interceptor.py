@@ -1,4 +1,5 @@
 import json
+from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import grpc
@@ -25,10 +26,13 @@ from lib.context import (
 )
 from lib.context.model import (
     model_boundary_ctx,
+    model_boundary_default_swap_ctx,
+    model_boundary_note_ctx,
     model_boundary_refusal_ctx,
     model_boundary_reroute_ctx,
 )
 from lib.jwt.model_boundary import parse_model_boundary
+from tests.model_selection.reroute_target import first_other_variant
 
 
 @pytest.fixture(name="mock_user")
@@ -738,6 +742,13 @@ MMI_BOUNDARY_SELF_HOSTED = {
 }
 
 
+MMI_BOUNDARY_AMAZON_Q = {
+    "provider": "amazon_q",
+    "name": "amazon_q",
+    "role_arn": "arn:aws:iam::123456789012:role/q",
+}
+
+
 def _mmi_boundary_claim(*levels, **overrides):
     return {
         "v": 1,
@@ -1204,12 +1215,14 @@ class TestModelMetadataInterceptorBoundary(_BoundaryContext):
             assert seen["refusal"].set_by == "instance"
             assert seen["refusal"].requested_model == "custom_openai/claude-sonnet-4-6"
 
-        async def test_a_self_hosted_model_runs_when_the_boundary_allows_them(
+        async def test_a_self_hosted_model_the_boundary_allows_runs_as_sent_with_no_note(
             self, monkeypatch
         ):
             monkeypatch.setattr(get_config().custom_models, "enabled", True)
             _mmi_boundary_boundary(
-                _mmi_boundary_claim({"set_by": "instance", "policy_version": 3})
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_sonnet_5_5"]}
+                )
             )
 
             result, seen = await _mmi_boundary_intercept(MMI_BOUNDARY_SELF_HOSTED)
@@ -1217,6 +1230,730 @@ class TestModelMetadataInterceptorBoundary(_BoundaryContext):
             assert result == "continued"
             assert seen["refusal"] is None
             assert seen["default"].is_custom_model
+            assert seen["default"].identifier == "custom_openai/claude-sonnet-4-6"
+            assert model_boundary_note_ctx.get() is None
+
+        async def test_amazon_q_runs_outside_the_boundary(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {"set_by": "instance", "policy_version": 3},
+                    gitlab_hosted_models_allowed=False,
+                    self_hosted_models_allowed=False,
+                )
+            )
+
+            result, seen = await _mmi_boundary_intercept(MMI_BOUNDARY_AMAZON_Q)
+
+            assert result == "continued"
+            assert seen["refusal"] is None
+            assert seen["default"].provider == "amazon_q"
+            assert model_boundary_note_ctx.get() is None
+
+
+GITLAB = "https://gitlab.example.com"
+
+
+SET_ASIDE = "x-gitlab-model-boundary-set-aside"
+
+
+RUN_VARS = (
+    model_boundary_ctx,
+    model_boundary_reroute_ctx,
+    model_boundary_default_swap_ctx,
+    model_boundary_refusal_ctx,
+    model_boundary_note_ctx,
+    current_model_metadata_context,
+    current_model_metadata_with_size_context,
+)
+
+
+def _instance_token(issuer=GITLAB, realm="saas"):
+    current_user.set(
+        CloudConnectorUser(True, claims=UserClaims(gitlab_realm=realm, issuer=issuer))
+    )
+
+
+async def _run(model_metadata, *extra, tags=None):
+    """Run ModelMetadataInterceptor on an ExecuteWorkflow call and return what the run saw.
+
+    With ``tags``, the run binds those tag models first, as a flow that asks for them does.
+    """
+    seen = {}
+
+    async def continuation(_):
+        if tags is not None:
+            bound_tag_models(tags, current_user.get())
+        default = current_model_metadata_context.get()
+        seen["note"] = model_boundary_note_ctx.get()
+        seen["default"] = default
+        seen["ran"] = default and default.llm_definition.gitlab_identifier
+        seen["refusal"] = model_boundary_refusal_ctx.get()
+        seen["reroute"] = model_boundary_reroute_ctx.get()
+        seen["by_tag"] = current_model_metadata_with_size_context.get()
+        return "continued"
+
+    details = MagicMock()
+    details.method = METHOD
+    details.invocation_metadata = [
+        ("x-gitlab-agent-platform-model-metadata", json.dumps(model_metadata)),
+        *extra,
+    ]
+    await ModelMetadataInterceptor().intercept_service(continuation, details)
+    return seen
+
+
+class _RunContext(_PlainCloudGateway):
+    """Fresh context variables and an instance token for each test.
+
+    A subclass sets the token's realm and whether CustomersDot is configured.
+    """
+
+    REALM = "saas"
+    CUSTOMERS_DOT: Optional[str] = None
+
+    @pytest.fixture(autouse=True)
+    def reset_context(self, monkeypatch):
+        monkeypatch.setenv("DUO_WORKFLOW_AUTH__OIDC_GITLAB_URL", GITLAB)
+        if self.CUSTOMERS_DOT:
+            monkeypatch.setenv(
+                "DUO_WORKFLOW_AUTH__OIDC_CUSTOMER_PORTAL_URL", self.CUSTOMERS_DOT
+            )
+        else:
+            monkeypatch.delenv(
+                "DUO_WORKFLOW_AUTH__OIDC_CUSTOMER_PORTAL_URL", raising=False
+            )
+        monkeypatch.delenv("AIGW_CUSTOMER_PORTAL_URL", raising=False)
+        tokens = [var.set(None) for var in RUN_VARS]
+        _instance_token(realm=self.REALM)
+        yield
+        for var, token in zip(RUN_VARS, tokens):
+            var.reset(token)
+
+
+NOTE_HAIKU_BEDROCK = "claude_haiku_4_5_20251001_bedrock"
+
+
+def _note_claim(*levels):
+    return {
+        "v": 1,
+        "gitlab_hosted_models_allowed": True,
+        "self_hosted_models_allowed": True,
+        "levels": list(levels),
+    }
+
+
+def _note_boundary(*levels):
+    model_boundary_ctx.set(parse_model_boundary(_note_claim(*levels)))
+
+
+def _note_pick(identifier):
+    return {
+        "provider": "gitlab",
+        "identifier": identifier,
+        "feature_setting": AGENTIC_CHAT,
+    }
+
+
+NOTE_DEFAULT = {"provider": "gitlab", "feature_setting": AGENTIC_CHAT}
+
+
+def _note_ran(seen):
+    return seen["default"].llm_definition.gitlab_identifier
+
+
+def _note_ran_allowed(seen, *blocked):
+    """The display name of the model that ran, which the boundary allows and isn't one of the blocked bases."""
+    ran = seen["default"].llm_definition
+    assert allows_model(ran)
+    assert ran.base_model not in blocked
+    return ran.name.split(" - ")[0]
+
+
+class TestModelMetadataInterceptorNote(_RunContext):
+    """The Agentic Chat note: what ModelMetadataInterceptor decides the run shows when the boundary changed what
+    ran.
+
+    The three sentences are pinned character for character, on .com levels and with "This instance". The note reports
+    the model that runs, from where it was finally chosen. Rails' set-aside value decides nothing: it is read only
+    beside a token no client holds, only for a request that names no model, and only when the catalog knows it and this
+    boundary blocks it.
+    """
+
+    @pytest.fixture(autouse=True)
+    def use_catalog(self, request):
+        """The catalog; parametrize indirectly with Agentic Chat's default pool, for a single default."""
+        pool = getattr(request, "param", None)
+        config = ModelSelectionConfig(
+            default_models_override={AGENTIC_CHAT: pool} if pool else {}
+        )
+        with patch.object(ModelSelectionConfig, "instance", return_value=config):
+            yield
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestReroute:
+        async def test_names_the_model_and_provider_that_ran_and_the_level(self):
+            _note_boundary(
+                {"set_by": "acme", "policy_version": 1},
+                {
+                    "set_by": "acme/platform",
+                    "policy_version": 2,
+                    "providers": ["Bedrock"],
+                },
+            )
+
+            ran = first_other_variant(NOTE_HAIKU_BEDROCK, AGENTIC_CHAT, {"Bedrock"})
+
+            seen = await _run(_note_pick(NOTE_HAIKU_BEDROCK))
+
+            assert _note_ran(seen) == ran.gitlab_identifier
+            _assert_names(
+                seen["note"],
+                "Claude Haiku 4.5",
+                ran.provider,
+                "acme/platform",
+                "Bedrock",
+            )
+
+        async def test_names_this_instance(self):
+            _note_boundary(
+                {"set_by": "instance", "policy_version": 3, "providers": ["Bedrock"]}
+            )
+
+            seen = await _run(_note_pick(NOTE_HAIKU_BEDROCK))
+
+            _assert_names(
+                seen["note"],
+                "Claude Haiku 4.5",
+                "Anthropic",
+                "This instance",
+                "Bedrock",
+            )
+
+        async def test_a_tag_models_reroute_is_not_the_runs(self):
+            # Only the small tag model's provider is blocked; the pick runs as named.
+            _note_boundary(
+                {
+                    "set_by": "acme",
+                    "policy_version": 1,
+                    "providers": ["Gemini Enterprise Agent Platform"],
+                }
+            )
+
+            seen = await _run(_note_pick("claude_haiku_5_5"))
+
+            assert seen["refusal"] is None
+            assert _note_ran(seen) == "claude_haiku_5_5"
+            assert seen["note"] is None
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestGitLabDefaultBlocked:
+        @pytest.mark.parametrize("use_catalog", [["claude_sonnet_4_6"]], indirect=True)
+        async def test_a_single_default(self):
+            _note_boundary(
+                {
+                    "set_by": "acme",
+                    "policy_version": 1,
+                    "models": ["claude_sonnet_4_6"],
+                    "reasons": {"claude_sonnet_4_6": "cost"},
+                }
+            )
+
+            seen = await _run(NOTE_DEFAULT)
+
+            ran = _note_ran_allowed(seen, "claude_sonnet_4_6")
+            _assert_names(seen["note"], ran, "acme", "Claude Sonnet 4.6")
+
+        @pytest.mark.parametrize(
+            "use_catalog", [["claude_sonnet_4_6", "claude_opus_4_7"]], indirect=True
+        )
+        async def test_a_whole_pool_names_its_first_member(self):
+            _note_boundary(
+                {
+                    "set_by": "instance",
+                    "policy_version": 3,
+                    "models": ["claude_sonnet_4_6", "claude_opus_4_7"],
+                }
+            )
+
+            seen = await _run(NOTE_DEFAULT)
+
+            ran = _note_ran_allowed(seen, "claude_sonnet_4_6", "claude_opus_4_7")
+            _assert_names(seen["note"], ran, "This instance", "Claude Sonnet 4.6")
+
+        @pytest.mark.parametrize(
+            "use_catalog", [["claude_sonnet_4_6", "claude_opus_4_7"]], indirect=True
+        )
+        async def test_part_of_a_pool_is_still_the_gitlab_default(self):
+            _note_boundary(
+                {"set_by": "acme", "policy_version": 1, "models": ["claude_sonnet_4_6"]}
+            )
+
+            seen = await _run(NOTE_DEFAULT)
+
+            assert _note_ran(seen) == "claude_opus_4_7"
+            assert seen["note"] is None
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestConfiguredModelSetAside:
+        BLOCKS_HAIKU = {
+            "set_by": "acme",
+            "policy_version": 1,
+            "models": ["claude_haiku_5_5"],
+            "reasons": {"claude_haiku_5_5": "cost"},
+        }
+
+        async def test_names_the_default_that_ran_and_the_configured_model(self):
+            _note_boundary(self.BLOCKS_HAIKU)
+
+            seen = await _run(NOTE_DEFAULT, (SET_ASIDE, "claude_haiku_5_5"))
+
+            assert _note_ran(seen) == "claude_sonnet_5_5_vertex"
+            _assert_names(
+                seen["note"],
+                "Claude Sonnet 5.5",
+                "acme",
+                "Claude Haiku 5.5",
+                "Agentic Chat",
+            )
+
+        async def test_names_this_instance(self):
+            _note_boundary({**self.BLOCKS_HAIKU, "set_by": "instance"})
+
+            seen = await _run(NOTE_DEFAULT, (SET_ASIDE, "claude_haiku_5_5"))
+
+            _assert_names(
+                seen["note"],
+                "Claude Sonnet 5.5",
+                "This instance",
+                "Claude Haiku 5.5",
+                "Agentic Chat",
+            )
+
+        async def test_a_customers_dot_token_counts(self, monkeypatch):
+            monkeypatch.setenv(
+                "DUO_WORKFLOW_AUTH__OIDC_CUSTOMER_PORTAL_URL",
+                "https://customers.gitlab.com",
+            )
+            _instance_token("https://customers.gitlab.com")
+            _note_boundary(self.BLOCKS_HAIKU)
+
+            seen = await _run(NOTE_DEFAULT, (SET_ASIDE, "claude_haiku_5_5"))
+
+            _assert_names(seen["note"], "Claude Sonnet 5.5", "acme", "Claude Haiku 5.5")
+
+        @pytest.mark.parametrize(
+            "issuer",
+            [
+                "gitlab-duo-workflow-service",
+                "gitlab-ai-gateway",
+                "https://evil.example.com",
+            ],
+        )
+        async def test_a_token_a_client_can_hold_is_ignored(self, issuer):
+            _instance_token(issuer)
+            _note_boundary(self.BLOCKS_HAIKU)
+
+            seen = await _run(NOTE_DEFAULT, (SET_ASIDE, "claude_haiku_5_5"))
+
+            assert _note_ran(seen) == "claude_sonnet_5_5_vertex"
+            assert seen["note"] is None
+
+        @pytest.mark.parametrize(
+            "value",
+            [
+                pytest.param("claude_opus_4_7", id="not-blocked"),
+                pytest.param("no_such_model", id="unknown"),
+                pytest.param('{"x": "' + "a" * 5000 + '"}', id="malformed"),
+                pytest.param("", id="empty"),
+            ],
+        )
+        async def test_a_value_the_boundary_does_not_back_changes_nothing(self, value):
+            _note_boundary(self.BLOCKS_HAIKU)
+
+            seen = await _run(NOTE_DEFAULT, (SET_ASIDE, value))
+
+            assert seen["refusal"] is None
+            assert _note_ran(seen) == "claude_sonnet_5_5_vertex"
+            assert seen["note"] is None
+
+        @pytest.mark.parametrize(
+            "levels",
+            [
+                pytest.param(
+                    (
+                        {
+                            "set_by": "acme",
+                            "policy_version": 1,
+                            "models": ["claude_haiku_5_5"],
+                            "reasons": {"claude_haiku_5_5": "cost"},
+                        },
+                    ),
+                    id="root-group",
+                ),
+                pytest.param(
+                    (
+                        {"set_by": "acme", "policy_version": 1},
+                        {
+                            "set_by": "acme/platform",
+                            "policy_version": 2,
+                            "models": ["claude_haiku_5_5"],
+                        },
+                    ),
+                    id="subgroup",
+                ),
+            ],
+        )
+        async def test_a_request_that_names_a_model_ignores_it(self, levels):
+            # The pick is a member of the default pool, so only the request's own pick can tell the note apart.
+            _note_boundary(*levels)
+
+            seen = await _run(
+                _note_pick("claude_sonnet_5_5"), (SET_ASIDE, "claude_haiku_5_5")
+            )
+
+            assert _note_ran(seen) == "claude_sonnet_5_5"
+            assert seen["note"] is None
+
+        async def test_another_feature_gets_no_note(self):
+            _note_boundary(self.BLOCKS_HAIKU)
+
+            seen = await _run(
+                {"provider": "gitlab", "feature_setting": "duo_agent_platform"},
+                (SET_ASIDE, "claude_haiku_5_5"),
+            )
+
+            assert seen["note"] is None
+
+        async def test_no_boundary_gets_no_note(self):
+            seen = await _run(NOTE_DEFAULT, (SET_ASIDE, "claude_haiku_5_5"))
+
+            assert seen["note"] is None
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestNoNote:
+        async def test_a_run_the_boundary_did_not_change(self):
+            _note_boundary(
+                {"set_by": "acme", "policy_version": 1, "models": ["gpt_6_astra"]}
+            )
+
+            seen = await _run(_note_pick("claude_haiku_5_5"))
+
+            assert seen["note"] is None
+
+        async def test_a_refused_run(self):
+            _note_boundary(
+                {"set_by": "acme", "policy_version": 1, "models": ["claude_haiku_5_5"]}
+            )
+
+            seen = await _run(_note_pick("claude_haiku_5_5"))
+
+            assert seen["refusal"] is not None
+            assert seen["note"] is None
+
+        async def test_a_note_that_cannot_be_built_is_left_out_and_changes_nothing(
+            self,
+        ):
+            _note_boundary(
+                {"set_by": "acme", "policy_version": 1, "models": ["gpt_6_astra"]}
+            )
+
+            with (
+                patch(
+                    "duo_workflow_service.interceptors.model_metadata_interceptor.boundary_note",
+                    side_effect=RuntimeError("boom"),
+                ),
+                capture_logs() as cap_logs,
+            ):
+                seen = await _run(_note_pick("claude_haiku_5_5"))
+
+            assert seen["note"] is None
+            assert seen["refusal"] is None
+            assert _note_ran(seen) == "claude_haiku_5_5"
+            assert {
+                "event": "Model boundary note left out",
+                "error": "boom",
+                "log_level": "warning",
+            } in cap_logs
+
+
+RAILS_HAIKU = "claude_haiku_4_5_20251001"
+
+
+RAILS_HAIKU_BEDROCK = "claude_haiku_4_5_20251001_bedrock"
+
+
+RAILS_HAIKU_VERTEX = "claude_haiku_4_5_20251001_vertex"
+
+
+RAILS_BLOCKS_BEDROCK = {
+    "set_by": "acme/platform",
+    "policy_version": 2,
+    "providers": ["Bedrock"],
+}
+
+
+def _rails_boundary(*levels):
+    model_boundary_ctx.set(
+        parse_model_boundary(
+            {
+                "v": 1,
+                "gitlab_hosted_models_allowed": True,
+                "self_hosted_models_allowed": True,
+                "levels": [{"set_by": "acme", "policy_version": 1}, *levels],
+            }
+        )
+    )
+
+
+async def _rails_run(identifier, *extra):
+    metadata = {"provider": "gitlab", "feature_setting": AGENTIC_CHAT}
+    if identifier:
+        metadata["identifier"] = identifier
+    return await _run(metadata, *extra)
+
+
+class TestModelMetadataInterceptorRailsReroute(_RunContext):
+    """The Agentic Chat note after Rails re-routes an administrator's model to another provider of it.
+
+    Rails names the variant that runs and sends the choice it set aside in the set-aside value. The case 1 note shows
+    only when this boundary confirms a provider-only block on that choice, the choice and what runs share a base model,
+    and what runs is allowed. The value decides nothing: it never changes which model runs, the refusal or the note's
+    other cases, and a token a client can hold never has it read.
+    """
+
+    @pytest.fixture(autouse=True)
+    def use_catalog(self):
+        with patch.object(
+            ModelSelectionConfig,
+            "instance",
+            return_value=ModelSelectionConfig(default_models_override={}),
+        ):
+            yield
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestRailsReroute:
+        async def test_names_the_model_and_provider_that_run_and_the_level(self):
+            _rails_boundary(RAILS_BLOCKS_BEDROCK)
+
+            seen = await _rails_run(RAILS_HAIKU, (SET_ASIDE, RAILS_HAIKU_BEDROCK))
+
+            assert seen["refusal"] is None
+            assert seen["ran"] == RAILS_HAIKU
+            _assert_names(
+                seen["note"],
+                "Claude Haiku 4.5",
+                "Anthropic",
+                "acme/platform",
+                "Bedrock",
+            )
+
+        async def test_names_this_instance(self):
+            _rails_boundary({**RAILS_BLOCKS_BEDROCK, "set_by": "instance"})
+
+            seen = await _rails_run(RAILS_HAIKU, (SET_ASIDE, RAILS_HAIKU_BEDROCK))
+
+            _assert_names(
+                seen["note"],
+                "Claude Haiku 4.5",
+                "Anthropic",
+                "This instance",
+                "Bedrock",
+            )
+
+        async def test_a_customers_dot_token_counts(self, monkeypatch):
+            monkeypatch.setenv(
+                "DUO_WORKFLOW_AUTH__OIDC_CUSTOMER_PORTAL_URL",
+                "https://customers.gitlab.com",
+            )
+            _instance_token("https://customers.gitlab.com")
+            _rails_boundary(RAILS_BLOCKS_BEDROCK)
+
+            seen = await _rails_run(RAILS_HAIKU, (SET_ASIDE, RAILS_HAIKU_BEDROCK))
+
+            _assert_names(
+                seen["note"],
+                "Claude Haiku 4.5",
+                "Anthropic",
+                "acme/platform",
+                "Bedrock",
+            )
+
+        async def test_its_own_reroute_wins(self):
+            # Rails named a variant this boundary also blocks, so the Duo Workflow Service moves it and says so itself.
+            _rails_boundary(
+                {
+                    **RAILS_BLOCKS_BEDROCK,
+                    "providers": ["Bedrock", "Gemini Enterprise Agent Platform"],
+                }
+            )
+
+            seen = await _rails_run(
+                RAILS_HAIKU_VERTEX, (SET_ASIDE, RAILS_HAIKU_BEDROCK)
+            )
+
+            assert seen["ran"] == RAILS_HAIKU
+            _assert_names(
+                seen["note"],
+                "Claude Haiku 4.5",
+                "Anthropic",
+                "acme/platform",
+                "Gemini Enterprise Agent Platform",
+            )
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestTheValueDecidesNothing:
+        @pytest.mark.parametrize(
+            ("boundary", "value"),
+            [
+                pytest.param(RAILS_BLOCKS_BEDROCK, "no_such_model", id="unknown"),
+                pytest.param(
+                    RAILS_BLOCKS_BEDROCK, '{"x": "' + "a" * 5000 + '"}', id="malformed"
+                ),
+                pytest.param(RAILS_BLOCKS_BEDROCK, "", id="empty"),
+                pytest.param(
+                    RAILS_BLOCKS_BEDROCK, RAILS_HAIKU, id="the-model-that-runs"
+                ),
+                pytest.param(
+                    RAILS_BLOCKS_BEDROCK,
+                    "claude_opus_5_bedrock",
+                    id="another-base-model",
+                ),
+                pytest.param(
+                    {**RAILS_BLOCKS_BEDROCK, "providers": ["Fireworks"]},
+                    RAILS_HAIKU_BEDROCK,
+                    id="not-blocked",
+                ),
+            ],
+        )
+        async def test_a_value_the_boundary_does_not_back_gives_no_note(
+            self, boundary, value
+        ):
+            _rails_boundary(boundary)
+
+            seen = await _rails_run(RAILS_HAIKU, (SET_ASIDE, value))
+
+            assert seen["refusal"] is None
+            assert seen["ran"] == RAILS_HAIKU
+            assert seen["note"] is None
+
+        async def test_a_family_block_on_the_choice_gives_no_case_1_note(self):
+            # Every variant of the choice is blocked, so Rails could not have re-routed it; the named model is refused.
+            _rails_boundary(
+                {**RAILS_BLOCKS_BEDROCK, "providers": [], "families": ["Claude"]}
+            )
+
+            seen = await _rails_run(RAILS_HAIKU, (SET_ASIDE, RAILS_HAIKU_BEDROCK))
+
+            assert seen["refusal"] is not None
+            assert seen["note"] is None
+
+        async def test_the_value_never_changes_what_runs(self):
+            _rails_boundary(RAILS_BLOCKS_BEDROCK)
+
+            with_value = await _rails_run(RAILS_HAIKU, (SET_ASIDE, RAILS_HAIKU_BEDROCK))
+            model_boundary_note_ctx.set(None)
+            without = await _rails_run(RAILS_HAIKU)
+
+            assert with_value["ran"] == without["ran"] == RAILS_HAIKU
+            assert with_value["refusal"] is None and without["refusal"] is None
+            assert without["note"] is None
+
+        @pytest.mark.parametrize(
+            "issuer",
+            [
+                "gitlab-duo-workflow-service",
+                "gitlab-ai-gateway",
+                "https://evil.example.com",
+            ],
+        )
+        async def test_a_token_a_client_can_hold_is_ignored(self, issuer):
+            _instance_token(issuer)
+            _rails_boundary(RAILS_BLOCKS_BEDROCK)
+
+            seen = await _rails_run(RAILS_HAIKU, (SET_ASIDE, RAILS_HAIKU_BEDROCK))
+
+            assert seen["ran"] == RAILS_HAIKU
+            assert seen["note"] is None
+
+        async def test_no_boundary_gets_no_note(self):
+            seen = await _rails_run(RAILS_HAIKU, (SET_ASIDE, RAILS_HAIKU_BEDROCK))
+
+            assert seen["ran"] == RAILS_HAIKU
+            assert seen["note"] is None
+
+
+SELF_HOSTED_CUSTOMERS_DOT = "https://customers.gitlab.com"
+
+
+SELF_HOSTED_SET_ASIDE = (SET_ASIDE, "self-hosted")
+
+
+SELF_HOSTED_DEFAULT = {"provider": "gitlab", "feature_setting": AGENTIC_CHAT}
+
+
+class TestModelMetadataInterceptorSelfHostedNote(_RunContext):
+    """The fourth Agentic Chat note through ModelMetadataInterceptor.
+
+    Rails' reserved set-aside value for a self-hosted model reaches the note only beside a token no client holds, and
+    never changes what runs.
+    """
+
+    REALM = "self-managed"
+    CUSTOMERS_DOT = SELF_HOSTED_CUSTOMERS_DOT
+
+    @pytest.fixture(autouse=True)
+    def self_hosted_off(self, reset_context):  # pylint: disable=unused-argument
+        model_boundary_ctx.set(
+            parse_model_boundary(
+                {
+                    "v": 1,
+                    "gitlab_hosted_models_allowed": True,
+                    "self_hosted_models_allowed": False,
+                    "levels": [{"set_by": "instance", "policy_version": 2}],
+                }
+            )
+        )
+        config = ModelSelectionConfig(default_models_override={})
+        with patch.object(ModelSelectionConfig, "instance", return_value=config):
+            yield
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestSelfHostedSetAside:
+        @pytest.mark.parametrize("issuer", [GITLAB, SELF_HOSTED_CUSTOMERS_DOT])
+        async def test_a_token_no_client_holds_gets_the_note(self, issuer):
+            _instance_token(issuer, realm="self-managed")
+
+            seen = await _run(SELF_HOSTED_DEFAULT, SELF_HOSTED_SET_ASIDE)
+
+            assert seen["ran"] == "claude_sonnet_5_5_vertex"
+            _assert_names(seen["note"], "Claude Sonnet 5.5", "Self-hosted")
+
+        @pytest.mark.parametrize(
+            "issuer", ["gitlab-duo-workflow-service", "gitlab-ai-gateway"]
+        )
+        async def test_a_dws_issued_token_gets_no_note(self, issuer):
+            _instance_token(issuer, realm="self-managed")
+
+            seen = await _run(SELF_HOSTED_DEFAULT, SELF_HOSTED_SET_ASIDE)
+
+            assert seen["ran"] == "claude_sonnet_5_5_vertex"
+            assert seen["note"] is None
+
+        async def test_the_value_changes_nothing_that_runs(self):
+            with_value = await _run(SELF_HOSTED_DEFAULT, SELF_HOSTED_SET_ASIDE)
+            model_boundary_note_ctx.set(None)
+            without = await _run(SELF_HOSTED_DEFAULT)
+
+            assert with_value["ran"] == without["ran"] == "claude_sonnet_5_5_vertex"
+            assert with_value["refusal"] is None and without["refusal"] is None
+            assert without["note"] is None
 
 
 async def _bound_tags_run(tags, identifier="claude_sonnet_5_5"):
@@ -1362,3 +2099,139 @@ class TestBoundTagModels(_BoundaryContext):
             bound_tag_models(frozenset({"small"}), current_user.get())
 
             assert current_model_metadata_with_size_context.get() is None
+
+
+TAG_LOG_EVENT = "Model boundary re-routed a tag model"
+
+
+def _tag_log_boundary(level):
+    model_boundary_ctx.set(
+        parse_model_boundary(
+            {
+                "v": 1,
+                "gitlab_hosted_models_allowed": True,
+                "self_hosted_models_allowed": True,
+                "levels": [level],
+            }
+        )
+    )
+
+
+async def _tag_log_run(identifier, tags=frozenset({"small", "large"})):
+    with capture_logs() as logs:
+        seen = await _run(
+            {
+                "provider": "gitlab",
+                "identifier": identifier,
+                "feature_setting": AGENTIC_CHAT,
+            },
+            tags=tags,
+        )
+    return seen, [entry for entry in logs if entry["event"] == TAG_LOG_EVENT]
+
+
+class TestModelMetadataInterceptorTagRerouteLog(_RunContext):
+    """The log line for a tag model the boundary moves to another provider, which the note does not show.
+
+    The note and the response name the default model only, so this line is the record of a tag model's re-route. It
+    holds the server's own names and nothing from the request.
+    """
+
+    @pytest.fixture(autouse=True)
+    def use_catalog(self):
+        with patch.object(
+            ModelSelectionConfig,
+            "instance",
+            return_value=ModelSelectionConfig(default_models_override={}),
+        ):
+            yield
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.asyncio
+    class TestTagModelRerouteLog:
+        async def test_logs_each_tag_model_moved_to_another_provider_once_with_five_fields(
+            self,
+        ):
+            # Agentic Chat's small and large tag models are both on Vertex; the pick runs as named.
+            _tag_log_boundary(
+                {
+                    "set_by": "acme/platform",
+                    "policy_version": 4,
+                    "providers": ["Gemini Enterprise Agent Platform"],
+                }
+            )
+
+            seen, lines = await _tag_log_run("claude_haiku_5_5")
+
+            assert {
+                tag: metadata.llm_definition.gitlab_identifier
+                for tag, metadata in seen["by_tag"].by_tag.items()
+            } == {"small": "claude_haiku_4_5_20251001", "large": "claude_sonnet_5_5"}
+            assert lines == [
+                {
+                    "event": TAG_LOG_EVENT,
+                    "log_level": "info",
+                    "requested_model": "claude_haiku_4_5_20251001_vertex",
+                    "served_model": "claude_haiku_4_5_20251001",
+                    "provider": "Anthropic",
+                    "set_by": "acme/platform",
+                    "policy_version": 4,
+                },
+                {
+                    "event": TAG_LOG_EVENT,
+                    "log_level": "info",
+                    "requested_model": "claude_sonnet_5_5_vertex",
+                    "served_model": "claude_sonnet_5_5",
+                    "provider": "Anthropic",
+                    "set_by": "acme/platform",
+                    "policy_version": 4,
+                },
+            ]
+
+        async def test_moves_only_the_tags_the_flow_uses(self):
+            _tag_log_boundary(
+                {
+                    "set_by": "acme/platform",
+                    "policy_version": 4,
+                    "providers": ["Gemini Enterprise Agent Platform"],
+                }
+            )
+
+            seen, lines = await _tag_log_run("claude_haiku_5_5", frozenset({"large"}))
+
+            assert {
+                tag: metadata.llm_definition.gitlab_identifier
+                for tag, metadata in seen["by_tag"].by_tag.items()
+            } == {
+                "small": "claude_haiku_4_5_20251001_vertex",
+                "large": "claude_sonnet_5_5",
+            }
+            assert [line["served_model"] for line in lines] == ["claude_sonnet_5_5"]
+
+        async def test_logs_nothing_when_nothing_is_moved(self):
+            _tag_log_boundary(
+                {"set_by": "acme", "policy_version": 1, "providers": ["Fireworks"]}
+            )
+
+            _, lines = await _tag_log_run("claude_haiku_5_5")
+
+            assert not lines
+
+        async def test_logs_nothing_for_the_default_model_whose_reroute_the_note_reports(
+            self,
+        ):
+            _tag_log_boundary(
+                {"set_by": "acme", "policy_version": 1, "providers": ["Bedrock"]}
+            )
+
+            seen, lines = await _tag_log_run("claude_haiku_4_5_20251001_bedrock")
+
+            assert not lines
+            assert (
+                seen["reroute"].requested_model == "claude_haiku_4_5_20251001_bedrock"
+            )
+
+        async def test_logs_nothing_without_a_boundary(self):
+            _, lines = await _tag_log_run("claude_haiku_5_5")
+
+            assert not lines

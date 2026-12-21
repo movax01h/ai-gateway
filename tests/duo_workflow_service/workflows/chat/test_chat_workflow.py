@@ -53,6 +53,7 @@ from duo_workflow_service.errors.typing import (
     ToolApprovalUnavailableError,
 )
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
+from duo_workflow_service.model_routing import RoutingOutcome
 from duo_workflow_service.policies.tool_call_policy import ALLOW, ToolCallVerdict
 from duo_workflow_service.tools.toolset import Toolset
 from duo_workflow_service.workflows.abstract_workflow import (
@@ -61,6 +62,7 @@ from duo_workflow_service.workflows.abstract_workflow import (
 )
 from duo_workflow_service.workflows.chat.commands import (
     CHAT_COMMAND_CATEGORY,
+    ForcedToolCall,
     forced_tool_call_message_id,
 )
 from duo_workflow_service.workflows.chat.workflow import (
@@ -70,6 +72,7 @@ from duo_workflow_service.workflows.chat.workflow import (
     CHAT_READ_ONLY_TOOLS,
     CHAT_SESSION_CONTEXT_TOOLS,
     CHAT_UTILITY_TOOLS,
+    MODEL_BOUNDARY_NOTE_SUB_TYPE,
     NATIVE_TOOLS_REPLACED_BY_MCP_SERVER_TOOLS,
     RUN_COMMAND_TOOLS,
     TOOL_CALL_LIMIT_REACHED_REPLY,
@@ -87,6 +90,7 @@ from lib.context.approval_sources import (
     init_approval_sources,
     record_approval_source,
 )
+from lib.context.model import model_boundary_note_ctx
 from lib.events import GLReportingEventContext
 from lib.feature_flags import (
     FeatureFlag,
@@ -4986,3 +4990,172 @@ def test_chat_partial_web_search_toggle_off_still_reaches_the_prompt(
         kwargs["web_search_enabled"],
         kwargs["web_search_allowed_for_group"],
     ) == (False, True)
+
+
+CHAT_NOTE_NOTE = (
+    "Answered by Claude Haiku 4.5 on Anthropic. acme/platform doesn't allow Bedrock."
+)
+
+
+CHAT_NOTE_EXISTING_CHECKPOINT = {"threadTs": "1970-01-01T00:00:00.000000+00:00"}
+
+
+def _chat_note_notes(entries):
+    return [
+        e for e in entries if e.get("message_sub_type") == MODEL_BOUNDARY_NOTE_SUB_TYPE
+    ]
+
+
+def _chat_note_assert_note_entry(entry):
+    assert entry["message_type"] == MessageTypeEnum.AGENT
+    assert entry["status"] == ToolStatus.SUCCESS
+    assert entry["content"] == CHAT_NOTE_NOTE
+    assert entry["message_id"].startswith("model-boundary-note-")
+
+
+def _chat_note_history_text(history):
+    return " ".join(str(m.content) for messages in history.values() for m in messages)
+
+
+class TestChatWorkflowModelBoundaryNote:
+    """The Agentic Chat note in the chat log: one agent entry, before the answer, in the UI chat log only.
+
+    ModelMetadataInterceptor decides the sentence (``TestModelMetadataInterceptorNote``). The chat workflow writes
+    it as its own entry on a new and a continued turn, never as a failed agent message, and never into the conversation
+    the model sees.
+    """
+
+    @pytest.fixture(autouse=True)
+    def note(self, request):
+        token = model_boundary_note_ctx.set(getattr(request, "param", CHAT_NOTE_NOTE))
+        yield
+        model_boundary_note_ctx.reset(token)
+
+    @pytest.fixture(name="workflow")
+    def workflow_fixture(self, workflow_with_project):
+        workflow_with_project._additional_context = None
+        return workflow_with_project
+
+    @pytest.mark.asyncio
+    async def test_a_new_turn_writes_the_note_after_the_question(self, workflow):
+        state = await workflow.get_graph_input(
+            "hi", WorkflowStatusEventEnum.START, None
+        )
+
+        entries = state["ui_chat_log"]
+        assert [e["message_type"] for e in entries] == [
+            MessageTypeEnum.USER,
+            MessageTypeEnum.AGENT,
+        ]
+        (entry,) = _chat_note_notes(entries)
+        _chat_note_assert_note_entry(entry)
+        assert CHAT_NOTE_NOTE not in _chat_note_history_text(
+            state["conversation_history"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_continued_turn_says_so_again(self, workflow):
+        command = await workflow.get_graph_input(
+            "and again", WorkflowStatusEventEnum.RESUME, CHAT_NOTE_EXISTING_CHECKPOINT
+        )
+
+        entries = command.update["ui_chat_log"]
+        assert entries[0]["message_type"] == MessageTypeEnum.USER
+        (entry,) = _chat_note_notes(entries)
+        _chat_note_assert_note_entry(entry)
+        assert entry["parent_ts"] == CHAT_NOTE_EXISTING_CHECKPOINT["threadTs"]
+        assert CHAT_NOTE_NOTE not in _chat_note_history_text(
+            command.update["conversation_history"]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "approval",
+        [
+            pytest.param(
+                contract_pb2.Approval(approval=contract_pb2.Approval.Approved()),
+                id="approval",
+            ),
+            pytest.param(
+                contract_pb2.Approval(
+                    rejection=contract_pb2.Approval.Rejected(message="not that one")
+                ),
+                id="rejection",
+            ),
+        ],
+    )
+    async def test_a_tool_decision_writes_no_second_note(self, workflow, approval):
+        """An approve or reject carries on the answer the note already headed."""
+        workflow._approval = approval
+        workflow._record_approved_tool_sources = Mock()
+
+        command = await workflow.get_graph_input(
+            "", WorkflowStatusEventEnum.RESUME, CHAT_NOTE_EXISTING_CHECKPOINT
+        )
+
+        assert _chat_note_notes(command.update.get("ui_chat_log", [])) == []
+
+    @pytest.mark.asyncio
+    async def test_a_reconnect_writes_no_second_note(self, workflow):
+        """A retry with no new message carries on the answer the note already headed."""
+        command = await workflow.get_graph_input(
+            "", WorkflowStatusEventEnum.RETRY, CHAT_NOTE_EXISTING_CHECKPOINT
+        )
+
+        assert _chat_note_notes(command.update.get("ui_chat_log", [])) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("note", [None], indirect=True)
+    async def test_a_run_the_boundary_did_not_change_writes_none(self, workflow):
+        state = await workflow.get_graph_input(
+            "hi", WorkflowStatusEventEnum.START, None
+        )
+        command = await workflow.get_graph_input(
+            "and again", WorkflowStatusEventEnum.RESUME, CHAT_NOTE_EXISTING_CHECKPOINT
+        )
+
+        assert _chat_note_notes(state["ui_chat_log"]) == []
+        assert _chat_note_notes(command.update["ui_chat_log"]) == []
+
+    @pytest.mark.asyncio
+    async def test_a_forced_tool_call_writes_no_note(self, workflow):
+        """The turn ends with the tool call the client chose, so no model answers it."""
+        workflow._forced_tool_call = ForcedToolCall(
+            name="start_flow", args={"flow": {"name": "a flow"}}
+        )
+
+        state = await workflow.get_graph_input(
+            "hi", WorkflowStatusEventEnum.START, None
+        )
+
+        assert _chat_note_notes(state["ui_chat_log"]) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("outcome", "notes"),
+        [
+            pytest.param(RoutingOutcome.ROUTED, 0, id="routed"),
+            pytest.param(RoutingOutcome.FALLBACK_DEFAULT, 1, id="kept-the-default"),
+        ],
+    )
+    async def test_routing_that_replaces_the_default_drops_the_note(
+        self, workflow, outcome, notes
+    ):
+        """The note names the default the boundary settled on, so a routed model must not be headed by it."""
+        workflow._internal_event_client = MagicMock()
+        with (
+            patch(
+                "duo_workflow_service.workflows.abstract_workflow.route_default_model",
+                new=AsyncMock(return_value=MagicMock(outcome=outcome)),
+            ),
+            patch(
+                "duo_workflow_service.workflows.abstract_workflow.track_routing_decision"
+            ),
+        ):
+            await workflow._route_default_model("hi", WorkflowStatusEventEnum.START)
+        state = await workflow.get_graph_input(
+            "hi", WorkflowStatusEventEnum.START, None
+        )
+
+        assert len(_chat_note_notes(state["ui_chat_log"])) == notes
+        assert workflow.routing_replaced_default is (outcome == RoutingOutcome.ROUTED)

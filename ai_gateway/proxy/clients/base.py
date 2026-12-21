@@ -28,7 +28,10 @@ from ai_gateway.model_selection import (
     ensure_paid_credits_model_access,
     normalize_model_name,
 )
-from ai_gateway.model_selection.boundary import check_proxy_model
+from ai_gateway.model_selection.boundary import (
+    check_proxy_model,
+    record_served_definition,
+)
 from ai_gateway.proxy.clients.caller_identity import resolve_caller_identity
 from ai_gateway.vendor.langchain_litellm.litellm import _create_usage_metadata
 from lib.billing_events import BillingEvent
@@ -158,6 +161,20 @@ def enforce_model_boundary(route_provider: str, model_name: Any) -> None:
         # written as JSON at all, and a lone surrogate can't be encoded, so the refusal names it this way.
         requested = UNNAMED_MODEL
     check_proxy_model(definition, requested)
+
+
+def record_proxy_model(model: "ProxyModel") -> None:
+    """Record what a ``/v1/proxy/*`` request runs, for the response to say: the entry the boundary checked its name
+    against. A name with no single catalog entry gets no headers.
+
+    The routes call this once every check has passed and before the proxy client runs, so the record doesn't depend on
+    which client the container provides.
+    """
+    if model_boundary_ctx.get() is None:
+        return
+    record_served_definition(
+        resolve_catalog_definition(model.upstream_service, model.model_name)
+    )
 
 
 def enforce_model_allowlist(request: fastapi.Request, model_name: str) -> None:

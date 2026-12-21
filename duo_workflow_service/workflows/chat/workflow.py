@@ -87,6 +87,7 @@ from duo_workflow_service.workflows.chat.commands import (
 )
 from duo_workflow_service.workflows.type_definitions import AdditionalContext
 from lib.context import record_approval_policy_ref, record_approval_source
+from lib.context.model import model_boundary_note_ctx
 from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag, is_feature_enabled
 from lib.internal_events.client import InternalEventsClient
@@ -96,6 +97,9 @@ from lib.mcp_server_tools.context import get_enabled_mcp_server_tools
 logger = get_logger("chat.workflow")
 
 _INPUTS_PREFIX = "context:inputs."
+
+# The chat log entry that says what ran and why when the model boundary changed it.
+MODEL_BOUNDARY_NOTE_SUB_TYPE = "model_boundary_note"
 
 
 def _resolve_additional_context_vars(
@@ -822,6 +826,7 @@ class Workflow(AbstractWorkflow):
             ui_chat_log.append(initial_ui_chat_log)
         if rejection:
             ui_chat_log.append(self._attachments_rejected_log(rejection, None))
+        ui_chat_log.extend(self._model_boundary_note_log(None))
 
         return ChatWorkflowState(
             plan={"steps": []},
@@ -997,6 +1002,14 @@ class Workflow(AbstractWorkflow):
                         state_update.get("ui_chat_log", []) + discarded_log
                     )
 
+                # Only a new user turn gets the note: a decision or a reconnect carries on the answer it already headed.
+                if "conversation_history" in state_update and (
+                    note_log := self._model_boundary_note_log(checkpoint_tuple)
+                ):
+                    state_update["ui_chat_log"] = (
+                        state_update.get("ui_chat_log", []) + note_log
+                    )
+
                 return Command(goto=next_step, update=state_update)
 
     @staticmethod
@@ -1084,6 +1097,32 @@ class Workflow(AbstractWorkflow):
             additional_context=None,
             parent_ts=self._turn_parent_ts(checkpoint_tuple),
         )
+
+    def _model_boundary_note_log(
+        self, checkpoint_tuple: Optional[GitLabCheckpoint]
+    ) -> list[UiChatLog]:
+        """The note that says what ran and why, when the model boundary changed what ran for this call.
+
+        It is in the chat log only, never in the conversation the model sees, and it comes before the answer.
+        """
+        note = model_boundary_note_ctx.get()
+        # A forced tool call ends the turn without the agent, so no model answers it.
+        if not note or self._forced_tool_call:
+            return []
+        return [
+            UiChatLog(
+                message_type=MessageTypeEnum.AGENT,
+                message_sub_type=MODEL_BOUNDARY_NOTE_SUB_TYPE,
+                content=note,
+                message_id=f"model-boundary-note-{uuid4()!s}",
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                status=ToolStatus.SUCCESS,
+                correlation_id=None,
+                tool_info=None,
+                additional_context=None,
+                parent_ts=self._turn_parent_ts(checkpoint_tuple),
+            )
+        ]
 
     def _turn_parent_ts(
         self, checkpoint_tuple: Optional[GitLabCheckpoint]

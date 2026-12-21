@@ -19,6 +19,7 @@ from ai_gateway.async_dependency_resolver import (
 )
 from ai_gateway.models.base import KindModelProvider
 from ai_gateway.proxy.clients import AnthropicProxyModelFactory, ProxyClient
+from ai_gateway.proxy.clients.base import record_proxy_model
 from lib.events import FeatureQualifiedNameStatic
 from lib.internal_events import InternalEventsClient
 from lib.usage_quota import UsageQuotaEvent
@@ -61,6 +62,7 @@ async def anthropic(
             category=__name__,
         )
 
+        record_proxy_model(model)
         return await proxy_client.proxy(request, model)
 
     return await _do_request(request)

@@ -95,7 +95,10 @@ from ai_gateway.model_selection import (
     ensure_paid_credits_model_access,
     ensure_restricted_model_access,
 )
-from ai_gateway.model_selection.boundary import check_model_metadata
+from ai_gateway.model_selection.boundary import (
+    check_model_metadata,
+    record_served_model,
+)
 from ai_gateway.model_selection.model_selection_config import fallback_models
 from ai_gateway.model_selection.models import (
     BaseModelParams,
@@ -1119,6 +1122,7 @@ class Prompt(RunnableBinding[Any, BaseMessage]):
             binds_web_search=binds_web_search,
             **kwargs,
         )  # type: ignore[call-arg]
+        record_served_model(model_metadata)
 
     def _chain_cache_control_injection_points_converter(
         self,

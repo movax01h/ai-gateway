@@ -2305,6 +2305,23 @@ class TestEnvModelReleases:
             for r in cap_logs
         )
 
+    def test_a_release_named_the_reserved_set_aside_value_is_rejected(self):
+        current_feature_flag_context.set({"ai_model_release"})
+
+        with structlog.testing.capture_logs() as cap_logs:
+            config = self._make_config(
+                _env_model_payload(gitlab_identifier="self-hosted")
+            )
+
+        assert "self-hosted" not in config.get_resolved_llm_definitions()
+        with pytest.raises(ValueError):
+            config.get_model("self-hosted")
+        assert [
+            (r["gitlab_identifier"], r["validation_errors"][0]["loc"])
+            for r in cap_logs
+            if r.get("log_level") == "error"
+        ] == [("self-hosted", "litellm.gitlab_identifier")]
+
     def test_attachment_for_unknown_feature_setting_is_skipped(self):
         """An attachment naming a feature_setting absent from the base unit-primitive map is ignored."""
         payload = _env_model_payload(feature_setting="nonexistent_feature")

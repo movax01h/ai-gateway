@@ -63,6 +63,7 @@ from lib.context.model import (
     restricted_access_ctx,
 )
 from lib.feature_flags import FeatureFlag, is_feature_enabled
+from lib.jwt.model_boundary import MODEL_BOUNDARY_SET_ASIDE_SELF_HOSTED
 
 log = structlog.stdlib.get_logger(__name__)
 
@@ -210,6 +211,17 @@ class BaseLLMDefinition(BaseModel):
     # Reasoning effort levels a user may pick for this model, in ascending order.
     # Empty means the picker offers no effort choice for it.
     effort_levels: list[EffortLevel] = Field(default_factory=list)
+
+    # The boundary note reads the set-aside value as a catalog ref unless it is the reserved one, so no model, including
+    # a release injected at runtime, may be named that.
+    @field_validator("gitlab_identifier")
+    @classmethod
+    def _not_the_reserved_set_aside_value(cls, identifier: str) -> str:
+        if identifier == MODEL_BOUNDARY_SET_ASIDE_SELF_HOSTED:
+            raise ValueError(
+                f"gitlab_identifier {identifier!r} is reserved for the model boundary's self-hosted set-aside value"
+            )
+        return identifier
 
     @field_validator("effort_levels")
     @classmethod

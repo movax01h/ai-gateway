@@ -18,6 +18,7 @@ from ai_gateway.async_dependency_resolver import (
     get_proxy_client,
 )
 from ai_gateway.proxy.clients import OpenAIProxyModelFactory, ProxyClient
+from ai_gateway.proxy.clients.base import record_proxy_model
 from lib.events import FeatureQualifiedNameStatic
 from lib.internal_events import InternalEventsClient
 from lib.usage_quota import UsageQuotaEvent
@@ -60,6 +61,7 @@ async def openai(
             category=__name__,
         )
 
+        record_proxy_model(model)
         return await proxy_client.proxy(request, model)
 
     return await _do_request(request)

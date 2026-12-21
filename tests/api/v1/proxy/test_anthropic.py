@@ -1,8 +1,20 @@
+from typing import Any
 from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from gitlab_cloud_connector import CloudConnectorUser, GitLabUnitPrimitive, UserClaims
+from starlette.middleware import Middleware
+from starlette_context.middleware import RawContextMiddleware
 
+from ai.apps.aigw.server import setup_custom_exception_handlers
+from ai_gateway.api.middleware import (
+    AccessLogMiddleware,
+    InternalEventMiddleware,
+    MiddlewareAuthentication,
+)
+from ai_gateway.api.middleware.model_config import ModelConfigMiddleware
 from ai_gateway.api.v1.proxy.request import (
     EXTENDED_FEATURE_CATEGORIES_FOR_PROXY_ENDPOINTS,
 )
@@ -10,6 +22,7 @@ from ai_gateway.proxy.clients import ProxyModel
 from lib.billing_events.client import BillingEvent
 from lib.jwt.model_boundary import (
     MODEL_BOUNDARY_APPLIED_HEADER,
+    MODEL_BOUNDARY_CLAIM,
     MODEL_BOUNDARY_HEADER,
 )
 from tests.api.v1.proxy.conftest import (
@@ -356,6 +369,126 @@ class TestUsageQuotaWithModelName:
             assert model_metadata.name == model_name
 
 
+COM_PROXY_HEADERS = (
+    "x-gitlab-model",
+    "x-gitlab-model-provider",
+    "x-gitlab-policy-version",
+)
+
+
+COM_PROXY_BOUNDARY = {
+    "v": 1,
+    "gitlab_hosted_models_allowed": True,
+    "self_hosted_models_allowed": True,
+    "levels": [
+        {
+            "set_by": "acme",
+            "policy_version": 3776,
+            "countries": ["CN"],
+            "models": ["claude_opus_5"],
+            "reasons": {"claude_opus_5": "cost"},
+        }
+    ],
+}
+
+
+def _com_proxy_post(client, proxy_headers, unit_primitive, model="claude-sonnet-4-6"):
+    return client.post(
+        "/proxy/anthropic/v1/messages",
+        headers={
+            **proxy_headers,
+            "X-Gitlab-Unit-Primitive": unit_primitive.value,
+            "X-Gitlab-Realm": "saas",
+        },
+        json={
+            "model": model,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+
+
+def _com_proxy_ran(response) -> dict[str, list[str]]:
+    return {name: response.headers.get_list(name) for name in COM_PROXY_HEADERS}
+
+
+class TestComProxyBoundaryHeaders:
+    """What ran, on ``/v1/proxy/*`` on GitLab.com, through the app, the real proxy router and the real catalog.
+
+    The token is the one the gateway mints for a .com client: issuer ``gitlab-ai-gateway``, realm ``saas``, and the boundary
+    in its ``gitlab_model_boundary`` claim.
+    """
+
+    @pytest.fixture(autouse=True)
+    def anthropic_key(self, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+    @pytest.fixture(name="test_client", scope="class")
+    def test_client_fixture(self, fast_api_router, stub_auth_provider):
+        app = FastAPI(
+            middleware=[
+                Middleware(RawContextMiddleware),
+                Middleware(AccessLogMiddleware, skip_endpoints=[]),
+                MiddlewareAuthentication(stub_auth_provider, False, None),
+                Middleware(
+                    InternalEventMiddleware, skip_endpoints=[], environment="test"
+                ),
+                Middleware(ModelConfigMiddleware),
+            ]
+        )
+        setup_custom_exception_handlers(app)
+        app.include_router(fast_api_router)
+        return TestClient(app)
+
+    @pytest.fixture(name="claims_extra")
+    def claims_extra_fixture(self) -> dict[str, Any]:
+        return {MODEL_BOUNDARY_CLAIM: COM_PROXY_BOUNDARY}
+
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self, claims_extra):
+        return CloudConnectorUser(
+            authenticated=True,
+            claims=UserClaims(
+                scopes=EXTENDED_FEATURE_CATEGORIES_FOR_PROXY_ENDPOINTS.keys(),
+                gitlab_realm="saas",
+                issuer="gitlab-ai-gateway",
+                extra={
+                    "gitlab_project_id": "1",
+                    "gitlab_namespace_id": "1",
+                    "gitlab_root_namespace_id": "1",
+                    **claims_extra,
+                },
+            ),
+        )
+
+    @pytest.mark.usefixtures("mock_track_internal_event", "mock_send_billing_event")
+    class TestComProxyWithMockedModelResponses:
+        """The proxy client is the mock that never reaches an upstream."""
+
+        @pytest.fixture(name="config_values")
+        def config_values_fixture(self):
+            return {"mock_model_responses": True}
+
+        def test_a_refusal_names_nothing(
+            self, mock_client, proxy_headers, unit_primitive
+        ):
+            response = _com_proxy_post(
+                mock_client, proxy_headers, unit_primitive, "claude-opus-5"
+            )
+
+            assert response.status_code == 403
+            assert _com_proxy_ran(response) == {name: [] for name in COM_PROXY_HEADERS}
+
+        @pytest.mark.parametrize("claims_extra", [{}])
+        def test_no_boundary_names_nothing(
+            self, mock_client, proxy_headers, unit_primitive
+        ):
+            response = _com_proxy_post(mock_client, proxy_headers, unit_primitive)
+
+            assert response.status_code == 200
+            assert _com_proxy_ran(response) == {name: [] for name in COM_PROXY_HEADERS}
+
+
 class TestSelfManagedProxyBoundaryRoutes(SelfManagedProxyApp):
     """The model boundary on ``/v1/proxy/*`` for a self-managed instance, through the app and the real proxy router.
 
@@ -504,6 +637,108 @@ class TestSelfManagedProxyBoundaryRoutes(SelfManagedProxyApp):
             ]
             assert without.status_code == 200
             assert without.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == []
+
+
+SM_HEADERS_HEADERS = (
+    "x-gitlab-model",
+    "x-gitlab-model-provider",
+    "x-gitlab-policy-version",
+)
+
+
+def _sm_headers_post(client, headers: dict[str, str], model: str):
+    return client.post(
+        "/proxy/anthropic/v1/messages",
+        headers=headers,
+        json={
+            "model": model,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+
+
+def _sm_headers_ran(response) -> dict[str, list[str]]:
+    return {name: response.headers.get_list(name) for name in SM_HEADERS_HEADERS}
+
+
+class TestSelfManagedProxyServedHeaders(SelfManagedProxyApp):
+    """What ran, on ``/v1/proxy/*`` for a self-managed instance, through the app and the real proxy router.
+
+    The token is shaped like the one Rails gets from CustomersDot (issuer CustomersDot, realm ``self-managed``, a
+    ``gitlab_instance_uid``), with the boundary in ``x-gitlab-model-boundary`` beside it, and the router's pinned instance
+    check is not patched. An end-to-end check against an instance that self-signs its tokens can't reach this path, so these tests
+    are the proof of the three headers on it. The upstream HTTP client is mocked, so nothing leaves the process.
+    """
+
+    @pytest.fixture(name="auth_user")
+    def auth_user_fixture(self):
+        return CloudConnectorUser(
+            authenticated=True,
+            claims=UserClaims(
+                scopes=EXTENDED_FEATURE_CATEGORIES_FOR_PROXY_ENDPOINTS.keys(),
+                gitlab_realm="self-managed",
+                gitlab_instance_uid=SM_PROXY_INSTANCE_UID,
+                issuer=SM_PROXY_CUSTOMERS_DOT,
+                extra={},
+            ),
+        )
+
+    @pytest.fixture(name="proxy_upstream_response")
+    def proxy_upstream_response_fixture(self) -> dict:
+        return SM_PROXY_ANTHROPIC_MESSAGE
+
+    @pytest.mark.usefixtures(
+        "mock_proxy_async_client",
+        "mock_track_internal_event",
+        "mock_send_billing_event",
+    )
+    class TestSelfManagedProxyBoundaryHeaders:
+        def test_self_managed_proxy_boundary_says_what_ran(self, mock_client, headers):
+            response = _sm_headers_post(mock_client, headers, "claude-sonnet-4-6")
+
+            assert response.status_code == 200
+            assert _sm_headers_ran(response) == {
+                "x-gitlab-model": ["claude_sonnet_4_6"],
+                "x-gitlab-model-provider": ["Anthropic"],
+                "x-gitlab-policy-version": ["11,7"],
+            }
+
+        def test_self_managed_proxy_boundary_refusal_says_nothing_ran(
+            self, mock_client, headers
+        ):
+            response = _sm_headers_post(mock_client, headers, "claude-opus-5")
+
+            assert response.status_code == 403
+            assert response.json()["rule"] == "boundary.model"
+            assert _sm_headers_ran(response) == {
+                name: [] for name in SM_HEADERS_HEADERS
+            }
+
+        def test_self_managed_proxy_boundary_without_a_boundary_sends_no_headers(
+            self, mock_client, headers
+        ):
+            headers = {k: v for k, v in headers.items() if k != MODEL_BOUNDARY_HEADER}
+
+            response = _sm_headers_post(mock_client, headers, "claude-sonnet-4-6")
+
+            assert response.status_code == 200
+            assert _sm_headers_ran(response) == {
+                name: [] for name in SM_HEADERS_HEADERS
+            }
+
+        def test_self_managed_proxy_boundary_keeps_the_instance_uid_check(
+            self, mock_client, headers
+        ):
+            headers = {**headers, "X-Gitlab-Instance-Id": "another-instance"}
+
+            response = _sm_headers_post(mock_client, headers, "claude-sonnet-4-6")
+
+            assert response.status_code == 403
+            assert response.json() == {"detail": "Gitlab instance uid mismatch"}
+            assert _sm_headers_ran(response) == {
+                name: [] for name in SM_HEADERS_HEADERS
+            }
 
 
 @pytest.mark.usefixtures(

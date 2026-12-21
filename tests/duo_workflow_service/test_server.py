@@ -187,7 +187,11 @@ from lib.context.model import (
     current_model_metadata_context,
     current_model_metadata_with_size_context,
     get_model_metadata,
+    model_boundary_ctx,
+    model_boundary_default_swap_ctx,
+    model_boundary_note_ctx,
     model_boundary_refusal_ctx,
+    model_boundary_reroute_ctx,
     paid_credit_models_allowed_ctx,
     restricted_access_ctx,
     stream_token_expires_at_ctx,
@@ -205,6 +209,7 @@ from lib.internal_events.event_enum import (
     EventPropertyEnum,
 )
 from lib.usage_quota.client import SKIP_USAGE_CUTOFF_CLAIM
+from tests.model_selection.reroute_target import first_other_variant
 
 # Real RSA key pair, used only by tests that exercise the actual Cloud Connector
 # encode/decode path instead of stubbing claims. Same pair as tests/api/v1/test_v1_code.py.
@@ -11447,12 +11452,16 @@ class TestServerModelBoundary:
             resolve_flow.assert_not_called()
 
         @staticmethod
-        async def _end_with(resolve_flow, context, last_error):
+        async def _end_with(
+            resolve_flow, context, last_error, graph_ended=True, routed=False
+        ):
             workflow = MagicMock()
             workflow.run = AsyncMock()
             workflow.cleanup = AsyncMock()
             workflow.successful_execution.return_value = False
             workflow.last_error = last_error
+            workflow.graph_ended = graph_ended
+            workflow.routing_replaced_default = routed
             workflow.get_from_outbox = AsyncMock(
                 return_value=OutboxSignal.NO_MORE_OUTBOUND_REQUESTS
             )
@@ -11510,8 +11519,108 @@ class TestServerModelBoundary:
                 }
             ]
 
+        SERVED = [("x-gitlab-model", "claude_haiku_5_5")]
+
+        @pytest.mark.parametrize(
+            ("last_error", "graph_ended", "trailers"),
+            [
+                pytest.param(None, True, tuple(SERVED), id="ran"),
+                pytest.param(
+                    SERVER_BOUNDARY_REFUSAL, True, (), id="refused-during-the-run"
+                ),
+                pytest.param(
+                    asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED),
+                    True,
+                    (),
+                    id="token-expired",
+                ),
+                pytest.param(
+                    WorkflowTokenRejectedError(
+                        "Workflow token is not authorized for the requested workflow"
+                    ),
+                    True,
+                    (),
+                    id="token-rejected-during-the-run",
+                ),
+                pytest.param(
+                    WorkflowAlreadyFinishedException("Workflow already finished"),
+                    False,
+                    (),
+                    id="already-finished",
+                ),
+                pytest.param(
+                    SessionAlreadyStopped(WorkflowStatusEventEnum.RETRY, {}),
+                    False,
+                    (),
+                    id="already-stopped",
+                ),
+            ],
+        )
+        async def test_a_run_that_ran_no_model_or_ended_refused_withdraws_what_ran(
+            self, resolve_flow, context, last_error, graph_ended, trailers
+        ):
+            with patch(
+                "duo_workflow_service.server._served_model_metadata",
+                return_value=self.SERVED,
+            ):
+                await self._end_with(resolve_flow, context, last_error, graph_ended)
+
+            assert context.set_trailing_metadata.call_args.args[0] == trailers
+
+        @pytest.mark.parametrize(
+            ("routed", "trailers"),
+            [
+                pytest.param(False, tuple(SERVED), id="kept-the-default"),
+                pytest.param(True, (), id="routing-replaced-the-default"),
+            ],
+        )
+        async def test_a_run_whose_default_routing_replaced_withdraws_what_ran(
+            self, resolve_flow, context, routed, trailers
+        ):
+            # The trailers name the default settled before routing, so a routed run would name a model that didn't run.
+            with patch(
+                "duo_workflow_service.server._served_model_metadata",
+                return_value=self.SERVED,
+            ):
+                await self._end_with(resolve_flow, context, None, routed=routed)
+
+            assert context.set_trailing_metadata.call_args.args[0] == trailers
+
+        async def test_a_token_expiry_cancel_withdraws_what_ran(
+            self, resolve_flow, context
+        ):
+            # The expiry cancel reaches the handler as the task's own cancellation, with no refusal in last_error.
+            workflow = MagicMock()
+            workflow.run = AsyncMock(
+                side_effect=asyncio.CancelledError(AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED)
+            )
+            workflow.cleanup = AsyncMock()
+            workflow.last_error = None
+            workflow.graph_ended = True
+            workflow.routing_replaced_default = False
+            workflow.get_from_outbox = AsyncMock(
+                return_value=OutboxSignal.NO_MORE_OUTBOUND_REQUESTS
+            )
+            resolve_flow.return_value = ResolvedFlow(
+                factory=MagicMock(return_value=workflow)
+            )
+
+            with (
+                patch(
+                    "duo_workflow_service.server._served_model_metadata",
+                    return_value=self.SERVED,
+                ),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                await _server_boundary_execute(context)
+
+            assert context.set_trailing_metadata.call_args.args[0] == ()
+
 
 HEADER_GITLAB = "https://gitlab.example.com"
+
+
+HEADER_CUSTOMERS_DOT = "https://customers.gitlab.com"
 
 
 HEADER_CHAT = "duo_agent_platform_agentic_chat"
@@ -11527,6 +11636,15 @@ HEADER_ENV = {
 HEADER_ACME = {"set_by": "acme", "policy_version": 7}
 
 
+def _header_ran(versions):
+    """What runs, sent in the trailers when the run is allowed."""
+    return (
+        ("x-gitlab-model", "claude_haiku_5_5"),
+        ("x-gitlab-model-provider", "Anthropic"),
+        ("x-gitlab-policy-version", versions),
+    )
+
+
 def _header_claim(*levels):
     return {
         "v": 1,
@@ -11534,6 +11652,10 @@ def _header_claim(*levels):
         "self_hosted_models_allowed": True,
         "levels": list(levels),
     }
+
+
+def _header_header(claim):
+    return json.dumps({"gitlab_model_boundary": claim}, separators=(",", ":"))
 
 
 def _header_user(issuer, extra=None):
@@ -11549,6 +11671,15 @@ def _header_user(issuer, extra=None):
     )
 
 
+def _header_carried(source, claim):
+    """The verified user and the stream metadata that carry ``claim`` the way ``source`` says."""
+    if source == "claim":
+        return _header_user(HEADER_GITLAB, {"gitlab_model_boundary": claim}), ()
+    return _header_user(HEADER_CUSTOMERS_DOT), (
+        ("x-gitlab-model-boundary", _header_header(claim)),
+    )
+
+
 async def _header_run(
     mock_config,
     context,
@@ -11557,10 +11688,11 @@ async def _header_run(
     model_metadata,
     model_tags=(),
     workflow_id="42",
+    start_fields=None,
 ):
     """Start a chat run as Workhorse opens it, and return the rejection the flow was given (None if none).
 
-    ``model_tags`` are the tags the resolved flow asks for.
+    ``model_tags`` are the tags the resolved flow asks for; ``start_fields`` replace the chat definition.
     """
     details = MagicMock()
     details.method = "/DuoWorkflow/ExecuteWorkflow"
@@ -11572,7 +11704,9 @@ async def _header_run(
     async def requests() -> AsyncIterable[contract_pb2.ClientEvent]:
         yield contract_pb2.ClientEvent(
             startRequest=contract_pb2.StartWorkflowRequest(
-                workflowDefinition="chat", workflowID=workflow_id, goal="hi"
+                workflowID=workflow_id,
+                goal="hi",
+                **(start_fields or {"workflowDefinition": "chat"}),
             )
         )
 
@@ -11602,6 +11736,13 @@ async def _header_run(
     return seen["rejection"]
 
 
+def _header_trailers(context):
+    """The trailing metadata the run set last (gRPC sends the last one when the call ends), or None."""
+    if not context.set_trailing_metadata.called:
+        return None
+    return context.set_trailing_metadata.call_args.args[0]
+
+
 @contextmanager
 def _header_authenticated_as(user):
     with (
@@ -11619,9 +11760,59 @@ def _header_authenticated_as(user):
         yield
 
 
-class TestServerModelBoundaryStart:
-    """ExecuteWorkflow confirms the boundary before anything else, and refuses a run whose flow needs a blocked tag
-    model before it starts."""
+HEADER_SOURCES = [
+    pytest.param("claim", id="claim"),
+    pytest.param("header", id="header"),
+]
+
+
+# Workhorse's channel retries an UNAVAILABLE ExecuteWorkflow (client.go), and grpc only retries while the response is
+# trailers-only. Headers sent early give that up, so only a call with a boundary to confirm sends them.
+HEADER_WORKHORSE_SERVICE_CONFIG = json.dumps(
+    {
+        "methodConfig": [
+            {
+                "name": [{"service": "DuoWorkflow"}],
+                "retryPolicy": {
+                    "maxAttempts": 4,
+                    "initialBackoff": "0.01s",
+                    "maxBackoff": "0.01s",
+                    "backoffMultiplier": 1,
+                    "retryableStatusCodes": ["UNAVAILABLE"],
+                },
+            }
+        ]
+    }
+)
+
+
+class _HeaderRunFixtures:
+    """The usage quota, context variables and gRPC context a run through the real interceptors needs."""
+
+    @pytest.fixture(autouse=True)
+    def mock_usage_quota_service(self, mock_duo_workflow_service_container):
+        service = MagicMock()
+        service.execute = AsyncMock()
+        service.aclose = AsyncMock()
+        mock_duo_workflow_service_container.usage_quota.service.override(service)
+        yield service
+        mock_duo_workflow_service_container.usage_quota.service.reset_override()
+
+    @pytest.fixture(autouse=True)
+    def reset_context(self):
+        tokens = [
+            (var, var.set(None))
+            for var in (
+                model_boundary_ctx,
+                model_boundary_refusal_ctx,
+                model_boundary_reroute_ctx,
+                model_boundary_default_swap_ctx,
+                model_boundary_note_ctx,
+            )
+        ]
+        yield
+        for var, token in tokens:
+            var.reset(token)
 
     @pytest.fixture(name="context")
     def context_fixture(self):
@@ -11631,20 +11822,227 @@ class TestServerModelBoundaryStart:
         context.send_initial_metadata = AsyncMock()
         return context
 
+
+class TestServerModelBoundaryHeader(_HeaderRunFixtures):
+    """A run on ExecuteWorkflow through the real authentication and model metadata interceptors, with the boundary in
+    the token's claim or, beside a CustomersDot token, in the x-gitlab-model-boundary header Rails writes."""
+
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
-    async def test_an_allowed_model_confirms_the_boundary_first(
-        self, mock_config, context
+    @pytest.mark.parametrize("source", HEADER_SOURCES)
+    @pytest.mark.parametrize(
+        ("blocked", "model_metadata", "model_tags", "requested", "names"),
+        [
+            pytest.param(
+                "claude_haiku_5_5",
+                {
+                    "provider": "gitlab",
+                    "identifier": "claude_haiku_5_5",
+                    "feature_setting": HEADER_CHAT,
+                },
+                (),
+                "claude_haiku_5_5",
+                ("acme", "Claude Haiku 5.5"),
+                id="pick",
+            ),
+            pytest.param(
+                "claude_haiku_4_5",
+                {
+                    "provider": "gitlab",
+                    "identifier": "claude_sonnet_5_5",
+                    "feature_setting": HEADER_CHAT,
+                },
+                ("small",),
+                "claude_haiku_4_5_20251001_vertex",
+                ("acme", "Claude Haiku 4.5", "Agentic Chat"),
+                id="tag-model",
+            ),
+            pytest.param(
+                "claude_sonnet_5_5",
+                {"provider": "gitlab", "name": "claude_sonnet_5_5"},
+                (),
+                "claude_sonnet_5_5",
+                ("acme", "Claude Sonnet 5.5"),
+                id="default",
+            ),
+        ],
+    )
+    async def test_a_blocked_model_refuses_the_run_with_the_refusal_json(
+        self,
+        mock_config,
+        context,
+        source,
+        blocked,
+        model_metadata,
+        model_tags,
+        requested,
+        names,
+    ):
+        claim = _header_claim(
+            {**HEADER_ACME, "models": [blocked], "reasons": {blocked: "cost"}}
+        )
+        user, boundary_metadata = _header_carried(source, claim)
+
+        rejection = await _header_run(
+            mock_config, context, user, boundary_metadata, model_metadata, model_tags
+        )
+
+        assert isinstance(rejection, ModelBoundaryRejectedError)
+        # The refusal applies the boundary too, so Workhorse gets the confirmation and lets the sentence through. A
+        # refused run, tag model included, says nothing ran.
+        context.send_initial_metadata.assert_awaited_once_with(
+            (("x-gitlab-model-boundary-applied", "v1:7"),)
+        )
+        assert _header_trailers(context) is None
+        for name in names:
+            assert name in rejection.user_message
+        assert json.loads(rejection.details) == {
+            "error": "model_not_allowed",
+            "rule": "boundary.model",
+            "set_by": "acme",
+            "policy_version": 7,
+            "requested_model": requested,
+            "message": rejection.user_message,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize("source", HEADER_SOURCES)
+    async def test_a_flow_that_asks_for_no_tag_runs_with_its_tag_model_blocked(
+        self, mock_config, context, source
+    ):
+        # Agentic Chat maps its small tag to Claude Haiku 4.5 but never asks for a tag.
+        claim = _header_claim({**HEADER_ACME, "models": ["claude_haiku_4_5"]})
+        user, boundary_metadata = _header_carried(source, claim)
+
+        rejection = await _header_run(
+            mock_config,
+            context,
+            user,
+            boundary_metadata,
+            {
+                "provider": "gitlab",
+                "identifier": "claude_sonnet_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+        )
+
+        assert rejection is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize("source", HEADER_SOURCES)
+    async def test_a_refused_tag_model_aborts_a_run_with_no_session_to_drop(
+        self, mock_config, context, source
+    ):
+        claim = _header_claim({**HEADER_ACME, "models": ["claude_haiku_4_5"]})
+        user, boundary_metadata = _header_carried(source, claim)
+
+        await _header_run(
+            mock_config,
+            context,
+            user,
+            boundary_metadata,
+            {
+                "provider": "gitlab",
+                "identifier": "claude_sonnet_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+            ("small",),
+            workflow_id="#42",
+        )
+
+        context.abort.assert_awaited_once()
+        code, details = context.abort.await_args.args
+        assert code == grpc.StatusCode.PERMISSION_DENIED
+        assert json.loads(details)["requested_model"] == (
+            "claude_haiku_4_5_20251001_vertex"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize("source", HEADER_SOURCES)
+    async def test_an_allowed_model_runs_and_confirms_every_level(
+        self, mock_config, context, source
     ):
         claim = _header_claim(
             {"set_by": "instance", "policy_version": 3},
             {**HEADER_ACME, "models": ["gpt_6_astra"]},
         )
+        user, boundary_metadata = _header_carried(source, claim)
 
         rejection = await _header_run(
             mock_config,
             context,
-            _header_user(HEADER_GITLAB, {"gitlab_model_boundary": claim}),
+            user,
+            boundary_metadata,
+            {
+                "provider": "gitlab",
+                "identifier": "claude_haiku_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+        )
+
+        assert rejection is None
+        context.send_initial_metadata.assert_awaited_once_with(
+            (("x-gitlab-model-boundary-applied", "v1:3,7"),)
+        )
+        assert _header_trailers(context) == _header_ran("3,7")
+
+    # Where models run switches live outside the boundary rows, so a claim can have no levels and still refuse. The pair of
+    # "sends the switch in the header and an expectation that is never empty" in gitlab
+    # ee/spec/services/ai/duo_workflows/connection_config_service_model_boundary_header_spec.rb.
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize("source", HEADER_SOURCES)
+    @pytest.mark.parametrize(
+        ("switch", "refused", "ran"),
+        [
+            pytest.param(
+                "gitlab_hosted_models_allowed", True, None, id="gitlab-hosted-off"
+            ),
+            pytest.param(
+                "self_hosted_models_allowed",
+                False,
+                _header_ran("0"),
+                id="self-hosted-off",
+            ),
+        ],
+    )
+    async def test_no_saved_level_with_a_switch_off_still_confirms_what_rails_expects(
+        self, mock_config, context, source, switch, refused, ran
+    ):
+        user, boundary_metadata = _header_carried(
+            source, {**_header_claim(), switch: False}
+        )
+
+        rejection = await _header_run(
+            mock_config,
+            context,
+            user,
+            boundary_metadata,
+            {
+                "provider": "gitlab",
+                "identifier": "claude_haiku_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+        )
+
+        assert isinstance(rejection, ModelBoundaryRejectedError) is refused
+        context.send_initial_metadata.assert_awaited_once_with(
+            (("x-gitlab-model-boundary-applied", "v1:"),)
+        )
+        assert _header_trailers(context) == ran
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_a_customers_dot_token_without_the_header_runs_as_today(
+        self, mock_config, context
+    ):
+        rejection = await _header_run(
+            mock_config,
+            context,
+            _header_user(HEADER_CUSTOMERS_DOT),
             (),
             {
                 "provider": "gitlab",
@@ -11654,29 +12052,560 @@ class TestServerModelBoundaryStart:
         )
 
         assert rejection is None
-        assert context.send_initial_metadata.await_args_list[0].args[0][0] == (
-            "x-gitlab-model-boundary-applied",
-            "v1:3,7",
-        )
+        assert model_boundary_ctx.get() is None
+        # Nothing to confirm, so the headers wait for the first action, as before the boundary.
+        context.send_initial_metadata.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
-    async def test_a_flow_that_needs_a_blocked_tag_model_is_refused_before_it_runs(
-        self, mock_config, context
+    @pytest.mark.parametrize(
+        "header",
+        [
+            pytest.param("not json", id="not-json"),
+            pytest.param(
+                json.dumps({"boundary": _header_claim(HEADER_ACME)}),
+                id="wrong-wrapper-key",
+            ),
+            pytest.param(_header_header({"v": 1}), id="malformed-claim-inside"),
+            pytest.param(
+                _header_header({**_header_claim(HEADER_ACME), "v": 2}),
+                id="unknown-version",
+            ),
+            pytest.param(
+                _header_header(_header_claim({**HEADER_ACME, "models": ["m" * 3100]})),
+                id="over-the-size-limit",
+            ),
+        ],
+    )
+    async def test_a_header_that_cannot_be_read_refuses_the_run(
+        self, mock_config, context, header
     ):
-        claim = _header_claim({**HEADER_ACME, "models": ["claude_haiku_4_5"]})
+        rejection = await _header_run(
+            mock_config,
+            context,
+            _header_user(HEADER_CUSTOMERS_DOT),
+            (("x-gitlab-model-boundary", header),),
+            {
+                "provider": "gitlab",
+                "identifier": "claude_haiku_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+        )
+
+        assert isinstance(rejection, ModelBoundaryRejectedError)
+        assert json.loads(rejection.details)["rule"] == "boundary.malformed"
+        # Nothing readable was applied, so nothing is confirmed and Workhorse stops the session.
+        context.send_initial_metadata.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize(
+        "issuer",
+        [
+            pytest.param(HEADER_GITLAB, id="instance-signed"),
+            pytest.param("gitlab-duo-workflow-service", id="dws-issued"),
+            pytest.param("gitlab-ai-gateway", id="gateway-issued"),
+        ],
+    )
+    async def test_a_header_beside_any_other_token_changes_nothing(
+        self, mock_config, context, issuer
+    ):
+        blocking = _header_header(
+            _header_claim(
+                {
+                    **HEADER_ACME,
+                    "models": ["claude_haiku_5_5"],
+                    "reasons": {"claude_haiku_5_5": "cost"},
+                }
+            )
+        )
 
         rejection = await _header_run(
             mock_config,
             context,
-            _header_user(HEADER_GITLAB, {"gitlab_model_boundary": claim}),
+            _header_user(issuer),
+            (("x-gitlab-model-boundary", blocking),),
+            {
+                "provider": "gitlab",
+                "identifier": "claude_haiku_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+        )
+
+        assert rejection is None
+        context.send_initial_metadata.assert_not_awaited()
+
+    # Workhorse strips this key; if one ever arrived, it must neither carry a boundary nor stand in for the echo.
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_the_workhorse_expectation_reaching_dws_carries_no_boundary(
+        self, mock_config, context
+    ):
+        rejection = await _header_run(
+            mock_config,
+            context,
+            _header_user(HEADER_CUSTOMERS_DOT),
+            (("x-gitlab-model-boundary-expected", "999"),),
+            {
+                "provider": "gitlab",
+                "identifier": "claude_haiku_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+        )
+
+        assert rejection is None
+        assert model_boundary_ctx.get() is None
+        context.send_initial_metadata.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_the_workhorse_expectation_reaching_dws_does_not_stand_in_for_the_echo(
+        self, mock_config, context
+    ):
+        rejection = await _header_run(
+            mock_config,
+            context,
+            _header_user(
+                HEADER_GITLAB, {"gitlab_model_boundary": _header_claim(HEADER_ACME)}
+            ),
+            (("x-gitlab-model-boundary-expected", "999"),),
+            {
+                "provider": "gitlab",
+                "identifier": "claude_haiku_5_5",
+                "feature_setting": HEADER_CHAT,
+            },
+        )
+
+        assert rejection is None
+        context.send_initial_metadata.assert_awaited_once_with(
+            (("x-gitlab-model-boundary-applied", "v1:7"),)
+        )
+        assert _header_trailers(context) == _header_ran("7")
+
+    # Workhorse reads these headers before it waits for any action, so a call with a boundary sends them as the handler's
+    # first step: before it takes the start request the usage-quota decorator read, and before anything else runs. The pair
+    # is TestModelBoundaryCheckedWhenTheStreamOpens in Workhorse. A call with nothing to confirm sends nothing early.
+    @staticmethod
+    async def _sent_before_the_start_request(
+        mock_config, context, user, boundary_metadata
+    ):
+        """What the handler sent as initial metadata before it took the start request off the stream."""
+        sent_before_start = None
+
+        # The handler takes the start request with anext(aiter(...)), so this records what was sent before it did. The
+        # usage-quota wrapper around the handler has already read that request off the stream, so this is the order in
+        # the handler, not before the request arrives.
+        def take_start(iterable):
+            nonlocal sent_before_start
+            if sent_before_start is None:
+                sent_before_start = list(context.send_initial_metadata.await_args_list)
+            return aiter(iterable)
+
+        with patch(
+            "duo_workflow_service.server.aiter", side_effect=take_start, create=True
+        ):
+            await _header_run(
+                mock_config,
+                context,
+                user,
+                boundary_metadata,
+                {
+                    "provider": "gitlab",
+                    "identifier": "claude_haiku_5_5",
+                    "feature_setting": HEADER_CHAT,
+                },
+            )
+        return sent_before_start
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize(
+        ("user", "boundary_metadata", "sent"),
+        [
+            pytest.param(
+                _header_user(
+                    HEADER_GITLAB, {"gitlab_model_boundary": _header_claim(HEADER_ACME)}
+                ),
+                (),
+                (("x-gitlab-model-boundary-applied", "v1:7"),),
+                id="readable-claim",
+            ),
+            pytest.param(
+                _header_user(
+                    HEADER_GITLAB,
+                    {
+                        "gitlab_model_boundary": _header_claim(
+                            {**HEADER_ACME, "models": ["gpt_6_astra"]}
+                        )
+                    },
+                ),
+                (),
+                (("x-gitlab-model-boundary-applied", "v1:7"),),
+                id="claim-that-refuses-a-model",
+            ),
+            pytest.param(
+                _header_user(HEADER_CUSTOMERS_DOT),
+                (
+                    (
+                        "x-gitlab-model-boundary",
+                        _header_header(_header_claim(HEADER_ACME)),
+                    ),
+                ),
+                (("x-gitlab-model-boundary-applied", "v1:7"),),
+                id="readable-header",
+            ),
+        ],
+    )
+    async def test_initial_metadata_with_a_boundary_is_sent_before_the_handler_takes_the_start_request(
+        self, mock_config, context, user, boundary_metadata, sent
+    ):
+        sent_before_start = await self._sent_before_the_start_request(
+            mock_config, context, user, boundary_metadata
+        )
+
+        assert sent_before_start == [call(sent)]
+        context.send_initial_metadata.assert_awaited_once_with(sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize(
+        ("user", "boundary_metadata"),
+        [
+            pytest.param(_header_user(HEADER_CUSTOMERS_DOT), (), id="no-boundary"),
+            pytest.param(
+                _header_user(HEADER_CUSTOMERS_DOT),
+                (("x-gitlab-model-boundary", "not json"),),
+                id="malformed-header",
+            ),
+        ],
+    )
+    async def test_nothing_is_sent_early_without_a_boundary(
+        self, mock_config, context, user, boundary_metadata
+    ):
+        sent_before_start = await self._sent_before_the_start_request(
+            mock_config, context, user, boundary_metadata
+        )
+
+        assert sent_before_start == []
+        context.send_initial_metadata.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize(
+        ("extra", "attempts", "headers"),
+        [
+            pytest.param({}, 4, {}, id="no-boundary-is-retried"),
+            pytest.param(
+                {
+                    "gitlab_model_boundary": _header_claim(
+                        {**HEADER_ACME, "models": ["gpt_6_astra"]}
+                    )
+                },
+                1,
+                {"x-gitlab-model-boundary-applied": "v1:7"},
+                id="boundary-is-confirmed-at-stream-open",
+            ),
+        ],
+    )
+    async def test_an_unavailable_before_the_first_action_is_retried_without_a_boundary(
+        self, mock_config, extra, attempts, headers
+    ):
+        handled = 0
+
+        async def unavailable(context, *_args):
+            nonlocal handled
+            handled += 1
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "try again")
+
+        with (
+            _header_authenticated_as(_header_user(HEADER_GITLAB, extra)),
+            patch(
+                "duo_workflow_service.server._require_registry_claim",
+                side_effect=unavailable,
+            ),
+        ):
+            server = grpc.aio.server(
+                interceptors=[
+                    AuthenticationInterceptor(mock_config),
+                    ModelMetadataInterceptor(),
+                ]
+            )
+            contract_pb2_grpc.add_DuoWorkflowServicer_to_server(
+                DuoWorkflowService(), server
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            await server.start()
+            try:
+                async with grpc.aio.insecure_channel(
+                    f"127.0.0.1:{port}",
+                    options=[("grpc.service_config", HEADER_WORKHORSE_SERVICE_CONFIG)],
+                ) as channel:
+                    stream = contract_pb2_grpc.DuoWorkflowStub(channel).ExecuteWorkflow(
+                        metadata=(
+                            ("authorization", "bearer test-token"),
+                            (
+                                "x-gitlab-agent-platform-model-metadata",
+                                json.dumps(
+                                    {
+                                        "provider": "gitlab",
+                                        "identifier": "claude_haiku_5_5",
+                                        "feature_setting": HEADER_CHAT,
+                                    }
+                                ),
+                            ),
+                        )
+                    )
+                    await stream.write(
+                        contract_pb2.ClientEvent(
+                            startRequest=contract_pb2.StartWorkflowRequest(
+                                workflowDefinition="chat", workflowID="42", goal="hi"
+                            )
+                        )
+                    )
+                    await stream.done_writing()
+
+                    assert await stream.code() == grpc.StatusCode.UNAVAILABLE
+                    custom = {
+                        key: value
+                        for key, value in await stream.initial_metadata() or ()
+                        if key.startswith("x-gitlab-model-boundary")
+                    }
+            finally:
+                await server.stop(None)
+
+        assert handled == attempts
+        assert custom == headers
+
+    # A malformed boundary sends nothing early, but a run that names a session still has to drop it, and that drop is
+    # an HTTP action. Its headers carry no confirmation, so Workhorse stops the session with its own sentence before it
+    # reads the action: the person sees "GitLab couldn't confirm that the model boundary was applied", not the
+    # malformed-boundary reason. Only a run with no session to drop gets the reason, as a trailers-only refusal.
+    @staticmethod
+    async def _malformed_boundary_read(mock_config, workflow_id, read):
+        """Open an ExecuteWorkflow stream with a malformed boundary header; return what `read` got and the headers."""
+        with _header_authenticated_as(_header_user(HEADER_CUSTOMERS_DOT)):
+            server = grpc.aio.server(
+                interceptors=[
+                    AuthenticationInterceptor(mock_config),
+                    ModelMetadataInterceptor(),
+                ]
+            )
+            contract_pb2_grpc.add_DuoWorkflowServicer_to_server(
+                DuoWorkflowService(), server
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            await server.start()
+            try:
+                async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+                    stream = contract_pb2_grpc.DuoWorkflowStub(channel).ExecuteWorkflow(
+                        metadata=(
+                            ("authorization", "bearer test-token"),
+                            ("x-gitlab-model-boundary", "not json"),
+                            (
+                                "x-gitlab-agent-platform-model-metadata",
+                                json.dumps(
+                                    {
+                                        "provider": "gitlab",
+                                        "identifier": "claude_haiku_5_5",
+                                        "feature_setting": HEADER_CHAT,
+                                    }
+                                ),
+                            ),
+                        )
+                    )
+                    await stream.write(
+                        contract_pb2.ClientEvent(
+                            startRequest=contract_pb2.StartWorkflowRequest(
+                                workflowDefinition="chat",
+                                workflowID=workflow_id,
+                                goal="hi",
+                            )
+                        )
+                    )
+
+                    metadata = await asyncio.wait_for(
+                        stream.initial_metadata(), timeout=10
+                    )
+                    return await read(stream), metadata
+            finally:
+                await server.stop(None)
+
+    @staticmethod
+    def _boundary_headers(metadata):
+        return {
+            key: value
+            for key, value in metadata or ()
+            if key.startswith("x-gitlab-model-boundary")
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_a_malformed_boundary_with_a_session_gets_workhorses_sentence(
+        self, mock_config
+    ):
+        async def read(stream):
+            action = await asyncio.wait_for(stream.read(), timeout=10)
+            stream.cancel()
+            return action
+
+        action, metadata = await self._malformed_boundary_read(mock_config, "42", read)
+
+        assert action.WhichOneof("action") == "runHTTPRequest"
+        assert action.runHTTPRequest.path.endswith("/workflows/42")
+        assert json.loads(action.runHTTPRequest.body)["status_event"] == "drop"
+        # A message always comes after headers, so Workhorse got a header set without the confirmation
+        # (TestModelBoundaryGrpcHeaderBehaviour in Workhorse), which confirmModelBoundary refuses.
+        assert self._boundary_headers(metadata) == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_a_malformed_boundary_without_a_session_gets_the_reason(
+        self, mock_config
+    ):
+        async def read(stream):
+            with pytest.raises(grpc.aio.AioRpcError) as refused:
+                await stream.read()
+            return refused
+
+        refused, metadata = await self._malformed_boundary_read(
+            mock_config, "#42", read
+        )
+
+        assert refused.value.code() == grpc.StatusCode.PERMISSION_DENIED
+        assert json.loads(refused.value.details())["rule"] == "boundary.malformed"
+        # The run ended with no message, trailers-only, which Workhorse leaves to Recv.
+        assert self._boundary_headers(metadata) == {}
+
+
+HEADER_TWO_LEVELS = (
+    {"set_by": "instance", "policy_version": 3},
+    {"set_by": "acme/platform", "policy_version": 9, "providers": ["Bedrock"]},
+)
+
+
+class TestServerModelBoundaryServed(_HeaderRunFixtures):
+    """ExecuteWorkflow's response metadata says what runs, through the real authentication and model metadata
+    interceptors: the run's default model after any re-route and the flat-rate check, its catalog provider and every
+    level's policy version, sent as trailing metadata when the run ends; the boundary confirmation alone goes with the
+    initial metadata. A run with no boundary, and any refused run (pick, default or tag model), gets none of the three.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    @pytest.mark.parametrize("source", HEADER_SOURCES)
+    class TestServedModelMetadata:
+        async def test_a_rerouted_pick_names_the_variant_that_runs(
+            self, mock_config, context, source
+        ):
+            user, boundary_metadata = _header_carried(
+                source, _header_claim(*HEADER_TWO_LEVELS)
+            )
+            ran = first_other_variant(
+                "claude_haiku_4_5_20251001_bedrock", HEADER_CHAT, {"Bedrock"}
+            )
+
+            rejection = await _header_run(
+                mock_config,
+                context,
+                user,
+                boundary_metadata,
+                {
+                    "provider": "gitlab",
+                    "identifier": "claude_haiku_4_5_20251001_bedrock",
+                    "feature_setting": HEADER_CHAT,
+                },
+            )
+
+            assert rejection is None
+            context.send_initial_metadata.assert_awaited_once_with(
+                (("x-gitlab-model-boundary-applied", "v1:3,9"),)
+            )
+            assert _header_trailers(context) == (
+                ("x-gitlab-model", ran.gitlab_identifier),
+                ("x-gitlab-model-provider", ran.provider),
+                ("x-gitlab-policy-version", "3,9"),
+            )
+
+        async def test_a_flat_rate_flow_names_the_feature_default_it_runs_on(
+            self, mock_config, context, source, monkeypatch
+        ):
+            monkeypatch.setattr(get_config().custom_models, "enabled", False)
+            user, boundary_metadata = _header_carried(
+                source, _header_claim(HEADER_ACME)
+            )
+
+            rejection = await _header_run(
+                mock_config,
+                context,
+                user,
+                boundary_metadata,
+                {"provider": "gitlab", "identifier": "claude_fable_5"},
+                start_fields={
+                    "flowConfigId": "code_review",
+                    "flowConfigSchemaVersion": "v1",
+                    "flowVersion": "1.0.0",
+                },
+            )
+
+            assert rejection is None
+            review = ModelSelectionConfig.instance().get_unit_primitive_config_map()[
+                "review_merge_request_dap"
+            ]
+            trailers = dict(_header_trailers(context))
+            assert trailers["x-gitlab-model"] != "claude_fable_5"
+            assert trailers["x-gitlab-model"] in review.default_model_identifiers
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_a_model_that_cannot_be_told_leaves_the_run_with_the_confirmation_alone(
+        self, mock_config, context
+    ):
+        user, boundary_metadata = _header_carried("claim", _header_claim(HEADER_ACME))
+
+        with (
+            patch(
+                "duo_workflow_service.server.served_model_of",
+                side_effect=RuntimeError("boom"),
+            ),
+            capture_logs() as cap_logs,
+        ):
+            rejection = await _header_run(
+                mock_config,
+                context,
+                user,
+                boundary_metadata,
+                {
+                    "provider": "gitlab",
+                    "identifier": "claude_haiku_5_5",
+                    "feature_setting": HEADER_CHAT,
+                },
+            )
+
+        assert rejection is None
+        context.send_initial_metadata.assert_awaited_once_with(
+            (("x-gitlab-model-boundary-applied", "v1:7"),)
+        )
+        assert _header_trailers(context) is None
+        assert {
+            "event": "Could not tell which model runs",
+            "error": "boom",
+            "log_level": "warning",
+        } in cap_logs
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    async def test_no_boundary_names_nothing(self, mock_config, context):
+        await _header_run(
+            mock_config,
+            context,
+            _header_user(HEADER_GITLAB),
             (),
             {
                 "provider": "gitlab",
-                "identifier": "claude_sonnet_5_5",
+                "identifier": "claude_haiku_5_5",
                 "feature_setting": HEADER_CHAT,
             },
-            model_tags=("small",),
         )
 
-        assert isinstance(rejection, ModelBoundaryRejectedError)
+        context.send_initial_metadata.assert_not_awaited()
+        assert _header_trailers(context) is None

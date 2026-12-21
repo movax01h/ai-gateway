@@ -27,6 +27,7 @@ from ai_gateway.model_selection import (
     ModelSelectionError,
 )
 from ai_gateway.model_selection.boundary import (
+    boundary_note,
     check_model,
     check_model_metadata,
     rerouted_effort,
@@ -37,6 +38,9 @@ from duo_workflow_service.interceptors import abort_handler
 from duo_workflow_service.interceptors.authentication_interceptor import (
     current_user as current_user_context_var,
 )
+from duo_workflow_service.interceptors.authentication_interceptor import (
+    oidc_gitlab_url,
+)
 from lib.context import (
     StarletteUser,
     current_model_metadata_context,
@@ -44,9 +48,12 @@ from lib.context import (
 )
 from lib.context.model import (
     model_boundary_ctx,
+    model_boundary_default_swap_ctx,
+    model_boundary_note_ctx,
     model_boundary_refusal_ctx,
     model_boundary_reroute_ctx,
 )
+from lib.jwt import MODEL_BOUNDARY_SET_ASIDE_HEADER, issued_by_gitlab
 
 log = structlog.stdlib.get_logger("model_metadata_interceptor")
 
@@ -144,8 +151,61 @@ def bound_tag_models(tags: Collection[str], user: CloudConnectorUser) -> None:
             if served is not metadata:
                 served.add_user(user)
                 by_tag.by_tag[tag] = served
+            _log_tag_reroute(served)
     finally:
         model_boundary_reroute_ctx.set(default_reroute)
+
+
+def _log_tag_reroute(served: TypeModelMetadata) -> None:
+    """Log a tag model the boundary moved to another provider: the note and the response report only the default model.
+
+    Only the server's own names go in the line, never claims, tokens or metadata.
+    """
+    reroute = model_boundary_reroute_ctx.get()
+    if (
+        reroute is None
+        or served.llm_definition.gitlab_identifier != reroute.served_model
+    ):
+        return
+    log.info(
+        "Model boundary re-routed a tag model",
+        requested_model=reroute.requested_model,
+        served_model=reroute.served_model,
+        provider=served.llm_definition.provider,
+        set_by=reroute.set_by,
+        policy_version=reroute.policy_version,
+    )
+
+
+def _set_aside_ref(metadata: dict[str, str]) -> Optional[str]:
+    """The model an administrator chose that Rails set aside, read only beside a token no client holds.
+
+    Rails sets it aside for the GitLab default, or, on a request that names a model, for another provider of it.
+    """
+    user = current_user_context_var.get(None)
+    if not issued_by_gitlab(getattr(user, "claims", None), oidc_gitlab_url()):
+        return None
+    return metadata.get(MODEL_BOUNDARY_SET_ASIDE_HEADER) or None
+
+
+def _note(
+    feature_setting: Optional[str],
+    ran: TypeModelMetadata,
+    metadata: dict[str, str],
+    named: bool,
+) -> Optional[str]:
+    """The note for the run, which never changes what runs: anything that goes wrong leaves it out."""
+    if model_boundary_ctx.get() is None or isinstance(ran, AmazonQModelMetadata):
+        return None
+    if ran.is_custom_model:
+        return None
+    try:
+        return boundary_note(
+            feature_setting, ran.llm_definition, _set_aside_ref(metadata), named
+        )
+    except Exception as error:  # pylint: disable=broad-except
+        log.warning("Model boundary note left out", error=str(error))
+        return None
 
 
 def _refuse(
@@ -179,6 +239,9 @@ class ModelMetadataInterceptor(grpc.aio.ServerInterceptor):
     async def intercept_service(self, continuation, handler_call_details):
 
         model_boundary_refusal_ctx.set(None)
+        model_boundary_reroute_ctx.set(None)
+        model_boundary_default_swap_ctx.set(None)
+        model_boundary_note_ctx.set(None)
         requested = None
         metadata = dict(handler_call_details.invocation_metadata)
         raw_metadata = metadata.get(self.X_GITLAB_AGENT_PLATFORM_MODEL_METADATA, "")
@@ -276,6 +339,9 @@ class ModelMetadataInterceptor(grpc.aio.ServerInterceptor):
                 model_metadata_by_tag.add_user(user)
                 current_model_metadata_context.set(model_metadata_by_tag.default)
                 current_model_metadata_with_size_context.set(model_metadata_by_tag)
+                model_boundary_note_ctx.set(
+                    _note(feature_setting, checked_default, metadata, request.pinned)
+                )
         except ModelBoundaryRefusal as refusal:
             if handler := _refuse(refusal, handler_call_details):
                 return handler
