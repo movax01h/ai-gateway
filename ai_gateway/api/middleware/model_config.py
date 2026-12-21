@@ -20,7 +20,7 @@ from ai_gateway.model_metadata import (
     drop_default_model_ref,
 )
 from ai_gateway.model_selection import ModelBoundaryRefusal, ModelSelectionError
-from ai_gateway.model_selection.boundary import check_model_metadata
+from ai_gateway.model_selection.boundary import check_model_metadata, keep_reroute
 from lib.context import StarletteUser, current_model_metadata_context
 
 log = structlog.stdlib.get_logger("model_config")
@@ -133,7 +133,7 @@ class ModelConfigMiddleware:
                             )
                         )
                     else:
-                        model_metadata = check_client_model_metadata(
+                        model_metadata = keep_reroute(check_client_model_metadata)(
                             request,
                             client_model_metadata,
                             surface="http",

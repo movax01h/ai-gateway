@@ -21,6 +21,7 @@ from ai_gateway.code_suggestions.processing.post.completions import PostProcesso
 from ai_gateway.code_suggestions.processing.pre import PromptBuilderPrefixBased
 from ai_gateway.code_suggestions.processing.typing import MetadataExtraInfo
 from ai_gateway.model_metadata import TypeModelMetadata
+from ai_gateway.model_selection.boundary import forget_served_model
 from ai_gateway.models import ChatModelBase, Message
 from ai_gateway.models.agent_model import AgentModel
 from ai_gateway.models.amazon_q import AmazonQModel
@@ -220,6 +221,7 @@ class CodeCompletions:
 
                 res = await self.model.generate(params, stream)
             else:
+                forget_served_model()
                 res = None
         elif isinstance(self.model, ChatModelBase):
             res = await self.model.generate(prompt.prefix, stream=stream, **kwargs)

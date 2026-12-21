@@ -822,6 +822,30 @@ has happened. On an older Duo Workflow Service, a first action that takes longer
 A Duo Workflow Service stream that carries a boundary ends when its token expires. For the switch that turns that off,
 see [Model boundary token expiry in Duo Workflow Service](#model-boundary-token-expiry-in-duo-workflow-service).
 
+### What ran, and the Agentic Chat note
+
+A governed request also says which model answered it:
+
+- An AI Gateway response below 400 carries `x-gitlab-model` (the catalog identifier), `x-gitlab-model-provider` (its
+  catalog provider) and `x-gitlab-policy-version` (every level's policy version, top first). Error responses, refusals
+  and requests without a boundary carry none of them. The authentication middleware removes any copy that something
+  inside the app, such as a proxied provider, adds.
+- The Duo Workflow Service sends the same three values as gRPC trailing metadata on `ExecuteWorkflow`, once the run's
+  models are settled. They name the run's default model after any re-route and the flat-rate check. A run whose default
+  classifier routing replaced sends none of them, and neither does a run that ran no model or ended refused.
+- A self-hosted model is named by the identifier Rails sent, on the reserved provider `self-hosted`. A gateway that
+  serves no custom models runs such a request with GitLab-managed keys, so there it names nothing.
+
+When the boundary changed what ran, Agentic Chat shows a note, such as "Answered by Claude Haiku 4.5 on Anthropic.
+acme/platform doesn't allow Bedrock." The Duo Workflow Service writes it as a chat log entry with
+`message_sub_type` `model_boundary_note`, on each new question, and never into the conversation the model sees. A
+turn that a forced tool call ends, or whose default classifier routing replaced, gets no note.
+
+GitLab Rails sends the model it set aside for a request in the `x-gitlab-model-boundary-set-aside` header, or the
+reserved value `self-hosted` when where models run set aside a self-hosted model. The Duo Workflow Service reads it
+only beside a token that no client holds, and it never changes what runs. Deploy the Duo Workflow Service before the
+GitLab release that sends this header.
+
 ## Feature allowlist for GitLab-managed models
 
 GitLab Rails offers only the models that `GET /v1/models/definitions` lists for a feature. The gateway applies the

@@ -25,16 +25,24 @@ __all__ = [
     "MODEL_BOUNDARY_APPLIED_HEADER",
     "MODEL_BOUNDARY_CLAIM",
     "MODEL_BOUNDARY_HEADER",
+    "MODEL_BOUNDARY_SET_ASIDE_HEADER",
+    "MODEL_BOUNDARY_SET_ASIDE_SELF_HOSTED",
     "MODEL_BOUNDARY_VERSION",
+    "MODEL_HEADER",
+    "MODEL_PROVIDER_HEADER",
+    "POLICY_VERSION_HEADER",
+    "SERVED_MODEL_HEADERS",
     "BoundaryLevel",
     "ModelBoundary",
     "allowed_identifiers",
     "applied_policy_versions",
     "boundary_in_header",
+    "issued_by_gitlab",
     "model_boundary_claim_from_header",
     "parse_model_boundary",
     "read_allowed_model_refs",
     "resolve_model_boundary",
+    "served_model_headers",
 ]
 
 MODEL_BOUNDARY_CLAIM = "gitlab_model_boundary"
@@ -44,6 +52,18 @@ MODEL_BOUNDARY_APPLIED_HEADER = "x-gitlab-model-boundary-applied"
 # Starts every confirmation, as Claim::CONFIRMATION_PREFIX starts what Rails expects, so that one for a boundary with no
 # saved levels is never empty.
 _MODEL_BOUNDARY_CONFIRMATION_PREFIX = "v1:"
+# What ran, on every response the boundary allowed: the catalog identifier, its catalog provider, and every
+# level's policy version, top first.
+MODEL_HEADER = "x-gitlab-model"
+MODEL_PROVIDER_HEADER = "x-gitlab-model-provider"
+POLICY_VERSION_HEADER = "x-gitlab-policy-version"
+SERVED_MODEL_HEADERS = (MODEL_HEADER, MODEL_PROVIDER_HEADER, POLICY_VERSION_HEADER)
+# The model an administrator chose for the feature that the boundary set aside for the GitLab default, or
+# MODEL_BOUNDARY_SET_ASIDE_SELF_HOSTED when Where models run set aside its self-hosted model. Rails writes it on the Duo
+# Workflow Service stream for the Agentic Chat note only. It decides nothing.
+MODEL_BOUNDARY_SET_ASIDE_HEADER = "x-gitlab-model-boundary-set-aside"
+# Never a catalog identifier, so it can't be read as a model ref.
+MODEL_BOUNDARY_SET_ASIDE_SELF_HOSTED = "self-hosted"
 ALLOWED_MODEL_REFS_CLAIM = "gitlab_allowed_model_refs"
 # Provider variants of a ref share its allowlist entry (e.g. claude_fable_5_vertex).
 _PROVIDER_VARIANT_SUFFIXES = ("", "_vertex", "_bedrock")
@@ -98,6 +118,36 @@ def applied_policy_versions(boundary: Optional[ModelBoundary]) -> Optional[str]:
         return None
     return _MODEL_BOUNDARY_CONFIRMATION_PREFIX + ",".join(
         str(level.policy_version) for level in boundary.levels
+    )
+
+
+def served_model_headers(
+    boundary: Optional[ModelBoundary], served: Optional[Any]
+) -> list[tuple[str, str]]:
+    """The headers that say what ran, or none when there is no readable boundary or no record of what ran.
+
+    ``served`` is a ``lib.context.model.ServedModel``. A boundary with no saved level reports version 0, as a refusal
+    with no level to name does.
+    """
+    if boundary is None or boundary.malformed or served is None:
+        return []
+    versions = ",".join(str(level.policy_version) for level in boundary.levels) or "0"
+    return [
+        (MODEL_HEADER, served.identifier),
+        (MODEL_PROVIDER_HEADER, served.provider),
+        (POLICY_VERSION_HEADER, versions),
+    ]
+
+
+def issued_by_gitlab(claims: Optional[Any], instance_url: Optional[str]) -> bool:
+    """Whether a verified token is one no client holds: signed by the GitLab instance, or issued by CustomersDot."""
+    issuer = getattr(claims, "issuer", None)
+    if not isinstance(issuer, str) or not issuer.strip():
+        return False
+    if is_customers_dot_issuer(issuer):
+        return True
+    return bool(instance_url) and _normalise_url(issuer) == _normalise_url(
+        instance_url or ""
     )
 
 

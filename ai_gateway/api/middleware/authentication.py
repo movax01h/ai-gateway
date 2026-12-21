@@ -1,6 +1,7 @@
 import logging
 from typing import Optional, Tuple, override
 
+import structlog
 from fastapi import status
 from fastapi.encoders import jsonable_encoder
 from gitlab_cloud_connector import (
@@ -31,9 +32,12 @@ from ai_gateway.config import get_config
 from lib.context import StarletteUser, cloud_connector_token_context_var
 from lib.context.model import (
     ModelBoundaryCheck,
+    ServedModelRecord,
     model_boundary_check_ctx,
     model_boundary_ctx,
+    model_boundary_reroute_ctx,
     paid_credit_models_allowed_ctx,
+    served_model_record_ctx,
 )
 from lib.jwt import (
     MISSING_SAAS_ROOT_NAMESPACE_CLAIM_ERROR,
@@ -43,11 +47,15 @@ from lib.jwt import (
 from lib.jwt.model_boundary import (
     MODEL_BOUNDARY_APPLIED_HEADER,
     MODEL_BOUNDARY_HEADER,
+    SERVED_MODEL_HEADERS,
     applied_policy_versions,
     resolve_model_boundary,
+    served_model_headers,
 )
 
 log = logging.getLogger("authentication")
+# structlog, so the path is a field a log search can filter on, not message text.
+served_log = structlog.stdlib.get_logger("authentication")
 
 
 class _ConfirmingAuthenticationMiddleware(AuthenticationMiddleware):
@@ -55,9 +63,17 @@ class _ConfirmingAuthenticationMiddleware(AuthenticationMiddleware):
     ran on, refusals included.
 
     The sender (Rails, or Workhorse for code suggestions) refuses a successful response that doesn't confirm the policy
-    versions it expected. A request with no readable boundary gets no confirmation, and nothing produced inside the app,
-    such as a proxied provider's headers, can supply one. Neither does a request no check ran on: a route that runs no
-    model, such as docs search, or one that runs a model without checking it.
+    versions it expected. A request with no readable boundary gets no confirmation, and nothing produced inside the
+    app, such as a proxied provider's headers, can supply one. Neither does a request no check ran on: a route that runs
+    no model, such as docs search, or one that runs a model without checking it.
+
+    An answer the boundary allowed (status below 400) also says what ran (``x-gitlab-model``,
+    ``x-gitlab-model-provider`` and ``x-gitlab-policy-version``), from the record the place that chose the model filled
+    in. The same rules apply: no boundary, no headers, and no copy from inside the app at any status.
+
+    The headers go out when the response starts, so they name the model chosen by then. On a streamed answer a model
+    chosen later, such as a rate-limit fallback, isn't reflected, and a stream that breaks after the start still names
+    the model.
     """
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -65,18 +81,32 @@ class _ConfirmingAuthenticationMiddleware(AuthenticationMiddleware):
             await super().__call__(scope, receive, send)
             return
 
+        record = ServedModelRecord()
+        served_model_record_ctx.set(record)
+        model_boundary_reroute_ctx.set(None)
+
         async def send_with_confirmation(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 del headers[MODEL_BOUNDARY_APPLIED_HEADER]
+                for name in SERVED_MODEL_HEADERS:
+                    del headers[name]
+                boundary = model_boundary_ctx.get()
                 check = model_boundary_check_ctx.get()
                 confirmation = (
-                    applied_policy_versions(model_boundary_ctx.get())
-                    if check and check.ran
-                    else None
+                    applied_policy_versions(boundary) if check and check.ran else None
                 )
                 if confirmation is not None:
                     headers.append(MODEL_BOUNDARY_APPLIED_HEADER, confirmation)
+                    if record.served is None and message.get("status", 500) < 400:
+                        served_log.info(
+                            "No record of the model that ran, so the response doesn't say",
+                            path=scope.get("path"),
+                        )
+                # Only an answer says what ran: an error response, such as a provider's 429, names no model.
+                if message.get("status", 500) < 400:
+                    for name, value in served_model_headers(boundary, record.served):
+                        headers.append(name, value)
             await send(message)
 
         await super().__call__(scope, receive, send_with_confirmation)

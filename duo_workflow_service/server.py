@@ -51,6 +51,7 @@ from ai_gateway.model_selection import (
     ensure_restricted_model_access,
     load_model_catalog,
 )
+from ai_gateway.model_selection.boundary import served_model_of
 from ai_gateway.prompts import BasePromptRegistry
 from ai_gateway.response_schemas.registry import schema_index
 from contract import contract_pb2, contract_pb2_grpc
@@ -237,8 +238,10 @@ from lib.jwt import (
     instance_uid_claim,
     load_signing_key,
     model_boundary_claim_from_header,
+    served_model_headers,
     trusted_instance_id,
 )
+from lib.jwt.model_boundary import ModelBoundary
 from lib.jwt.user_identity import global_user_id_from_claims_extra
 from lib.usage_quota import UsageQuotaEvent
 from lib.usage_quota.client import SKIP_USAGE_CUTOFF_CLAIM
@@ -691,6 +694,43 @@ async def _sign_in_model_boundary(
     extra_claims[MODEL_BOUNDARY_CLAIM] = boundary
 
 
+def _served_model_metadata(boundary: Optional[ModelBoundary]) -> list[tuple[str, str]]:
+    """The run's default model as response metadata, or nothing when the call names no model the server resolved."""
+    try:
+        served = served_model_of(current_model_metadata_context.get())
+    except Exception as error:  # pylint: disable=broad-except
+        log.warning("Could not tell which model runs", error=str(error))
+        return []
+    return served_model_headers(boundary, served)
+
+
+def _ends_refused(error: Optional[BaseException]) -> bool:
+    """Whether a run's ending error is a refusal: the model boundary's, the token's, or the governed token's expiry."""
+    if error is None:
+        return False
+    return (
+        isinstance(error, WorkflowTokenRejectedError)
+        or find_model_boundary_refusal(error) is not None
+        or AIO_CANCEL_BOUNDARY_TOKEN_EXPIRED in str(error)
+    )
+
+
+def _served_trailers_stand(
+    workflow: AbstractWorkflow, cancel: Optional[BaseException]
+) -> bool:
+    """Whether the trailers still name what ran when the call ends.
+
+    The graph must have run: an exit before it, such as a session already finished or stopped, ran no model. A run that
+    ended refused withdraws them, and so does one whose default classifier routing replaced, since they name the
+    default settled before routing.
+    """
+    return (
+        workflow.graph_ended
+        and not workflow.routing_replaced_default
+        and not (_ends_refused(workflow.last_error) or _ends_refused(cancel))
+    )
+
+
 def _is_gitlab_com_instance_token(user: CloudConnectorUser) -> bool:
     """Whether the caller token is GitLab.com's own instance token.
 
@@ -881,8 +921,9 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         # Workhorse lets no action through until this confirms the boundary Rails expects, so it is sent first, and
         # Workhorse checks it when the stream opens. Only a call with a boundary sends it: early headers end the
         # trailers-only response grpc needs to retry an UNAVAILABLE, so other calls keep their headers for the first
-        # action.
-        applied = applied_policy_versions(model_boundary_ctx.get())
+        # action. What runs isn't known yet: it goes in the trailers once the run's models are settled.
+        boundary = model_boundary_ctx.get()
+        applied = applied_policy_versions(boundary)
         if applied is not None:
             await context.send_initial_metadata(
                 ((MODEL_BOUNDARY_APPLIED_HEADER, applied),)
@@ -1270,6 +1311,16 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                     context, refusal, start_req.workflowID
                 )
 
+        # The run's models are settled now: its default after any re-route and the flat-rate check, and its tags. The
+        # trailers go out when the call ends, and are withdrawn if no model ran or the run ended refused.
+        served_trailers = (
+            _served_model_metadata(boundary)
+            if token_rejection is None and model_boundary_refusal_ctx.get() is None
+            else []
+        )
+        if served_trailers:
+            context.set_trailing_metadata(tuple(served_trailers))
+
         # Mirror the resolved flow identity onto the event context so every
         # internal event for this session carries it, under the same names the
         # structured logs already use (structured_logging.add_workflow_identity).
@@ -1437,6 +1488,7 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                 stream_limit, end_stream_at_limit
             )
 
+        cancel: Optional[BaseException] = None
         try:
             async for action in self.send_events(workflow, workflow_task):
                 yield action
@@ -1599,6 +1651,7 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
                     f"RPC ended with unknown workflow state: {workflow.last_gitlab_status}"
                 )
         except asyncio.CancelledError as err:
+            cancel = err
             err_str = str(err)
             if (
                 AIO_CANCEL_STOP_WORKFLOW_REQUEST in err_str
@@ -1639,6 +1692,8 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
             context.set_details(f"Something went wrong: {type(err).__name__}: {err}")
             await abort_workflow(workflow_task, err)
         finally:
+            if served_trailers and not _served_trailers_stand(workflow, cancel):
+                context.set_trailing_metadata(())
             if stream_limit_timer:
                 stream_limit_timer.cancel()
             if token_expiry_deadline:

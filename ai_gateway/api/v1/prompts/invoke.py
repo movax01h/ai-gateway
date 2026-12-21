@@ -28,6 +28,7 @@ from ai_gateway.feature_allowlist import (
     prompt_model_check_context,
 )
 from ai_gateway.model_selection import ModelBoundaryRefusal, ModelSelectionError
+from ai_gateway.model_selection.boundary import keep_reroute
 from ai_gateway.prompts import BasePromptRegistry, Prompt
 from ai_gateway.prompts.registry import feature_setting_for_prompt_id
 from lib.context import (
@@ -115,6 +116,7 @@ def check_prompt_model_metadata(
 
     Raises:
         ModelSelectionError: In ``enforce`` mode, when the prompt version does not allow the client's model.
+        ModelBoundaryRefusal: The model is a provider re-route that the prompt version's allowlist doesn't keep.
     """
     pending = prompt_model_check_context.get()
     if pending is None:
@@ -132,7 +134,7 @@ def check_prompt_model_metadata(
         )
 
     current_model_metadata_context.set(
-        check_client_model_metadata(
+        keep_reroute(check_client_model_metadata)(
             pending.request,
             pending.metadata,
             surface="http",

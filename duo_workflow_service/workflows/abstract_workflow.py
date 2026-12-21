@@ -128,6 +128,7 @@ from duo_workflow_service.gitlab.url_parser import (
     sanitize_url_credentials,
 )
 from duo_workflow_service.model_routing import (
+    RoutingOutcome,
     route_default_model,
     track_routing_decision,
 )
@@ -161,7 +162,7 @@ from duo_workflow_service.workflows.type_definitions import (
     cancel_message,
 )
 from lib.context import agent_mode, client_type
-from lib.context.model import current_model_metadata_context
+from lib.context.model import current_model_metadata_context, model_boundary_note_ctx
 from lib.context.orbit import is_orbit_tool
 from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag, is_feature_enabled
@@ -450,6 +451,7 @@ class AbstractWorkflow(ABC):
     is_done: bool = False
     # True once the graph stream has ended, however it ended; only teardown remains.
     graph_ended: bool = False
+    routing_replaced_default: bool = False
     last_error: BaseException | None = None
     # GitLab stopped the session while the run was going: a save that names a handed-back message was refused.
     _stopped_by_gitlab: bool = False
@@ -1732,6 +1734,11 @@ class AbstractWorkflow(ABC):
             current_monitoring_context.get().set_model_identifier(
                 current_model_metadata_context.get()
             )
+            if decision.outcome == RoutingOutcome.ROUTED:
+                self.routing_replaced_default = True
+                # The model boundary note names the default that routing replaced, so it would name a model that
+                # doesn't answer.
+                model_boundary_note_ctx.set(None)
             track_routing_decision(
                 decision,
                 self._workflow_id,

@@ -55,6 +55,46 @@ model_boundary_reroute_ctx: ContextVar[Optional[Any]] = ContextVar(
     "model_boundary_reroute_ctx", default=None
 )
 
+# Set when the whole default pool of a feature is refused and another model answers instead
+# (ai_gateway.model_selection.boundary.BoundaryDefaultSwap), for the Agentic Chat note.
+model_boundary_default_swap_ctx: ContextVar[Optional[Any]] = ContextVar(
+    "model_boundary_default_swap_ctx", default=None
+)
+
+# The note an ExecuteWorkflow call shows with its answer when the boundary changed what ran, or None. Set by the Duo
+# Workflow Service model metadata interceptor.
+model_boundary_note_ctx: ContextVar[Optional[str]] = ContextVar(
+    "model_boundary_note_ctx", default=None
+)
+
+
+@dataclass(frozen=True)
+class ServedModel:
+    """What ran for a request the model boundary governs.
+
+    A catalog identifier and its catalog provider, or a self-hosted identifier from the request that matches the pattern
+    for header values, with provider self-hosted.
+    """
+
+    identifier: str
+    provider: str
+
+
+@dataclass
+class ServedModelRecord:
+    """Filled in where the model is finally chosen and read when the response starts.
+
+    It is mutable because a context variable set inside a route isn't always visible to the middleware that writes the
+    response headers, but an object both of them hold is.
+    """
+
+    served: Optional[ServedModel] = None
+
+
+served_model_record_ctx: ContextVar[Optional[ServedModelRecord]] = ContextVar(
+    "served_model_record_ctx", default=None
+)
+
 # Set by the Duo Workflow Service model metadata interceptor when the boundary refuses a model of an ExecuteWorkflow
 # call (ai_gateway.model_selection.ModelBoundaryRefusal). The run fails with its message instead of starting.
 model_boundary_refusal_ctx: ContextVar[Optional[Any]] = ContextVar(

@@ -12,16 +12,20 @@ provider (``check_proxy_model``).
 
 A provider block refuses only when no other provider variant of the same base model passes. Otherwise the request
 runs on that variant, and ``model_boundary_reroute_ctx`` records it.
+
+What ran is recorded where the model is finally chosen (``record_served_model``), so that the response can say so.
+When the boundary changed what ran, ``boundary_note`` says what ran and why, for Agentic Chat.
 """
 
 import random
+import re
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeGuard
 
 import structlog
 
 from ai_gateway.config import get_config
-from ai_gateway.model_selection.errors import ModelBoundaryRefusal
+from ai_gateway.model_selection.errors import ModelBoundaryRefusal, ModelSelectionError
 from ai_gateway.model_selection.model_selection_config import (
     DEVELOPER_COUNTRY_NAMES,
     LLMDefinition,
@@ -34,11 +38,19 @@ from ai_gateway.model_selection.model_selection_config import (
     paid_credit_models_gate_mode,
 )
 from lib.context.model import (
+    ServedModel,
     mark_model_boundary_checked,
     model_boundary_ctx,
+    model_boundary_default_swap_ctx,
     model_boundary_reroute_ctx,
+    served_model_record_ctx,
 )
-from lib.jwt.model_boundary import BoundaryLevel, ModelBoundary, allowed_identifiers
+from lib.jwt.model_boundary import (
+    MODEL_BOUNDARY_SET_ASIDE_SELF_HOSTED,
+    BoundaryLevel,
+    ModelBoundary,
+    allowed_identifiers,
+)
 
 __all__ = [
     "RULE_EMPTY",
@@ -49,15 +61,22 @@ __all__ = [
     "RULE_PROVENANCE",
     "RULE_PROVIDER",
     "RULE_SELF_HOSTED",
+    "BoundaryDefaultSwap",
     "BoundaryReroute",
     "allows_model",
+    "boundary_note",
     "check_model",
     "check_model_metadata",
     "check_proxy_model",
     "check_self_hosted_model",
+    "keep_reroute",
     "pick_default_model",
+    "record_served_definition",
+    "record_served_model",
+    "record_uncatalogued_model",
     "rerouted_effort",
     "route_named_model",
+    "served_model_of",
     "tag_model_refusal",
 ]
 
@@ -83,6 +102,13 @@ _REASONS = {
 _FEATURE_NAMES = {"duo_agent_platform_agentic_chat": "Agentic Chat"}
 
 
+SELF_HOSTED_PROVIDER = "self-hosted"
+
+# Header values are a catalog identifier or provider, or a name that matches this. A self-hosted identifier comes from
+# the request, so this pattern only bounds its shape: request text that matches it, trailing space included, passes.
+_HEADER_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@+-]{0,127}")
+
+
 @dataclass(frozen=True)
 class BoundaryReroute:
     """The request named ``requested_model`` and runs on ``served_model``, because the level blocks its provider."""
@@ -91,6 +117,19 @@ class BoundaryReroute:
     served_model: str
     set_by: str
     policy_version: int
+
+
+@dataclass(frozen=True)
+class BoundaryDefaultSwap:
+    """The whole default pool of ``feature_setting`` is refused, so ``served_model`` answers instead.
+
+    ``default_model`` is the pool's first member, and ``set_by`` the level whose rule refuses it.
+    """
+
+    feature_setting: str
+    default_model: str
+    served_model: str
+    set_by: str
 
 
 def _who(set_by: str, sentence_start: bool = True) -> str:
@@ -249,7 +288,9 @@ def _provider_rule(
             RULE_PROVIDER,
             level,
             requested,
-            f"{_who(level.set_by)} blocks {provider}, and no other provider offers {name}.",
+            f"{_who(level.set_by)} doesn't allow {provider}, and no other allowed provider offers {name}. "
+            f"Choose another model, or ask whoever manages Model governance for {_who(level.set_by, sentence_start=False)} "
+            "to allow a provider.",
         )
     return None
 
@@ -594,6 +635,7 @@ def pick_default_model(
             and allows_model(candidate)
             and _passes_named_checks(config, boundary, candidate)
         ):
+            _record_default_swap(config, feature, boundary, candidate)
             return candidate
 
     level = boundary.levels[0]
@@ -604,6 +646,38 @@ def pick_default_model(
         f"No model allowed in {_who(level.set_by, sentence_start=False)} can answer this request. "
         f"Ask whoever manages Model governance for {_who(level.set_by, sentence_start=False)} "
         "to allow more models.",
+    )
+
+
+def _record_default_swap(
+    config: ModelSelectionConfig,
+    feature: UnitPrimitiveConfig,
+    boundary: ModelBoundary,
+    served: LLMDefinition,
+) -> None:
+    default = next(iter(feature.default_model_identifiers), None)
+    definition = config.get_resolved_llm_definitions().get(default or "")
+    refusal = _refusal_for(boundary, definition, default)
+    if default is None or refusal is None or refusal.set_by is None:
+        return
+    model_boundary_default_swap_ctx.set(
+        BoundaryDefaultSwap(
+            feature_setting=feature.feature_setting,
+            default_model=default,
+            served_model=served.gitlab_identifier,
+            set_by=refusal.set_by,
+        )
+    )
+    # The same fields as a refusal's and a re-route's, so a log search finds the swap beside them.
+    log.info(
+        "Model boundary set the default model aside",
+        model_boundary_outcome="default_swapped",
+        model_boundary_rule=refusal.rule,
+        model_boundary_set_by=refusal.set_by,
+        model_boundary_policy_version=refusal.policy_version,
+        model_boundary_requested_model=default,
+        model_boundary_served_model=served.gitlab_identifier,
+        model_boundary_feature_setting=feature.feature_setting,
     )
 
 
@@ -647,4 +721,308 @@ def tag_model_refusal(
         refusal.policy_version,
         refusal.requested_model,
         message,
+    )
+
+
+def keep_reroute(check: Callable[..., Optional[Any]]) -> Callable[..., Optional[Any]]:
+    """The feature allowlist ``check``, for metadata that a provider re-route may have produced.
+
+    The re-route picks its variant from the client's ``feature_setting``, but a prompt route checks the allowlist of
+    the prompt version's ``models_from``, and the embeddings route that of its own feature. When that allowlist would
+    replace or refuse the re-routed variant, the request is refused with the provider block instead, so that what
+    runs is never another model than the one the re-route chose.
+
+    The returned function takes ``check``'s arguments, the metadata second, and raises ``ModelBoundaryRefusal`` when
+    the re-routed variant doesn't pass the allowlist.
+    """
+
+    def checked(request: Any, metadata: Optional[Any], **kwargs: Any) -> Optional[Any]:
+        reroute = model_boundary_reroute_ctx.get()
+        served = _identifier_of(metadata)
+        if reroute is None or served is None or reroute.served_model != served:
+            return check(request, metadata, **kwargs)
+        try:
+            kept = check(request, metadata, **kwargs)
+        except ModelBoundaryRefusal:
+            raise
+        except ModelSelectionError as error:
+            raise _reroute_refusal(reroute) from error
+        if _identifier_of(kept) != served:
+            raise _reroute_refusal(reroute)
+        return kept
+
+    return checked
+
+
+def _identifier_of(metadata: Optional[Any]) -> Optional[str]:
+    definition = getattr(metadata, "llm_definition", None)
+    return getattr(definition, "gitlab_identifier", None)
+
+
+def _reroute_refusal(reroute: BoundaryReroute) -> ModelBoundaryRefusal:
+    boundary = model_boundary_ctx.get()
+    definition = (
+        ModelSelectionConfig.instance()
+        .get_resolved_llm_definitions()
+        .get(reroute.requested_model)
+    )
+    refusal = (
+        _refusal_for(boundary, definition, reroute.requested_model)
+        if boundary is not None
+        else None
+    )
+    model_boundary_reroute_ctx.set(None)
+    if refusal is None:
+        return _malformed(reroute.requested_model)
+    if refusal.rule == RULE_PROVIDER and definition is not None and definition.provider:
+        # The re-route found an allowed variant on another provider; this request couldn't keep it.
+        return _cannot_use_another_provider(
+            refusal, definition, reroute.requested_model
+        )
+    return refusal
+
+
+def served_model_of(model_metadata: Optional[Any]) -> Optional[ServedModel]:
+    """What runs for resolved model metadata, or None when it can't be told (or Amazon Q, outside the boundary).
+
+    A GitLab-managed model is its catalog identifier and catalog provider. A self-hosted model is the identifier Rails
+    sent, or its family when there is none, on the ``self-hosted`` provider.
+    """
+    # Imported here: ai_gateway.model_metadata imports this module.
+    from ai_gateway.model_metadata import AmazonQModelMetadata
+
+    if model_metadata is None or isinstance(model_metadata, AmazonQModelMetadata):
+        return None
+    definition = getattr(model_metadata, "llm_definition", None)
+    if getattr(model_metadata, "is_custom_model", False):
+        if not serves_custom_models():
+            return None
+        identifier = getattr(model_metadata, "identifier", None)
+        if not _is_header_value(identifier):
+            identifier = getattr(definition, "gitlab_identifier", None)
+        return _served(identifier, SELF_HOSTED_PROVIDER)
+    return _served_definition(definition)
+
+
+def serves_custom_models() -> bool:
+    """Whether a client's self-hosted label holds here: a gateway that serves no custom models runs on GitLab's keys."""
+    return get_config().custom_models.enabled
+
+
+def record_served_model(model_metadata: Optional[Any]) -> None:
+    """Record what runs for this request, from the metadata it runs with.
+
+    It never raises.
+    """
+    _record(lambda: served_model_of(model_metadata))
+
+
+def record_served_definition(definition: Optional[LLMDefinition]) -> None:
+    """Record a catalog entry as what runs for this request, as a ``/v1/proxy/*`` route does.
+
+    It never raises.
+    """
+    _record(lambda: _served_definition(definition))
+
+
+def record_uncatalogued_model(name: Optional[str], provider: Optional[str]) -> None:
+    """Record a model outside the catalog, such as a legacy code-generation branch's.
+
+    A self-hosted identifier comes from the request; the header-value pattern only bounds its shape.
+    """
+    _record(lambda: _served(name, provider))
+
+
+def forget_served_model() -> None:
+    """Record that no model answers this request, for a branch that returns without calling the one it chose."""
+    _record(lambda: None)
+
+
+def _record(served: Callable[[], Optional[ServedModel]]) -> None:
+    record = served_model_record_ctx.get()
+    if record is None or model_boundary_ctx.get() is None:
+        return
+    try:
+        record.served = served()
+    except Exception as error:  # pylint: disable=broad-except
+        # The response still goes out without the headers: reporting what ran must never change what runs.
+        record.served = None
+        log.warning("Could not record the model that ran", error=str(error))
+
+
+def _served_definition(definition: Optional[LLMDefinition]) -> Optional[ServedModel]:
+    if definition is None:
+        return None
+    return _served(definition.gitlab_identifier, definition.provider)
+
+
+def _served(
+    identifier: Optional[str], provider: Optional[str]
+) -> Optional[ServedModel]:
+    if not (_is_header_value(identifier) and _is_header_value(provider)):
+        return None
+    return ServedModel(identifier=identifier, provider=provider)
+
+
+def _is_header_value(value: Any) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(_HEADER_VALUE.fullmatch(value))
+
+
+def boundary_note(
+    feature_setting: Optional[str],
+    ran: Optional[LLMDefinition],
+    set_aside_ref: Optional[str] = None,
+    named: bool = False,
+) -> Optional[str]:
+    """The sentence Agentic Chat shows with the answer when the boundary changed what ran, or None.
+
+    Each case needs its record to name the model that runs, so a record of a choice that didn't stick says nothing.
+
+    Args:
+        feature_setting: The feature the run serves.
+        ran: The catalog entry of the model that runs, from where it was finally chosen.
+        set_aside_ref: The model an administrator chose that Rails set aside, for the GitLab default or, on a request
+            that names a model, for another provider of it. It decides nothing: the note names it only when it is in
+            the catalog and this boundary blocks it. Or the reserved value for a self-hosted model that Where models
+            run set aside, which the note states only when this boundary turns self-hosted models off.
+        named: Whether the request names the model that runs.
+    """
+    boundary = model_boundary_ctx.get()
+    if boundary is None or boundary.malformed or ran is None:
+        return None
+    definitions = ModelSelectionConfig.instance().get_resolved_llm_definitions()
+    return (
+        _default_swap_note(feature_setting, ran, definitions)
+        or _reroute_note(ran, definitions)
+        or (
+            _rails_reroute_note(boundary, ran, set_aside_ref, definitions)
+            if named
+            else (
+                _set_aside_note(
+                    boundary, feature_setting, ran, set_aside_ref, definitions
+                )
+                or _self_hosted_set_aside_note(
+                    boundary, feature_setting, ran, set_aside_ref
+                )
+            )
+        )
+    )
+
+
+def _default_swap_note(
+    feature_setting: Optional[str],
+    ran: LLMDefinition,
+    definitions: dict[str, LLMDefinition],
+) -> Optional[str]:
+    swap = model_boundary_default_swap_ctx.get()
+    if not swap or swap.served_model != ran.gitlab_identifier:
+        return None
+    if swap.feature_setting != feature_setting:
+        return None
+    default = _display_name(definitions.get(swap.default_model), swap.default_model)
+    return (
+        f"Answered by {_display_name(ran, ran.gitlab_identifier)}. "
+        f"{_who(swap.set_by)} doesn't allow {default}, the GitLab default."
+    )
+
+
+def _reroute_note(
+    ran: LLMDefinition, definitions: dict[str, LLMDefinition]
+) -> Optional[str]:
+    reroute = model_boundary_reroute_ctx.get()
+    if not reroute or reroute.served_model != ran.gitlab_identifier:
+        return None
+    requested = definitions.get(reroute.requested_model)
+    if requested is None or not requested.provider or not ran.provider:
+        return None
+    return _reroute_sentence(ran, reroute.set_by, requested.provider)
+
+
+def _rails_reroute_note(
+    boundary: ModelBoundary,
+    ran: LLMDefinition,
+    set_aside_ref: Optional[str],
+    definitions: dict[str, LLMDefinition],
+) -> Optional[str]:
+    """Case 1 for a model Rails re-routed: the request names the variant that runs and sends the choice it set aside.
+
+    The note shows only when this boundary confirms the re-route: the choice is another variant of the same base model,
+    refused for its provider, and what runs is allowed.
+    """
+    configured = definitions.get(set_aside_ref or "")
+    if configured is None or configured.gitlab_identifier == ran.gitlab_identifier:
+        return None
+    if not configured.base_model or configured.base_model != ran.base_model:
+        return None
+    if not configured.provider or not ran.provider:
+        return None
+    refusal = _refusal_for(boundary, configured, set_aside_ref)
+    if refusal is None or refusal.rule != RULE_PROVIDER or refusal.set_by is None:
+        return None
+    if _refusal_for(boundary, ran, ran.gitlab_identifier) is not None:
+        return None
+    return _reroute_sentence(ran, refusal.set_by, configured.provider)
+
+
+def _reroute_sentence(ran: LLMDefinition, set_by: str, blocked_provider: str) -> str:
+    return (
+        f"Answered by {_display_name(ran, ran.gitlab_identifier)} on {ran.provider}. "
+        f"{_who(set_by)} doesn't allow {blocked_provider}."
+    )
+
+
+def _set_aside_note(
+    boundary: ModelBoundary,
+    feature_setting: Optional[str],
+    ran: LLMDefinition,
+    set_aside_ref: Optional[str],
+    definitions: dict[str, LLMDefinition],
+) -> Optional[str]:
+    feature = (
+        ModelSelectionConfig.instance()
+        .get_resolved_unit_primitive_config_map()
+        .get(feature_setting or "")
+    )
+    feature_name = _FEATURE_NAMES.get(feature_setting or "")
+    configured = definitions.get(set_aside_ref or "")
+    if not (feature and feature_name and configured):
+        return None
+    if ran.gitlab_identifier not in feature.default_model_identifiers:
+        return None
+    refusal = _refusal_for(boundary, configured, set_aside_ref)
+    if refusal is None or refusal.set_by is None:
+        return None
+    return (
+        f"Answered by {_display_name(ran, ran.gitlab_identifier)}, the GitLab default. "
+        f"{_who(refusal.set_by)} doesn't allow {_display_name(configured, set_aside_ref)}, "
+        f"the model chosen for {feature_name}."
+    )
+
+
+def _self_hosted_set_aside_note(
+    boundary: ModelBoundary,
+    feature_setting: Optional[str],
+    ran: LLMDefinition,
+    set_aside_ref: Optional[str],
+) -> Optional[str]:
+    """Case 4: Where models run set the feature's self-hosted model aside, and the GitLab default ran.
+
+    Rails sends the reserved value, and this boundary has to confirm that self-hosted models are off.
+    """
+    if set_aside_ref != MODEL_BOUNDARY_SET_ASIDE_SELF_HOSTED:
+        return None
+    if boundary.self_hosted_models_allowed:
+        return None
+    feature = (
+        ModelSelectionConfig.instance()
+        .get_resolved_unit_primitive_config_map()
+        .get(feature_setting or "")
+    )
+    if not (feature and _FEATURE_NAMES.get(feature_setting or "")):
+        return None
+    if ran.gitlab_identifier not in feature.default_model_identifiers:
+        return None
+    return (
+        f"Answered by {_display_name(ran, ran.gitlab_identifier)}. "
+        "Self-hosted models are off for this instance."
     )

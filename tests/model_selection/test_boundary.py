@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -6,6 +7,8 @@ from structlog.testing import capture_logs
 
 from ai_gateway.config import get_config
 from ai_gateway.model_metadata import (
+    AmazonQModelMetadata,
+    ModelMetadata,
     build_fallback_code_completions_metadata,
     create_model_metadata,
     resolve_provider_aware_metadata,
@@ -13,16 +16,25 @@ from ai_gateway.model_metadata import (
 from ai_gateway.model_selection import (
     ModelBoundaryRefusal,
     ModelSelectionConfig,
+    ModelSelectionError,
     validate_model_selection_config,
 )
 from ai_gateway.model_selection import boundary as boundary_module
 from ai_gateway.model_selection.boundary import (
+    BoundaryDefaultSwap,
     BoundaryReroute,
     allows_model,
+    boundary_note,
     check_model,
     check_model_metadata,
     check_proxy_model,
+    keep_reroute,
+    pick_default_model,
+    record_served_definition,
+    record_served_model,
+    record_uncatalogued_model,
     route_named_model,
+    served_model_of,
     tag_model_refusal,
 )
 from ai_gateway.model_selection.model_selection_config import (
@@ -30,14 +42,19 @@ from ai_gateway.model_selection.model_selection_config import (
     ChatLiteLLMDefinition,
     ModelProvenance,
     ModelRestriction,
+    UnitPrimitiveConfig,
 )
 from lib.context import StarletteUser
 from lib.context.model import (
     ModelBoundaryCheck,
+    ServedModel,
+    ServedModelRecord,
     model_boundary_check_ctx,
     model_boundary_ctx,
+    model_boundary_default_swap_ctx,
     model_boundary_reroute_ctx,
     paid_credit_models_allowed_ctx,
+    served_model_record_ctx,
 )
 from lib.jwt.model_boundary import parse_model_boundary
 
@@ -502,6 +519,18 @@ class TestCheckMark:
 
         assert check.ran
 
+    def test_amazon_q_runs_no_check(self, config, boundary, check):
+        check_model_metadata(
+            AmazonQModelMetadata(
+                llm_definition=config.get_model("amazon_q"),
+                provider="amazon_q",
+                name="amazon_q",
+                role_arn="arn:aws:iam::123456789012:role/q",
+            )
+        )
+
+        assert not check.ran
+
     def test_listing_the_allowed_models_runs_no_check(self, config, boundary, check):
         allows_model(config.get_model(SONNET))
 
@@ -856,6 +885,118 @@ class TestCheckProxyModel:
         assert "can't check" not in error.value.message
 
 
+class TestKeepReroute:
+    @staticmethod
+    def _metadata(config, identifier=SONNET_VERTEX):
+        return SimpleNamespace(llm_definition=config.get_model(identifier))
+
+    @staticmethod
+    def _reroute():
+        model_boundary_reroute_ctx.set(
+            BoundaryReroute(
+                requested_model=SONNET,
+                served_model=SONNET_VERTEX,
+                set_by="acme",
+                policy_version=7,
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "boundary", [_levels({**ACME, "providers": ["Anthropic"]})], indirect=True
+    )
+    def test_a_boundary_refusal_from_the_check_is_raised_as_it_is(
+        self, config, boundary
+    ):
+        self._reroute()
+        refusal = ModelBoundaryRefusal("boundary.model", "acme", 7, SONNET, "no")
+
+        def check(*_args, **_kwargs):
+            raise refusal
+
+        with pytest.raises(ModelBoundaryRefusal) as error:
+            keep_reroute(check)(None, self._metadata(config))
+
+        assert error.value is refusal
+        assert model_boundary_reroute_ctx.get() is not None
+
+    @pytest.mark.parametrize(
+        "boundary", [_levels({**ACME, "providers": ["Anthropic"]})], indirect=True
+    )
+    def test_an_allowlist_error_is_refused_with_the_provider_block(
+        self, config, boundary
+    ):
+        self._reroute()
+
+        def check(*_args, **_kwargs):
+            raise ModelSelectionError("not allowed for this feature")
+
+        with pytest.raises(ModelBoundaryRefusal) as error:
+            keep_reroute(check)(None, self._metadata(config))
+
+        assert _fields(error.value) == (
+            "boundary.provider",
+            "acme",
+            7,
+        )
+        assert "can't use another provider" in error.value.message
+        assert "no other allowed provider" not in error.value.message
+        assert isinstance(error.value.__cause__, ModelSelectionError)
+        assert model_boundary_reroute_ctx.get() is None
+
+    @pytest.mark.parametrize(
+        "boundary", [_levels({**ACME, "providers": ["Anthropic"]})], indirect=True
+    )
+    def test_a_check_that_swaps_the_variant_is_refused_with_the_provider_block(
+        self, config, boundary
+    ):
+        self._reroute()
+        swapped = self._metadata(config, SONNET_BEDROCK)
+
+        with pytest.raises(ModelBoundaryRefusal) as error:
+            keep_reroute(lambda *_args, **_kwargs: swapped)(
+                None, self._metadata(config)
+            )
+
+        assert error.value.rule == "boundary.provider"
+        assert "can't use another provider" in error.value.message
+        assert model_boundary_reroute_ctx.get() is None
+
+    @pytest.mark.parametrize(
+        "boundary", [_levels({**ACME, "providers": ["Anthropic"]})], indirect=True
+    )
+    def test_a_check_that_keeps_the_variant_returns_its_result(self, config, boundary):
+        self._reroute()
+        kept = self._metadata(config)
+
+        assert keep_reroute(lambda *_args, **_kwargs: kept)(None, kept) is kept
+        assert model_boundary_reroute_ctx.get() is not None
+
+    # Another rule refuses with its own sentence; a boundary that no longer refuses the model stops the request.
+    @pytest.mark.parametrize(
+        ("boundary", "rule"),
+        [
+            pytest.param(
+                _levels({**ACME, "families": ["Claude"]}),
+                "boundary.family",
+                id="another-rule",
+            ),
+            pytest.param(_levels(ACME), "boundary.malformed", id="no-longer-refused"),
+        ],
+        indirect=["boundary"],
+    )
+    def test_a_refusal_that_is_not_the_provider_block(self, config, boundary, rule):
+        self._reroute()
+
+        def check(*_args, **_kwargs):
+            raise ModelSelectionError("not allowed for this feature")
+
+        with pytest.raises(ModelBoundaryRefusal) as error:
+            keep_reroute(check)(None, self._metadata(config))
+
+        assert error.value.rule == rule
+        assert "can't use another provider" not in error.value.message
+
+
 class TestDefaultPick:
     @pytest.mark.parametrize(
         "boundary", [_levels({**ACME, "providers": ["Fireworks"]})], indirect=True
@@ -957,6 +1098,31 @@ class TestDefaultPick:
 
         assert error.value.rule == "boundary.gitlab_hosted"
 
+    @pytest.mark.parametrize(
+        "boundary", [_levels({**ACME, "providers": [VERTEX]})], indirect=True
+    )
+    def test_a_default_the_boundary_does_not_refuse_records_no_swap(
+        self, config, boundary
+    ):
+        # The first default has no weight, so the pool holds only the blocked Vertex model and the list answers.
+        chosen = config.get_resolved_unit_primitive_config_map()["code_completions"]
+        feature = UnitPrimitiveConfig.model_validate(
+            {
+                **chosen.model_dump(),
+                "default_models": [
+                    {"identifier": "codestral_2508_fireworks", "weight": 0},
+                    {"identifier": "codestral_2508_vertex", "weight": 25},
+                ],
+            }
+        )
+        token = model_boundary_default_swap_ctx.set(None)
+
+        served = pick_default_model(config, feature, model_boundary_ctx.get())
+
+        assert served.gitlab_identifier == "claude_sonnet_4_5_20250929_bedrock"
+        assert model_boundary_default_swap_ctx.get() is None
+        model_boundary_default_swap_ctx.reset(token)
+
 
 @pytest.mark.parametrize(
     "boundary", [_levels({**ACME, "providers": ["Anthropic"]})], indirect=True
@@ -1016,3 +1182,980 @@ class TestRateLimitFallback:
     )
     def test_never_draws_a_blocked_member(self, config, boundary):
         assert self._fallback(config) is None
+
+
+NOTE_ACME = {"set_by": "acme", "policy_version": 7}
+
+
+NOTE_CHAT = "duo_agent_platform_agentic_chat"
+
+
+NOTE_VARS = (
+    model_boundary_ctx,
+    model_boundary_reroute_ctx,
+    model_boundary_default_swap_ctx,
+    served_model_record_ctx,
+)
+
+
+def _note_boundary(*levels):
+    model_boundary_ctx.set(
+        parse_model_boundary(
+            {
+                "v": 1,
+                "gitlab_hosted_models_allowed": True,
+                "self_hosted_models_allowed": True,
+                "levels": list(levels),
+            }
+        )
+    )
+
+
+def _note_feature(config, default, selectable):
+    """A feature shaped like the Rails spec's catalog (``model_boundary_catalog_context.rb``)."""
+    chat = config.get_resolved_unit_primitive_config_map()[NOTE_CHAT]
+    return UnitPrimitiveConfig.model_validate(
+        {
+            **chat.model_dump(),
+            "default_models": default,
+            "selectable_models": selectable,
+        }
+    )
+
+
+def _note_block(*models):
+    return {**NOTE_ACME, "models": list(models)}
+
+
+NOTE_SELECTABLE = [
+    "claude_opus_5",
+    "claude_opus_5_bedrock",
+    "gpt_6_astra",
+    "kimi_k3_fireworks",
+]
+
+
+# A variant that the catalog records nothing about: no provider, and a base model with no provenance entry.
+NOTE_UNRECORDED_VARIANT = ChatLiteLLMDefinition(
+    name="Claude Opus 5 - Mystery",
+    gitlab_identifier="claude_opus_5_mystery",
+    base_model="claude_opus_5",
+    max_context_tokens=1000,
+)
+
+
+NOTE_UNRECORDED_MODEL = ChatLiteLLMDefinition(
+    name="Mystery Model - Mystery",
+    gitlab_identifier="mystery_model",
+    base_model="mystery_model",
+    max_context_tokens=1000,
+)
+
+
+class TestBoundaryNote:
+    """The boundary's record of what ran: the default-swap record, the order of a blocked default's fallback, what the
+    record holds for each kind of model, and the fail-closed rule for the models the boundary now picks itself."""
+
+    @pytest.fixture(name="config")
+    def config_fixture(self):
+        return ModelSelectionConfig(default_models_override={})
+
+    @pytest.fixture(autouse=True)
+    def use_config(self, config):
+        tokens = [var.set(None) for var in NOTE_VARS]
+        with patch.object(ModelSelectionConfig, "instance", return_value=config):
+            yield
+        for var, token in zip(NOTE_VARS, tokens):
+            var.reset(token)
+
+    class TestDefaultOrderMatchesThePicker:
+        """The same list and order as ``user_model_selection_set_aside_spec.rb`` in gitlab: the first allowed selectable
+        model, in catalog order, answers when the GitLab default is blocked."""
+
+        @pytest.mark.parametrize(
+            ("default", "blocked", "expected"),
+            [
+                (["claude_opus_5"], ["claude_opus_5"], "gpt_6_astra"),
+                (
+                    ["claude_opus_5"],
+                    ["claude_opus_5", "gpt_6_astra"],
+                    "kimi_k3_fireworks",
+                ),
+                (["claude_opus_5"], ["gpt_6_astra"], "claude_opus_5"),
+                pytest.param(
+                    ["claude_opus_5", "gpt_6_astra"],
+                    ["claude_opus_5", "gpt_6_astra"],
+                    "kimi_k3_fireworks",
+                    id="a-whole-pool",
+                ),
+            ],
+        )
+        def test_falls_back_in_list_order(self, config, default, blocked, expected):
+            _note_boundary(_note_block(*blocked))
+            feature = _note_feature(config, default, NOTE_SELECTABLE)
+
+            assert (
+                pick_default_model(
+                    config, feature, model_boundary_ctx.get()
+                ).gitlab_identifier
+                == expected
+            )
+
+        def test_a_pool_drops_its_blocked_members_before_the_list(self, config):
+            _note_boundary(_note_block("claude_opus_5"))
+            feature = _note_feature(
+                config, ["claude_opus_5", "gpt_6_astra"], NOTE_SELECTABLE
+            )
+
+            assert (
+                pick_default_model(
+                    config, feature, model_boundary_ctx.get()
+                ).gitlab_identifier
+                == "gpt_6_astra"
+            )
+            assert model_boundary_default_swap_ctx.get() is None
+
+    class TestDefaultSwapRecord:
+        def test_records_the_default_the_level_refuses_and_what_answers(self, config):
+            _note_boundary(
+                {"set_by": "instance", "policy_version": 3},
+                _note_block("claude_opus_5"),
+            )
+            feature = _note_feature(config, ["claude_opus_5"], NOTE_SELECTABLE)
+
+            with capture_logs() as logs:
+                pick_default_model(config, feature, model_boundary_ctx.get())
+
+            assert model_boundary_default_swap_ctx.get() == BoundaryDefaultSwap(
+                feature_setting=NOTE_CHAT,
+                default_model="claude_opus_5",
+                served_model="gpt_6_astra",
+                set_by="acme",
+            )
+            swapped = [
+                log
+                for log in logs
+                if log.get("model_boundary_outcome") == "default_swapped"
+            ]
+            assert swapped == [
+                {
+                    "event": "Model boundary set the default model aside",
+                    "log_level": "info",
+                    "model_boundary_outcome": "default_swapped",
+                    "model_boundary_rule": "boundary.model",
+                    "model_boundary_set_by": "acme",
+                    "model_boundary_policy_version": NOTE_ACME["policy_version"],
+                    "model_boundary_requested_model": "claude_opus_5",
+                    "model_boundary_served_model": "gpt_6_astra",
+                    "model_boundary_feature_setting": NOTE_CHAT,
+                }
+            ]
+
+        def test_an_allowed_default_records_nothing(self, config):
+            _note_boundary(_note_block("gpt_6_astra"))
+            feature = _note_feature(config, ["claude_opus_5"], NOTE_SELECTABLE)
+
+            pick_default_model(config, feature, model_boundary_ctx.get())
+
+            assert model_boundary_default_swap_ctx.get() is None
+
+        def test_nothing_left_records_nothing(self, config):
+            _note_boundary(
+                _note_block(*{config.get_model(i).base_model for i in NOTE_SELECTABLE})
+            )
+            feature = _note_feature(config, ["claude_opus_5"], NOTE_SELECTABLE)
+
+            with pytest.raises(ModelBoundaryRefusal):
+                pick_default_model(config, feature, model_boundary_ctx.get())
+
+            assert model_boundary_default_swap_ctx.get() is None
+
+        def test_the_note_needs_the_record_to_match_what_ran(self, config):
+            _note_boundary(_note_block("claude_opus_5"))
+            model_boundary_default_swap_ctx.set(
+                BoundaryDefaultSwap(NOTE_CHAT, "claude_opus_5", "gpt_6_astra", "acme")
+            )
+
+            note = boundary_note(NOTE_CHAT, config.get_model("gpt_6_astra"))
+            for name in ("GPT-6 Astra", "acme", "Claude Opus 5"):
+                assert name in note
+            assert (
+                boundary_note(NOTE_CHAT, config.get_model("kimi_k3_fireworks")) is None
+            )
+            assert boundary_note("duo_chat", config.get_model("gpt_6_astra")) is None
+
+    class TestFailClosedOnWhatTheBoundaryPicks:
+        """Carry-in 3: neither a re-route target nor a blocked default's fallback is a model the catalog can't place,
+        while a block of that kind is in force."""
+
+        @pytest.fixture(autouse=True)
+        def with_unrecorded(self, config):
+            definitions = {
+                **config.get_resolved_llm_definitions(),
+                NOTE_UNRECORDED_VARIANT.gitlab_identifier: NOTE_UNRECORDED_VARIANT,
+                NOTE_UNRECORDED_MODEL.gitlab_identifier: NOTE_UNRECORDED_MODEL,
+            }
+            with patch.object(
+                config, "get_resolved_llm_definitions", return_value=definitions
+            ):
+                yield
+
+        def test_a_reroute_never_takes_a_variant_with_no_provider(self, config):
+            _note_boundary({**NOTE_ACME, "providers": ["Anthropic"]})
+            chat = config.get_resolved_unit_primitive_config_map()[NOTE_CHAT]
+            feature = chat.model_copy(
+                update={
+                    "selectable_models": [
+                        "claude_opus_5_mystery",
+                        *chat.selectable_models,
+                    ]
+                }
+            )
+            with patch.object(
+                config,
+                "get_resolved_unit_primitive_config_map",
+                return_value={
+                    **config.get_resolved_unit_primitive_config_map(),
+                    NOTE_CHAT: feature,
+                },
+            ):
+                served = route_named_model(config.get_model("claude_opus_5"), NOTE_CHAT)
+
+            assert served.gitlab_identifier != "claude_opus_5_mystery"
+            assert served.provider is not None
+
+    class TestFallbackSkipsModelsThatNeedPaidCredits:
+        """The same list ``boundary_reroute_candidates`` gives ``PickerScope#default_target`` in gitlab: without models
+        that need paid credits the namespace lacks."""
+
+        @pytest.fixture(name="paid")
+        def paid_fixture(self):
+            return ["gpt_6_astra"]
+
+        @pytest.fixture(autouse=True)
+        def paid_models(self, config, paid):
+            definitions = config.get_llm_definitions()
+            gated = {
+                identifier: definitions[identifier].model_copy(
+                    update={"requires_paid_credits": True}
+                )
+                for identifier in paid
+            }
+            with patch.object(
+                config,
+                "get_llm_definitions",
+                return_value={**definitions, **gated},
+            ):
+                yield
+
+        @pytest.fixture(autouse=True)
+        def gate(self, monkeypatch, claim, mode):
+            monkeypatch.setattr(
+                get_config().model_selection, "paid_credit_models_gate_mode", mode
+            )
+            token = paid_credit_models_allowed_ctx.set(claim)
+            yield
+            paid_credit_models_allowed_ctx.reset(token)
+
+        @pytest.mark.parametrize(
+            ("claim", "mode", "expected"),
+            [
+                pytest.param(False, "enforce", "kimi_k3_fireworks", id="no-credits"),
+                pytest.param(True, "enforce", "gpt_6_astra", id="credits"),
+                pytest.param(None, "enforce", "gpt_6_astra", id="no-claim"),
+                pytest.param(True, "log", "gpt_6_astra", id="log-credits"),
+                pytest.param(False, "log", "kimi_k3_fireworks", id="log-no-credits"),
+                pytest.param(False, "off", "gpt_6_astra", id="gate-off"),
+            ],
+        )
+        def test_picks_the_first_entitled_model(self, config, expected):
+            _note_boundary(_note_block("claude_opus_5"))
+            feature = _note_feature(config, ["claude_opus_5"], NOTE_SELECTABLE)
+
+            served = pick_default_model(config, feature, model_boundary_ctx.get())
+
+            assert served.gitlab_identifier == expected
+            assert model_boundary_default_swap_ctx.get() == BoundaryDefaultSwap(
+                NOTE_CHAT, "claude_opus_5", expected, "acme"
+            )
+
+        @pytest.mark.parametrize(
+            ("claim", "mode", "paid"),
+            [(False, "enforce", ["gpt_6_astra", "kimi_k3_fireworks"])],
+        )
+        def test_nothing_entitled_left_refuses(self, config):
+            _note_boundary(_note_block("claude_opus_5"))
+            feature = _note_feature(config, ["claude_opus_5"], NOTE_SELECTABLE)
+
+            with pytest.raises(ModelBoundaryRefusal) as error:
+                pick_default_model(config, feature, model_boundary_ctx.get())
+
+            assert _fields(error.value) == (
+                "boundary.empty",
+                "acme",
+                7,
+            )
+
+        @pytest.mark.parametrize(("claim", "mode", "paid"), [(False, "enforce", [])])
+        def test_reads_paid_models_from_the_config_it_is_given(self):
+            # ModelSelectionConfig.instance() is the config fixture, where kimi_k3_fireworks needs no paid credits.
+            other = ModelSelectionConfig(default_models_override={})
+            definitions = other.get_llm_definitions()
+            paid = definitions["kimi_k3_fireworks"].model_copy(
+                update={"requires_paid_credits": True}
+            )
+            _note_boundary(_note_block("claude_opus_5"))
+            feature = _note_feature(
+                other,
+                ["claude_opus_5"],
+                ["claude_opus_5", "kimi_k3_fireworks", "claude_haiku_5_5"],
+            )
+
+            with patch.object(
+                other,
+                "get_llm_definitions",
+                return_value={**definitions, "kimi_k3_fireworks": paid},
+            ):
+                served = pick_default_model(other, feature, model_boundary_ctx.get())
+
+            assert served.gitlab_identifier == "claude_haiku_5_5"
+
+        @pytest.mark.parametrize(
+            ("claim", "mode", "paid"), [(False, "enforce", ["claude_opus_5"])]
+        )
+        def test_no_boundary_changes_nothing(self, config):
+            feature = _note_feature(config, ["claude_opus_5"], NOTE_SELECTABLE)
+            features = {
+                **config.get_resolved_unit_primitive_config_map(),
+                NOTE_CHAT: feature,
+            }
+            with patch.object(
+                config, "get_resolved_unit_primitive_config_map", return_value=features
+            ):
+                served = config.get_model_for_feature(NOTE_CHAT)
+
+            assert served.gitlab_identifier == "claude_opus_5"
+
+    class TestServedModelOf:
+        def test_a_gitlab_model_is_its_catalog_identifier_and_provider(self, config):
+            metadata = create_model_metadata(
+                {"provider": "gitlab", "identifier": "claude_sonnet_5_5_vertex"}
+            )
+
+            assert served_model_of(metadata) == ServedModel(
+                "claude_sonnet_5_5_vertex", "Gemini Enterprise Agent Platform"
+            )
+
+        def test_amazon_q_is_outside_the_boundary(self, config):
+            metadata = AmazonQModelMetadata(
+                llm_definition=config.get_model("amazon_q"),
+                provider="amazon_q",
+                name="amazon_q",
+                role_arn="arn:aws:iam::123456789012:role/q",
+            )
+
+            assert served_model_of(metadata) is None
+
+        @pytest.mark.parametrize(
+            ("identifier", "expected"),
+            [
+                pytest.param(
+                    "custom_openai/mistral", "custom_openai/mistral", id="sent"
+                ),
+                pytest.param(None, "mistral", id="family"),
+                pytest.param("bad\nvalue", "mistral", id="not-a-header-value"),
+            ],
+        )
+        def test_a_self_hosted_model_is_what_rails_sent_on_self_hosted(
+            self, config, identifier, expected, monkeypatch
+        ):
+            monkeypatch.setattr(get_config().custom_models, "enabled", True)
+            metadata = ModelMetadata(
+                llm_definition=config.get_model("mistral"),
+                name="mistral",
+                provider="openai",
+                identifier=identifier,
+                is_custom_model=True,
+            )
+
+            assert served_model_of(metadata) == ServedModel(expected, "self-hosted")
+
+        def test_a_gateway_without_custom_models_says_nothing_for_the_label(
+            self, config, monkeypatch
+        ):
+            # There the request runs on GitLab's keys, so "self-hosted" would be wrong.
+            monkeypatch.setattr(get_config().custom_models, "enabled", False)
+            metadata = ModelMetadata(
+                llm_definition=config.get_model("mistral"),
+                name="mistral",
+                provider="openai",
+                identifier="custom_openai/mistral",
+                is_custom_model=True,
+            )
+
+            assert served_model_of(metadata) is None
+
+    class TestRecord:
+        def test_records_only_beside_a_boundary(self, config):
+            record = ServedModelRecord()
+            served_model_record_ctx.set(record)
+            metadata = create_model_metadata(
+                {"provider": "gitlab", "identifier": "claude_haiku_5_5"}
+            )
+
+            record_served_model(metadata)
+            assert record.served is None
+
+            _note_boundary(NOTE_ACME)
+            record_served_model(metadata)
+            assert record.served == ServedModel("claude_haiku_5_5", "Anthropic")
+
+        def test_a_record_that_cannot_be_built_is_left_empty(self, config):
+            record = ServedModelRecord(served=ServedModel("x", "y"))
+            served_model_record_ctx.set(record)
+            _note_boundary(NOTE_ACME)
+
+            with patch(
+                "ai_gateway.model_selection.boundary.served_model_of",
+                side_effect=RuntimeError("boom"),
+            ):
+                record_served_model(object())
+
+            assert record.served is None
+
+        def test_records_an_uncatalogued_model_by_the_servers_own_names(self, config):
+            record = ServedModelRecord()
+            served_model_record_ctx.set(record)
+            _note_boundary(NOTE_ACME)
+
+            record_uncatalogued_model("codestral-2501", "Fireworks")
+
+            assert record.served == ServedModel("codestral-2501", "Fireworks")
+
+        @pytest.mark.parametrize(
+            "record_it",
+            [
+                pytest.param(
+                    lambda: record_served_definition(None), id="definition-is-none"
+                ),
+                pytest.param(
+                    lambda: record_uncatalogued_model(None, "Fireworks"), id="no-name"
+                ),
+                pytest.param(
+                    lambda: record_uncatalogued_model("codestral-2501", None),
+                    id="no-provider",
+                ),
+                pytest.param(
+                    lambda: record_uncatalogued_model("bad\nname", "Fireworks"),
+                    id="name-is-not-a-header-value",
+                ),
+                pytest.param(
+                    lambda: record_uncatalogued_model(
+                        "custom_openai/mistral\n", "Fireworks"
+                    ),
+                    id="name-ends-in-a-newline",
+                ),
+                pytest.param(
+                    lambda: record_uncatalogued_model("codestral-2501", "x" * 129),
+                    id="provider-is-too-long",
+                ),
+            ],
+        )
+        def test_nothing_usable_leaves_the_record_empty(self, config, record_it):
+            record = ServedModelRecord(served=ServedModel("x", "y"))
+            served_model_record_ctx.set(record)
+            _note_boundary(NOTE_ACME)
+
+            record_it()
+
+            assert record.served is None
+
+    class TestRerouteNote:
+        def test_names_what_ran_only_when_the_reroute_is_what_ran(self, config):
+            _note_boundary({**NOTE_ACME, "providers": ["Bedrock"]})
+            model_boundary_reroute_ctx.set(
+                BoundaryReroute(
+                    requested_model="claude_haiku_4_5_20251001_bedrock",
+                    served_model="claude_haiku_4_5_20251001",
+                    set_by="acme",
+                    policy_version=7,
+                )
+            )
+
+            note = boundary_note(
+                NOTE_CHAT, config.get_model("claude_haiku_4_5_20251001")
+            )
+            for name in ("Claude Haiku 4.5", "Anthropic", "acme", "Bedrock"):
+                assert name in note
+            # Something replaced the re-routed variant, so the record says nothing about what ran.
+            assert (
+                boundary_note(NOTE_CHAT, config.get_model("claude_sonnet_5_5")) is None
+            )
+
+        @pytest.mark.parametrize(
+            ("requested", "ran"),
+            [
+                pytest.param(
+                    "no_such_model", "claude_haiku_4_5_20251001", id="requested-unknown"
+                ),
+                pytest.param(
+                    "claude_haiku_4_5_20251001_bedrock",
+                    NOTE_UNRECORDED_VARIANT.gitlab_identifier,
+                    id="ran-has-no-provider",
+                ),
+                pytest.param(
+                    NOTE_UNRECORDED_VARIANT.gitlab_identifier,
+                    "claude_haiku_4_5_20251001",
+                    id="requested-has-no-provider",
+                ),
+            ],
+        )
+        def test_says_nothing_when_the_catalog_cannot_name_both_providers(
+            self, config, requested, ran
+        ):
+            definitions = {
+                **config.get_resolved_llm_definitions(),
+                NOTE_UNRECORDED_VARIANT.gitlab_identifier: NOTE_UNRECORDED_VARIANT,
+            }
+            _note_boundary({**NOTE_ACME, "providers": ["Bedrock"]})
+            model_boundary_reroute_ctx.set(
+                BoundaryReroute(
+                    requested_model=requested,
+                    served_model=ran,
+                    set_by="acme",
+                    policy_version=7,
+                )
+            )
+
+            with patch.object(
+                config, "get_resolved_llm_definitions", return_value=definitions
+            ):
+                assert boundary_note(NOTE_CHAT, definitions[ran]) is None
+
+    class TestRailsRerouteNote:
+        """Case 1 for a model Rails re-routed: the request names the variant that runs and sends the choice it set aside."""
+
+        @staticmethod
+        def _note(config, ran, set_aside, extra_definitions=()):
+            definitions = {
+                **config.get_resolved_llm_definitions(),
+                **{d.gitlab_identifier: d for d in extra_definitions},
+            }
+            with patch.object(
+                config, "get_resolved_llm_definitions", return_value=definitions
+            ):
+                return boundary_note(NOTE_CHAT, definitions[ran], set_aside, named=True)
+
+        def test_names_the_variant_that_ran_and_the_blocked_provider(self, config):
+            _note_boundary({**NOTE_ACME, "providers": ["Bedrock"]})
+
+            note = self._note(config, "claude_opus_5", "claude_opus_5_bedrock")
+            for name in ("Claude Opus 5", "Anthropic", "acme", "Bedrock"):
+                assert name in note
+
+        @pytest.mark.parametrize(
+            ("ran", "set_aside"),
+            [
+                pytest.param(
+                    "claude_opus_5",
+                    NOTE_UNRECORDED_VARIANT.gitlab_identifier,
+                    id="set-aside-has-no-provider",
+                ),
+                pytest.param(
+                    NOTE_UNRECORDED_VARIANT.gitlab_identifier,
+                    "claude_opus_5_bedrock",
+                    id="ran-has-no-provider",
+                ),
+            ],
+        )
+        def test_says_nothing_when_a_provider_is_not_recorded(
+            self, config, ran, set_aside
+        ):
+            _note_boundary({**NOTE_ACME, "providers": ["Bedrock"]})
+
+            assert (
+                self._note(
+                    config, ran, set_aside, extra_definitions=[NOTE_UNRECORDED_VARIANT]
+                )
+                is None
+            )
+
+        def test_says_nothing_when_the_boundary_blocks_what_ran_too(self, config):
+            _note_boundary({**NOTE_ACME, "providers": ["Bedrock", "Anthropic"]})
+
+            assert self._note(config, "claude_opus_5", "claude_opus_5_bedrock") is None
+
+        # Provenance is keyed by base model, so with real rules a non-provider block on the choice also blocks what
+        # ran. The refusal is faked for the choice alone to reach the rule check: only a provider block is a re-route.
+        @pytest.mark.parametrize(
+            ("rule", "noted"),
+            [
+                pytest.param("boundary.provider", True, id="provider"),
+                pytest.param("boundary.family", False, id="family"),
+                pytest.param("boundary.model", False, id="model"),
+                pytest.param("boundary.provenance", False, id="provenance"),
+            ],
+        )
+        def test_only_a_provider_refusal_of_the_choice_is_noted(
+            self, config, rule, noted
+        ):
+            _note_boundary(NOTE_ACME)
+            real_refusal_for = boundary_module._refusal_for
+
+            def refusal_for(boundary, definition, requested, *args, **kwargs):
+                if requested == "claude_opus_5_bedrock":
+                    return ModelBoundaryRefusal(
+                        rule, "acme", 7, requested, "acme doesn't allow it."
+                    )
+                return real_refusal_for(
+                    boundary, definition, requested, *args, **kwargs
+                )
+
+            with patch.object(boundary_module, "_refusal_for", side_effect=refusal_for):
+                note = self._note(config, "claude_opus_5", "claude_opus_5_bedrock")
+
+            assert (note is not None) == noted
+
+    class TestSetAsideNote:
+        """The model the administrator chose is blocked, and the GitLab default ran."""
+
+        def test_names_the_default_that_ran_and_the_blocked_choice(self, config):
+            _note_boundary(_note_block("claude_haiku_5_5"))
+
+            note = boundary_note(
+                NOTE_CHAT,
+                config.get_model("claude_sonnet_5_5_vertex"),
+                "claude_haiku_5_5",
+            )
+            for name in (
+                "Claude Sonnet 5.5",
+                "acme",
+                "Claude Haiku 5.5",
+                "Agentic Chat",
+            ):
+                assert name in note
+
+        def test_says_nothing_when_what_ran_is_not_a_default_of_the_feature(
+            self, config
+        ):
+            _note_boundary(_note_block("claude_haiku_5_5"))
+
+            assert (
+                boundary_note(
+                    NOTE_CHAT, config.get_model("claude_opus_5"), "claude_haiku_5_5"
+                )
+                is None
+            )
+
+
+SELF_HOSTED_RESERVED = "self-hosted"
+
+
+SELF_HOSTED_DEFAULT = "claude_sonnet_5_5_vertex"
+
+
+def _self_hosted_boundary(self_hosted_allowed=False, *levels):
+    model_boundary_ctx.set(
+        parse_model_boundary(
+            {
+                "v": 1,
+                "gitlab_hosted_models_allowed": True,
+                "self_hosted_models_allowed": self_hosted_allowed,
+                "levels": list(levels) or [{"set_by": "instance", "policy_version": 1}],
+            }
+        )
+    )
+
+
+class TestBoundaryNoteSelfHosted:
+    """The fourth Agentic Chat note: Where models run set the feature's self-hosted model aside, and the GitLab
+    default answered.
+
+    Rails sends a reserved value in the set-aside header. It decides nothing: the note shows only when this boundary
+    confirms self-hosted models are off, the request names no model, the GitLab default ran, and the feature is Agentic
+    Chat.
+    """
+
+    @pytest.fixture(name="config")
+    def config_fixture(self):
+        return ModelSelectionConfig(default_models_override={})
+
+    @pytest.fixture(autouse=True)
+    def use_config(self, config):
+        tokens = [var.set(None) for var in NOTE_VARS]
+        with patch.object(ModelSelectionConfig, "instance", return_value=config):
+            yield
+        for var, token in zip(NOTE_VARS, tokens):
+            var.reset(token)
+
+    # Either member of the default pool counts.
+    @pytest.mark.parametrize("ran", [SELF_HOSTED_DEFAULT, "claude_sonnet_5_5"])
+    def test_the_sentence(self, config, ran):
+        _self_hosted_boundary()
+
+        note = boundary_note(NOTE_CHAT, config.get_model(ran), SELF_HOSTED_RESERVED)
+
+        assert "Claude Sonnet 5.5" in note
+        assert "Self-hosted" in note
+
+    class TestNoNote:
+        @pytest.mark.parametrize(
+            ("self_hosted_allowed", "ran", "named"),
+            [
+                pytest.param(
+                    True, SELF_HOSTED_DEFAULT, False, id="the-claim-allows-self-hosted"
+                ),
+                pytest.param(
+                    False, SELF_HOSTED_DEFAULT, True, id="the-request-names-a-model"
+                ),
+                pytest.param(
+                    False, "claude_haiku_5_5", False, id="what-ran-is-not-a-default"
+                ),
+            ],
+        )
+        def test_the_case_does_not_apply(self, config, self_hosted_allowed, ran, named):
+            _self_hosted_boundary(self_hosted_allowed=self_hosted_allowed)
+
+            assert (
+                boundary_note(
+                    NOTE_CHAT, config.get_model(ran), SELF_HOSTED_RESERVED, named=named
+                )
+                is None
+            )
+
+        @pytest.mark.parametrize("feature", ["duo_agent_platform", "duo_chat", None])
+        def test_the_feature_is_not_agentic_chat(self, config, feature):
+            _self_hosted_boundary()
+
+            assert (
+                boundary_note(
+                    feature, config.get_model(SELF_HOSTED_DEFAULT), SELF_HOSTED_RESERVED
+                )
+                is None
+            )
+
+        def test_a_malformed_boundary(self, config):
+            model_boundary_ctx.set(parse_model_boundary({"v": 1, "levels": "nonsense"}))
+
+            assert model_boundary_ctx.get().malformed
+            assert (
+                boundary_note(
+                    NOTE_CHAT,
+                    config.get_model(SELF_HOSTED_DEFAULT),
+                    SELF_HOSTED_RESERVED,
+                )
+                is None
+            )
+
+        def test_no_boundary(self, config):
+            assert (
+                boundary_note(
+                    NOTE_CHAT,
+                    config.get_model(SELF_HOSTED_DEFAULT),
+                    SELF_HOSTED_RESERVED,
+                )
+                is None
+            )
+
+        @pytest.mark.parametrize(
+            "value", [None, "", "Self-Hosted", "self_hosted", "self-hosted "]
+        )
+        def test_any_other_value(self, config, value):
+            _self_hosted_boundary()
+
+            assert (
+                boundary_note(NOTE_CHAT, config.get_model(SELF_HOSTED_DEFAULT), value)
+                is None
+            )
+
+    def test_the_gitlab_default_blocked_wins(self, config):
+        _self_hosted_boundary(
+            False,
+            {"set_by": "acme", "policy_version": 1, "models": ["claude_sonnet_5_5"]},
+        )
+        model_boundary_default_swap_ctx.set(
+            BoundaryDefaultSwap(
+                NOTE_CHAT, SELF_HOSTED_DEFAULT, "claude_haiku_5_5", "acme"
+            )
+        )
+
+        note = boundary_note(
+            NOTE_CHAT, config.get_model("claude_haiku_5_5"), SELF_HOSTED_RESERVED
+        )
+
+        for name in ("Claude Haiku 5.5", "acme", "Claude Sonnet 5.5"):
+            assert name in note
+
+    def test_a_reroute_wins(self, config):
+        _self_hosted_boundary(
+            False,
+            {
+                "set_by": "acme",
+                "policy_version": 1,
+                "providers": ["Gemini Enterprise Agent Platform"],
+            },
+        )
+        model_boundary_reroute_ctx.set(
+            BoundaryReroute(SELF_HOSTED_DEFAULT, "claude_sonnet_5_5", "acme", 1)
+        )
+
+        note = boundary_note(
+            NOTE_CHAT,
+            config.get_model("claude_sonnet_5_5"),
+            SELF_HOSTED_RESERVED,
+        )
+
+        for name in ("Claude Sonnet 5.5", "Anthropic", "acme", VERTEX):
+            assert name in note
+
+    class TestTheReservedValueIsNoModel:
+        """The note never reads the reserved value as a model because no catalog ref can equal it.
+
+        The two note examples hold whatever the catalog holds, so they don't guard a collision. The guards are
+        ``test_no_catalog_ref_equals_it`` below, over the shipped catalog, and
+        ``test_a_release_named_the_reserved_set_aside_value_is_rejected`` in test_model_selection_config.py, for a
+        release injected at runtime.
+        """
+
+        def test_no_rails_reroute_note_on_a_named_request(self, config):
+            _self_hosted_boundary(
+                False,
+                {
+                    "set_by": "acme",
+                    "policy_version": 1,
+                    "providers": ["Gemini Enterprise Agent Platform"],
+                },
+            )
+
+            assert (
+                boundary_note(
+                    NOTE_CHAT,
+                    config.get_model("claude_sonnet_5_5"),
+                    SELF_HOSTED_RESERVED,
+                    named=True,
+                )
+                is None
+            )
+
+        def test_no_configured_model_note_when_a_level_blocks_models(self, config):
+            _self_hosted_boundary(
+                True,
+                {"set_by": "acme", "policy_version": 1, "models": ["claude_haiku_5_5"]},
+            )
+
+            assert (
+                boundary_note(
+                    NOTE_CHAT,
+                    config.get_model(SELF_HOSTED_DEFAULT),
+                    SELF_HOSTED_RESERVED,
+                )
+                is None
+            )
+
+        def test_no_catalog_ref_equals_it(self):
+            catalog = ModelSelectionConfig(default_models_override={})
+            definitions = {
+                **catalog.get_llm_definitions(),
+                **catalog.get_resolved_llm_definitions(),
+            }
+            refs = set(definitions) | {
+                d.gitlab_identifier for d in definitions.values()
+            }
+
+            assert len(refs) > 1
+            assert SELF_HOSTED_RESERVED not in refs
+            with pytest.raises(ValueError):
+                catalog.get_model(SELF_HOSTED_RESERVED)
+
+
+ORDER_CHAT = "duo_agent_platform_agentic_chat"
+
+
+ORDER_SELECTABLE = [
+    "claude_opus_5_bedrock",
+    "claude_opus_5_vertex",
+    "claude_opus_5",
+    "gpt_6_astra",
+]
+
+
+def _order_block_providers(*providers):
+    model_boundary_ctx.set(
+        parse_model_boundary(
+            {
+                "v": 1,
+                "gitlab_hosted_models_allowed": True,
+                "self_hosted_models_allowed": True,
+                "levels": [
+                    {
+                        "set_by": "instance",
+                        "policy_version": 1,
+                        "providers": list(providers),
+                    }
+                ],
+            }
+        )
+    )
+
+
+class TestBoundaryRerouteOrder:
+    """The provider re-route takes the same variant as Rails on the same list.
+
+    Rails re-routes an administrator's model whose providers the boundary blocks to the first other variant of the same
+    base model in the feature's selectable list, in catalog order (gitlab
+    ``ee/spec/lib/ai/model_selection/user_model_selection_reroute_spec.rb``, "the same target as the AI Gateway"). The
+    list and the blocks here are that spec's.
+    """
+
+    @pytest.fixture(name="config", autouse=True)
+    def config_fixture(self):
+        config = ModelSelectionConfig(default_models_override={})
+        chat = config.get_resolved_unit_primitive_config_map()[ORDER_CHAT]
+        feature = UnitPrimitiveConfig.model_validate(
+            {
+                **chat.model_dump(),
+                "default_models": ["claude_opus_5"],
+                "selectable_models": ORDER_SELECTABLE,
+            }
+        )
+        tokens = [
+            var.set(None) for var in (model_boundary_ctx, model_boundary_reroute_ctx)
+        ]
+        with (
+            patch.object(ModelSelectionConfig, "instance", return_value=config),
+            patch.object(
+                config,
+                "get_resolved_unit_primitive_config_map",
+                return_value={
+                    **config.get_resolved_unit_primitive_config_map(),
+                    ORDER_CHAT: feature,
+                },
+            ),
+        ):
+            yield config
+        for var, token in zip((model_boundary_ctx, model_boundary_reroute_ctx), tokens):
+            var.reset(token)
+
+    @pytest.mark.parametrize(
+        ("blocked", "expected"),
+        [
+            (["Bedrock"], "claude_opus_5_vertex"),
+            (["Bedrock", "Gemini Enterprise Agent Platform"], "claude_opus_5"),
+        ],
+    )
+    def test_the_first_allowed_variant_in_list_order(self, config, blocked, expected):
+        _order_block_providers(*blocked)
+
+        served = route_named_model(
+            config.get_model("claude_opus_5_bedrock"), ORDER_CHAT
+        )
+
+        assert served.gitlab_identifier == expected
+
+    def test_no_variant_left_refuses(self, config):
+        _order_block_providers(
+            "Bedrock", "Gemini Enterprise Agent Platform", "Anthropic"
+        )
+
+        with pytest.raises(ModelBoundaryRefusal):
+            route_named_model(config.get_model("claude_opus_5_bedrock"), ORDER_CHAT)

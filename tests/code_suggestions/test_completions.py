@@ -40,6 +40,13 @@ from ai_gateway.safety_attributes import SafetyAttributes
 from lib.billing_events import BillingEvent, BillingEventService, ExecutionEnvironment
 from lib.billing_events.client import BillingEventsClient
 from lib.context.llm_operations import init_llm_operations, llm_operations
+from lib.context.model import (
+    ServedModel,
+    ServedModelRecord,
+    model_boundary_ctx,
+    served_model_record_ctx,
+)
+from lib.jwt.model_boundary import parse_model_boundary
 
 
 @pytest.fixture(name="llm_ops_from_context")
@@ -1277,6 +1284,62 @@ class TestCodeCompletions:
 
             # Model.generate should not be called when language is unknown
             agent_model.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_agent_model_with_no_language_leaves_no_record_of_a_model(self):
+        """The branch returns without calling the model, so a governed response must not name it."""
+        agent_model = Mock(spec=AgentModel)
+        agent_model.input_token_limit = 16
+        agent_model.generate = AsyncMock()
+        use_case = CodeCompletions(
+            agent_model,
+            Mock(spec=TokenStrategyBase),
+            Mock(spec=BillingEventService),
+        )
+        use_case.prompt_builder = Mock(spec=PromptBuilderPrefixBased)
+        use_case.prompt_builder.build.return_value = Prompt(
+            prefix="some code",
+            suffix="",
+            metadata=MetadataPromptBuilder(
+                components={
+                    "prefix": MetadataCodeContent(length=10, length_tokens=2),
+                    "suffix": MetadataCodeContent(length=10, length_tokens=2),
+                }
+            ),
+        )
+        record = ServedModelRecord(served=ServedModel("codestral_2501", "Fireworks"))
+        tokens = [
+            served_model_record_ctx.set(record),
+            model_boundary_ctx.set(
+                parse_model_boundary(
+                    {
+                        "v": 1,
+                        "gitlab_hosted_models_allowed": True,
+                        "self_hosted_models_allowed": True,
+                        "levels": [{"set_by": "instance", "policy_version": 1}],
+                    }
+                )
+            ),
+        ]
+
+        try:
+            with patch(
+                "ai_gateway.code_suggestions.completions.resolve_lang_name",
+                return_value=None,
+            ):
+                await use_case.execute(
+                    prefix="some code",
+                    suffix="",
+                    file_name="unknown_file_without_extension",
+                    editor_lang=None,
+                    stream=False,
+                )
+        finally:
+            model_boundary_ctx.reset(tokens[1])
+            served_model_record_ctx.reset(tokens[0])
+
+        agent_model.generate.assert_not_called()
+        assert record.served is None
 
     @pytest.mark.asyncio
     async def test_execute_agent_model_empty_suffix_is_not_none(self):
