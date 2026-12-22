@@ -1191,7 +1191,7 @@ class _ScriptedPrompt:
     async def render_message(self, variables):
         return HumanMessage(content=variables["inbound_messages"].text)
 
-    async def ainvoke(self, input, config=None):
+    async def ainvoke(self, input, config=None, operation_type=None):
         return self._script(input.get("history") or [])
 
 

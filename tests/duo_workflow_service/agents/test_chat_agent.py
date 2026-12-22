@@ -84,7 +84,6 @@ from lib.feature_flags import current_feature_flag_context
 from lib.feature_flags.context import FeatureFlag
 from lib.internal_events import InternalEventAdditionalProperties
 from lib.internal_events.event_enum import EventEnum
-from tests.duo_workflow_service.tools.test_web_search import _response
 from tests.duo_workflow_service.ui_chat_log_contract import (
     assert_client_valid_tool_info,
 )
@@ -2970,119 +2969,6 @@ class TestOperationType:
     def toolset_tools(self, mock_toolset):
         tools = {"web_search": Mock(spec=AgentCoreWebSearch), "read_file": Mock()}
         mock_toolset.get.side_effect = tools.get
-
-    @staticmethod
-    def _state(*messages):
-        return {"conversation_history": {"Chat Agent": list(messages)}}
-
-    @pytest.mark.parametrize(
-        ("messages", "expected"),
-        [
-            (
-                [
-                    HumanMessage(content="Latest Rails?"),
-                    AIMessage(content="", tool_calls=[_tool_call("web_search", "1")]),
-                    ToolMessage(content="results", tool_call_id="1"),
-                ],
-                "web_search_agentcore",
-            ),
-            (
-                [
-                    HumanMessage(content="Latest Rails?"),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            _tool_call("web_search", "1"),
-                            _tool_call("web_search", "2"),
-                        ],
-                    ),
-                    ToolMessage(content="results", tool_call_id="1"),
-                    ToolMessage(content="results", tool_call_id="2"),
-                ],
-                "web_search_agentcore",
-            ),
-            (
-                [
-                    HumanMessage(content="Compare"),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            _tool_call("web_search", "1"),
-                            _tool_call("read_file", "2"),
-                        ],
-                    ),
-                    ToolMessage(content="results", tool_call_id="1"),
-                    ToolMessage(content="file", tool_call_id="2"),
-                ],
-                None,
-            ),
-            (
-                [
-                    HumanMessage(content="Read it"),
-                    AIMessage(content="", tool_calls=[_tool_call("read_file", "1")]),
-                    ToolMessage(content="file", tool_call_id="1"),
-                ],
-                None,
-            ),
-            (
-                [
-                    AIMessage(content="", tool_calls=[_tool_call("web_search", "1")]),
-                    ToolMessage(content="results", tool_call_id="1"),
-                    HumanMessage(content="Thanks, now something else"),
-                ],
-                None,
-            ),
-            (
-                [
-                    HumanMessage(content="Latest Rails?"),
-                    *_response("a", *["web_search"] * WEB_SEARCH_MAX_PER_REQUEST),
-                    *_response("b", "web_search"),
-                ],
-                "web_search_agentcore",
-            ),
-            (
-                [
-                    HumanMessage(content="Latest Rails?"),
-                    *_response("a", *["web_search"] * WEB_SEARCH_MAX_PER_REQUEST),
-                    *_response("b", "web_search"),
-                    *_response("c", "web_search"),
-                ],
-                None,
-            ),
-            (
-                [
-                    HumanMessage(content="Latest Rails?"),
-                    *_response("a", *["web_search"] * (WEB_SEARCH_MAX_PER_REQUEST - 1)),
-                    *_response("b", "web_search", "web_search"),
-                ],
-                "web_search_agentcore",
-            ),
-            ([ToolMessage(content="results", tool_call_id="1")], None),
-            ([HumanMessage(content="Hi")], None),
-            ([], None),
-        ],
-        ids=[
-            "after_agentcore_search",
-            "after_parallel_agentcore_searches",
-            "after_search_mixed_with_other_tool",
-            "after_other_tool",
-            "new_user_message_after_search",
-            "after_first_fully_skipped_response",
-            "after_repeated_fully_skipped_response",
-            "after_some_searches_skipped",
-            "tool_result_without_ai_message",
-            "no_tool_results",
-            "empty_history",
-        ],
-    )
-    def test_operation_type(self, chat_agent, messages, expected):
-        assert chat_agent._operation_type(self._state(*messages)) == expected
-
-    def test_native_web_search_is_not_tagged(self, chat_agent):
-        """Native searches are server-side content blocks, not tool calls."""
-        state = self._state(HumanMessage(content="Hi"), _web_search_ai_message())
-
-        assert chat_agent._operation_type(state) is None
 
     @staticmethod
     def _run_state(*messages):

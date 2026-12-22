@@ -1,9 +1,9 @@
 import asyncio
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import structlog
-from langchain_core.messages import BaseMessage, ToolMessage
-from langchain_core.tools import BaseTool
+from langchain_core.messages import BaseMessage, ToolCall, ToolMessage
+from langchain_core.tools import BaseTool, ToolException
 from pydantic import ValidationError
 
 from duo_workflow_service.agent_platform.constants import NODE_ROLE_SEPARATOR
@@ -51,9 +51,11 @@ from duo_workflow_service.entities.server_tool_blocks import (
 from duo_workflow_service.monitoring import duo_workflow_metrics
 from duo_workflow_service.security.prompt_security import SecurityException
 from duo_workflow_service.security.scanner_factory import apply_security_scanning
-from duo_workflow_service.tools.toolset import Toolset
+from duo_workflow_service.tools.toolset import MalformedToolCallError, Toolset
 from duo_workflow_service.tools.web_search import (
     SEARCH_LIMIT_REACHED_NOTICE,
+    mark_next_call_unbilled,
+    operation_type_after,
     searches_over_limit,
 )
 from lib.context import (
@@ -182,6 +184,9 @@ class ToolNode(BaseAgentComponentNode):
 
         tools_responses = await self._execute_tool_calls(
             tool_calls, session_id, over_limit
+        )
+        self._mark_unbilled_follow_up(
+            conversation_history, tool_calls, tools_responses, over_limit
         )
 
         # Recorded after execution because the repeat metrics key on the result
@@ -404,6 +409,37 @@ class ToolNode(BaseAgentComponentNode):
             content=sanitized,  # type: ignore[arg-type]
             tool_call_id=tool_call_id,
         )
+
+    def _mark_unbilled_follow_up(
+        self,
+        history: list[BaseMessage],
+        tool_calls: list[dict],
+        responses: list[ToolMessage],
+        over_limit: frozenset[int],
+    ) -> None:
+        """Mark the results when the next call is the one AgentCore search adds.
+
+        A call with invalid arguments is billed, as in chat.
+        """
+        if operation_type_after([*history, *responses], self._toolset) and all(
+            index in over_limit or self._valid_call(tool_call)
+            for index, tool_call in enumerate(tool_calls)
+        ):
+            for response in responses:
+                mark_next_call_unbilled(response)
+
+    def _valid_call(self, tool_call: dict) -> bool:
+        """Whether the call is valid with the flow's tool options applied, as the tool runs it."""
+        try:
+            args = self._toolset.resolve_tool_args(
+                tool_call["name"], tool_call.get("args", {}), log_event=False
+            )
+            self._toolset.validate_tool_call(
+                cast(ToolCall, {**tool_call, "args": args})
+            )
+        except (MalformedToolCallError, ToolException):
+            return False
+        return True
 
     async def _execute_tool(
         self,

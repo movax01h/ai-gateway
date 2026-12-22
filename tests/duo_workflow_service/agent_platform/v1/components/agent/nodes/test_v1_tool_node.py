@@ -46,6 +46,8 @@ from duo_workflow_service.tools.toolset import WORKFLOW_PROJECT_ID_OPTION, Tools
 from duo_workflow_service.tools.web_search import (
     SEARCH_LIMIT_REACHED_NOTICE,
     AgentCoreWebSearch,
+    WebSearchInput,
+    next_call_unbilled,
 )
 from lib.context import current_tool_call_id, current_tool_call_name
 from lib.context.orbit import orbit_tool_call_count, total_tool_call_count
@@ -2675,6 +2677,7 @@ class TestToolNodeWebSearchLimit:
     def web_search_fixture(self):
         tool = MagicMock(AgentCoreWebSearch)
         tool.name = "web_search"
+        tool.get_input_schema.return_value = WebSearchInput
         tool.ainvoke = AsyncMock(return_value="results")
         return tool
 
@@ -2690,6 +2693,7 @@ class TestToolNodeWebSearchLimit:
         return Toolset(
             pre_approved=set(),
             all_tools={"web_search": web_search, "a": other_tool},
+            tool_options={"web_search": {"max_results": 5}},
         )
 
     @pytest.mark.asyncio
@@ -2744,3 +2748,71 @@ class TestToolNodeWebSearchLimit:
         assert [call.kwargs["message_id"] for call in skip_cards] == [
             response.tool_calls[index]["id"] for index in expected_skipped
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("earlier", "calls", "marked"),
+        [
+            ([], [("web_search", {"query": "latest Rails"})], True),
+            ([], [("web_search", {})], False),
+            (
+                [],
+                [("web_search", {"query": "latest Rails", "max_results": 999})],
+                True,
+            ),
+            ([], [("web_search", {"query": "latest Rails"}), ("a", {})], False),
+            (_response("r1", *["web_search"] * 5), [("web_search", {})], True),
+            (
+                [
+                    *_response("r1", *["web_search"] * 5),
+                    *_response("r2", "web_search"),
+                ],
+                [("web_search", {})],
+                False,
+            ),
+            (
+                _response("r1", *["web_search"] * 4),
+                [("web_search", {}), ("web_search", {})],
+                False,
+            ),
+        ],
+        ids=[
+            "valid_args",
+            "invalid_args",
+            "invalid_arg_pinned_by_flow",
+            "search_with_other_tool",
+            "first_fully_skipped_response",
+            "repeated_fully_skipped_response",
+            "skipped_search_with_invalid_args",
+        ],
+    )
+    async def test_results_are_marked_only_after_valid_searches(
+        self,
+        build_tool_node,
+        base_flow_state,
+        component_name,
+        earlier,
+        calls,
+        marked,
+    ):
+        response = AIMessage(
+            content="",
+            tool_calls=[
+                {"id": str(index), "name": name, "args": args}
+                for index, (name, args) in enumerate(calls)
+            ],
+        )
+        state = {
+            **base_flow_state,
+            "conversation_history": {component_name: [*earlier, response]},
+        }
+        total_tool_call_count.set(0)
+
+        result = await build_tool_node().run(state)
+
+        tool_messages = result[FlowStateKeys.CONVERSATION_HISTORY][component_name][
+            len(earlier) + 1 :
+        ]
+        assert [next_call_unbilled(message) for message in tool_messages] == [
+            marked
+        ] * len(calls)

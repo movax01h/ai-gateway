@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
+from itertools import takewhile
 from typing import (
     Any,
     Callable,
@@ -119,7 +120,9 @@ from duo_workflow_service.errors.error_handler import (
 from duo_workflow_service.errors.typing import ModelRefusalError
 from duo_workflow_service.gitlab.help_links import help_page_url
 from duo_workflow_service.monitoring import duo_workflow_metrics
+from duo_workflow_service.tools.web_search import next_call_unbilled
 from duo_workflow_service.tracking.langsmith_tags import tag_current_run
+from lib.billing_events.service import LLMOperationType
 from lib.context import LLMFinishReason, extract_finish_reason
 from lib.events.contextvar import mark_llm_call_retry
 from lib.internal_events.event_enum import EventEnum
@@ -1040,12 +1043,15 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             *history,
             *await self._render_inbound_messages(inbound, variables),
         ]
-        # Count before the trimmer drops empty replies: each text-only turn is its own run.
+        # Read before the trimmer drops empty replies and the budget messages are added.
         text_only_turns = self._text_only_turns(history)
-
-        history, optimization_results = await self._optimizer_pipeline.optimize(history)
-        history = self._with_continue_nudge(
-            restore_message_consistency(history), text_only_turns
+        operation_type = (
+            LLMOperationType.WEB_SEARCH_AGENTCORE
+            if self._follows_unbilled_results(history)
+            else None
+        )
+        history, optimization_results = await self._optimized_history(
+            history, text_only_turns
         )
 
         # A message from the user starts the budget again: whoever writes to the agent can break its loop. A message
@@ -1091,11 +1097,13 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                                     **self._predefined_runtime_variables(),
                                 },
                                 config=self._invoke_config,
+                                operation_type=operation_type,
                             ),
                         ),
                         runtime,
                     )
-                retrying_failed_call = False
+                # Only the first call is the one AgentCore adds; any call after it is billed.
+                retrying_failed_call, operation_type = False, None
                 finish_reason = extract_finish_reason(completion.response_metadata)
                 # Before any retry: a refused turn carries no answer, and a retry would
                 # resend the content the model refused.
@@ -1225,6 +1233,18 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                 retrying_failed_call = True
 
     @staticmethod
+    def _follows_unbilled_results(history: list[BaseMessage]) -> bool:
+        """Whether the tool node marked every trailing tool result, so the next LLM call isn't billed."""
+        trailing = list(
+            takewhile(
+                lambda message: isinstance(message, ToolMessage), reversed(history)
+            )
+        )
+        return bool(trailing) and all(
+            next_call_unbilled(message) for message in trailing
+        )
+
+    @staticmethod
     def _refusal_category(completion: AIMessage) -> str:
         stop_details = completion.response_metadata.get("stop_details")
         return (
@@ -1288,6 +1308,18 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             elif not _is_text_only(msg) and msg.content != COMPACTION_CONTINUE_MESSAGE:
                 break
         return turns
+
+    async def _optimized_history(
+        self, history: list[BaseMessage], text_only_turns: int
+    ) -> tuple[list[BaseMessage], list[OptimizationResult]]:
+        """Trim the history for the model and nudge it after a text-only turn."""
+        history, results = await self._optimizer_pipeline.optimize(history)
+        return (
+            self._with_continue_nudge(
+                restore_message_consistency(history), text_only_turns
+            ),
+            results,
+        )
 
     def _with_continue_nudge(
         self, history: list[BaseMessage], text_only_turns: int
