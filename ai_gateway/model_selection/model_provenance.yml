@@ -46,6 +46,9 @@ claude_opus_5:
 claude_opus_5_5:
   family: "Claude"
 
+claude_opus_5_6:
+  family: "Claude"
+
 claude_sonnet_4_5:
   family: "Claude"
 
