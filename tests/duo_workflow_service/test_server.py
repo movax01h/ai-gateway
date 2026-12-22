@@ -2776,6 +2776,143 @@ async def test_generate_token_without_inline_flow_config_has_no_digest_binding(
     assert "flow_config_digest" not in extra_claims
 
 
+CUSTOMERS_DOT_ISSUER = "https://customers.gitlab.com"
+GITLAB_COM_ISSUER = "https://gitlab.com"
+_ORGANIZATION_CLAIMS = {
+    "gitlab_organization_uuid": "5a3c7a4e-0000-4000-8000-000000000001",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "incoming_claims,incoming_issuer,incoming_realm,instance_uid,propagated",
+    [
+        pytest.param(
+            _ORGANIZATION_CLAIMS, GITLAB_COM_ISSUER, "saas", "uid-1", True, id="saas"
+        ),
+        pytest.param(
+            _ORGANIZATION_CLAIMS,
+            GITLAB_COM_ISSUER,
+            "saas",
+            None,
+            True,
+            id="saas-no-uid",
+        ),
+        # The re-minted token takes its realm from the unsigned x-gitlab-realm header (saas in this test), so a claim an
+        # instance reported must not be copied, even next to a verified instance identity.
+        pytest.param(
+            _ORGANIZATION_CLAIMS,
+            CUSTOMERS_DOT_ISSUER,
+            "self-managed",
+            "uid-1",
+            False,
+            id="self-managed-with-uid",
+        ),
+        pytest.param(
+            _ORGANIZATION_CLAIMS,
+            CUSTOMERS_DOT_ISSUER,
+            "self-managed",
+            None,
+            False,
+            id="self-managed-no-uid",
+        ),
+        pytest.param(
+            _ORGANIZATION_CLAIMS,
+            CUSTOMERS_DOT_ISSUER,
+            "dedicated",
+            None,
+            False,
+            id="dedicated",
+        ),
+        pytest.param({}, GITLAB_COM_ISSUER, "saas", "uid-1", False, id="no-claims"),
+    ],
+)
+@patch("duo_workflow_service.server.oidc_gitlab_url", return_value=GITLAB_COM_ISSUER)
+@patch.dict(
+    os.environ,
+    {
+        "CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service",
+        "DUO_WORKFLOW_SELF_SIGNED_JWT__SIGNING_KEY": TEST_PRIVATE_KEY,
+    },
+)
+async def test_generate_token_propagates_organization_claims_end_to_end(
+    _mock_oidc_gitlab_url,
+    mock_context,
+    incoming_claims,
+    incoming_issuer,
+    incoming_realm,
+    instance_uid,
+    propagated,
+):
+    """Propagate the organization UUID only for a caller whose verified token comes from GitLab.com."""
+    incoming_user = CloudConnectorUser(
+        authenticated=True,
+        claims=UserClaims(
+            scopes=["duo_agent_platform"], gitlab_instance_uid=instance_uid
+        ),
+    )
+    incoming_token = _token_issued_by(
+        incoming_issuer,
+        "user-1",
+        incoming_realm,
+        incoming_user,
+        "1234",
+        ["duo_agent_platform"],
+        extra_claims={"gitlab_root_namespace_id": "123", **incoming_claims},
+    )
+    provider = CompositeProvider(
+        [LocalAuthProvider(structlog, TEST_PRIVATE_KEY, TEST_PUBLIC_KEY)], structlog
+    )
+    decoded_user = provider.authenticate(incoming_token)
+    assert (
+        decoded_user.claims.gitlab_organization_uuid or None
+    ) == incoming_claims.get("gitlab_organization_uuid")
+
+    current_user.set(decoded_user)
+    mock_context.invocation_metadata.return_value = [
+        ("x-gitlab-global-user-id", "user-1"),
+        ("x-gitlab-realm", "saas"),
+        ("x-gitlab-instance-id", "1234"),
+    ]
+
+    response = await DuoWorkflowService().GenerateToken(
+        contract_pb2.GenerateTokenRequest(), mock_context
+    )
+    minted_user = provider.authenticate(response.token)
+
+    assert minted_user.authenticated
+    expected_org_uuid = (
+        incoming_claims.get("gitlab_organization_uuid") if propagated else None
+    )
+    assert (minted_user.claims.gitlab_organization_uuid or None) == expected_org_uuid
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.TokenAuthority")
+@patch.dict(os.environ, {"CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service"})
+async def test_generate_token_encodes_with_user_lacking_gated_claims(
+    mock_token_authority, mock_context
+):
+    """A TokenAuthority that copies claims from the user's extra claims can't bypass the reader gate."""
+    mock_token_authority.return_value.encode.return_value = ("token", 0)
+    user = CloudConnectorUser(
+        authenticated=True,
+        claims=UserClaims(
+            scopes=["duo_agent_platform"],
+            extra={**_ORGANIZATION_CLAIMS, "gitlab_root_namespace_id": "123"},
+        ),
+    )
+    current_user.set(user)
+
+    await DuoWorkflowService().GenerateToken(
+        contract_pb2.GenerateTokenRequest(), mock_context
+    )
+
+    encoded_user = mock_token_authority.return_value.encode.call_args.args[2]
+    assert encoded_user.claims.extra == {"gitlab_root_namespace_id": "123"}
+    assert user.claims.extra.keys() >= _ORGANIZATION_CLAIMS.keys()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "field,claim,value",

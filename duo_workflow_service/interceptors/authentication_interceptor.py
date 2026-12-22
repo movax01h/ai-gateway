@@ -33,6 +33,7 @@ from lib.jwt import (
     MISSING_SAAS_ROOT_NAMESPACE_CLAIM_ERROR,
     MODEL_BOUNDARY_HEADER,
     lacks_saas_root_namespace_claim,
+    organization_log_fields,
     paid_credit_models_allowed_from_claims_extra,
     resolve_model_boundary,
 )
@@ -139,6 +140,11 @@ class AuthenticationInterceptor(grpc.aio.ServerInterceptor):
                 claims.extra if claims else None
             )
         )
+        # Bound after verification, from the signed token only, so RequestMetadataLogInterceptor's header-derived
+        # fields can't be confused with it. Nothing is logged when the claim is unknown.
+        organization_fields = organization_log_fields(claims)
+        if organization_fields:
+            structlog.contextvars.bind_contextvars(**organization_fields)
 
         # Resolved once, so that every model this call runs is checked against it. Beside a CustomersDot token the
         # boundary is the x-gitlab-model-boundary header, which only Rails writes: Workhorse opens the stream with the

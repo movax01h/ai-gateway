@@ -7,9 +7,13 @@ from lib.jwt.feature_enablement import (
     resolve_feature_enablement_type,
 )
 from lib.jwt.instance_id import (
+    GITLAB_ORGANIZATION_UUID_CLAIM,
     instance_uid_claim,
     is_customers_dot_issuer,
+    organization_log_fields,
+    organization_uuid,
     trusted_instance_id,
+    user_without_gated_claims,
 )
 from lib.jwt.model_boundary import (
     MODEL_BOUNDARY_APPLIED_HEADER,
@@ -65,6 +69,7 @@ __all__ = [
     "GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM",
     "GITLAB_BILLING_SUBJECT_ID_CLAIM",
     "GITLAB_GLOBAL_USER_ID_CLAIM",
+    "GITLAB_ORGANIZATION_UUID_CLAIM",
     "GITLAB_ROOT_NAMESPACE_ID_CLAIM",
     "GITLAB_SUBJECT_TYPE_CLAIM",
     "GITLAB_USER_ID_CLAIM",
@@ -89,6 +94,8 @@ __all__ = [
     "lacks_saas_root_namespace_claim",
     "load_signing_key",
     "model_boundary_claim_from_header",
+    "organization_log_fields",
+    "organization_uuid",
     "paid_credit_models_allowed_from_claims_extra",
     "parse_feature_enablement_type",
     "parse_opaque_str",
@@ -106,4 +113,5 @@ __all__ = [
     "trusted_instance_id",
     "user_id_from_claims_extra",
     "user_id_from_header",
+    "user_without_gated_claims",
 ]

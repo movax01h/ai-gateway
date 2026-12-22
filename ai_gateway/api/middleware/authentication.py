@@ -42,6 +42,7 @@ from lib.context.model import (
 from lib.jwt import (
     MISSING_SAAS_ROOT_NAMESPACE_CLAIM_ERROR,
     lacks_saas_root_namespace_claim,
+    organization_log_fields,
     paid_credit_models_allowed_from_claims_extra,
 )
 from lib.jwt.model_boundary import (
@@ -209,6 +210,14 @@ class MiddlewareAuthentication(Middleware):
                     else None
                 )
             )
+
+            # Logged from the verified token only, under names that differ from the header-derived
+            # gitlab_instance_id and gitlab_organization_id fields. Nothing is logged when the claim is unknown.
+            organization_fields = organization_log_fields(cloud_connector_user.claims)
+            if organization_fields:
+                for key, value in organization_fields.items():
+                    starlette_context[key] = value
+                structlog.contextvars.bind_contextvars(**organization_fields)
 
             # Resolved once, from the verified token, so that every model this request runs is checked against it.
             model_boundary_ctx.set(
