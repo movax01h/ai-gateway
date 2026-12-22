@@ -156,6 +156,7 @@ class TestAgentNode:
                 "history": [],
             },
             config={},
+            operation_type=None,
         )
 
     @pytest.mark.asyncio
@@ -205,6 +206,7 @@ class TestAgentNode:
                 ],
             },
             config={},
+            operation_type=None,
         )
 
     @pytest.mark.asyncio
@@ -241,6 +243,7 @@ class TestAgentNode:
                 "history": [],
             },
             config={},
+            operation_type=None,
         )
 
     @pytest.mark.asyncio
@@ -358,8 +361,16 @@ class TestAgentNode:
         ]
         mock_prompt.ainvoke.assert_has_calls(
             [
-                call(input={**prompt_variables, "history": []}, config={}),
-                call(input={**prompt_variables, "history": retry_history}, config={}),
+                call(
+                    input={**prompt_variables, "history": []},
+                    config={},
+                    operation_type=None,
+                ),
+                call(
+                    input={**prompt_variables, "history": retry_history},
+                    config={},
+                    operation_type=None,
+                ),
             ]
         )
 
@@ -453,7 +464,9 @@ class TestAgentNode:
 
         prompt_calls = mock_prompt.ainvoke.call_args_list
         assert prompt_calls[0] == call(
-            input={**prompt_variables, "history": []}, config={}
+            input={**prompt_variables, "history": []},
+            config={},
+            operation_type=None,
         )
 
         retry_messages_history = prompt_calls[1][1]["input"]["history"]

@@ -57,6 +57,7 @@ from duo_workflow_service.entities.server_tool_blocks import source_links
 from duo_workflow_service.entities.state import SourceLink
 from duo_workflow_service.internal_events.events_utils import track_web_tool_invoked
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
+from lib.billing_events.service import LLMOperationType
 
 log = structlog.stdlib.get_logger("web_search")
 
@@ -660,3 +661,58 @@ def all_searches_skipped(
     return is_agentcore_search_only(last, toolset) and len(
         searches_over_limit(history, last.tool_calls, toolset)
     ) == len(last.tool_calls)
+
+
+_NEXT_CALL_UNBILLED_MARKER = "agentcore_next_call_unbilled"
+
+
+def mark_next_call_unbilled(message: ToolMessage) -> ToolMessage:
+    """Mark a tool result so the LLM call after it goes out as the one AgentCore search adds."""
+    message.additional_kwargs[_NEXT_CALL_UNBILLED_MARKER] = True
+    return message
+
+
+def next_call_unbilled(message: BaseMessage) -> bool:
+    """Whether the tool node marked this result as followed by the call AgentCore search adds.
+
+    It marks the results of a response that called only AgentCore searches, each with valid arguments or skipped past
+    the limit. The tool can still refuse a valid call before searching, for example a blank or too-long query.
+    """
+    return isinstance(message, ToolMessage) and bool(
+        message.additional_kwargs.get(_NEXT_CALL_UNBILLED_MARKER)
+    )
+
+
+def operation_type_after(
+    history: Sequence[BaseMessage], toolset: Mapping[str, Any]
+) -> Optional[LLMOperationType]:
+    """The operation type of the LLM call that follows `history`.
+
+    Native search needs no call after the search, so the one AgentCore adds is not billed.
+    """
+    if not history or not isinstance(history[-1], ToolMessage):
+        return None
+
+    ai_index = next(
+        (i for i in reversed(range(len(history))) if isinstance(history[i], AIMessage)),
+        None,
+    )
+    if ai_index is None or not is_agentcore_search_only(history[ai_index], toolset):
+        return None
+
+    # The call after the first fully skipped response stays unbilled; the call after
+    # each one that follows it in a row is billed, so a model that keeps searching pays.
+    previous = next(
+        (
+            i
+            for i in reversed(range(ai_index))
+            if not isinstance(history[i], ToolMessage)
+        ),
+        -1,
+    )
+    if all_searches_skipped(history[: ai_index + 1], toolset) and all_searches_skipped(
+        history[: previous + 1], toolset
+    ):
+        return None
+
+    return LLMOperationType.WEB_SEARCH_AGENTCORE

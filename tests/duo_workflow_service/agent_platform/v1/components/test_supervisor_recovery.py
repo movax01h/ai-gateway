@@ -79,7 +79,7 @@ class _Prompt:
     async def render_message(self, variables):
         return HumanMessage(content=variables["inbound_messages"].text)
 
-    async def ainvoke(self, input, config=None):
+    async def ainvoke(self, input, config=None, operation_type=None):
         self._calls.append(self._name)
         return self._script(input.get("history") or [])
 

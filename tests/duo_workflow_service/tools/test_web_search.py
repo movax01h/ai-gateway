@@ -7,7 +7,10 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
 
 from ai_gateway.model_selection.models import ModelClassProvider
-from ai_gateway.models.v2.web_search_support import blocked_sites_note
+from ai_gateway.models.v2.web_search_support import (
+    WEB_SEARCH_MAX_PER_REQUEST,
+    blocked_sites_note,
+)
 from duo_workflow_service.audit_events.collector import AuditEventCollector
 from duo_workflow_service.audit_events.context import audit_collector_context
 from duo_workflow_service.audit_events.event_types import AuditEventType
@@ -20,6 +23,7 @@ from duo_workflow_service.tools.web_search import (
     _extract_mcp_payload,
     _negotiated_protocol_version,
     _parse_results,
+    operation_type_after,
     searches_over_limit,
     web_search_boto_session,
 )
@@ -917,4 +921,88 @@ def test_searches_over_limit(earlier, current, expected):
             [*earlier, current_response], current_response.tool_calls, toolset
         )
         == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        (
+            [HumanMessage(content="Latest Rails?"), *_response("a", "web_search")],
+            "web_search_agentcore",
+        ),
+        (
+            [
+                HumanMessage(content="Latest Rails?"),
+                *_response("a", "web_search", "web_search"),
+            ],
+            "web_search_agentcore",
+        ),
+        (_response("a", "web_search", "read_file"), None),
+        (_response("a", "read_file"), None),
+        (
+            [*_response("a", "web_search"), HumanMessage(content="Something else")],
+            None,
+        ),
+        (
+            [
+                *_response("a", *["web_search"] * WEB_SEARCH_MAX_PER_REQUEST),
+                *_response("b", "web_search"),
+            ],
+            "web_search_agentcore",
+        ),
+        (
+            [
+                *_response("a", *["web_search"] * WEB_SEARCH_MAX_PER_REQUEST),
+                *_response("b", "web_search"),
+                *_response("c", "web_search"),
+            ],
+            None,
+        ),
+        (
+            [
+                *_response("a", *["web_search"] * (WEB_SEARCH_MAX_PER_REQUEST - 1)),
+                *_response("b", "web_search", "web_search"),
+            ],
+            "web_search_agentcore",
+        ),
+        (
+            [
+                HumanMessage(content="Latest Rails?"),
+                AIMessage(
+                    content=[
+                        {"type": "server_tool_use", "id": "s1", "name": "web_search"},
+                        {"type": "web_search_tool_result", "tool_use_id": "s1"},
+                    ]
+                ),
+            ],
+            None,
+        ),
+        ([ToolMessage(content="results", tool_call_id="1")], None),
+        ([], None),
+    ],
+    ids=[
+        "after_agentcore_search",
+        "after_parallel_agentcore_searches",
+        "after_search_mixed_with_other_tool",
+        "after_other_tool",
+        "new_user_message_after_search",
+        "after_first_fully_skipped_response",
+        "after_repeated_fully_skipped_response",
+        "after_some_searches_skipped",
+        "after_native_search",
+        "tool_result_without_ai_message",
+        "empty_history",
+    ],
+)
+def test_operation_type_after(history, expected):
+    toolset = {"web_search": MagicMock(AgentCoreWebSearch), "read_file": MagicMock()}
+
+    assert operation_type_after(history, toolset) == expected
+
+
+def test_operation_type_after_other_tool_named_web_search():
+    assert (
+        operation_type_after(_response("a", "web_search"), {"web_search": MagicMock()})
+        is None
     )

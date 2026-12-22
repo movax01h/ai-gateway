@@ -114,6 +114,9 @@ from duo_workflow_service.gitlab.help_links import gitlab_web_url
 from duo_workflow_service.interceptors.route.usage_billing import (
     SelfHostedBillingPromptCallbackHandler,
 )
+from duo_workflow_service.tools.web_search import (
+    mark_next_call_unbilled,
+)
 from lib.events import GLReportingEventContext
 from lib.internal_events import InternalEventAdditionalProperties
 
@@ -295,6 +298,7 @@ class TestAgentNode:
                 **FAKE_RUNTIME_VARS,
             },
             config={},
+            operation_type=None,
         )
 
     @pytest.mark.asyncio
@@ -342,6 +346,7 @@ class TestAgentNode:
                 **FAKE_RUNTIME_VARS,
             },
             config={},
+            operation_type=None,
         )
 
     @pytest.mark.asyncio
@@ -384,6 +389,7 @@ class TestAgentNode:
                 **FAKE_RUNTIME_VARS,
             },
             config={},
+            operation_type=None,
         )
 
     @pytest.mark.asyncio
@@ -422,6 +428,7 @@ class TestAgentNode:
                 **FAKE_RUNTIME_VARS,
             },
             config={},
+            operation_type=None,
         )
 
     @pytest.mark.parametrize(
@@ -653,6 +660,7 @@ class TestAgentNode:
                 call(
                     input={**prompt_variables, "history": [], **FAKE_RUNTIME_VARS},
                     config={},
+                    operation_type=None,
                 ),
                 call(
                     input={
@@ -661,6 +669,7 @@ class TestAgentNode:
                         **FAKE_RUNTIME_VARS,
                     },
                     config={},
+                    operation_type=None,
                 ),
             ]
         )
@@ -750,6 +759,7 @@ class TestAgentNode:
         assert prompt_calls[0] == call(
             input={**prompt_variables, "history": [], **FAKE_RUNTIME_VARS},
             config={},
+            operation_type=None,
         )
 
         retry_messages_history = prompt_calls[1][1]["input"]["history"]
@@ -979,6 +989,7 @@ class TestAgentNodeHistoryOptimization:
                 **FAKE_RUNTIME_VARS,
             },
             config={},
+            operation_type=None,
         )
 
     @pytest.mark.asyncio
@@ -1776,6 +1787,7 @@ class TestAgentNodeTruncation:
                         **FAKE_RUNTIME_VARS,
                     },
                     config={},
+                    operation_type=None,
                 ),
                 call(
                     input={
@@ -1784,6 +1796,7 @@ class TestAgentNodeTruncation:
                         **FAKE_RUNTIME_VARS,
                     },
                     config={},
+                    operation_type=None,
                 ),
             ]
         )
@@ -2906,7 +2919,131 @@ class TestAgentNodeInvokeConfig:
                 **FAKE_RUNTIME_VARS,
             },
             config=config,
+            operation_type=None,
         )
+
+
+def _tool_call(name: str, call_id: str) -> dict[str, Any]:
+    return {"name": name, "args": {}, "id": call_id, "type": "tool_call"}
+
+
+_SEARCH_HISTORY = [
+    HumanMessage(content="Latest Rails?"),
+    AIMessage(content="", tool_calls=[_tool_call("web_search", "1")]),
+    mark_next_call_unbilled(ToolMessage(content="results", tool_call_id="1")),
+]
+
+
+class TestAgentNodeOperationType:
+    """The LLM call after the results the tool node marked is tagged as non-billable."""
+
+    @pytest.mark.parametrize(
+        ("history", "expected"),
+        [
+            (_SEARCH_HISTORY, "web_search_agentcore"),
+            (
+                [
+                    *_SEARCH_HISTORY[:2],
+                    ToolMessage(content="Rejected by user", tool_call_id="1"),
+                ],
+                None,
+            ),
+            (
+                [
+                    HumanMessage(content="Latest Rails?"),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            _tool_call("web_search", "1"),
+                            _tool_call("web_search", "2"),
+                        ],
+                    ),
+                    mark_next_call_unbilled(
+                        ToolMessage(content="results", tool_call_id="1")
+                    ),
+                    ToolMessage(content="Rejected by user", tool_call_id="2"),
+                ],
+                None,
+            ),
+        ],
+        ids=["after_marked_results", "search_not_run", "one_parallel_search_not_run"],
+    )
+    @pytest.mark.asyncio
+    async def test_operation_type_passed_to_ainvoke(
+        self,
+        mock_prompt,
+        make_agent_node,
+        base_flow_state,
+        component_name,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+        history,
+        expected,
+    ):
+        base_flow_state["conversation_history"] = {component_name: history}
+
+        await make_agent_node().run(base_flow_state)
+
+        assert mock_prompt.ainvoke.call_args.kwargs["operation_type"] == expected
+
+    @pytest.mark.parametrize(
+        ("first_reply", "expected"),
+        [
+            (
+                AIMessage(content="cut", response_metadata={"finish_reason": "length"}),
+                ["web_search_agentcore", None],
+            ),
+            (
+                APIStatusError("Overloaded", response=Mock(status_code=529), body=None),
+                ["web_search_agentcore", "web_search_agentcore"],
+            ),
+        ],
+        ids=["recovery_after_truncation", "retry_after_error"],
+    )
+    @pytest.mark.asyncio
+    async def test_only_the_call_after_the_search_is_tagged(
+        self,
+        mock_prompt,
+        mock_ai_message,
+        make_agent_node,
+        base_flow_state,
+        component_name,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+        first_reply,
+        expected,
+    ):
+        """A recovery call is billed; a retry of a failed call is the same call."""
+        mock_prompt.ainvoke = AsyncMock(side_effect=[first_reply, mock_ai_message])
+        base_flow_state["conversation_history"] = {component_name: _SEARCH_HISTORY}
+
+        with patch(
+            "duo_workflow_service.errors.error_handler.asyncio.sleep", new=AsyncMock()
+        ):
+            await make_agent_node().run(base_flow_state)
+
+        assert [
+            c.kwargs["operation_type"] for c in mock_prompt.ainvoke.call_args_list
+        ] == expected
+
+    @pytest.mark.asyncio
+    async def test_wrap_up_message_after_search_keeps_the_tag(
+        self,
+        mock_prompt,
+        make_agent_node,
+        state_at_limit,
+        component_name,
+        _mock_get_vars_from_state,
+        _mock_predefined_runtime_variables,
+    ):
+        state_at_limit["conversation_history"] = {component_name: _SEARCH_HISTORY}
+        node = make_agent_node()
+
+        await node.run(state_at_limit)
+
+        call_kwargs = mock_prompt.ainvoke.call_args.kwargs
+        assert isinstance(call_kwargs["input"]["history"][-1], HumanMessage)
+        assert call_kwargs["operation_type"] == "web_search_agentcore"
 
 
 @pytest.fixture(name="cycle_count_key")

@@ -85,8 +85,7 @@ from duo_workflow_service.tools.version_compatibility import (
 )
 from duo_workflow_service.tools.web_search import (
     WebSearchState,
-    all_searches_skipped,
-    is_agentcore_search_only,
+    operation_type_after,
 )
 from duo_workflow_service.tracking.errors import log_exception
 from lib.billing_events.service import LLMOperationType
@@ -436,42 +435,8 @@ class ChatAgent:
         )
 
     def _operation_type(self, state: ChatWorkflowState) -> Optional[LLMOperationType]:
-        # Native search needs no call after the search, so the one AgentCore adds is not billed.
         history = state.get("conversation_history", {}).get(self.name, [])
-        if not history or not isinstance(history[-1], ToolMessage):
-            return None
-
-        ai_index = next(
-            (
-                i
-                for i in reversed(range(len(history)))
-                if isinstance(history[i], AIMessage)
-            ),
-            None,
-        )
-        if ai_index is None:
-            return None
-
-        last_ai = history[ai_index]
-        if not is_agentcore_search_only(last_ai, self.toolset):
-            return None
-
-        # The call after the first fully skipped response stays unbilled; the call after
-        # each one that follows it in a row is billed, so a model that keeps searching pays.
-        previous = next(
-            (
-                i
-                for i in reversed(range(ai_index))
-                if not isinstance(history[i], ToolMessage)
-            ),
-            -1,
-        )
-        if all_searches_skipped(
-            history[: ai_index + 1], self.toolset
-        ) and all_searches_skipped(history[: previous + 1], self.toolset):
-            return None
-
-        return LLMOperationType.WEB_SEARCH_AGENTCORE
+        return operation_type_after(history, self.toolset)
 
     async def _build_response(
         self,
