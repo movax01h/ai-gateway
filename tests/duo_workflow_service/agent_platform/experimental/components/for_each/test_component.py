@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import functools
+from inspect import unwrap
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, patch
 
@@ -15,11 +16,16 @@ from pydantic import Field
 
 from duo_workflow_service.agent_platform.experimental.components import (
     BaseComponent,
+    DeterministicStepComponent,
     EndComponent,
     RouterProtocol,
 )
 from duo_workflow_service.agent_platform.experimental.components import (
     for_each as for_each_package,
+)
+from duo_workflow_service.agent_platform.experimental.components.agent.component import (
+    AgentComponent,
+    AgentComponentBase,
 )
 from duo_workflow_service.agent_platform.experimental.components.for_each import (
     BRANCHES_SUBKEY,
@@ -28,6 +34,7 @@ from duo_workflow_service.agent_platform.experimental.components.for_each import
     FAILED_SUBKEY,
     ITEM_ERROR_SUBKEY,
     ITEM_INDEX_CONTEXT_KEY,
+    ITEM_TOOL_CALLS_SUBKEY,
     PROCESSED_ITEMS_SUBKEY,
     PUBLISHED_SUBKEYS,
     RESULTS_SUBKEY,
@@ -43,6 +50,12 @@ from duo_workflow_service.agent_platform.experimental.components.for_each import
 from duo_workflow_service.agent_platform.experimental.components.for_each import (
     component as for_each_module,
 )
+from duo_workflow_service.agent_platform.experimental.components.human_input.component import (
+    HumanInputComponent,
+)
+from duo_workflow_service.agent_platform.experimental.components.one_off.component import (
+    OneOffComponent,
+)
 from duo_workflow_service.agent_platform.experimental.routers import Router
 from duo_workflow_service.agent_platform.experimental.state import (
     FlowState,
@@ -53,6 +66,21 @@ from duo_workflow_service.agent_platform.experimental.state import (
 from duo_workflow_service.agent_platform.utils.exceptions import (
     ModelRefusalError,
     NotifiableAgentException,
+)
+from duo_workflow_service.agent_platform.v1.components.agent.component import (
+    AgentComponent as V1AgentComponent,
+)
+from duo_workflow_service.agent_platform.v1.components.deterministic_step.component import (
+    DeterministicStepComponent as V1DeterministicStepComponent,
+)
+from duo_workflow_service.agent_platform.v1.components.human_input.component import (
+    HumanInputComponent as V1HumanInputComponent,
+)
+from duo_workflow_service.agent_platform.v1.components.one_off.component import (
+    OneOffComponent as V1OneOffComponent,
+)
+from duo_workflow_service.agent_platform.v1.components.supervisor.component import (
+    SupervisorAgentComponent as V1SupervisorAgentComponent,
 )
 from duo_workflow_service.entities.state import WorkflowStatusEnum
 from duo_workflow_service.errors.error_handler import ModelError, ModelErrorType
@@ -126,6 +154,13 @@ class ShoutComponent(BaseComponent):
 
         graph.add_node(self.__entry_hook__(), run)
         graph.add_conditional_edges(self.__entry_hook__(), router.route)
+
+
+class AgentShoutComponent(ShoutComponent, AgentComponentBase):
+    """``ShoutComponent`` as an agent component, the only kind ``record_tool_calls`` accepts."""
+
+    prompt_id: str = "shout"
+    toolset: Any = None
 
 
 class AnyChannelComponent(ShoutComponent):
@@ -1149,6 +1184,97 @@ class TestDelegation:
             "review_one#foreach_unit",
             "review_one#foreach_collect",
         }
+
+
+class TestToolCallRecordingIsOptIn:
+    """``record_tool_calls`` changes nothing for a flow that does not set it."""
+
+    @pytest.mark.parametrize(
+        "component_class",
+        [
+            OneOffComponent,
+            DeterministicStepComponent,
+            V1OneOffComponent,
+            V1DeterministicStepComponent,
+            HumanInputComponent,
+            V1HumanInputComponent,
+        ],
+        ids=[
+            "one-off",
+            "deterministic",
+            "v1-one-off",
+            "v1-deterministic",
+            "human-input",
+            "v1-human-input",
+        ],
+    )
+    def test_recording_is_rejected_for_components_without_the_agent_tool_node(
+        self, identity, component_class
+    ):
+        component = unwrap(component_class).model_construct(
+            name="review_one", **identity
+        )
+        config = ForEachConfig(items="context:discover.files", as_="context:item")
+
+        assert ForEachComponent.wrapping(component, config).component is component
+        with pytest.raises(
+            ValueError,
+            match=f"for_each.record_tool_calls is not supported for {component_class.__name__}",
+        ):
+            ForEachComponent.wrapping(
+                component,
+                config.model_copy(update={"record_tool_calls": ["read_file"]}),
+            )
+
+    @pytest.mark.parametrize(
+        "component_class",
+        [AgentComponent, V1AgentComponent, V1SupervisorAgentComponent],
+        ids=["agent", "v1-agent", "v1-supervisor"],
+    )
+    def test_recording_is_accepted_for_the_agent_components(
+        self, identity, component_class
+    ):
+        component = unwrap(component_class).model_construct(
+            name="review_one", **identity
+        )
+        config = ForEachConfig(
+            items="context:discover.files",
+            as_="context:item",
+            record_tool_calls=["read_file"],
+        )
+
+        assert ForEachComponent.wrapping(component, config).component is component
+
+    def test_results_are_identical_when_the_field_is_absent_or_empty(self, identity):
+        absent = run_fan_out(
+            fan_out(ShoutComponent(name="review_one", **identity)), ["a", "b"]
+        )
+        empty = run_fan_out(
+            fan_out(
+                ShoutComponent(name="review_one", **identity), record_tool_calls=[]
+            ),
+            ["a", "b"],
+        )
+
+        assert collected(absent) == collected(empty) == [{"shout": "A"}, {"shout": "B"}]
+
+    def test_a_failed_item_is_identical_when_the_field_is_absent(self, identity):
+        result = run_fan_out(failing(identity, {"b": ValueError("bad")}), ["a", "b"])
+
+        assert set(collected(result)[1]) == {ITEM_ERROR_SUBKEY}
+
+    def test_an_item_gets_an_empty_list_when_the_field_is_set_and_nothing_is_called(
+        self, identity
+    ):
+        result = run_fan_out(
+            fan_out(
+                AgentShoutComponent(name="review_one", **identity),
+                record_tool_calls=["read_file"],
+            ),
+            ["a"],
+        )
+
+        assert collected(result) == [{"shout": "A", ITEM_TOOL_CALLS_SUBKEY: []}]
 
 
 class TestItemFailureContainment:

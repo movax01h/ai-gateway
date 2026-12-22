@@ -63,6 +63,9 @@ from lib.context import (
     running_tool_call,
     total_tool_call_count,
 )
+from lib.context.tool_call_recorder import (
+    tool_call_recorder,
+)
 from lib.hidden_layer_log import set_hidden_layer_log_context
 from lib.internal_events.event_enum import EventEnum
 
@@ -409,6 +412,17 @@ class ToolNode(BaseAgentComponentNode):
         tool_call_id: Optional[str] = None,
         session_id: Optional[str] = None,
     ) -> str:
+        # Reserved before the first `await`: tasks start in call order, so the
+        # recorded order is the call order whatever order the calls finish in.
+        # An entry whose task is cancelled mid-call stays `ok=False`.
+        recorder = tool_call_recorder.get()
+        reservation = (
+            recorder.reserve(tool.name, tool_call_args)
+            if recorder is not None
+            and tool.name in recorder.allowed
+            and isinstance(tool_call_args, dict)
+            else None
+        )
         try:
             tool_call_args = self._toolset.resolve_tool_args(tool.name, tool_call_args)
             with (
@@ -431,8 +445,16 @@ class ToolNode(BaseAgentComponentNode):
                         "type": "tool_call",
                     }
                 )
-                if isinstance(tool_call_result, ToolMessage):
-                    tool_call_result = tool_call_result.content
+            if reservation is not None:
+                reservation.complete(
+                    tool_call_args,
+                    ok=not (
+                        isinstance(tool_call_result, ToolMessage)
+                        and tool_call_result.status == "error"
+                    ),
+                )
+            if isinstance(tool_call_result, ToolMessage):
+                tool_call_result = tool_call_result.content
 
             self._tracker.track_internal_event(
                 event_name=EventEnum.WORKFLOW_TOOL_SUCCESS,
@@ -460,6 +482,8 @@ class ToolNode(BaseAgentComponentNode):
 
             return tool_call_result
         except Exception as e:
+            if reservation is not None:
+                reservation.complete(tool_call_args, ok=False)
             response = getattr(e, "response", None)
             self._ui_history.log.error(
                 tool=tool,

@@ -5,7 +5,8 @@ component type needs to know ``for_each`` exists to be fanned out over a list.
 """
 
 import asyncio
-from typing import Annotated, Any, ClassVar, Optional, cast, override
+from inspect import unwrap
+from typing import Annotated, Any, ClassVar, Optional, Self, cast, override
 
 import structlog
 from langchain_core.runnables import RunnableConfig
@@ -13,9 +14,12 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.graph import StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Send
-from pydantic import PrivateAttr
+from pydantic import PrivateAttr, model_validator
 
 from duo_workflow_service.agent_platform.constants import NODE_ROLE_SEPARATOR
+from duo_workflow_service.agent_platform.experimental.components.agent.component import (
+    AgentComponentBase,
+)
 from duo_workflow_service.agent_platform.experimental.components.base import (
     BaseComponent,
     RouterProtocol,
@@ -33,6 +37,9 @@ from duo_workflow_service.agent_platform.experimental.components.for_each.errors
 from duo_workflow_service.agent_platform.experimental.components.for_each.unit import (
     compile_as_unit,
 )
+from duo_workflow_service.agent_platform.experimental.components.one_off.component import (
+    OneOffComponent,
+)
 from duo_workflow_service.agent_platform.experimental.state import (
     FlowState,
     IOKey,
@@ -43,10 +50,17 @@ from duo_workflow_service.agent_platform.experimental.state import (
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.component import (
+    AgentComponentBase as V1AgentComponentBase,
+)
 from duo_workflow_service.agent_platform.v1.components.base import (
     BaseComponent as V1BaseComponent,
 )
 from duo_workflow_service.entities.state import WorkflowStatusEnum
+from lib.context.tool_call_recorder import (
+    ToolCallRecorder,
+    tool_call_recorder,
+)
 from lib.usage_quota import InsufficientCredits, recheck_usage_quota
 
 __all__ = [
@@ -54,6 +68,8 @@ __all__ = [
     "ERRORS_SUBKEY",
     "FAILED_SUBKEY",
     "ITEM_INDEX_CONTEXT_KEY",
+    "ITEM_TOOL_CALLS_DROPPED_SUBKEY",
+    "ITEM_TOOL_CALLS_SUBKEY",
     "PROCESSED_ITEMS_SUBKEY",
     "PUBLISHED_SUBKEYS",
     "RESULTS_SUBKEY",
@@ -69,6 +85,13 @@ log = structlog.stdlib.get_logger("for_each")
 #: iterated list: a branch is invoked through its own ``Send`` payload, not
 #: through shared state.
 ITEM_INDEX_CONTEXT_KEY = "for_each_index"
+
+#: Key of an item's results entry holding the calls of the tools named in
+#: ``record_tool_calls``, in call order. Present only when that field is set.
+ITEM_TOOL_CALLS_SUBKEY = "for_each_tool_calls"
+
+#: Key holding the count of calls beyond the per-item recording cap, if any.
+ITEM_TOOL_CALLS_DROPPED_SUBKEY = "for_each_tool_calls_dropped"
 
 #: Sub-key holding the outcome of every item that ran, in input order.
 RESULTS_SUBKEY = "results"
@@ -121,6 +144,14 @@ _OUT_OF_CREDITS = "This flow stopped because the namespace ran out of GitLab Cre
 #: How much of an offending value an error message quotes back.
 _PREVIEW_CHARS = 100
 
+#: The bodies that record tool calls: the agent components, whose agent tool node does the recording. Any other body,
+#: ``HumanInputComponent`` included, makes no recorded call.
+_RECORDING_COMPONENT_TYPES = (AgentComponentBase, V1AgentComponentBase)
+
+#: An experimental ``OneOffComponent`` is an ``AgentComponentBase`` but runs its tools through a node of its own, which
+#: does not record. Injection wraps the registered class in a constructor function, hence ``unwrap``.
+_NON_RECORDING_AGENT_TYPES = (cast(type, unwrap(OneOffComponent)),)
+
 
 def _preview(value: Any) -> str:
     """Render a value for an error message, truncated."""
@@ -165,6 +196,20 @@ class ForEachComponent(BaseComponent):
     for_each: ForEachConfig
 
     _gate: Optional[asyncio.Semaphore] = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def _validate_tool_call_recording(self) -> Self:
+        if self.for_each.record_tool_calls and not (
+            isinstance(self.component, _RECORDING_COMPONENT_TYPES)
+            and not isinstance(self.component, _NON_RECORDING_AGENT_TYPES)
+        ):
+            raise ValueError(
+                f"for_each.record_tool_calls is not supported for "
+                f"{type(self.component).__name__} ('{self.component.name}'): "
+                "it does not use the agent tool node. Remove record_tool_calls, "
+                "or wrap an AgentComponent or a supervisor component."
+            )
+        return self
 
     @classmethod
     def wrapping(
@@ -503,25 +548,35 @@ class ForEachComponent(BaseComponent):
 
             unit = compile_as_unit(self.component)
 
+            # The recorder is set here, in the branch's own context, and only
+            # mutated below it: tool calls run in `gather` child tasks, whose
+            # own `set()` would never reach this item.
+            recorder = self._new_tool_call_recorder()
+            token = tool_call_recorder.set(recorder) if recorder is not None else None
             try:
-                result = await self._invoke_unit(unit, state, config)
-            except GraphBubbleUp:
-                # LangGraph's own control flow -- an `interrupt()` awaiting the user,
-                # or a parent-targeted `Command`. It subclasses plain `Exception`, so
-                # catching it below would report a paused flow as a finished one.
-                raise
-            except TERMINAL_EXCEPTIONS as error:
-                # Not this item's failure to answer for -- see `TERMINAL_EXCEPTIONS`.
-                if not isinstance(error, CONTAINED_EXCEPTIONS):
+                try:
+                    result = await self._invoke_unit(unit, state, config)
+                except GraphBubbleUp:
+                    # LangGraph's own control flow -- an `interrupt()` awaiting the user,
+                    # or a parent-targeted `Command`. It subclasses plain `Exception`, so
+                    # catching it below would report a paused flow as a finished one.
                     raise
-                return self._failed_item_update(index, error)
-            except Exception as error:  # pylint: disable=broad-except
-                return self._failed_item_update(index, error)
+                except TERMINAL_EXCEPTIONS as error:
+                    # Not this item's failure to answer for -- see `TERMINAL_EXCEPTIONS`.
+                    if not isinstance(error, CONTAINED_EXCEPTIONS):
+                        raise
+                    return self._failed_item_update(index, error, recorder)
+                except Exception as error:  # pylint: disable=broad-except
+                    return self._failed_item_update(index, error, recorder)
+            finally:
+                if token is not None:
+                    tool_call_recorder.reset(token)
 
         produced = dict(self._body_output_key.value_from_state(result) or {})
         # The body writes into `context:<name>` and so does the index, so the
         # item's own outcome is what is left once the index is taken back out.
         produced.pop(ITEM_INDEX_CONTEXT_KEY, None)
+        produced.update(self._tool_call_result(recorder))
 
         return merge_nested_dict(
             self._branch_update(index, produced),
@@ -530,8 +585,28 @@ class ForEachComponent(BaseComponent):
             ),
         )
 
-    def _failed_item_update(self, index: int, error: Exception) -> dict[str, Any]:
-        """Log a contained failure and return the update that records it as the item's outcome."""
+    def _new_tool_call_recorder(self) -> Optional[ToolCallRecorder]:
+        """A recorder for one item, or ``None`` when ``record_tool_calls`` is not set."""
+        if not self.for_each.record_tool_calls:
+            return None
+        return ToolCallRecorder(frozenset(self.for_each.record_tool_calls))
+
+    @staticmethod
+    def _tool_call_result(recorder: Optional[ToolCallRecorder]) -> dict[str, Any]:
+        if recorder is None:
+            return {}
+        result: dict[str, Any] = {ITEM_TOOL_CALLS_SUBKEY: recorder.calls}
+        if recorder.dropped:
+            result[ITEM_TOOL_CALLS_DROPPED_SUBKEY] = recorder.dropped
+        return result
+
+    def _failed_item_update(
+        self,
+        index: int,
+        error: Exception,
+        recorder: Optional[ToolCallRecorder],
+    ) -> dict[str, Any]:
+        """Publish a contained failure and any tool calls recorded before it failed."""
         log.error(
             "for_each is recording a failed item and continuing",
             component=self.name,
@@ -540,7 +615,9 @@ class ForEachComponent(BaseComponent):
         )
         # No `ui_chat_log`: `ainvoke` raised, so the branch's state -- and
         # every UI entry it produced -- never came back.
-        return self._branch_update(index, item_error_record(error))
+        record = item_error_record(error)
+        record.update(self._tool_call_result(recorder))
+        return self._branch_update(index, record)
 
     def _branch_update(self, index: int, entry: dict[str, Any]) -> dict[str, Any]:
         """The update that puts one item's outcome in the scratch slot reserved for it.

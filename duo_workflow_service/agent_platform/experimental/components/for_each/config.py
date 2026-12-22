@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 from duo_workflow_service.agent_platform.experimental.state import IOKey
+from lib.context.tool_call_recorder import RECORDED_ARG_BY_TOOL
 
 __all__ = [
     "MAX_CONCURRENCY_CEILING",
@@ -55,6 +56,22 @@ class ForEachConfig(BaseModel):
     #: Branches of this one fan-out allowed to run at once. Not a flow-wide or
     #: fleet-wide model concurrency limit.
     max_concurrency: int = Field(default=10, ge=1, le=MAX_CONCURRENCY_CEILING)
+
+    #: Names of the tools whose calls are recorded for each item and published as
+    #: ``for_each_tool_calls``. Empty by default, which records nothing.
+    record_tool_calls: list[str] = Field(default_factory=list)
+
+    @field_validator("record_tool_calls")
+    @classmethod
+    def _validate_recorded_tool_names(cls, value: list[str]) -> list[str]:
+        unknown = sorted(set(value).difference(RECORDED_ARG_BY_TOOL))
+        if unknown:
+            allowed = ", ".join(sorted(RECORDED_ARG_BY_TOOL))
+            raise ValueError(
+                f"for_each.record_tool_calls has unsupported tool names: {unknown!r}. "
+                f"Allowed names: {allowed}."
+            )
+        return value
 
     @field_validator("items", "as_")
     @classmethod
