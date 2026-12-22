@@ -4231,6 +4231,7 @@ _EXPECTED_CEILING_EXEMPT = [
     "get_project",
     "get_repository_file",
     "get_repository_files",
+    "get_review_file_diff",
     "get_security_finding_details",
     "get_security_scan_coverage",
     "get_session_context",

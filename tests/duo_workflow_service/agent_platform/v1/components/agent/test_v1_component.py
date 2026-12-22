@@ -1,11 +1,12 @@
 # pylint: disable=too-many-lines,file-naming-for-tests
 """Test suite for AgentComponent class."""
 
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal, Mapping, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command
@@ -29,6 +30,7 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
     AgentComponentBase,
     MaxCyclesConfig,
     RoutingError,
+    _toolset_completion_guard,
 )
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
     InterruptedCallSettler,
@@ -4327,3 +4329,53 @@ class TestAComponentRecoversAStoppedTurn:
 
         assert prompt.ainvoke.await_count == 1
         router.route.assert_called_once()
+
+
+class _PlainTool(BaseTool):
+    name: str = "plain"
+    description: str = "A tool with no say in when the agent finishes."
+
+    def _run(self, *args: Any, **kwargs: Any) -> str:
+        return ""
+
+
+class _ObjectingTool(_PlainTool):
+    name: str = "objecting"
+    objection: Optional[str] = None
+
+    def completion_objection(self, variables: Mapping[str, Any]) -> Optional[str]:
+        return self.objection and f"{self.objection} ({variables['goal']})"
+
+
+def _guard_toolset(*tools: Any) -> Toolset:
+    toolset = Mock(spec=Toolset)
+    toolset.bindable = list(tools)
+    return toolset
+
+
+def test_no_guard_when_no_tool_objects_to_completion():
+    # A mocked tool or an MCP tool config answers to any attribute, so only a real method on a tool class counts.
+    toolset = _guard_toolset(_PlainTool(), Mock(), {"llm_name": "mcp_tool"})
+
+    assert _toolset_completion_guard(toolset) is None
+
+
+def test_guard_returns_the_first_objection_with_the_prompt_variables():
+    toolset = _guard_toolset(
+        _PlainTool(),
+        _ObjectingTool(),
+        _ObjectingTool(objection="Not yet"),
+        _ObjectingTool(objection="Never reached"),
+    )
+
+    guard = _toolset_completion_guard(toolset)
+
+    assert guard is not None
+    assert guard({"goal": "review"}) == "Not yet (review)"
+
+
+def test_guard_accepts_when_every_tool_accepts():
+    guard = _toolset_completion_guard(_guard_toolset(_ObjectingTool()))
+
+    assert guard is not None
+    assert guard({"goal": "review"}) is None

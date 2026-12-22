@@ -7,6 +7,7 @@ from typing import (
     Callable,
     ClassVar,
     Literal,
+    Mapping,
     NamedTuple,
     Optional,
     Sequence,
@@ -131,6 +132,7 @@ __all__ = [
     "AgentFinalOutput",
     "AgentNode",
     "AgentStuckError",
+    "CompletionGuard",
     "CycleBudget",
     "WrapUpPrompt",
 ]
@@ -153,6 +155,7 @@ class _AnswerCheck(NamedTuple):
 
     corrections: list
     reason: str = ""
+    from_guard: bool = False
 
 
 class AgentStuckError(Exception):
@@ -238,6 +241,11 @@ class AgentFinalOutput(BaseAgentOutput):
         return self.final_response
 
 
+# Asked when the agent submits a schema-valid final answer, with the prompt variables. Returns a message that is sent
+# back to the agent in place of finishing, or None to accept the answer.
+CompletionGuard = Callable[[Mapping[str, Any]], Optional[str]]
+
+
 class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-attributes
     """LangGraph node that invokes an LLM and appends the completion to conversation history.
 
@@ -321,7 +329,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
     _pending_ui_logs: list[UiChatLog]
     _image_rejection_notified: bool
 
-    def __init__(
+    def __init__(  # noqa: PLR0913, PLR0917
         self,
         tracker: WorkflowEventTracker,
         name: str,
@@ -340,6 +348,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         wrap_up_prompt: Optional[WrapUpPrompt] = None,
         session_id_key: BaseIOKey = DEFAULT_SESSION_ID_KEY,
         interrupted_call_settler: Optional[InterruptedCallSettler] = None,
+        completion_guard: Optional[CompletionGuard] = None,
     ):
         # Which inbox messages this agent takes, set by the component that owns the node. Without one the agent
         # claims nothing.
@@ -363,6 +372,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         self._response_schema = response_schema
         self._ui_history = ui_history
         self._interrupted_call_settler = interrupted_call_settler
+        self._completion_guard = completion_guard
         self._max_context_tokens = max_context_tokens
         self._invoke_config = invoke_config
         self._cycle_budget = cycle_budget
@@ -1079,7 +1089,9 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         wrap_up_retries: int = 0
         truncation_retries: int = 0
         image_limit_retries: int = 0
-        answer_rejections: int = 0
+        # Keyed by whether the completion guard made the rejection: counted apart, so a guard that objects up to its
+        # own limit can't use up the schema's corrections.
+        answer_rejections: dict[bool, int] = {False: 0, True: 0}
         # True when the previous call failed and this pass repeats it.
         retrying_failed_call = False
 
@@ -1132,9 +1144,13 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                         **refusal_fields,
                     )
 
-                if (check := self._final_answer_validate(completion)).corrections:
-                    answer_rejections = self._count_answer_rejection(
-                        answer_rejections, check.reason
+                if (
+                    check := self._final_answer_validate(
+                        completion, variables, wrap_up_active
+                    )
+                ).corrections:
+                    answer_rejections[check.from_guard] = self._count_answer_rejection(
+                        answer_rejections[check.from_guard], check.reason
                     )
                     # The corrections answer ``tool_calls`` only. A completion that also
                     # carries ``invalid_tool_calls`` would otherwise be retried with those
@@ -1542,7 +1558,12 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             component_name_from_node(self.name) or self.name
         ).to_nested_dict(entries)
 
-    def _final_answer_validate(self, completion: AIMessage) -> _AnswerCheck:
+    def _final_answer_validate(
+        self,
+        completion: AIMessage,
+        variables: Optional[dict[str, Any]] = None,
+        wrap_up_active: bool = False,
+    ) -> _AnswerCheck:
         if self._response_schema is None:
             return _AnswerCheck([])
 
@@ -1576,7 +1597,6 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
 
         try:
             self._response_schema.from_ai_message(completion)
-            return _AnswerCheck([])
         except ValidationError as ve:
             # The model sees the full error; logs only get locations and types, since
             # str(ve) quotes the rejected input.
@@ -1594,3 +1614,19 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
                 ],
                 f"{tool_title} raised validation error: {fields}",
             )
+
+        # A wrap-up turn can't call tools, so an objection there could only be answered by resubmitting.
+        if (
+            self._completion_guard
+            and not wrap_up_active
+            and (rejection := self._completion_guard(variables or {}))
+        ):
+            return _AnswerCheck(
+                [
+                    to_history(completion),
+                    ToolMessage(content=rejection, tool_call_id=final_answer["id"]),
+                ],
+                "completion guard rejected the final answer",
+                from_guard=True,
+            )
+        return _AnswerCheck([])

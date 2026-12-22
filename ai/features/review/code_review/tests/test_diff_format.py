@@ -4,6 +4,7 @@ from ai.features.review.code_review.components.diff_format import (
     format_diff_lines,
     format_file_diff,
     format_file_diffs,
+    format_plain_file_diffs,
     format_renamed_files,
     is_binary_diff,
     split_unified_diff,
@@ -437,3 +438,24 @@ def test_an_ordinary_path_is_unaffected():
     diffs, _ = split_unified_diff(raw)
 
     assert list(diffs) == ["app/a.rb"]
+
+
+def test_plain_file_diffs_keep_the_raw_hunks_under_a_git_style_header():
+    diffs = {
+        "a.rb": "@@ -1 +1 @@\n-old\n+new\n",
+        "b.rb": "@@ -2 +2 @@\n-\told  \n+\tnew  ",
+    }
+
+    assert format_plain_file_diffs(diffs) == (
+        "diff --git a/a.rb b/a.rb\n@@ -1 +1 @@\n-old\n+new\n\n"
+        "diff --git a/b.rb b/b.rb\n@@ -2 +2 @@\n-\told  \n+\tnew"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_diff", ["", "  \n", "Binary files a/logo.png and b/logo.png differ\n"]
+)
+def test_plain_file_diffs_show_only_the_header_for_an_empty_or_binary_diff(raw_diff):
+    assert format_plain_file_diffs({"logo.png": raw_diff}) == (
+        "diff --git a/logo.png b/logo.png"
+    )

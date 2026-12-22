@@ -5,6 +5,7 @@ from typing import (
     Callable,
     ClassVar,
     Literal,
+    Mapping,
     Optional,
     Self,
     Type,
@@ -16,6 +17,7 @@ import structlog
 from dependency_injector.wiring import Provide, inject
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph import StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -48,6 +50,7 @@ from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
 from duo_workflow_service.agent_platform.v1.components.agent.nodes import (
     DEFAULT_SESSION_ID_KEY,
     AgentNode,
+    CompletionGuard,
     CycleBudget,
     FinalResponseNode,
     ToolApprovalFetchNode,
@@ -237,6 +240,32 @@ class MaxCyclesConfig(BaseModel):
                 "instead."
             )
         return self
+
+
+def _toolset_completion_guard(toolset: Toolset) -> Optional[CompletionGuard]:
+    """Let the agent's own tools hold back its final answer.
+
+    A tool that defines ``completion_objection(variables)`` is asked when the agent submits a schema-valid answer, and
+    the first message returned is sent back to the agent in place of finishing. Returns ``None`` when no tool in the
+    toolset defines it, which is every toolset that does not opt in.
+    """
+    # Looked up on the class, so only a method a tool defines counts: a mocked tool answers to any attribute.
+    objectors = [
+        getattr(tool, "completion_objection")
+        for tool in toolset.bindable
+        if isinstance(tool, BaseTool)
+        and callable(getattr(type(tool), "completion_objection", None))
+    ]
+    if not objectors:
+        return None
+
+    def guard(variables: Mapping[str, Any]) -> Optional[str]:
+        for objection in objectors:
+            if message := objection(variables):
+                return message
+        return None
+
+    return guard
 
 
 class AgentComponentBase(PromptReference, BaseComponent):
@@ -1536,6 +1565,7 @@ class AgentComponent(AgentComponentBase):
             wrap_up_prompt=wrap_up_prompt,
             session_id_key=self._session_id_key,
             interrupted_call_settler=settler,
+            completion_guard=_toolset_completion_guard(self.toolset),
         )
         node_tools = ToolNode(
             name=f"{self.name}{NODE_ROLE_SEPARATOR}tools",

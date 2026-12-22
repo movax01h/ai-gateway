@@ -63,6 +63,7 @@ _MOVED_TOOLS = {
     "BuildReviewMergeRequestContext": "ai.features.review.code_review.components",
     "DetectReviewContextTruncation": "ai.features.review.code_review.components",
     "FinalizeCodeReviewFindings": "ai.features.review.code_review.components",
+    "GetReviewFileDiff": "ai.features.review.code_review.components",
     "PostDuoCodeReview": "ai.features.review.code_review.components",
     "PostDuoCodeReviewFindings": "ai.features.review.code_review.components",
     "PostSecretFpAnalysisToGitlab": "ai.features.security.secrets_fp_detection.components",
