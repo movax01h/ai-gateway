@@ -45,6 +45,8 @@ components:
         name:
           - "gitlab_api_get"
           - "gitlab_graphql"
+          - "slack_current_channel_history"
+          - "slack_current_channel_replies"
           - "todo_write"
           - "start_flow"
           - "web_search"
