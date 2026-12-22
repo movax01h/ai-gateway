@@ -770,6 +770,41 @@ class TestSaasExtraClaims:
         [
             {
                 "gitlab_root_namespace_id": "3456",
+                "gitlab_organization_uuid": "5a3c7a4e-0000-4000-8000-000000000001",
+            }
+        ],
+        indirect=True,
+    )
+    def test_user_access_token_keeps_the_organization_uuid(
+        self, mock_client: TestClient
+    ):
+        headers = {
+            "X-Gitlab-Global-User-Id": GLOBAL_USER_ID,
+            "Authorization": "Bearer 12345",
+            "X-Gitlab-Authentication-Type": "oidc",
+            "X-Gitlab-Instance-Id": "1234",
+            "X-Gitlab-Realm": "saas",
+        }
+
+        response = mock_client.post("/code/user_access_token", headers=headers)
+
+        assert response.status_code == status.HTTP_200_OK
+        decoded_token = jwt.decode(
+            response.json()["token"],
+            TEST_PUBLIC_KEY,
+            audience="gitlab-ai-gateway",
+            algorithms=CompositeProvider.SUPPORTED_ALGORITHMS,
+        )
+        assert (
+            decoded_token["gitlab_organization_uuid"]
+            == "5a3c7a4e-0000-4000-8000-000000000001"
+        )
+
+    @pytest.mark.parametrize(
+        "auth_user",
+        [
+            {
+                "gitlab_root_namespace_id": "3456",
                 "gitlab_allowed_model_refs": ["claude_haiku_4_5_20251001"],
             }
         ],
@@ -1083,6 +1118,104 @@ class TestSelfManagedUserIdentityClaims:
         assert "gitlab_user_id" not in decoded_token
         assert "gitlab_global_user_id" not in decoded_token
         assert "gitlab_subject_type" not in decoded_token
+
+
+class TestUserAccessTokenTrustedClaims:
+    """The organization UUID is re-minted for a SaaS token only."""
+
+    _ORG_UUID = "5a3c7a4e-0000-4000-8000-000000000001"
+
+    @staticmethod
+    def _user(realm, **kwargs):
+        claims = UserClaims(
+            scopes=["complete_code"],
+            gitlab_realm=realm,
+            gitlab_instance_id="1234",
+            **kwargs,
+        )
+        return CloudConnectorUser(authenticated=True, claims=claims)
+
+    @staticmethod
+    def _mint(mock_client: TestClient, realm: str):
+        headers = {
+            "X-Gitlab-Global-User-Id": GLOBAL_USER_ID,
+            "Authorization": "Bearer 12345",
+            "X-Gitlab-Authentication-Type": "oidc",
+            "X-Gitlab-Instance-Id": "1234",
+            "X-Gitlab-Realm": realm,
+        }
+        response = mock_client.post("/code/user_access_token", headers=headers)
+        assert response.status_code == status.HTTP_200_OK
+        return _decode_token(response)
+
+    class TestSaas:
+        @pytest.fixture(name="auth_user")
+        def auth_user_fixture(self):
+            return TestUserAccessTokenTrustedClaims._user(
+                "saas",
+                gitlab_organization_uuid=TestUserAccessTokenTrustedClaims._ORG_UUID,
+                extra={"gitlab_root_namespace_id": "3456"},
+            )
+
+        @pytest.mark.usefixtures("mock_track_internal_event")
+        def test_the_organization_uuid_is_re_minted(self, mock_client: TestClient):
+            decoded = TestUserAccessTokenTrustedClaims._mint(mock_client, "saas")
+
+            assert (
+                decoded["gitlab_organization_uuid"]
+                == TestUserAccessTokenTrustedClaims._ORG_UUID
+            )
+
+    class TestSaasWithoutClaims:
+        @pytest.fixture(name="auth_user")
+        def auth_user_fixture(self):
+            return TestUserAccessTokenTrustedClaims._user(
+                "saas", extra={"gitlab_root_namespace_id": "3456"}
+            )
+
+        @pytest.mark.usefixtures("mock_track_internal_event")
+        def test_absent_organization_uuid_stays_absent(self, mock_client: TestClient):
+            decoded = TestUserAccessTokenTrustedClaims._mint(mock_client, "saas")
+
+            assert "gitlab_organization_uuid" not in decoded
+
+    class TestSelfManagedWithoutVerifiedInstance:
+        @pytest.fixture(name="auth_user")
+        def auth_user_fixture(self):
+            return TestUserAccessTokenTrustedClaims._user(
+                "self-managed",
+                issuer="https://customers.gitlab.com",
+                subject="instance-reported-subject",
+                gitlab_organization_uuid=TestUserAccessTokenTrustedClaims._ORG_UUID,
+            )
+
+        @pytest.mark.usefixtures("mock_track_internal_event")
+        def test_instance_reported_organization_uuid_is_dropped(
+            self, mock_client: TestClient
+        ):
+            decoded = TestUserAccessTokenTrustedClaims._mint(
+                mock_client, "self-managed"
+            )
+
+            assert "gitlab_organization_uuid" not in decoded
+
+    class TestSelfManagedWithVerifiedInstance:
+        @pytest.fixture(name="auth_user")
+        def auth_user_fixture(self):
+            return TestUserAccessTokenTrustedClaims._user(
+                "self-managed",
+                issuer="https://customers.gitlab.com",
+                gitlab_instance_uid="cdot-uid",
+                gitlab_organization_uuid=TestUserAccessTokenTrustedClaims._ORG_UUID,
+            )
+
+        @pytest.mark.usefixtures("mock_track_internal_event")
+        def test_the_organization_uuid_is_still_dropped(self, mock_client: TestClient):
+            decoded = TestUserAccessTokenTrustedClaims._mint(
+                mock_client, "self-managed"
+            )
+
+            assert "gitlab_organization_uuid" not in decoded
 
 
 class TestSelfManagedSelfHostedModelFingerprints:

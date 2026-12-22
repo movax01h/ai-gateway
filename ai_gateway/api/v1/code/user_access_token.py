@@ -25,6 +25,7 @@ from lib.events import FeatureQualifiedNameStatic
 from lib.internal_events import InternalEventsClient
 from lib.jwt import (
     GITLAB_GLOBAL_USER_ID_CLAIM,
+    GITLAB_ORGANIZATION_UUID_CLAIM,
     GITLAB_SUBJECT_TYPE_CLAIM,
     GITLAB_USER_ID_CLAIM,
     MODEL_BOUNDARY_CLAIM,
@@ -32,9 +33,11 @@ from lib.jwt import (
     global_user_id_from_claims_extra,
     instance_uid_claim,
     model_boundary_claim_from_header,
+    organization_uuid,
     root_namespace_id_from_claims_extra,
     subject_type_from_claims_extra,
     user_id_from_claims_extra,
+    user_without_gated_claims,
 )
 from lib.usage_quota import UsageQuotaEvent
 
@@ -103,7 +106,7 @@ async def user_access_token(
     extra_claims = {
         name: value
         for name, value in (user_claims.extra or {}).items()
-        if name not in _RESERVED_CLAIMS
+        if name not in _RESERVED_CLAIMS and name != GITLAB_ORGANIZATION_UUID_CLAIM
     }
     # We can only trust the provided headers when the auth token is from SaaS
     # Otherwise, a user can perform a direct call to AIGW and specify arbitrary values
@@ -122,6 +125,8 @@ async def user_access_token(
                 GITLAB_SUBJECT_TYPE_CLAIM: subject_type_from_claims_extra(extra_claims),
             }
         )
+        if (uuid := organization_uuid(user_claims)) is not None:
+            extra_claims[GITLAB_ORGANIZATION_UUID_CLAIM] = uuid
 
     elif user_claims.gitlab_realm == "self-managed":
         extra_claims.update(instance_uid_claim(user_claims))
@@ -150,7 +155,7 @@ async def user_access_token(
         token, expires_at = token_authority.encode(
             current_user.global_user_id,
             user_claims.gitlab_realm,
-            current_user,
+            user_without_gated_claims(current_user.cloud_connector_user),
             user_claims.gitlab_instance_id,
             scopes=scopes,
             extra_claims=extra_claims,

@@ -228,6 +228,7 @@ from lib.jwt import (
     FEATURE_ENABLEMENT_TYPE_CLAIM,
     GITLAB_BILLING_SUBJECT_GLOBAL_USER_ID_CLAIM,
     GITLAB_BILLING_SUBJECT_ID_CLAIM,
+    GITLAB_ORGANIZATION_UUID_CLAIM,
     MODEL_BOUNDARY_APPLIED_HEADER,
     MODEL_BOUNDARY_CLAIM,
     MODEL_BOUNDARY_HEADER,
@@ -238,8 +239,10 @@ from lib.jwt import (
     instance_uid_claim,
     load_signing_key,
     model_boundary_claim_from_header,
+    organization_uuid,
     served_model_headers,
     trusted_instance_id,
+    user_without_gated_claims,
 )
 from lib.jwt.model_boundary import ModelBoundary
 from lib.jwt.user_identity import global_user_id_from_claims_extra
@@ -307,7 +310,16 @@ def _propagated_extra_claims(claims: Any) -> dict[str, Any]:
     if is_gitlab_com_caller(claims, oidc_gitlab_url()):
         names = names | _GITLAB_COM_ONLY_CLAIMS
     extra = claims.extra or {}
-    return {name: extra[name] for name in names if name in extra}
+    propagated = {name: extra[name] for name in names if name in extra}
+    # The re-minted token takes its realm from an unsigned request header, so re-mint the organization UUID only for a
+    # GitLab.com caller, as AI Gateway's /code/user_access_token does for the saas realm. A claim an instance reported
+    # is never copied into a token that may then read as GitLab.com's.
+    if (
+        is_gitlab_com_caller(claims, oidc_gitlab_url())
+        and (uuid := organization_uuid(claims)) is not None
+    ):
+        propagated[GITLAB_ORGANIZATION_UUID_CLAIM] = uuid
+    return propagated
 
 
 # Defines the limit for metadata/headers sent by the client:
@@ -2120,7 +2132,7 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
         token, expires_at = token_authority.encode(
             global_user_id,
             gitlab_realm,
-            user,
+            user_without_gated_claims(user),
             gitlab_instance_id,
             scopes,
             extra_claims=extra_claims,

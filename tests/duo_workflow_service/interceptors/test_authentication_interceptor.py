@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import grpc
 import pytest
+import structlog
 from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 
 from duo_workflow_service.interceptors.authentication_interceptor import (
@@ -740,3 +741,75 @@ class TestAuthenticationInterceptorStreamTokenExpiry:
         self, mock_config, token
     ):
         assert await _auth_stream_token_expiry(mock_config, self.GOVERNED, token) == 0
+
+
+ORG_UUID = "5a3c7a4e-0000-4000-8000-000000000001"
+
+
+@patch.dict(os.environ, {"DUO_WORKFLOW_AUTH__ENABLED": "true"})
+@patch(
+    "duo_workflow_service.interceptors.authentication_interceptor.cloud_connector_ready",
+    return_value=True,
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claims", "expected"),
+    [
+        pytest.param(
+            UserClaims(
+                gitlab_realm="saas",
+                gitlab_organization_uuid=ORG_UUID,
+                extra={"gitlab_root_namespace_id": "77"},
+            ),
+            {"gitlab_organization_uuid": ORG_UUID},
+            id="saas",
+        ),
+        pytest.param(
+            UserClaims(
+                gitlab_realm="self-managed",
+                gitlab_instance_uid="uid",
+                gitlab_organization_uuid=ORG_UUID,
+            ),
+            {"gitlab_organization_uuid": ORG_UUID, "gitlab_instance_uid": "uid"},
+            id="self_managed_with_instance_uid",
+        ),
+        pytest.param(
+            UserClaims(gitlab_realm="saas", extra={"gitlab_root_namespace_id": "77"}),
+            {},
+            id="no_claim",
+        ),
+        pytest.param(
+            UserClaims(
+                gitlab_realm="self-managed",
+                issuer="https://customers.gitlab.com",
+                gitlab_organization_uuid=ORG_UUID,
+            ),
+            {},
+            id="self_managed_without_a_trusted_instance_id",
+        ),
+    ],
+)
+async def test_intercept_service_binds_the_verified_organization_to_the_log_context(
+    _mock_cloud_connector_ready,
+    mock_continuation,
+    handler_call_details,
+    mock_config,
+    claims,
+    expected,
+):
+    structlog.contextvars.clear_contextvars()
+    seen = []
+    mock_continuation.side_effect = lambda _details: seen.append(
+        structlog.contextvars.get_contextvars()
+    )
+    try:
+        with patch(
+            "duo_workflow_service.interceptors.authentication_interceptor.authenticate",
+            return_value=(CloudConnectorUser(True, claims=claims), None),
+        ):
+            interceptor = AuthenticationInterceptor(mock_config)
+            await interceptor.intercept_service(mock_continuation, handler_call_details)
+    finally:
+        structlog.contextvars.clear_contextvars()
+
+    assert seen == [expected]

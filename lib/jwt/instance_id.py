@@ -1,12 +1,25 @@
 """The GitLab instance identity of an authenticated request, taken from signed JWT claims only."""
 
 import os
+from collections.abc import Mapping
 from typing import Any, Optional
 from urllib.parse import urlsplit, urlunsplit
 
-from gitlab_cloud_connector import CloudConnectorConfig
+from gitlab_cloud_connector import CloudConnectorConfig, CloudConnectorUser
 
-__all__ = ["instance_uid_claim", "is_customers_dot_issuer", "trusted_instance_id"]
+from lib.jwt.user_identity import parse_opaque_str
+
+__all__ = [
+    "GITLAB_ORGANIZATION_UUID_CLAIM",
+    "instance_uid_claim",
+    "is_customers_dot_issuer",
+    "organization_log_fields",
+    "organization_uuid",
+    "trusted_instance_id",
+    "user_without_gated_claims",
+]
+
+GITLAB_ORGANIZATION_UUID_CLAIM = "gitlab_organization_uuid"
 
 _DEFAULT_CUSTOMERS_DOT_URL = "https://customers.gitlab.com"
 
@@ -76,3 +89,66 @@ def instance_uid_claim(claims: Optional[Any]) -> dict[str, Optional[str]]:
     so the verified instance ID has to travel in the claim for later checks to find it.
     """
     return {"gitlab_instance_uid": trusted_instance_id(claims)}
+
+
+def organization_uuid(claims: Optional[Any]) -> Optional[str]:
+    """Return the organization UUID from a verified token, or None when unknown.
+
+    GitLab.com (``saas``) tokens are signed by GitLab Rails, so the UUID is trusted on its own. On other realms the
+    instance reports the UUID, so it is only meaningful alongside a verified instance identity. Headers are never used.
+    """
+    if claims is None:
+        return None
+
+    value = parse_opaque_str(getattr(claims, GITLAB_ORGANIZATION_UUID_CLAIM, None))
+    if value is None and isinstance(extra := getattr(claims, "extra", None), Mapping):
+        value = parse_opaque_str(extra.get(GITLAB_ORGANIZATION_UUID_CLAIM))
+
+    if value is None or getattr(claims, "gitlab_realm", None) == "saas":
+        return value
+
+    return value if trusted_instance_id(claims) else None
+
+
+def organization_log_fields(claims: Optional[Any]) -> dict[str, str]:
+    """The log fields for the verified organization of a request, or an empty dict when it is unknown.
+
+    The names differ from the ``gitlab_instance_id`` and ``gitlab_organization_id`` fields derived from request headers,
+    so a verified value is never mistaken for an unverified one. A missing instance identity is left out, not None.
+    """
+    uuid = organization_uuid(claims)
+    if uuid is None:
+        return {}
+
+    fields = {
+        GITLAB_ORGANIZATION_UUID_CLAIM: uuid,
+        "gitlab_instance_uid": trusted_instance_id(claims),
+    }
+    return {name: value for name, value in fields.items() if value}
+
+
+def user_without_gated_claims(user: CloudConnectorUser) -> CloudConnectorUser:
+    """The user to pass to ``TokenAuthority.encode`` so the encoder cannot re-mint a claim that failed its trust check.
+
+    ``TokenAuthority.encode`` copies the declared ``UserClaims.gitlab_organization_uuid`` for every realm. The caller
+    re-mints the value itself, through ``extra_claims``, only when ``organization_uuid`` trusts it. Add any later claim
+    that needs such a gate here, so every service that mints tokens drops it the same way.
+    """
+    claims = user.claims
+    if not claims:
+        return user
+    extra = claims.extra or {}
+    if (
+        claims.gitlab_organization_uuid in (None, "")
+        and GITLAB_ORGANIZATION_UUID_CLAIM not in extra
+    ):
+        return user
+    stripped_extra = {
+        k: v for k, v in extra.items() if k != GITLAB_ORGANIZATION_UUID_CLAIM
+    }
+    return CloudConnectorUser(
+        authenticated=user.is_authenticated,
+        is_debug=user.is_debug,
+        global_user_id=user.global_user_id,
+        claims=claims._replace(extra=stripped_extra, gitlab_organization_uuid=None),
+    )

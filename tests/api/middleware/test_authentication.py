@@ -5,11 +5,13 @@ from typing import Any, Optional
 from unittest.mock import Mock, patch
 
 import pytest
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
 from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 from starlette.middleware import Middleware
+from starlette_context import context as starlette_context
 from starlette_context.middleware import RawContextMiddleware
 from structlog.testing import capture_logs
 
@@ -842,3 +844,125 @@ class TestModelBoundaryServedHeaders:
             "log_level": "info",
             "path": "/stand-in",
         } in logs
+
+
+class TestOrganizationLogFields:
+    """The verified organization UUID reaches the access log (``starlette_context``) and the structlog context."""
+
+    ORG_UUID = "5a3c7a4e-0000-4000-8000-000000000001"
+
+    @pytest.fixture(autouse=True)
+    def clean_structlog_context(self):
+        structlog.contextvars.clear_contextvars()
+        yield
+        structlog.contextvars.clear_contextvars()
+
+    @pytest.fixture(autouse=True)
+    def instance(self, monkeypatch):
+        monkeypatch.setattr(
+            "ai_gateway.api.middleware.authentication.get_config",
+            lambda: Mock(gitlab_url=CONFIRM_INSTANCE),
+        )
+
+    @staticmethod
+    def _post(claims: UserClaims, headers: Optional[dict[str, str]] = None):
+        seen: dict[str, Any] = {}
+        provider = _ConfirmProvider()
+        app = FastAPI(
+            middleware=[
+                Middleware(RawContextMiddleware),
+                MiddlewareAuthentication(provider, False, False),
+            ]
+        )
+
+        @app.post(CONFIRM_PROMPT)
+        async def _route():
+            seen["context"] = dict(starlette_context.data)
+            seen["structlog"] = structlog.contextvars.get_contextvars()
+            return {"content": "ok"}
+
+        if claims.gitlab_realm == "saas":
+            # A SaaS token without a root namespace is rejected before any organization is logged.
+            claims = claims._replace(
+                extra={"gitlab_root_namespace_id": "3456", **(claims.extra or {})}
+            )
+        user = CloudConnectorUser(authenticated=True, claims=claims)
+        request_headers = {
+            "Authorization": "Bearer token",
+            "X-Gitlab-Authentication-Type": "oidc",
+            "X-Gitlab-Realm": claims.gitlab_realm,
+            **(headers or {}),
+        }
+        with patch.object(provider, "authenticate", return_value=user):
+            response = TestClient(app).post(
+                CONFIRM_PROMPT, headers=request_headers, json={}
+            )
+
+        assert response.status_code == 200
+        return seen
+
+    @pytest.mark.parametrize(
+        ("claims", "expected"),
+        [
+            pytest.param(
+                UserClaims(
+                    gitlab_realm="saas",
+                    gitlab_organization_uuid=ORG_UUID,
+                ),
+                {"gitlab_organization_uuid": ORG_UUID},
+                id="saas",
+            ),
+            pytest.param(
+                UserClaims(
+                    gitlab_realm="self-managed",
+                    gitlab_instance_uid="uid",
+                    gitlab_organization_uuid=ORG_UUID,
+                ),
+                {"gitlab_organization_uuid": ORG_UUID, "gitlab_instance_uid": "uid"},
+                id="self_managed_with_instance_uid",
+            ),
+        ],
+    )
+    def test_a_verified_organization_is_logged(self, claims, expected):
+        seen = self._post(claims)
+
+        assert expected.items() <= seen["context"].items()
+        assert expected.items() <= seen["structlog"].items()
+
+    @pytest.mark.parametrize(
+        "claims",
+        [
+            pytest.param(UserClaims(gitlab_realm="saas", extra={}), id="no_claim"),
+            pytest.param(
+                UserClaims(gitlab_realm="saas", gitlab_organization_uuid=""),
+                id="empty_claim",
+            ),
+            pytest.param(
+                UserClaims(
+                    gitlab_realm="self-managed",
+                    issuer="https://customers.gitlab.com",
+                    gitlab_organization_uuid=ORG_UUID,
+                ),
+                id="self_managed_without_a_trusted_instance_id",
+            ),
+        ],
+    )
+    def test_an_unknown_organization_is_not_logged(self, claims):
+        seen = self._post(claims)
+
+        for logged in (seen["context"], seen["structlog"]):
+            assert "gitlab_organization_uuid" not in logged
+            assert "gitlab_instance_uid" not in logged
+
+    def test_the_organization_is_never_taken_from_a_header(self):
+        seen = self._post(
+            UserClaims(gitlab_realm="saas", extra={}),
+            headers={
+                "X-Gitlab-Organization-Id": "42",
+                "X-Gitlab-Organization-Uuid": self.ORG_UUID,
+            },
+        )
+
+        for logged in (seen["context"], seen["structlog"]):
+            assert "gitlab_organization_uuid" not in logged
+            assert "gitlab_organization_id" not in logged
