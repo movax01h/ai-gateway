@@ -282,9 +282,11 @@ __TRACKED_REF_FRAGMENT__
     }
     """
 
-LIST_VULNERABILITIES_QUERY = """query($projectFullPath: ID!, $first: Int, $after: String, $severity: [VulnerabilitySeverity!], $reportType: [VulnerabilityReportType!], $state: [VulnerabilityState!]) {
+# ``trackedRefsScope`` and ``trackedRef`` are omitted when unsupported because
+# unknown GraphQL arguments and fields fail the entire request.
+_LIST_VULNERABILITIES_QUERY_TEMPLATE = """query($projectFullPath: ID!, $first: Int, $after: String, $severity: [VulnerabilitySeverity!], $reportType: [VulnerabilityReportType!], $state: [VulnerabilityState!]__TRACKED_REFS_SCOPE_VARIABLE__) {
     project(fullPath: $projectFullPath) {
-        vulnerabilities(first: $first, after: $after, severity: $severity, reportType: $reportType, state: $state) {
+        vulnerabilities(first: $first, after: $after, severity: $severity, reportType: $reportType, state: $state__TRACKED_REFS_SCOPE_ARGUMENT__) {
             pageInfo {
                 hasNextPage
                 endCursor
@@ -333,6 +335,7 @@ LIST_VULNERABILITIES_QUERY = """query($projectFullPath: ID!, $first: Int, $after
                     createdAt
                     updatedAt
                 }
+__TRACKED_REF_FRAGMENT__
             }
         }
     }
@@ -340,6 +343,8 @@ LIST_VULNERABILITIES_QUERY = """query($projectFullPath: ID!, $first: Int, $after
 """
 
 _TRACKED_REF_PLACEHOLDER = "\n__TRACKED_REF_FRAGMENT__"
+_TRACKED_REFS_SCOPE_VARIABLE_PLACEHOLDER = "__TRACKED_REFS_SCOPE_VARIABLE__"
+_TRACKED_REFS_SCOPE_ARGUMENT_PLACEHOLDER = "__TRACKED_REFS_SCOPE_ARGUMENT__"
 
 
 def build_vulnerability_details_query(include_tracked_ref: bool) -> str:
@@ -358,3 +363,38 @@ def build_vulnerability_details_query(include_tracked_ref: bool) -> str:
     return _GET_VULNERABILITY_DETAILS_QUERY_TEMPLATE.replace(
         _TRACKED_REF_PLACEHOLDER, replacement
     )
+
+
+def build_list_vulnerabilities_query(
+    include_tracked_refs_scope: bool, include_tracked_ref: bool
+) -> str:
+    """Build the list vulnerabilities GraphQL query.
+
+    Args:
+        include_tracked_refs_scope: Whether to declare the ``$trackedRefsScope``
+            variable and pass it to ``vulnerabilities``. Only true together with
+            ``include_tracked_ref``, since results from every ref can only be told
+            apart by ``trackedRef``. False on the retry after GitLab rejects it.
+        include_tracked_ref: Whether to select ``trackedRef { name refType }`` on
+            each vulnerability. Only true when the target GitLab instance is
+            >= 19.5, for the same reasons as ``build_vulnerability_details_query``.
+
+    Returns:
+        The GraphQL query string.
+    """
+    query = _LIST_VULNERABILITIES_QUERY_TEMPLATE
+    if include_tracked_refs_scope:
+        query = query.replace(
+            _TRACKED_REFS_SCOPE_VARIABLE_PLACEHOLDER,
+            ", $trackedRefsScope: SecurityTrackedRefScope",
+        ).replace(
+            _TRACKED_REFS_SCOPE_ARGUMENT_PLACEHOLDER,
+            ", trackedRefsScope: $trackedRefsScope",
+        )
+    else:
+        query = query.replace(_TRACKED_REFS_SCOPE_VARIABLE_PLACEHOLDER, "").replace(
+            _TRACKED_REFS_SCOPE_ARGUMENT_PLACEHOLDER, ""
+        )
+
+    replacement = "\n" + _TRACKED_REF_SELECTION if include_tracked_ref else ""
+    return query.replace(_TRACKED_REF_PLACEHOLDER, replacement)

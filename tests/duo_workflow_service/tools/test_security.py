@@ -952,6 +952,267 @@ class TestListVulnerabilities:
         gitlab_client_mock.aget.assert_not_awaited()
 
 
+ADVANCED_VULN_MANAGEMENT_ERROR = (
+    "Require advanced vulnerability management to be enabled!"
+)
+ACROSS_CONTEXTS_FLAG_ERROR = (
+    "The vulnerabilities_across_contexts feature flag is not enabled."
+)
+
+
+def _vulnerabilities_page(nodes, has_next_page=False, end_cursor=None):
+    return {
+        "data": {
+            "project": {
+                "vulnerabilities": {
+                    "pageInfo": {
+                        "hasNextPage": has_next_page,
+                        "endCursor": end_cursor,
+                    },
+                    "nodes": nodes,
+                }
+            }
+        }
+    }
+
+
+def _graphql_error(message):
+    return {
+        "errors": [{"message": message}],
+        "data": {"project": {"vulnerabilities": None}},
+    }
+
+
+def _request_bodies(gitlab_client_mock):
+    return [
+        json.loads(call.kwargs["body"])
+        for call in gitlab_client_mock.apost.call_args_list
+    ]
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.tools.version_compatibility.gitlab_version")
+class TestListVulnerabilitiesTrackedRefs:
+    @pytest.mark.parametrize(
+        "reported,supported",
+        [
+            (None, False),
+            ("18.9.0", False),
+            ("19.4.0", False),
+            ("19.5.0", True),
+            ("19.5.0-pre", True),
+        ],
+    )
+    async def test_scope_and_tracked_ref_by_gitlab_version(
+        self,
+        mock_gitlab_version,
+        gitlab_client_mock,
+        metadata,
+        vulnerability_data,
+        reported,
+        supported,
+    ):
+        """Test the scope is sent, and trackedRef selected, only from 19.5."""
+        mock_gitlab_version.get.return_value = reported
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=_vulnerabilities_page(vulnerability_data)
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        result = json.loads(await tool.arun({"project_full_path": "namespace/project"}))
+
+        (body,) = _request_bodies(gitlab_client_mock)
+        assert body["variables"].get("trackedRefsScope") == (
+            "ALL_REFS" if supported else None
+        )
+        assert ("trackedRefsScope: $trackedRefsScope" in body["query"]) is supported
+        assert (
+            "$trackedRefsScope: SecurityTrackedRefScope" in body["query"]
+        ) is supported
+        assert ("trackedRef {" in body["query"]) is supported
+        assert result["summary"]["tracked_refs_scope"] == (
+            "ALL_REFS" if supported else "DEFAULT"
+        )
+
+    @pytest.mark.parametrize(
+        "error_message",
+        [ADVANCED_VULN_MANAGEMENT_ERROR, ACROSS_CONTEXTS_FLAG_ERROR],
+        ids=["advanced_vuln_management", "feature_flag"],
+    )
+    async def test_retries_without_scope_when_first_request_fails(
+        self,
+        mock_gitlab_version,
+        gitlab_client_mock,
+        metadata,
+        vulnerability_data,
+        error_message,
+    ):
+        """Test a rejected scope is dropped for the retry and every later page."""
+        mock_gitlab_version.get.return_value = "19.5.0"
+        gitlab_client_mock.apost = AsyncMock(
+            side_effect=[
+                _graphql_error(error_message),
+                _vulnerabilities_page(
+                    vulnerability_data[:2], has_next_page=True, end_cursor="cursor1"
+                ),
+                _vulnerabilities_page(vulnerability_data[2:]),
+            ]
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with patch("duo_workflow_service.tools.security.log") as mock_log:
+            response = await tool.arun({"project_full_path": "namespace/project"})
+
+        summary = json.loads(response)["summary"]
+        assert summary["total"] == 4
+        assert summary["tracked_refs_scope"] == "DEFAULT"
+        first, retry, second_page = _request_bodies(gitlab_client_mock)
+        assert first["variables"]["trackedRefsScope"] == "ALL_REFS"
+        for body in (retry, second_page):
+            assert "trackedRefsScope" not in body["variables"]
+            assert "trackedRefsScope" not in body["query"]
+        assert "after" not in retry["variables"]
+        assert second_page["variables"]["after"] == "cursor1"
+        mock_log.warning.assert_called_once_with(
+            "Listing vulnerabilities from every tracked ref failed, retrying without the scope",
+            tool="list_vulnerabilities",
+            project_full_path="namespace/project",
+            reason="tracked_refs_scope_rejected",
+            errors=[error_message],
+        )
+
+    async def test_raises_without_retry_on_other_first_page_errors(
+        self, mock_gitlab_version, gitlab_client_mock, metadata
+    ):
+        """Test an error that isn't a scope rejection raises instead of dropping the scope."""
+        mock_gitlab_version.get.return_value = "19.5.0"
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=_graphql_error("Something else went wrong")
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with pytest.raises(
+            ToolException, match="GraphQL errors: Something else went wrong"
+        ):
+            await tool.arun({"project_full_path": "namespace/project"})
+
+        assert gitlab_client_mock.apost.await_count == 1
+
+    async def test_raises_when_retry_without_scope_fails(
+        self, mock_gitlab_version, gitlab_client_mock, metadata
+    ):
+        """Test a retry rejected again raises GitLab's message instead of retrying again."""
+        mock_gitlab_version.get.return_value = "19.5.0"
+        gitlab_client_mock.apost = AsyncMock(
+            side_effect=[
+                _graphql_error(ADVANCED_VULN_MANAGEMENT_ERROR),
+                _graphql_error(ADVANCED_VULN_MANAGEMENT_ERROR),
+            ]
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with pytest.raises(
+            ToolException,
+            match="GraphQL errors: Require advanced vulnerability management",
+        ):
+            await tool.arun({"project_full_path": "namespace/project"})
+
+        assert gitlab_client_mock.apost.await_count == 2
+
+    async def test_raises_on_errors_without_scope(
+        self, mock_gitlab_version, gitlab_client_mock, metadata
+    ):
+        """Test an error on GitLab older than 19.5 raises GitLab's message without a retry."""
+        mock_gitlab_version.get.return_value = "19.4.0"
+        gitlab_client_mock.apost = AsyncMock(return_value=_graphql_error("Field error"))
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with pytest.raises(ToolException, match="GraphQL errors: Field error"):
+            await tool.arun({"project_full_path": "namespace/project"})
+
+        assert gitlab_client_mock.apost.await_count == 1
+
+    async def test_raises_when_later_scoped_page_fails(
+        self, mock_gitlab_version, gitlab_client_mock, metadata, vulnerability_data
+    ):
+        """Test a later page rejecting the scope raises, since its cursor needs the scope."""
+        mock_gitlab_version.get.return_value = "19.5.0"
+        gitlab_client_mock.apost = AsyncMock(
+            side_effect=[
+                _vulnerabilities_page(
+                    vulnerability_data[:2], has_next_page=True, end_cursor="cursor1"
+                ),
+                _graphql_error(ADVANCED_VULN_MANAGEMENT_ERROR),
+            ]
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        with pytest.raises(
+            ToolException,
+            match="GraphQL errors: Require advanced vulnerability management",
+        ):
+            await tool.arun({"project_full_path": "namespace/project"})
+
+        assert gitlab_client_mock.apost.await_count == 2
+
+        _, second_page = _request_bodies(gitlab_client_mock)
+        assert second_page["variables"]["trackedRefsScope"] == "ALL_REFS"
+        assert second_page["variables"]["after"] == "cursor1"
+
+    async def test_counts_by_tracked_ref(
+        self, mock_gitlab_version, gitlab_client_mock, metadata, vulnerability_data
+    ):
+        """Test the summary counts vulnerabilities by branch or tag name on 19.5."""
+        mock_gitlab_version.get.return_value = "19.5.0"
+        tracked_refs = [
+            {"name": "main", "refType": "BRANCH"},
+            {"name": "main", "refType": "BRANCH"},
+            {"name": "v1.0.0", "refType": "TAG"},
+            None,
+        ]
+        nodes = [
+            {**vuln, "trackedRef": ref}
+            for vuln, ref in zip(vulnerability_data, tracked_refs)
+        ]
+        gitlab_client_mock.apost = AsyncMock(return_value=_vulnerabilities_page(nodes))
+
+        tool = ListVulnerabilities(metadata=metadata)
+        result = json.loads(await tool.arun({"project_full_path": "namespace/project"}))
+
+        assert result["summary"]["by_tracked_ref"] == {
+            "main": 2,
+            "v1.0.0": 1,
+            "UNKNOWN": 1,
+        }
+        assert result["vulnerabilities"][2]["trackedRef"] == {
+            "name": "v1.0.0",
+            "refType": "TAG",
+        }
+
+    async def test_no_tracked_ref_counts_before_19_5(
+        self, mock_gitlab_version, gitlab_client_mock, metadata, vulnerability_data
+    ):
+        """Test the summary has no by_tracked_ref when trackedRef isn't selected."""
+        mock_gitlab_version.get.return_value = "19.4.0"
+        gitlab_client_mock.apost = AsyncMock(
+            return_value=_vulnerabilities_page(vulnerability_data)
+        )
+
+        tool = ListVulnerabilities(metadata=metadata)
+        result = json.loads(await tool.arun({"project_full_path": "namespace/project"}))
+
+        assert "by_tracked_ref" not in result["summary"]
+
+
+def test_list_vulnerabilities_description_covers_every_tracked_ref():
+    """Test the description covers every tracked ref and says how to check the scope."""
+    description = ListVulnerabilities.model_fields["description"].default
+
+    assert "every tracked branch and tag" in description
+    assert "summary.tracked_refs_scope" in description
+    assert "by_tracked_ref" in description
+
+
 class TestDisplayMessageFormatting:
     def test_format_display_message(self):
         """Test display message formatting with various filters."""
