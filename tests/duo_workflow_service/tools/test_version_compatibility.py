@@ -20,6 +20,7 @@ from duo_workflow_service.tools.version_compatibility import (
     NOTE_RESOLVABLE_AND_RESOLVED_FIELDS_VERSION,
     SECURITY_SCAN_COVERAGE_TOOLS_VERSION,
     SECURITY_SCAN_PROFILE_ATTACH_MODES_VERSION,
+    SECURITY_TRIAGE_COVERAGE_VERSION,
     VULNERABILITY_TRACKED_REF_VERSION,
     get_gitlab_version,
     strips_client_mcp_trust,
@@ -39,6 +40,7 @@ from duo_workflow_service.tools.version_compatibility import (
     supports_project_vulnerabilities_rest_scope,
     supports_security_scan_coverage_tools,
     supports_security_scan_profile_attach_modes,
+    supports_security_triage_coverage,
     supports_tool_access_policies_field,
     supports_vulnerability_tracked_ref,
 )
@@ -174,6 +176,10 @@ class TestVersionCompatibilityFunctions:
             (supports_security_scan_coverage_tools, "19.7", True),
             (supports_security_scan_coverage_tools, "20.0.0", True),
             (supports_security_scan_coverage_tools, "19.6.9", False),
+            # supports_security_triage_coverage (threshold: 19.8.0)
+            (supports_security_triage_coverage, "19.8.0", True),
+            (supports_security_triage_coverage, "19.8.0-pre", True),
+            (supports_security_triage_coverage, "19.7.9", False),
             # supports_project_vulnerabilities_rest_scope (threshold: 19.0.0)
             (supports_project_vulnerabilities_rest_scope, "19.0.0", True),
             (supports_project_vulnerabilities_rest_scope, "19.1.0", True),
@@ -452,6 +458,10 @@ class TestVersionConstants:
     def test_security_scan_coverage_tools_version_constant(self):
         """Test that SECURITY_SCAN_COVERAGE_TOOLS_VERSION is set correctly."""
         assert SECURITY_SCAN_COVERAGE_TOOLS_VERSION == Version("19.7.0")
+
+    def test_security_triage_coverage_version_constant(self):
+        """Test that SECURITY_TRIAGE_COVERAGE_VERSION is set correctly."""
+        assert SECURITY_TRIAGE_COVERAGE_VERSION == Version("19.8.0")
 
     def test_group_level_custom_instructions_version_constant(self):
         """Test that GROUP_LEVEL_CUSTOM_INSTRUCTIONS_VERSION is set correctly."""
