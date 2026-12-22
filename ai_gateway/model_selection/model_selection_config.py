@@ -736,6 +736,24 @@ class ModelSelectionConfig:
         if self._rollout_fallback_provider is not None:
             self._rollout_fallback_current(self._rollout_fallback_provider)
 
+    def _apply_env_overrides(self, model_data: dict[str, Any]) -> dict[str, Any]:
+        """Merge the `model_params` and `prompt_params` env overrides into a raw model entry.
+
+        Catalog entries and env-injected releases both go through this, so a release that shadows a catalog entry keeps
+        the credentials and settings that the operator set for its identifier.
+        """
+        identifier = model_data.get("gitlab_identifier")
+        for key, overrides in (
+            ("params", self._model_params_override),
+            ("prompt_params", self._prompt_params_override),
+        ):
+            if identifier in overrides:
+                model_data = {
+                    **model_data,
+                    key: {**model_data.get(key, {}), **overrides[identifier]},
+                }
+        return model_data
+
     def _build_snapshot(self, documents: CatalogDocuments) -> _CatalogSnapshot:
         """Validate one catalog version and apply the env overrides to it.
 
@@ -746,21 +764,7 @@ class ModelSelectionConfig:
         llm_definitions: dict[str, LLMDefinition] = {}
         for model_data in documents.models["models"]:
             identifier = model_data["gitlab_identifier"]
-            if identifier in self._model_params_override:
-                params_override = self._model_params_override[identifier]
-                model_data = {
-                    **model_data,
-                    "params": {**model_data.get("params", {}), **params_override},
-                }
-            if identifier in self._prompt_params_override:
-                prompt_params_override = self._prompt_params_override[identifier]
-                model_data = {
-                    **model_data,
-                    "prompt_params": {
-                        **model_data.get("prompt_params", {}),
-                        **prompt_params_override,
-                    },
-                }
+            model_data = self._apply_env_overrides(model_data)
             llm_definitions[identifier] = TypeAdapter(LLMDefinition).validate_python(
                 model_data
             )
@@ -833,7 +837,7 @@ class ModelSelectionConfig:
             identifier = model_data.get("gitlab_identifier", "<unknown>")
             try:
                 definition: LLMDefinition = TypeAdapter(LLMDefinition).validate_python(
-                    model_data
+                    self._apply_env_overrides(model_data)
                 )
                 self._env_llm_definitions[definition.gitlab_identifier] = definition
             # catches all Pydantic validation errors to allow warm startup

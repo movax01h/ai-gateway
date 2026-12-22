@@ -361,6 +361,10 @@ rather than committed to `models.yml`, and they apply to the prompt registry and
   calls use) and exchanges it for a short-lived Anthropic access token, refreshed before expiry. The two fields are
   mutually exclusive.
 
+`AIGW_MODEL_SELECTION__MODEL_PARAMS` and `AIGW_MODEL_SELECTION__PROMPT_PARAMS` also apply to the
+`AIGW_MODEL_SELECTION__MODEL_RELEASES` entry with the same `gitlab_identifier`, so a release that replaces a
+`models.yml` entry keeps the per-environment credentials.
+
 ```shell
 AIGW_MODEL_SELECTION__MODEL_PARAMS='{
   "claude_fable_5_1": {

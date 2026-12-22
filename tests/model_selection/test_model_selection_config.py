@@ -2031,6 +2031,24 @@ class TestEnvModelReleases:
         result = config.get_model("gitlab-model-1")
         assert result.name == override_name
 
+    @pytest.mark.parametrize("identifier", ["gitlab-model-1", "env-fake-model-vertex"])
+    def test_env_overrides_win_over_env_release_settings(self, identifier):
+        payload = json.loads(_env_model_payload(gitlab_identifier=identifier))
+        payload["models"][0]["prompt_params"] = {"vertex_location": "global"}
+        config = ModelSelectionConfig(
+            default_models_override={},
+            model_releases=json.dumps(payload),
+            model_params_override={identifier: {"model": "override-model"}},
+            prompt_params_override={identifier: {"vertex_location": "us-east5"}},
+        )
+        current_feature_flag_context.set({"ai_model_release"})
+
+        result = config.get_model(identifier)
+
+        assert result.params.model == "override-model"
+        assert result.params.custom_llm_provider == "fake_provider"
+        assert result.prompt_params.vertex_location == "us-east5"
+
     def test_get_resolved_llm_definitions_includes_env_when_flag_on(self):
         config = self._make_config(_env_model_payload())
         current_feature_flag_context.set({"ai_model_release"})
