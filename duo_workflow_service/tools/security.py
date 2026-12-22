@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections import Counter
 from enum import StrEnum
@@ -31,6 +32,7 @@ from duo_workflow_service.tools.version_compatibility import (
     supports_project_vulnerabilities_rest_scope,
     supports_security_scan_coverage_tools,
     supports_security_scan_profile_attach_modes,
+    supports_security_triage_coverage,
 )
 from duo_workflow_service.tools.vulnerabilities.queries.vulnerabilities import (
     LIST_VULNERABILITIES_QUERY,
@@ -505,8 +507,26 @@ mutation($vulnerabilityId: VulnerabilityID!, $comment: String, $dismissalReason:
 
 _SECURITY_SCAN_PROFILE_GID_PREFIX = "gid://gitlab/Security::ScanProfile/"
 _ATTACHABLE_DEFAULT_SCAN_PROFILE_KEYS = frozenset(
-    {"sast", "secret_detection", "dependency_scanning"}
+    {
+        "sast",
+        "secret_detection",
+        "dependency_scanning",
+        "skillguard",
+        "skill_analyzer",
+        "business_logic",
+        "business_logic_security_review",
+        "triage_and_remediation_conservative",
+        "triage_and_remediation_standard",
+        "triage_and_remediation_proactive",
+    }
 )
+
+
+def _is_attachable_profile(profile_gid: str) -> bool:
+    key = profile_gid.removeprefix(_SECURITY_SCAN_PROFILE_GID_PREFIX)
+    return key.isdigit() or key in _ATTACHABLE_DEFAULT_SCAN_PROFILE_KEYS
+
+
 _MAX_SCAN_PROFILE_ATTACH_TARGETS = 100
 _MAX_SCAN_PROFILES_PER_ATTACH = 10
 
@@ -593,11 +613,7 @@ class AttachSecurityScanProfileInput(BaseModel):
     def validate_profile_ids(cls, v: list[str]) -> list[str]:
         for profile_id in v:
             profile_gid = _to_gid(profile_id, _SECURITY_SCAN_PROFILE_GID_PREFIX)
-            profile_key = profile_gid.removeprefix(_SECURITY_SCAN_PROFILE_GID_PREFIX)
-            if (
-                not profile_key.isdigit()
-                and profile_key not in _ATTACHABLE_DEFAULT_SCAN_PROFILE_KEYS
-            ):
+            if not _is_attachable_profile(profile_gid):
                 raise ValueError(
                     f"Unsupported scan profile '{profile_gid}'. Default profiles must be one of: "
                     f"{', '.join(sorted(_ATTACHABLE_DEFAULT_SCAN_PROFILE_KEYS))}."
@@ -619,7 +635,6 @@ class AttachSecurityScanProfileInput(BaseModel):
 
 
 class AttachSecurityScanProfile(DuoBaseTool):
-    tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
     name: str = "attach_security_scan_profile"
     description: str = """Attach one or more security scan profiles to projects and groups using GraphQL.
 
@@ -628,8 +643,10 @@ class AttachSecurityScanProfile(DuoBaseTool):
 
     Profiles are global IDs. Saved profiles have a numeric ID, for example
     'gid://gitlab/Security::ScanProfile/12'. GitLab default profiles use the scan type key, for example
-    'gid://gitlab/Security::ScanProfile/sast'. Only the SAST, Secret Detection and Dependency Scanning default
-    profiles are allowed: 'sast', 'secret_detection' and 'dependency_scanning'.
+    'gid://gitlab/Security::ScanProfile/sast'. Only these default profiles are allowed: 'sast',
+    'secret_detection', 'dependency_scanning', 'business_logic', 'business_logic_security_review', 'skillguard' or
+    'skill_analyzer' (Skill Analyzer), 'triage_and_remediation_conservative', 'triage_and_remediation_standard' and
+    'triage_and_remediation_proactive'.
 
     `mode` is required:
     - FILL_SCAN_GAPS: attach only to projects with no profile of this type and no scan coverage for it.
@@ -637,6 +654,7 @@ class AttachSecurityScanProfile(DuoBaseTool):
     - REPLACE: replace existing profiles of this type, only on projects that already have one.
     - APPEND: add the profile alongside existing profiles of this type.
     - SET: attach to all target projects and remove their other profiles of this type.
+    Triage and remediation profiles need FILL_PROFILE_GAPS instead of FILL_SCAN_GAPS, which GitLab rejects for them.
 
     Pass at least one of `project_ids` or `group_ids`, up to 100 IDs in total.
     Group attaches run in the background: the response only confirms they were scheduled.
@@ -1307,6 +1325,66 @@ def _require_scan_coverage_tools_support(action: str) -> None:
         raise ToolException(f"{action} requires GitLab 19.7 or later.")
 
 
+def _triage_unavailable(reason: str) -> dict[str, Any]:
+    return {
+        "available": False,
+        "reason": f"Triage and remediation coverage is unavailable: {reason}.",
+    }
+
+
+def _parse_triage_coverage(response: Any, target_type: str) -> dict[str, Any]:
+    if errors := response.get("errors"):
+        return _triage_unavailable("; ".join(parse_graphql_errors(errors)))
+
+    target = (response.get("data") or {}).get(target_type) or {}
+    if target_type == "group":
+        coverage = target.get("triageAndRemediationCoverageCounters")
+        flow_statuses = target.get("triageAndRemediationFlowStatuses")
+    else:
+        coverage = (target.get("triageAndRemediationCoverage") or {}).get(
+            "capabilities"
+        )
+        flow_statuses = (target.get("group") or {}).get(
+            "triageAndRemediationFlowStatuses"
+        )
+    if coverage is None or flow_statuses is None:
+        return _triage_unavailable(f"not available for this {target_type}")
+
+    if target_type == "group":
+        triage: dict[str, Any] = {
+            "available": True,
+            "enabled_count": coverage["enabledCount"],
+            "not_enabled_count": coverage["notEnabledCount"],
+            "needs_attention_count": coverage["needsAttentionCount"],
+            "flow_missing_count": coverage["flowMissingCount"],
+        }
+    else:
+        triage = {
+            "available": True,
+            "capabilities": [
+                {
+                    "trigger_type": c["triggerType"],
+                    "enabled": c["enabled"],
+                    "run_mode": c.get("runMode"),
+                    "flow_status": c["flowStatus"],
+                }
+                for c in coverage
+            ],
+        }
+    triage["flow_statuses"] = [
+        {
+            "trigger_type": f["triggerType"],
+            "flow_status": f["flowStatus"],
+            "flow_name": f.get("flowName"),
+        }
+        for f in flow_statuses
+    ]
+    triage["flows_ready"] = bool(flow_statuses) and all(
+        f["flowStatus"] in _TRIAGE_FLOW_STATUSES_READY for f in flow_statuses
+    )
+    return triage
+
+
 def _scan_coverage_graphql_data(response: Any) -> dict[str, Any]:
     if errors := response.get("errors"):
         raise ToolException(
@@ -1321,9 +1399,17 @@ _SCAN_COVERAGE_SCANNERS = (
     ("SECRET_DETECTION", "Secret Detection", "SECRET_DETECTION"),
     ("DEPENDENCY_SCANNING", "Dependency Scanning", "DEPENDENCY_SCANNING"),
 )
+_SCAN_COVERAGE_AI_SCANNERS = (
+    ("BUSINESS_LOGIC", "Business Logic", "BUSINESS_LOGIC"),
+    ("SKILL_ANALYZER", "Skill Analyzer", "SKILL_ANALYZER"),
+)
+_SCAN_TYPE_ALIASES = {"SKILLGUARD": "SKILL_ANALYZER"}
 _SCAN_COVERAGE_PROJECT_COVERED_STATUSES = frozenset({"SUCCESS", "FAILED", "STALE"})
 _SCAN_COVERAGE_EXCLUDED_OTHER_TYPES = frozenset(
-    {analyzer_type for _, _, analyzer_type in _SCAN_COVERAGE_SCANNERS}
+    {
+        analyzer_type
+        for _, _, analyzer_type in _SCAN_COVERAGE_SCANNERS + _SCAN_COVERAGE_AI_SCANNERS
+    }
     | {"DEPENDENCY_SCANNING_POST_PROCESSING"}
 )
 _SCAN_COVERAGE_OTHER_NAMES = {
@@ -1338,21 +1424,71 @@ _SCAN_COVERAGE_OTHER_NAMES = {
     "COVERAGE_FUZZING": "Coverage-guided fuzzing",
     "API_FUZZING": "API fuzzing",
     "CLUSTER_IMAGE_SCANNING": "Operational container scanning",
-    "BUSINESS_LOGIC": "Business logic scanning",
-    "SKILLGUARD": "Skill Analyzer",
 }
 
 _GET_SECURITY_SCAN_COVERAGE_QUERY = """
 query SecurityScanCoverage($fullPath: ID!) {
     group(fullPath: $fullPath) {
         id
+        name
         fullPath
         analyzerStatuses { analyzerType success failure stale totalProjectsCount }
     }
     project(fullPath: $fullPath) {
         id
+        name
         fullPath
         analyzerStatuses { analyzerType status }
+    }
+}
+"""
+
+_TRIAGE_FLOW_STATUSES_READY = frozenset({"AVAILABLE", "NOT_APPLICABLE"})
+
+# Business Logic and Skill Analyzer profiles run only when their foundational flow is turned on.
+# SkillGuard names in this file are temporary:
+# https://gitlab.com/gitlab-org/modelops/applied-ml/code-suggestions/ai-assist/-/work_items/4725
+_AI_SCANNER_FLOWS = {
+    "BUSINESS_LOGIC": (
+        frozenset({"bl_security/experimental"}),
+        "Business Logic Security Scan",
+    ),
+    "SKILL_ANALYZER": (
+        frozenset({"skillguard_scan/v1", "skill_analyzer/v1"}),
+        "Skill Analyzer Security Scan",
+    ),
+}
+
+_GET_GROUP_FOUNDATIONAL_FLOWS_QUERY = """
+query GroupFoundationalFlows($fullPath: ID!) {
+    group(fullPath: $fullPath) {
+        duoWorkflowStatusCheck { foundationalFlowsEnabled enabledFoundationalFlows }
+    }
+}
+"""
+
+_GET_PROJECT_FOUNDATIONAL_FLOWS_QUERY = """
+query ProjectFoundationalFlows($fullPath: ID!) {
+    project(fullPath: $fullPath) {
+        duoWorkflowStatusCheck { foundationalFlowsEnabled enabledFoundationalFlows }
+    }
+}
+"""
+
+_GET_GROUP_TRIAGE_COVERAGE_QUERY = """
+query GroupTriageCoverage($fullPath: ID!) {
+    group(fullPath: $fullPath) {
+        triageAndRemediationCoverageCounters { enabledCount notEnabledCount needsAttentionCount flowMissingCount }
+        triageAndRemediationFlowStatuses { triggerType flowStatus flowName }
+    }
+}
+"""
+
+_GET_PROJECT_TRIAGE_COVERAGE_QUERY = """
+query ProjectTriageCoverage($fullPath: ID!) {
+    project(fullPath: $fullPath) {
+        triageAndRemediationCoverage { capabilities { triggerType enabled runMode flowStatus } }
+        group { triageAndRemediationFlowStatuses { triggerType flowStatus flowName } }
     }
 }
 """
@@ -1404,14 +1540,18 @@ class ListSecurityScanProfilesInput(SecurityScanFullPathInput):
 
 
 class GetSecurityScanCoverage(DuoBaseTool):
-    tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
     name: str = "get_security_scan_coverage"
     description: str = """Get security scan coverage for a group or project.
 
     `scanners` holds SAST, Secret Detection and Dependency Scanning, the scan types that scan profiles cover.
+    `target` has the group or project `id`, `name`, `full_path` and `type`.
+    `ai_scanners` always holds Business Logic and Skill Analyzer, each with the foundational flow it needs
+    (`flow_name`) and whether that flow is turned on (`flow_enabled`, null when it cannot be read).
     `other_scanners` holds the other scanners GitLab reports, such as Container Scanning, DAST and
     Secret push protection, but only those that cover at least one project. `fully_covered` only looks
     at `scanners`.
+    `triage` holds Triage and Remediation coverage and whether its AI flows are ready (`flows_ready`).
+    When it cannot be read, it has `available: false` and a `reason`.
 
     For a group, each entry has how many projects are covered, how many of those failed or are stale,
     the total, and the percentage.
@@ -1453,29 +1593,139 @@ class GetSecurityScanCoverage(DuoBaseTool):
                 f"Scan coverage is unavailable for {full_path}: it needs the Ultimate security inventory "
                 "and access to it."
             )
+        statuses = [
+            {
+                **row,
+                "analyzerType": _SCAN_TYPE_ALIASES.get(
+                    row["analyzerType"], row["analyzerType"]
+                ),
+            }
+            for row in statuses
+        ]
 
         if target_type == "group":
-            scanners, other_scanners = self._group_coverage(statuses)
+            scanners, ai_scanners, other_scanners = self._group_coverage(statuses)
             fully_covered = all(
                 s["total_projects"] > 0 and s["projects_without_coverage"] == 0
                 for s in scanners
             )
         else:
-            scanners, other_scanners = self._project_coverage(statuses)
+            scanners, ai_scanners, other_scanners = self._project_coverage(statuses)
             fully_covered = all(s["covered"] for s in scanners)
+
+        ai_scanners_with_flows, triage = await asyncio.gather(
+            self._with_flows(ai_scanners, target_type, full_path),
+            self._triage_coverage(target_type, full_path),
+        )
 
         return json.dumps(
             {
                 "target": {
                     "type": target_type,
                     "id": target["id"],
+                    "name": target.get("name"),
                     "full_path": target["fullPath"],
                 },
                 "fully_covered": fully_covered,
                 "scanners": scanners,
+                "ai_scanners": ai_scanners_with_flows,
                 "other_scanners": other_scanners,
+                "triage": triage,
             }
         )
+
+    async def _with_flows(
+        self, ai_scanners: list[dict[str, Any]], target_type: str, full_path: str
+    ) -> list[dict[str, Any]]:
+        enabled_flows = await self._enabled_flows(target_type, full_path)
+        result = []
+        for scanner in ai_scanners:
+            refs, flow_name = _AI_SCANNER_FLOWS[scanner["scan_type"]]
+            result.append(
+                {
+                    **scanner,
+                    "flow_name": flow_name,
+                    "flow_enabled": (
+                        None
+                        if enabled_flows is None
+                        else not refs.isdisjoint(enabled_flows)
+                    ),
+                }
+            )
+        return result
+
+    async def _enabled_flows(
+        self, target_type: str, full_path: str
+    ) -> Optional[set[str]]:
+        if not supports_security_triage_coverage():
+            return None
+
+        try:
+            response = self._process_http_response(
+                identifier="query",
+                logger=log,
+                response=await self.gitlab_client.apost(
+                    path="/api/graphql",
+                    body=json.dumps(
+                        {
+                            "query": (
+                                _GET_GROUP_FOUNDATIONAL_FLOWS_QUERY
+                                if target_type == "group"
+                                else _GET_PROJECT_FOUNDATIONAL_FLOWS_QUERY
+                            ),
+                            "variables": {"fullPath": full_path},
+                        }
+                    ),
+                ),
+            )
+            status = ((response.get("data") or {}).get(target_type) or {}).get(
+                "duoWorkflowStatusCheck"
+            )
+            if response.get("errors") or status is None:
+                return None
+            flows_enabled = status.get("foundationalFlowsEnabled")
+            if not flows_enabled:
+                return None if flows_enabled is None else set()
+            return set(status.get("enabledFoundationalFlows") or [])
+        except ToolException:
+            return None
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            log_exception(e, extra={"context": "Foundational flows", "tool": self.name})
+            return None
+
+    async def _triage_coverage(
+        self, target_type: str, full_path: str
+    ) -> dict[str, Any]:
+        if not supports_security_triage_coverage():
+            return _triage_unavailable("requires GitLab 19.8 or later")
+
+        query = (
+            _GET_GROUP_TRIAGE_COVERAGE_QUERY
+            if target_type == "group"
+            else _GET_PROJECT_TRIAGE_COVERAGE_QUERY
+        )
+        try:
+            return _parse_triage_coverage(
+                self._process_http_response(
+                    identifier="query",
+                    logger=log,
+                    response=await self.gitlab_client.apost(
+                        path="/api/graphql",
+                        body=json.dumps(
+                            {
+                                "query": query,
+                                "variables": {"fullPath": full_path},
+                            }
+                        ),
+                    ),
+                ),
+                target_type,
+            )
+        except ToolException:
+            return _triage_unavailable("the request failed")
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            log_exception(e, extra={"context": "Triage coverage", "tool": self.name})
+            return _triage_unavailable("an unexpected error occurred")
 
     @staticmethod
     def _other_rows(statuses: list[dict[str, Any]]) -> list[tuple[str, str, Any]]:
@@ -1494,7 +1744,7 @@ class GetSecurityScanCoverage(DuoBaseTool):
     @classmethod
     def _group_coverage(
         cls, statuses: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         def entry(
             scan_type: str, name: str, row: Optional[dict[str, Any]]
         ) -> dict[str, Any]:
@@ -1521,17 +1771,20 @@ class GetSecurityScanCoverage(DuoBaseTool):
         fallback_total = next(
             (row.get("totalProjectsCount") or 0 for row in statuses), 0
         )
-        scanners = [
-            entry(scan_type, name, rows.get(analyzer_type))
-            for scan_type, name, analyzer_type in _SCAN_COVERAGE_SCANNERS
-        ]
+        scanners, ai_scanners = (
+            [
+                entry(scan_type, name, rows.get(analyzer_type))
+                for scan_type, name, analyzer_type in table
+            ]
+            for table in (_SCAN_COVERAGE_SCANNERS, _SCAN_COVERAGE_AI_SCANNERS)
+        )
         others = [entry(*other) for other in cls._other_rows(statuses)]
-        return scanners, [o for o in others if o["covered_projects"] > 0]
+        return scanners, ai_scanners, [o for o in others if o["covered_projects"] > 0]
 
     @classmethod
     def _project_coverage(
         cls, statuses: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         def entry(
             scan_type: str, name: str, row: Optional[dict[str, Any]]
         ) -> dict[str, Any]:
@@ -1545,12 +1798,15 @@ class GetSecurityScanCoverage(DuoBaseTool):
             }
 
         rows = {row["analyzerType"]: row for row in statuses}
-        scanners = [
-            entry(scan_type, name, rows.get(analyzer_type))
-            for scan_type, name, analyzer_type in _SCAN_COVERAGE_SCANNERS
-        ]
+        scanners, ai_scanners = (
+            [
+                entry(scan_type, name, rows.get(analyzer_type))
+                for scan_type, name, analyzer_type in table
+            ]
+            for table in (_SCAN_COVERAGE_SCANNERS, _SCAN_COVERAGE_AI_SCANNERS)
+        )
         others = [entry(*other) for other in cls._other_rows(statuses)]
-        return scanners, [o for o in others if o["covered"]]
+        return scanners, ai_scanners, [o for o in others if o["covered"]]
 
     def format_display_message(
         self, args: SecurityScanFullPathInput, _tool_response: Any = None
@@ -1559,9 +1815,8 @@ class GetSecurityScanCoverage(DuoBaseTool):
 
 
 class ListSecurityScanProfiles(DuoBaseTool):
-    tier_check_licensed_feature: ClassVar[str] = LICENSED_FEATURE_SECURITY_DASHBOARD
     name: str = "list_security_scan_profiles"
-    description: str = """List the SAST, Secret Detection and Dependency Scanning profiles available to a group or project.
+    description: str = """List the security scan profiles available to a group or project.
 
     Each profile has a global ID, a name, a scan type, `gitlab_recommended` and a description.
 
@@ -1604,17 +1859,18 @@ class ListSecurityScanProfiles(DuoBaseTool):
                 f"You do not have access to the security scan profiles of {group['fullPath']}."
             )
 
-        scan_types = {scan_type for scan_type, _, _ in _SCAN_COVERAGE_SCANNERS}
         profiles = [
             {
                 "id": profile["id"],
                 "name": profile["name"],
-                "scan_type": profile["scanType"],
+                "scan_type": _SCAN_TYPE_ALIASES.get(
+                    profile["scanType"], profile["scanType"]
+                ),
                 "gitlab_recommended": bool(profile.get("gitlabRecommended")),
                 "description": profile.get("description"),
             }
             for profile in available_profiles
-            if profile.get("scanType") in scan_types
+            if _is_attachable_profile(profile["id"])
         ]
 
         return json.dumps({"profiles": profiles})

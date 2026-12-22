@@ -2,6 +2,7 @@
 import json
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from langchain_core.tools import ToolException
 from packaging.version import InvalidVersion
@@ -11,6 +12,10 @@ from structlog.testing import capture_logs
 from duo_workflow_service.errors.typing import TierAccessDeniedException
 from duo_workflow_service.gitlab.http_client import GitLabHttpResponse
 from duo_workflow_service.tools.security import (
+    _GET_GROUP_FOUNDATIONAL_FLOWS_QUERY,
+    _GET_GROUP_TRIAGE_COVERAGE_QUERY,
+    _GET_PROJECT_FOUNDATIONAL_FLOWS_QUERY,
+    _GET_PROJECT_TRIAGE_COVERAGE_QUERY,
     AttachSecurityScanProfile,
     AttachSecurityScanProfileInput,
     ConfirmVulnerability,
@@ -1381,18 +1386,9 @@ def _attach_bodies(client):
 async def test_attach_security_scan_profile(
     attach_success_client, metadata, input_data, expected_variables
 ):
-    tool = AttachSecurityScanProfile(
-        metadata={
-            **metadata,
-            "project": {"web_url": "https://gitlab.com/group/session-project"},
-        }
-    )
+    tool = AttachSecurityScanProfile(metadata=metadata)
 
-    with patch(
-        "duo_workflow_service.tools.tier_access_checker.supports_licensed_feature_availability",
-        return_value=True,
-    ):
-        response = await tool.arun(input_data)
+    response = await tool.arun(input_data)
 
     bodies = _attach_bodies(attach_success_client)
     assert json.loads(response) == {
@@ -1497,6 +1493,13 @@ def test_attach_security_scan_profile_input_allows_saved_and_default_profiles():
             "12",
             "gid://gitlab/Security::ScanProfile/13",
             "dependency_scanning",
+            "skillguard",
+            "skill_analyzer",
+            "business_logic",
+            "gid://gitlab/Security::ScanProfile/business_logic_security_review",
+            "triage_and_remediation_conservative",
+            "triage_and_remediation_standard",
+            "triage_and_remediation_proactive",
         ],
         mode="SET",
         project_ids=[str(i) for i in range(60)],
@@ -3297,6 +3300,7 @@ async def test_get_security_scan_coverage_group_with_gaps(
         return_value=_coverage_response(
             group={
                 "id": "gid://gitlab/Group/208",
+                "name": "Security Scans Demo",
                 "fullPath": "security-scans-demo",
                 "analyzerStatuses": [
                     _group_status("SAST", 6, failure=3, stale=1),
@@ -3307,6 +3311,7 @@ async def test_get_security_scan_coverage_group_with_gaps(
                     _group_status("DEPENDENCY_SCANNING_POST_PROCESSING", 5),
                     _group_status("SOME_NEW_SCANNER", 1),
                     _group_status("DAST", 0),
+                    _group_status("SKILLGUARD", 2, failure=1),
                 ],
             }
         )
@@ -3319,6 +3324,7 @@ async def test_get_security_scan_coverage_group_with_gaps(
         "target": {
             "type": "group",
             "id": "gid://gitlab/Group/208",
+            "name": "Security Scans Demo",
             "full_path": "security-scans-demo",
         },
         "fully_covered": False,
@@ -3352,6 +3358,32 @@ async def test_get_security_scan_coverage_group_with_gaps(
                 "total_projects": 20,
                 "projects_without_coverage": 20,
                 "percent_covered": 0,
+            },
+        ],
+        "ai_scanners": [
+            {
+                "scan_type": "BUSINESS_LOGIC",
+                "name": "Business Logic",
+                "covered_projects": 0,
+                "failed_projects": 0,
+                "stale_projects": 0,
+                "total_projects": 20,
+                "projects_without_coverage": 20,
+                "percent_covered": 0,
+                "flow_name": "Business Logic Security Scan",
+                "flow_enabled": None,
+            },
+            {
+                "scan_type": "SKILL_ANALYZER",
+                "name": "Skill Analyzer",
+                "covered_projects": 3,
+                "failed_projects": 1,
+                "stale_projects": 0,
+                "total_projects": 20,
+                "projects_without_coverage": 17,
+                "percent_covered": 15,
+                "flow_name": "Skill Analyzer Security Scan",
+                "flow_enabled": None,
             },
         ],
         "other_scanners": [
@@ -3396,6 +3428,10 @@ async def test_get_security_scan_coverage_group_with_gaps(
                 "percent_covered": 5,
             },
         ],
+        "triage": {
+            "available": False,
+            "reason": "Triage and remediation coverage is unavailable: requires GitLab 19.8 or later.",
+        },
     }
     gitlab_client_mock.apost.assert_called_once()
     body = json.loads(gitlab_client_mock.apost.call_args.kwargs["body"])
@@ -3514,6 +3550,8 @@ async def test_get_security_scan_coverage_unavailable(
                 {"analyzerType": "SECRET_DETECTION", "status": "SUCCESS"},
                 {"analyzerType": "DAST", "status": "NOT_CONFIGURED"},
                 {"analyzerType": "SAST_IAC", "status": "FAILED"},
+                {"analyzerType": "SKILL_ANALYZER", "status": "SUCCESS"},
+                {"analyzerType": "BUSINESS_LOGIC", "status": "NOT_CONFIGURED"},
             ],
             [(True, "SUCCESS"), (True, "SUCCESS"), (False, "NOT_CONFIGURED")],
             [
@@ -3541,6 +3579,7 @@ async def test_get_security_scan_coverage_project(
         return_value=_coverage_response(
             project={
                 "id": "gid://gitlab/Project/1",
+                "name": "P",
                 "fullPath": "g/p",
                 "analyzerStatuses": statuses,
             }
@@ -3553,6 +3592,7 @@ async def test_get_security_scan_coverage_project(
     assert result["target"] == {
         "type": "project",
         "id": "gid://gitlab/Project/1",
+        "name": "P",
         "full_path": "g/p",
     }
     assert result["fully_covered"] is fully_covered
@@ -3563,6 +3603,494 @@ async def test_get_security_scan_coverage_project(
     ]
     assert [(s["covered"], s["status"]) for s in result["scanners"]] == expected
     assert result["other_scanners"] == expected_other
+    assert [(s["scan_type"], s["name"]) for s in result["ai_scanners"]] == [
+        ("BUSINESS_LOGIC", "Business Logic"),
+        ("SKILL_ANALYZER", "Skill Analyzer"),
+    ]
+
+
+def _flow_status(trigger_type, flow_status, flow_name=None):
+    return {
+        "triggerType": trigger_type,
+        "flowStatus": flow_status,
+        "flowName": flow_name,
+    }
+
+
+_READY_FLOW_STATUSES = [
+    _flow_status("SAST_FALSE_POSITIVE", "AVAILABLE", "SAST false positive detection"),
+    _flow_status("VULNERABILITY_ENRICHMENT", "NOT_APPLICABLE"),
+]
+_EXPECTED_READY_FLOW_STATUSES = [
+    {
+        "trigger_type": "SAST_FALSE_POSITIVE",
+        "flow_status": "AVAILABLE",
+        "flow_name": "SAST false positive detection",
+    },
+    {
+        "trigger_type": "VULNERABILITY_ENRICHMENT",
+        "flow_status": "NOT_APPLICABLE",
+        "flow_name": None,
+    },
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.8.0"])
+@pytest.mark.parametrize(
+    "coverage,triage_data,expected_triage",
+    [
+        (
+            _coverage_response(
+                group={
+                    "id": "gid://gitlab/Group/208",
+                    "fullPath": "g",
+                    "analyzerStatuses": [_group_status("BUSINESS_LOGIC", 5)],
+                }
+            ),
+            {
+                "group": {
+                    "triageAndRemediationCoverageCounters": {
+                        "enabledCount": 3,
+                        "notEnabledCount": 15,
+                        "needsAttentionCount": 2,
+                        "flowMissingCount": 1,
+                    },
+                    "triageAndRemediationFlowStatuses": _READY_FLOW_STATUSES,
+                }
+            },
+            {
+                "available": True,
+                "enabled_count": 3,
+                "not_enabled_count": 15,
+                "needs_attention_count": 2,
+                "flow_missing_count": 1,
+                "flow_statuses": _EXPECTED_READY_FLOW_STATUSES,
+                "flows_ready": True,
+            },
+        ),
+        (
+            _coverage_response(
+                project={
+                    "id": "gid://gitlab/Project/1",
+                    "fullPath": "g",
+                    "analyzerStatuses": [
+                        {"analyzerType": "SKILLGUARD", "status": "SUCCESS"}
+                    ],
+                }
+            ),
+            {
+                "project": {
+                    "triageAndRemediationCoverage": {
+                        "capabilities": [
+                            {
+                                "triggerType": "SAST_FALSE_POSITIVE",
+                                "enabled": True,
+                                "runMode": "AUTO",
+                                "flowStatus": "FLOW_NOT_ENABLED",
+                            },
+                            {
+                                "triggerType": "SECRET_DETECTION_FALSE_POSITIVE",
+                                "enabled": False,
+                                "runMode": None,
+                                "flowStatus": "AVAILABLE",
+                            },
+                        ]
+                    },
+                    "group": {
+                        "triageAndRemediationFlowStatuses": [
+                            _flow_status("SAST_FALSE_POSITIVE", "FLOW_NOT_ENABLED"),
+                            _flow_status(
+                                "SECRET_DETECTION_FALSE_POSITIVE", "AVAILABLE"
+                            ),
+                        ]
+                    },
+                }
+            },
+            {
+                "available": True,
+                "capabilities": [
+                    {
+                        "trigger_type": "SAST_FALSE_POSITIVE",
+                        "enabled": True,
+                        "run_mode": "AUTO",
+                        "flow_status": "FLOW_NOT_ENABLED",
+                    },
+                    {
+                        "trigger_type": "SECRET_DETECTION_FALSE_POSITIVE",
+                        "enabled": False,
+                        "run_mode": None,
+                        "flow_status": "AVAILABLE",
+                    },
+                ],
+                "flow_statuses": [
+                    {
+                        "trigger_type": "SAST_FALSE_POSITIVE",
+                        "flow_status": "FLOW_NOT_ENABLED",
+                        "flow_name": None,
+                    },
+                    {
+                        "trigger_type": "SECRET_DETECTION_FALSE_POSITIVE",
+                        "flow_status": "AVAILABLE",
+                        "flow_name": None,
+                    },
+                ],
+                "flows_ready": False,
+            },
+        ),
+        (
+            _coverage_response(
+                group={
+                    "id": "gid://gitlab/Group/208",
+                    "fullPath": "g",
+                    "analyzerStatuses": [],
+                }
+            ),
+            {
+                "group": {
+                    "triageAndRemediationCoverageCounters": {
+                        "enabledCount": 0,
+                        "notEnabledCount": 0,
+                        "needsAttentionCount": 0,
+                        "flowMissingCount": 0,
+                    },
+                    "triageAndRemediationFlowStatuses": [],
+                }
+            },
+            {
+                "available": True,
+                "enabled_count": 0,
+                "not_enabled_count": 0,
+                "needs_attention_count": 0,
+                "flow_missing_count": 0,
+                "flow_statuses": [],
+                "flows_ready": False,
+            },
+        ),
+    ],
+    ids=["group", "project", "no_flow_statuses"],
+)
+async def test_get_security_scan_coverage_triage(
+    gitlab_client_mock, metadata, coverage, triage_data, expected_triage
+):
+    gitlab_client_mock.apost = AsyncMock(
+        side_effect=[coverage, {"data": {}}, {"data": triage_data}]
+    )
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    result = json.loads(await tool.arun({"full_path": "g"}))
+
+    assert result["triage"] == expected_triage
+    body = json.loads(gitlab_client_mock.apost.call_args_list[2].kwargs["body"])
+    query = (
+        _GET_GROUP_TRIAGE_COVERAGE_QUERY
+        if result["target"]["type"] == "group"
+        else _GET_PROJECT_TRIAGE_COVERAGE_QUERY
+    )
+    assert body == {"query": query, "variables": {"fullPath": "g"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize(
+    "gl_version,target_type,triage_response,reason",
+    [
+        (
+            "19.8.0",
+            "group",
+            {
+                "data": {"group": None},
+                "errors": [
+                    {
+                        "message": "Field 'triageAndRemediationFlowStatuses' doesn't exist"
+                    }
+                ],
+            },
+            "Field 'triageAndRemediationFlowStatuses' doesn't exist",
+        ),
+        (
+            "19.8.0",
+            "group",
+            {
+                "data": {
+                    "group": {
+                        "triageAndRemediationCoverageCounters": None,
+                        "triageAndRemediationFlowStatuses": _READY_FLOW_STATUSES,
+                    }
+                }
+            },
+            "not available for this group",
+        ),
+        (
+            "19.8.0",
+            "group",
+            GitLabHttpResponse(status_code=500, body="Internal Server Error"),
+            "the request failed",
+        ),
+        (
+            "19.8.0",
+            "project",
+            {
+                "data": {
+                    "project": {
+                        "triageAndRemediationCoverage": {"capabilities": []},
+                        "group": None,
+                    }
+                }
+            },
+            "not available for this project",
+        ),
+        ("19.8.0", "group", "not json", "an unexpected error occurred"),
+        (
+            "19.8.0",
+            "group",
+            {
+                "data": {
+                    "group": {
+                        "triageAndRemediationCoverageCounters": {"enabledCount": 3},
+                        "triageAndRemediationFlowStatuses": [],
+                    }
+                }
+            },
+            "an unexpected error occurred",
+        ),
+        (
+            "19.8.0",
+            "group",
+            httpx.ConnectError("connection refused"),
+            "an unexpected error occurred",
+        ),
+    ],
+    ids=[
+        "graphql_errors",
+        "null_fields",
+        "http_error",
+        "project_without_group",
+        "non_json_body",
+        "partial_counters",
+        "request_raises",
+    ],
+)
+async def test_get_security_scan_coverage_triage_unavailable(
+    gitlab_client_mock, metadata, target_type, triage_response, reason
+):
+    coverage = _coverage_response(
+        **{
+            target_type: {
+                "id": "gid://gitlab/Group/208",
+                "fullPath": "g",
+                "analyzerStatuses": [
+                    {**_group_status("SAST", 20), "status": "SUCCESS"}
+                ],
+            }
+        }
+    )
+    gitlab_client_mock.apost = AsyncMock(
+        side_effect=[coverage, {"data": {}}, triage_response]
+    )
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    result = json.loads(await tool.arun({"full_path": "g"}))
+
+    assert result["triage"]["available"] is False
+    assert reason in result["triage"]["reason"]
+    assert result["target"]["type"] == target_type
+    assert result["scanners"][0]["scan_type"] == "SAST"
+    assert gitlab_client_mock.apost.call_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize(
+    "gl_version,target_type,flows_response,expected",
+    [
+        (
+            "19.8.0",
+            "group",
+            {
+                "data": {
+                    "group": {
+                        "duoWorkflowStatusCheck": {
+                            "foundationalFlowsEnabled": True,
+                            "enabledFoundationalFlows": ["bl_security/experimental"],
+                        }
+                    }
+                }
+            },
+            [True, False],
+        ),
+        (
+            "19.8.0",
+            "project",
+            {
+                "data": {
+                    "project": {
+                        "duoWorkflowStatusCheck": {
+                            "foundationalFlowsEnabled": True,
+                            "enabledFoundationalFlows": ["skillguard_scan/v1"],
+                        }
+                    }
+                }
+            },
+            [False, True],
+        ),
+        (
+            "19.8.0",
+            "group",
+            {
+                "data": {
+                    "group": {
+                        "duoWorkflowStatusCheck": {
+                            "foundationalFlowsEnabled": False,
+                            "enabledFoundationalFlows": [
+                                "bl_security/experimental",
+                                "skillguard_scan/v1",
+                            ],
+                        }
+                    }
+                }
+            },
+            [False, False],
+        ),
+        (
+            "19.8.0",
+            "group",
+            {
+                "data": {"group": None},
+                "errors": [{"message": "Field 'duoWorkflowStatusCheck' doesn't exist"}],
+            },
+            [None, None],
+        ),
+        (
+            "19.8.0",
+            "group",
+            {"data": {"group": {"duoWorkflowStatusCheck": None}}},
+            [None, None],
+        ),
+        (
+            "19.8.0",
+            "group",
+            GitLabHttpResponse(status_code=500, body="Internal Server Error"),
+            [None, None],
+        ),
+        (
+            "19.8.0",
+            "project",
+            {
+                "data": {
+                    "project": {
+                        "duoWorkflowStatusCheck": {
+                            "foundationalFlowsEnabled": None,
+                            "enabledFoundationalFlows": ["skillguard_scan/v1"],
+                        }
+                    }
+                }
+            },
+            [None, None],
+        ),
+        (
+            "19.8.0",
+            "group",
+            {
+                "data": {
+                    "group": {
+                        "duoWorkflowStatusCheck": {
+                            "foundationalFlowsEnabled": True,
+                            "enabledFoundationalFlows": None,
+                        }
+                    }
+                }
+            },
+            [False, False],
+        ),
+        (
+            "19.8.0",
+            "project",
+            {
+                "data": {
+                    "project": {
+                        "duoWorkflowStatusCheck": {
+                            "foundationalFlowsEnabled": True,
+                            "enabledFoundationalFlows": ["skill_analyzer/v1"],
+                        }
+                    }
+                }
+            },
+            [False, True],
+        ),
+        ("19.8.0", "group", "not json", [None, None]),
+        ("19.8.0", "group", httpx.ConnectError("connection refused"), [None, None]),
+    ],
+    ids=[
+        "group_business_logic_enabled",
+        "project_skillguard_enabled",
+        "foundational_flows_disabled",
+        "graphql_errors",
+        "null_status",
+        "http_error",
+        "null_flows_enabled",
+        "null_enabled_flows",
+        "renamed_skill_analyzer_flow",
+        "non_json_body",
+        "connection_error",
+    ],
+)
+async def test_get_security_scan_coverage_ai_scanner_flows(
+    gitlab_client_mock, metadata, target_type, flows_response, expected
+):
+    coverage = _coverage_response(
+        **{
+            target_type: {
+                "id": "gid://gitlab/Group/208",
+                "fullPath": "g",
+                "analyzerStatuses": [],
+            }
+        }
+    )
+    gitlab_client_mock.apost = AsyncMock(
+        side_effect=[coverage, flows_response, {"data": {}}]
+    )
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    result = json.loads(await tool.arun({"full_path": "g"}))
+
+    assert [(s["flow_name"], s["flow_enabled"]) for s in result["ai_scanners"]] == list(
+        zip(["Business Logic Security Scan", "Skill Analyzer Security Scan"], expected)
+    )
+    body = json.loads(gitlab_client_mock.apost.call_args_list[1].kwargs["body"])
+    assert body == {
+        "query": (
+            _GET_GROUP_FOUNDATIONAL_FLOWS_QUERY
+            if target_type == "group"
+            else _GET_PROJECT_FOUNDATIONAL_FLOWS_QUERY
+        ),
+        "variables": {"fullPath": "g"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+async def test_get_security_scan_coverage_before_19_8_skips_flows_and_triage(
+    gitlab_client_mock, metadata
+):
+    coverage = _coverage_response(
+        group={
+            "id": "gid://gitlab/Group/208",
+            "fullPath": "g",
+            "analyzerStatuses": [],
+        }
+    )
+    gitlab_client_mock.apost = AsyncMock(return_value=coverage)
+    tool = GetSecurityScanCoverage(metadata=metadata)
+
+    result = json.loads(await tool.arun({"full_path": "g"}))
+
+    assert [s["flow_enabled"] for s in result["ai_scanners"]] == [None, None]
+    assert result["triage"]["available"] is False
+    assert "requires GitLab 19.8 or later" in result["triage"]["reason"]
+    gitlab_client_mock.apost.assert_called_once()
 
 
 def _profiles_group(profiles):
@@ -3570,6 +4098,52 @@ def _profiles_group(profiles):
         "fullPath": "security-scans-demo",
         "availableSecurityScanProfiles": profiles,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_gitlab_version")
+@pytest.mark.parametrize("gl_version", ["19.7.0"])
+@pytest.mark.parametrize(
+    "tool_class,response,empty_key",
+    [
+        (
+            ListSecurityScanProfiles,
+            {"data": {"group": _profiles_group([])}},
+            "profiles",
+        ),
+        (
+            GetSecurityScanCoverage,
+            _coverage_response(
+                group={
+                    "id": "gid://gitlab/Group/1",
+                    "fullPath": "security-scans-demo",
+                    "analyzerStatuses": [_group_status("SAST", 1)],
+                }
+            ),
+            "other_scanners",
+        ),
+    ],
+    ids=["list_profiles", "coverage"],
+)
+async def test_security_scan_tools_empty_result_skips_tier_check(
+    gitlab_client_mock, metadata, tool_class, response, empty_key
+):
+    gitlab_client_mock.apost = AsyncMock(return_value=response)
+    tool = tool_class(
+        metadata={
+            **metadata,
+            "project": {"web_url": "https://gitlab.com/group/session-project"},
+        }
+    )
+
+    with patch(
+        "duo_workflow_service.tools.tier_access_checker.supports_licensed_feature_availability",
+        return_value=True,
+    ):
+        result = json.loads(await tool.arun(_scan_tool_args(tool_class)))
+
+    assert result[empty_key] == []
+    gitlab_client_mock.apost.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -3607,10 +4181,24 @@ async def test_list_security_scan_profiles(
                 "gitlabRecommended": False,
             },
             {
-                "id": "gid://gitlab/Security::ScanProfile/triage_and_remediation",
+                "id": "gid://gitlab/Security::ScanProfile/skillguard",
+                "name": "Skill Analyzer",
+                "description": None,
+                "scanType": "SKILLGUARD",
+                "gitlabRecommended": None,
+            },
+            {
+                "id": "gid://gitlab/Security::ScanProfile/triage_and_remediation_standard",
                 "name": "Triage",
                 "description": "Triage",
                 "scanType": "TRIAGE_AND_REMEDIATION",
+                "gitlabRecommended": True,
+            },
+            {
+                "id": "gid://gitlab/Security::ScanProfile/dependency_scanning_post_processing",
+                "name": "Dependency Scanning post-processing",
+                "description": None,
+                "scanType": "DEPENDENCY_SCANNING_POST_PROCESSING",
                 "gitlabRecommended": True,
             },
         ]
@@ -3636,6 +4224,20 @@ async def test_list_security_scan_profiles(
                 "scan_type": "SECRET_DETECTION",
                 "gitlab_recommended": False,
                 "description": None,
+            },
+            {
+                "id": "gid://gitlab/Security::ScanProfile/skillguard",
+                "name": "Skill Analyzer",
+                "scan_type": "SKILL_ANALYZER",
+                "gitlab_recommended": False,
+                "description": None,
+            },
+            {
+                "id": "gid://gitlab/Security::ScanProfile/triage_and_remediation_standard",
+                "name": "Triage",
+                "scan_type": "TRIAGE_AND_REMEDIATION",
+                "gitlab_recommended": True,
+                "description": "Triage",
             },
         ]
     }
