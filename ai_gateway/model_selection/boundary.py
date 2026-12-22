@@ -449,7 +449,9 @@ def _same_base_variants(
     """Other variants of the definition's base model: the feature's selectable list first, then the catalog.
 
     For a known feature only the variants the feature may serve count, because the feature allowlist would swap any
-    other for the feature's default, which can be another base model.
+    other for the feature's default, which can be another base model. A variant listed only in the feature's
+    ``dev.selectable_models`` doesn't count either: it runs only for a GitLab team member who picks it, never as the
+    replacement for a blocked provider.
     """
     if not definition.base_model:
         return []
@@ -464,7 +466,7 @@ def _same_base_variants(
             candidate is not None
             and candidate.base_model == definition.base_model
             and identifier != definition.gitlab_identifier
-            and (feature is None or identifier in feature.allowed_model_identifiers)
+            and (feature is None or identifier in feature.non_dev_model_identifiers)
         ):
             variants.setdefault(identifier, candidate)
     return list(variants.values())
@@ -539,8 +541,9 @@ def route_named_model(
     """The variant a request that names a GitLab-managed model runs on.
 
     That is the named variant, or, when only its provider is blocked, the first other variant of the same base model
-    that passes: in the feature's selectable list in catalog order, then any other variant the feature may serve (or,
-    with no feature, anywhere in the catalog). It never switches to another base model.
+    that passes: in the feature's selectable list in catalog order, then any other variant the feature serves to anyone,
+    which leaves out its dev-only models (or, with no feature, anywhere in the catalog). It never switches to another
+    base model.
 
     Raises:
         ModelBoundaryRefusal: The first rule that refuses the named variant, when no re-route applies.

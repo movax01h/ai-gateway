@@ -462,20 +462,30 @@ class UnitPrimitiveConfig(BaseModel):
         return identifiers[0]
 
     @property
-    def allowed_model_identifiers(self) -> frozenset[str]:
-        """Return every model identifier the feature may serve: its default, selectable, beta, dev and tag models."""
+    def non_dev_model_identifiers(self) -> frozenset[str]:
+        """Return the model identifiers the feature serves to anyone: its default, selectable, beta and tag models.
+
+        A model listed only in ``dev.selectable_models`` is left out: it runs only for a GitLab team member who picks
+        it.
+        """
         return frozenset(
             chain(
                 self.default_model_identifiers,
                 self.selectable_models,
                 self.beta_models,
-                self.dev.selectable_models if self.dev else [],
                 (
                     model_id
                     for entry in self.models_for_tags.values()
                     for model_id in entry.models
                 ),
             )
+        )
+
+    @property
+    def allowed_model_identifiers(self) -> frozenset[str]:
+        """Return every model identifier the feature may serve: its default, selectable, beta, dev and tag models."""
+        return self.non_dev_model_identifiers | frozenset(
+            self.dev.selectable_models if self.dev else []
         )
 
 

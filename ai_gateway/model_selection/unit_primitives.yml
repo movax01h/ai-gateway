@@ -654,6 +654,10 @@ configurable_unit_primitives:
       - identifier: "claude_haiku_4_5_20251001"
     selectable_models:
       - "claude_haiku_4_5_20251001"
+    dev:
+      selectable_models:
+        - "claude_haiku_4_5_20251001_bedrock"
+        - "claude_haiku_4_5_20251001_vertex"
   - feature_setting: "sast_vulnerability_resolution"
     unit_primitives: []
     default_models:
