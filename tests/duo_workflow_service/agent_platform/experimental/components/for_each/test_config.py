@@ -144,3 +144,29 @@ def test_a_config_cannot_be_mutated_after_construction():
     config = ForEachConfig(**cfg())
     with pytest.raises(ValidationError):
         config.max_items = 1
+
+
+def test_record_tool_calls_defaults_to_nothing():
+    assert ForEachConfig(**cfg()).record_tool_calls == []
+
+
+def test_record_tool_calls_names_are_kept():
+    config = ForEachConfig(**cfg(record_tool_calls=["read_file", "grep"]))
+
+    assert config.record_tool_calls == ["read_file", "grep"]
+
+
+@pytest.mark.parametrize("name", ["", " ", "\t", "read_flie", "edit_file"])
+def test_record_tool_calls_rejects_names_outside_the_allowlist(name):
+    with pytest.raises(ValidationError) as exc:
+        ForEachConfig(**cfg(record_tool_calls=["read_file", name]))
+
+    message = str(exc.value)
+    assert "record_tool_calls" in message
+    assert f"unsupported tool names: {[name]!r}" in message
+    assert "Allowed names: find_files, get_repository_file, grep, read_file." in message
+
+
+def test_a_mistyped_record_tool_calls_key_is_still_rejected():
+    with pytest.raises(ValidationError, match="record_tool_call"):
+        ForEachConfig(**cfg(record_tool_call=["read_file"]))

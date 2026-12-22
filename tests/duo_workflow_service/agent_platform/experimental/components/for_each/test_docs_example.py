@@ -25,6 +25,7 @@ from duo_workflow_service.agent_platform.experimental.components.for_each import
     ERRORS_SUBKEY,
     ITEM_ERROR_SUBKEY,
     ITEM_INDEX_CONTEXT_KEY,
+    ITEM_TOOL_CALLS_SUBKEY,
     MAX_CONCURRENCY_CEILING,
     MAX_ITEMS_CEILING,
     PUBLISHED_SUBKEYS,
@@ -42,6 +43,11 @@ from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
 )
 from duo_workflow_service.agent_platform.experimental.state import FlowState, IOKey
 from duo_workflow_service.tools.toolset import Toolset
+from lib.context.tool_call_recorder import (
+    MAX_RECORDED_CALLS,
+    MAX_RECORDED_VALUE_CHARS,
+    RECORDED_ARG_BY_TOOL,
+)
 from lib.events import GLReportingEventContext
 from lib.feature_flags.context import FeatureFlag
 from lib.internal_events import InternalEventsClient
@@ -223,6 +229,42 @@ class TestTheProseMatchesTheCode:
 
         assert f"`{_DEFAULT_CONFIG.max_concurrency}`" in row
         assert f"`{MAX_CONCURRENCY_CEILING}`" in row
+
+    def test_the_documented_record_tool_calls_field_is_real_and_empty_by_default(self):
+        row = next(
+            line
+            for line in _section("#### Configuration").splitlines()
+            if line.startswith("| `record_tool_calls` |")
+        )
+
+        assert "record_tool_calls" in ForEachConfig.model_fields
+        assert _DEFAULT_CONFIG.record_tool_calls == []
+        assert "`[]`" in row
+        assert f"`{MAX_RECORDED_CALLS}`" in row
+        assert f"`{MAX_RECORDED_VALUE_CHARS}`" in row
+
+    def test_the_documented_tool_calls_key_is_the_one_an_item_carries(self):
+        assert f"`{ITEM_TOOL_CALLS_SUBKEY}`" in _section("#### Where each item lands")
+        assert f"`{ITEM_TOOL_CALLS_SUBKEY}`" not in _section("#### Collected outputs")
+
+    def test_the_documented_failed_item_keeps_its_calls_next_to_the_error(self):
+        section = _section("#### When an item fails")
+
+        assert f"      {ITEM_TOOL_CALLS_SUBKEY}:" in section
+
+    @pytest.mark.parametrize(
+        "tool,arg",
+        [
+            (tool, arg)
+            for tool, args in sorted(RECORDED_ARG_BY_TOOL.items())
+            for arg in args
+        ],
+    )
+    def test_every_recorded_argument_is_documented(self, tool, arg):
+        row = _section("#### Limitations")
+
+        assert f"`{arg}`" in row
+        assert f"`{tool}`" in row
 
     def test_the_documented_node_names_are_the_ones_attached(self, fanned_component):
         graph = StateGraph(FlowState)

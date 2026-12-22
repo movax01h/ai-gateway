@@ -1,9 +1,10 @@
 # pylint: disable=inconsistent-return-statements,no-else-return
+import asyncio
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from pydantic import ValidationError
 
 from duo_workflow_service.agent_platform.experimental.components.agent.nodes.tool_node import (
@@ -18,6 +19,10 @@ from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
 )
 from duo_workflow_service.security.prompt_security import SecurityException
+from lib.context.tool_call_recorder import (
+    ToolCallRecorder,
+    tool_call_recorder,
+)
 from lib.internal_events.event_enum import EventEnum
 from tests.duo_workflow_service.agent_platform.experimental.components.agent.conftest import (
     assert_security_called_with,
@@ -656,3 +661,237 @@ class TestToolNodeEventTracking:
         additional_props = call_args[1]["additional_properties"]
         assert hasattr(additional_props, "property")
         assert additional_props.property == mock_tool.name
+
+
+@pytest.fixture(name="recorder")
+def recorder_fixture():
+    """A recorder that allows ``read_file``, set for the duration of the test."""
+    recorder = ToolCallRecorder(frozenset({"read_file"}))
+    token = tool_call_recorder.set(recorder)
+    yield recorder
+    tool_call_recorder.reset(token)
+
+
+@pytest.fixture(name="read_file_tool")
+def read_file_tool_fixture(mock_tool):
+    """The shared mock tool, under a name the recorder keeps an argument for."""
+    mock_tool.name = "read_file"
+    return mock_tool
+
+
+@pytest.fixture(name="read_file_state")
+def read_file_state_fixture(base_flow_state, component_name):
+    message = Mock(spec=AIMessage)
+    message.tool_calls = [
+        {"name": "read_file", "args": {"file_path": "a.py"}, "id": "call-1"}
+    ]
+    state = base_flow_state.copy()
+    state["conversation_history"] = {component_name: [message]}
+    return state
+
+
+class TestToolNodeCallRecording:
+    """What the node leaves in the recorder of the enclosing scope, if there is one."""
+
+    @pytest.mark.asyncio
+    async def test_no_recorder_changes_nothing(
+        self, tool_node, read_file_tool, read_file_state, component_name
+    ):
+        assert tool_call_recorder.get() is None
+
+        result = await tool_node.run(read_file_state)
+
+        messages = result[FlowStateKeys.CONVERSATION_HISTORY][component_name]
+        assert isinstance(messages[-1], ToolMessage)
+        assert tool_call_recorder.get() is None
+
+    @pytest.mark.asyncio
+    async def test_a_successful_call_is_recorded_ok(
+        self, tool_node, read_file_tool, read_file_state, recorder
+    ):
+        await tool_node.run(read_file_state)
+
+        assert recorder.calls == [
+            {"tool": "read_file", "args": {"file_path": "a.py"}, "ok": True}
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error", [Exception("boom"), TypeError("bad"), ValueError("worse")]
+    )
+    async def test_a_failing_call_is_recorded_not_ok(
+        self, tool_node, read_file_tool, read_file_state, recorder, error
+    ):
+        read_file_tool.ainvoke = AsyncMock(side_effect=error)
+        read_file_tool.args_schema = Mock()
+        read_file_tool.args_schema.model_json_schema.return_value = {}
+
+        await tool_node.run(read_file_state)
+
+        assert recorder.calls == [
+            {"tool": "read_file", "args": {"file_path": "a.py"}, "ok": False}
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("missing", [False, True])
+    async def test_a_tool_message_preserves_the_tool_outcome_in_the_record(
+        self, tool_node, read_file_tool, read_file_state, recorder, missing
+    ):
+        async def read_file(file_path: str) -> str:
+            if missing:
+                raise ToolException(f"no such file: {file_path}")
+            return "content"
+
+        tool = StructuredTool.from_function(
+            coroutine=read_file,
+            description="Read a file.",
+            handle_tool_error=True,
+        )
+        read_file_tool.ainvoke = tool.ainvoke
+
+        await tool_node.run(read_file_state)
+
+        assert recorder.calls == [
+            {"tool": "read_file", "args": {"file_path": "a.py"}, "ok": not missing}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_tool_that_is_not_allowed_is_not_recorded(
+        self, tool_node, mock_tool, flow_state_with_tool_calls, recorder
+    ):
+        assert mock_tool.name not in recorder.allowed
+
+        await tool_node.run(flow_state_with_tool_calls)
+
+        assert recorder.calls == []
+
+    @pytest.mark.asyncio
+    async def test_the_args_after_the_toolset_resolved_them_are_recorded(
+        self, tool_node, read_file_tool, read_file_state, mock_toolset, recorder
+    ):
+        mock_toolset.resolve_tool_args = Mock(
+            side_effect=lambda _name, args: {**args, "file_path": "pinned.py"}
+        )
+
+        await tool_node.run(read_file_state)
+
+        assert recorder.calls[0]["args"] == {"file_path": "pinned.py"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "args,expected_error",
+        [
+            (None, "execution failed due to wrong arguments"),
+            ("bad", "Tool runtime exception"),
+        ],
+    )
+    async def test_malformed_args_are_handled_without_reserving_a_call(
+        self, tool_node, read_file_tool, recorder, args, expected_error
+    ):
+        read_file_tool.ainvoke = AsyncMock()
+        read_file_tool.args_schema = None
+
+        result = await tool_node._execute_tool(  # pylint: disable=protected-access
+            args, read_file_tool, "call-1"
+        )
+
+        assert expected_error in result
+        read_file_tool.ainvoke.assert_not_awaited()
+        assert recorder.calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_call_keeps_the_original_model_args(
+        self, tool_node, read_file_tool, mock_toolset, recorder
+    ):
+        started = asyncio.Event()
+
+        mock_toolset.resolve_tool_args = Mock(return_value={"file_path": "pinned.py"})
+
+        seen_args = []
+
+        async def hang(call):
+            seen_args.append(call["args"])
+            started.set()
+            await asyncio.Event().wait()
+
+        read_file_tool.ainvoke = hang
+
+        task = asyncio.create_task(
+            tool_node._execute_tool(  # pylint: disable=protected-access
+                {"file_path": "a.py"}, read_file_tool, "call-1"
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert seen_args == [{"file_path": "pinned.py"}]
+        assert recorder.calls == [
+            {"tool": "read_file", "args": {"file_path": "a.py"}, "ok": False}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_tool_not_in_the_toolset_is_not_recorded(
+        self, tool_node, read_file_state, mock_toolset, recorder
+    ):
+        mock_toolset.__contains__ = Mock(return_value=False)
+
+        await tool_node.run(read_file_state)
+
+        assert recorder.calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_tool_blocked_by_an_administrator_is_not_recorded(
+        self, tool_node, read_file_state, mock_toolset, recorder
+    ):
+        mock_toolset.__contains__ = Mock(return_value=False)
+        mock_toolset.denied_tools = {"read_file"}
+        tool_node._halt_on_denied_tool = False  # pylint: disable=protected-access
+
+        await tool_node.run(read_file_state)
+
+        assert recorder.calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_search_over_the_limit_is_not_recorded(
+        self, tool_node, read_file_state, recorder
+    ):
+        with patch(
+            "duo_workflow_service.agent_platform.v1.components.agent.nodes.tool_node.searches_over_limit",
+            return_value=frozenset({0}),
+        ):
+            await tool_node.run(read_file_state)
+
+        assert recorder.calls == []
+
+    @pytest.mark.asyncio
+    async def test_parallel_calls_are_recorded_in_call_order(
+        self, tool_node, read_file_tool, base_flow_state, component_name, recorder
+    ):
+        """The first call finishes last, and is still recorded first."""
+        release_first = asyncio.Event()
+
+        async def ainvoke(call):
+            if call["args"]["file_path"] == "first.py":
+                await release_first.wait()
+            else:
+                release_first.set()
+            return "content"
+
+        read_file_tool.ainvoke = ainvoke
+        message = Mock(spec=AIMessage)
+        message.tool_calls = [
+            {"name": "read_file", "args": {"file_path": "first.py"}, "id": "c1"},
+            {"name": "read_file", "args": {"file_path": "second.py"}, "id": "c2"},
+        ]
+        state = base_flow_state.copy()
+        state["conversation_history"] = {component_name: [message]}
+
+        await tool_node.run(state)
+
+        assert [call["args"]["file_path"] for call in recorder.calls] == [
+            "first.py",
+            "second.py",
+        ]
+        assert all(call["ok"] for call in recorder.calls)

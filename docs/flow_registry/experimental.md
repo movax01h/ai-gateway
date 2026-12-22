@@ -656,6 +656,7 @@ An inline config sent by a client cannot opt out of the flag this way.
 | `as` | yes | — | Path under which one item is published to the body for one run, for example `context:item`. Unlike an input path this one is written to, so it has to be a `context:` path with at least one subkey; while fan-out is enabled (the flag is on, or the flow sets `requires_for_each`), the flow is rejected at load time otherwise. It also may not write into the namespace `items` reads from, because each item would overwrite the list being iterated. Give the item a namespace of its own. |
 | `max_items` | no | `1000` | How many items are run at all. Must be between `1` and `1000`, and it defaults to that ceiling, so nothing is dropped unless a flow asks for it. **A longer list is not an error: the items past `max_items` are never run, and the flow still succeeds.** The list's own order decides which survive, so order the list upstream to put what matters first. The run publishes `total_items` and `truncated` either way, so a later component can tell what was left out; the service also logs a warning naming the component and both counts. |
 | `max_concurrency` | no | `10` | How many of this component's branches run at once. Must be between `1` and `100`. The cap belongs to this one fan-out: each wrapped component has a gate of its own, and it bounds neither the rest of the flow nor the model concurrency of the fleet. Raising it trades a larger burst of concurrent model calls for a shorter wall-clock run. An approval inside a capped fan-out is reached after about `total items / max_concurrency` rounds of the body rather than one round, which is true of any cap. |
+| `record_tool_calls` | no | `[]` | Names of the agent tools whose calls are recorded for each item, for example `["read_file", "grep"]`. Empty by default, which records nothing and leaves every `results` entry exactly as it is without this field. Allowed names are `read_file`, `get_repository_file`, `find_files`, and `grep`. Only an agent or supervisor component supports this option: any other component, including `OneOffComponent`, `DeterministicStepComponent` and `HumanInputComponent`, is rejected. Each item publishes what it recorded as `for_each_tool_calls`: see [Where each item lands](#where-each-item-lands). At most `200` calls are kept per item and each kept value is cut to `500` characters. |
 
 These are all the fields there are: while fan-out is enabled, a key that is not one of them is rejected when the
 flow is loaded, and the message names it. A mistyped `max_items` therefore fails rather than running on the default.
@@ -701,6 +702,42 @@ Each branch is invoked with a `FlowState` of its own, built from scratch rather 
 
 A branch therefore sees what it declared the flow had produced before the fan-out began, and nothing of what its
 siblings are doing.
+
+When `record_tool_calls` is set, the item's `results` entry also carries `for_each_tool_calls`: a list of
+`{"tool", "args", "ok"}` entries, one per call of a listed tool, **in the order the agent made the calls**. Calls
+made in parallel in one turn keep the order they were requested in, not the order they finished in.
+
+```yaml
+"context:review_one.results":
+    - final_answer: "looks fine"
+      for_each_tool_calls:
+          - tool: "read_file"
+            args:
+                file_path: "src/app.py"
+            ok: true
+          - tool: "grep"
+            args:
+                search_directory: "src"
+            ok: false
+```
+
+- `args` holds only a few arguments of the tool, and only those that are set: `file_path` for `read_file`;
+  `file_path`, `url`, `offset` and `limit` for `get_repository_file`; `name_pattern` for `find_files`; and
+  `search_directory` for `grep`. Text values are cut to 500 characters, and `offset` and `limit` are integers.
+  A `grep` call without `search_directory` records `"."`, the directory `grep` searches by default.
+  Ordinarily the value is the one after the flow's tool options were applied. A cancelled call keeps the arguments
+  the model sent, before tool options are applied. A call without any of these arguments has `args: {}`.
+- `ok` is `false` when the tool raised, returned an error `ToolMessage`, or was cancelled before it finished.
+- Tool output and file content are never recorded.
+- At most 200 calls are kept per item. If any calls exceed that cap, `for_each_tool_calls_dropped` next to the list
+  gives the number of calls omitted, whether the item succeeded or failed.
+- The record is made as the calls run, so context compaction inside the item cannot drop a call.
+- Every item has a record of its own, and only calls that actually ran are recorded: a call to a tool that is not in
+  the item's toolset, one blocked by an administrator, and a web search over its limit are not.
+- Recording covers the agent tool node, including calls made by subagents. The subagent test uses a simulated
+  subagent graph; it does not run a supervisor.
+- The record is not checkpointed. If an item pauses for approval and resumes, its result omits the calls
+  recorded before the pause and includes only the calls recorded after the last resume.
 
 #### Collected outputs
 
@@ -755,13 +792,17 @@ A branch that raises does not take the fan-out down with it. The failure is caug
 "context:review_one.results":
     - final_answer: "looks fine"
     - for_each_error:
-          type: "ToolException"
-          message: "read_file: no such path 'src/gone.py'"
+          type: "ModelRefusalError"
+          message: >-
+              The model declined to continue this conversation, so this session stopped.
+              Start a new session, and leave out the content that may have caused the refusal.
     - final_answer: "needs a test"
 "context:review_one.errors":
     - index: 1
-      type: "ToolException"
-      message: "read_file: no such path 'src/gone.py'"
+      type: "ModelRefusalError"
+      message: >-
+          The model declined to continue this conversation, so this session stopped.
+          Start a new session, and leave out the content that may have caused the refusal.
 ```
 
 Containment is unconditional, and there is nothing to configure. `results` therefore always holds one entry per
@@ -772,6 +813,26 @@ item's position attached.
 That key is namespaced on purpose. A component may publish an `error` key of its own — `DeterministicStepComponent`
 does — so a bare `error` could not distinguish a branch that failed from a branch that ran fine and recorded a
 tool error.
+
+A tool error such as a missing file records `ok: false` but does not by itself fail the item. If the model refuses
+a later turn, the item fails and keeps the calls it recorded since it started or last resumed. The fan-out does
+not retry the item. The list is next to the error in `results`, not in `errors`:
+
+```yaml
+"context:review_one.results":
+    - for_each_error:
+          type: "ModelRefusalError"
+          message: >-
+              The model declined to continue this conversation, so this session stopped.
+              Start a new session, and leave out the content that may have caused the refusal.
+      for_each_tool_calls:
+          - tool: "read_file"
+            args:
+                file_path: "src/app.py"
+            ok: true
+```
+
+It is still a failed item: it counts in `errors` and in `failed`.
 
 **A stage that reads `results` has to handle error entries.** Nothing strips them out before the next component
 sees them, so a reader that assumes every entry holds the wrapped component's own keys raises a `KeyError` on the
@@ -839,6 +900,10 @@ flow continues.
   flow's state, once every branch has finished. There is no way to send one item down a different path from
   another. To route on what the items produced, put a component after the fan-out that reads `results` and
   publishes its own verdict for the router to branch on.
+- **Only some tool calls are recorded, and only some of their arguments.** `record_tool_calls` keeps `file_path`
+  for `read_file`; `file_path`, `url`, `offset` and `limit` for `get_repository_file`; `name_pattern` for
+  `find_files`; and `search_directory` for `grep`. No other argument is kept, and tools outside that list, including
+  `read_files`, cannot be recorded.
 - **An item is matched to its result by position only.** A `results` entry does not repeat the item it came from.
   Keep the list passed to `items` if a later component needs to name the item again, and remember that positions
   line up against the first `max_items` entries when `truncated` is `true`.
