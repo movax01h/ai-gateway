@@ -32,6 +32,8 @@ components:
     toolset:
       - "gitlab_api_get"
       - "gitlab_graphql"
+      - "slack_current_channel_history"
+      - "slack_current_channel_replies"
       - "create_work_item"
       - "create_work_item_note"
       - "create_merge_request_note"

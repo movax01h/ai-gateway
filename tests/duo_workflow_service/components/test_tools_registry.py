@@ -4275,6 +4275,8 @@ _EXPECTED_CEILING_EXEMPT = [
     "read_files",
     "resolve_vulnerability_target_branch",
     "run_glql_query",
+    "slack_current_channel_history",
+    "slack_current_channel_replies",
     "start_flow",
     "view_attachment",
 ]

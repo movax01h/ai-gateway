@@ -63,7 +63,7 @@ def test_the_agent_selects_slack_orbit_and_gitlab_tools_by_server_and_name():
 
 def test_gitlab_writes_come_from_the_gitlab_mcp_server():
     """The native write tools are gone, so a session with no GitLab MCP server keeps only the native names."""
-    registry = _make_validation_tools_registry()
+    registry = _make_validation_tools_registry(registry_flow_id="slack_assistant")
     names = _selectors()["gitlab"]
 
     native = [name for name in names if registry.get(name) is not None]
@@ -72,6 +72,8 @@ def test_gitlab_writes_come_from_the_gitlab_mcp_server():
     assert native == [
         "gitlab_api_get",
         "gitlab_graphql",
+        "slack_current_channel_history",
+        "slack_current_channel_replies",
         "todo_write",
         "start_flow",
         "web_search",
