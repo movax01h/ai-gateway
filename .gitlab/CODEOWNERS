@@ -17,10 +17,10 @@
 /ai/features/chat/duo_permissions_assistant/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/software-supply-chain-security/authorization/approvers
 
 # Duo Code Review flows, tools, and prompts
-/duo_workflow_service/tools/code_review/ @kinsingh @wanpol @iamphill @marc_shaw
+/duo_workflow_service/tools/code_review/ @kinsingh @wanpol @iamphill @marc_shaw @jessieay
 
 # Duo Code Review migration targets under ai/features/review/ (see work item 2853)
-/ai/features/review/ @kinsingh @wanpol @iamphill @marc_shaw
+/ai/features/review/ @kinsingh @wanpol @iamphill @marc_shaw @jessieay
 
 # Orbit-specific flows, prompts, and libs are co-owned by the Orbit team
 /ai/features/orbit/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/orbit
@@ -112,8 +112,8 @@
 
 # Duo Code Review shared definitions. Keep below any /ai/shared/ rule,
 # because the last matching rule in a section wins.
-/ai/shared/code_review_findings/ @kinsingh @wanpol @iamphill @marc_shaw
-/ai/shared/code_review_summary/ @kinsingh @wanpol @iamphill @marc_shaw
+/ai/shared/code_review_findings/ @kinsingh @wanpol @iamphill @marc_shaw @jessieay
+/ai/shared/code_review_summary/ @kinsingh @wanpol @iamphill @marc_shaw @jessieay
 
 ^[Development]
 # https://gitlab.com/groups/gitlab-org/maintainers/duo-workflow-service/-/group_members?with_inherited_permissions=exclude
@@ -132,10 +132,10 @@
 /ai/features/chat/duo_permissions_assistant/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/software-supply-chain-security/authorization/approvers
 
 # Duo Code Review flow configs, tools, and prompts
-/duo_workflow_service/tools/code_review/ @kinsingh @wanpol @iamphill @marc_shaw
+/duo_workflow_service/tools/code_review/ @kinsingh @wanpol @iamphill @marc_shaw @jessieay
 
 # Duo Code Review migration targets under ai/features/review/
-/ai/features/review/ @kinsingh @wanpol @iamphill @marc_shaw
+/ai/features/review/ @kinsingh @wanpol @iamphill @marc_shaw @jessieay
 
 # Orbit-specific flow configs
 /ai/features/orbit/ @gitlab-org/maintainers/duo-workflow-service @gitlab-org/orbit
@@ -223,8 +223,8 @@
 
 # Duo Code Review shared definitions. Keep below any /ai/shared/ rule,
 # because the last matching rule in a section wins.
-/ai/shared/code_review_findings/ @kinsingh @wanpol @iamphill @marc_shaw
-/ai/shared/code_review_summary/ @kinsingh @wanpol @iamphill @marc_shaw
+/ai/shared/code_review_findings/ @kinsingh @wanpol @iamphill @marc_shaw @jessieay
+/ai/shared/code_review_summary/ @kinsingh @wanpol @iamphill @marc_shaw @jessieay
 
 ^[Model Configuration] @gitlab-org/maintainers/duo-workflow-service
 /ai_gateway/model_selection/models.yml @gitlab-org/fulfillment/utilization
