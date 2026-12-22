@@ -33,9 +33,10 @@ from duo_workflow_service.tools.version_compatibility import (
     supports_security_scan_coverage_tools,
     supports_security_scan_profile_attach_modes,
     supports_security_triage_coverage,
+    supports_vulnerability_tracked_ref,
 )
 from duo_workflow_service.tools.vulnerabilities.queries.vulnerabilities import (
-    LIST_VULNERABILITIES_QUERY,
+    build_list_vulnerabilities_query,
 )
 from duo_workflow_service.tracking.errors import log_exception
 from lib.context import gitlab_version
@@ -49,6 +50,14 @@ The project must be specified using its full path (e.g., 'namespace/project' or 
 PROJECT_FULL_PATH_FIELD_DESCRIPTION = (
     "The full path of the GitLab project (e.g., 'namespace/project' or 'group/subgroup/project'). "
     f"Maximum {MAX_PROJECT_FULL_PATH_LENGTH} characters."
+)
+
+# GitLab's errors when it rejects `trackedRefsScope` (ee VulnerabilityFilterable).
+_TRACKED_REFS_SCOPE_REJECTED_ERRORS = frozenset(
+    {
+        "Require advanced vulnerability management to be enabled!",
+        "The vulnerabilities_across_contexts feature flag is not enabled.",
+    }
 )
 
 ID_LENGTH_DESCRIPTION = f"Maximum {MAX_GITLAB_GLOBAL_ID_LENGTH} characters."
@@ -167,7 +176,12 @@ class ListVulnerabilities(DuoBaseTool):
 
     {PROJECT_IDENTIFICATION_DESCRIPTION}
 
-    Use this tool to get an overview of the project's current security debt on its default branch.
+    Use this tool to get an overview of the project's current security debt.
+    Where the GitLab instance supports it, the list covers every tracked branch and tag.
+    Check summary.tracked_refs_scope: ALL_REFS means every tracked branch and tag is included.
+    DEFAULT means GitLab's default scope, which can be the default branch only.
+    When available, each vulnerability includes its trackedRef: the branch or tag name, and whether it is a BRANCH or a TAG,
+    and the summary counts the vulnerabilities by branch or tag name in by_tracked_ref.
     This tool operates on the project level and does not require a pipeline ID.
 
     The tool supports filtering vulnerabilities by:
@@ -222,6 +236,13 @@ class ListVulnerabilities(DuoBaseTool):
         report_type = kwargs.pop("report_type", None)
         state = kwargs.pop("state", None)
 
+        include_tracked_ref = supports_vulnerability_tracked_ref()
+        # Results from every ref are only told apart by trackedRef, so the scope is
+        # only asked for when trackedRef is readable. Without advanced vulnerability
+        # management, GitLab rejects the scope, so the first request is retried
+        # without it.
+        use_tracked_refs_scope = include_tracked_ref
+
         all_vulnerabilities: list[dict[str, Any]] = []
         cursor = None
 
@@ -243,11 +264,16 @@ class ListVulnerabilities(DuoBaseTool):
             if state:
                 variables["state"] = [st.value for st in state]
 
+            if use_tracked_refs_scope:
+                variables["trackedRefsScope"] = "ALL_REFS"
+
+            query = build_list_vulnerabilities_query(
+                include_tracked_refs_scope=use_tracked_refs_scope,
+                include_tracked_ref=include_tracked_ref,
+            )
             response = await self.gitlab_client.apost(
                 path="/api/graphql",
-                body=json.dumps(
-                    {"query": LIST_VULNERABILITIES_QUERY, "variables": variables}
-                ),
+                body=json.dumps({"query": query, "variables": variables}),
             )
 
             response = self._process_http_response(
@@ -257,6 +283,30 @@ class ListVulnerabilities(DuoBaseTool):
             # Parse JSON if response is a string
             if isinstance(response, str):
                 response = json.loads(response)
+
+            # GitLab answers HTTP 200 with `errors` and `vulnerabilities: null`.
+            if response and (errors := response.get("errors")):
+                messages = parse_graphql_errors(errors)
+                # A later page can't drop the scope: its cursor belongs to the scoped list.
+                if (
+                    use_tracked_refs_scope
+                    and cursor is None
+                    and any(
+                        message in _TRACKED_REFS_SCOPE_REJECTED_ERRORS
+                        for message in messages
+                    )
+                ):
+                    log.warning(
+                        "Listing vulnerabilities from every tracked ref failed, retrying without the scope",
+                        tool=self.name,
+                        project_full_path=project_full_path,
+                        reason="tracked_refs_scope_rejected",
+                        errors=messages,
+                    )
+                    use_tracked_refs_scope = False
+                    continue
+
+                raise ToolException(f"GraphQL errors: {'; '.join(messages)}")
 
             if not response or "data" not in response:
                 raise ToolException("Invalid GraphQL response")
@@ -300,15 +350,25 @@ class ListVulnerabilities(DuoBaseTool):
             vuln.get("state", "UNKNOWN") for vuln in all_vulnerabilities
         )
 
+        summary: dict[str, Any] = {
+            "total": len(all_vulnerabilities),
+            "by_severity": dict(severity_counts),
+            "by_report_type": dict(report_type_counts),
+            "by_state": dict(state_counts),
+            "tracked_refs_scope": "ALL_REFS" if use_tracked_refs_scope else "DEFAULT",
+        }
+        if include_tracked_ref:
+            summary["by_tracked_ref"] = dict(
+                Counter(
+                    (vuln.get("trackedRef") or {}).get("name") or "UNKNOWN"
+                    for vuln in all_vulnerabilities
+                )
+            )
+
         return json.dumps(
             {
                 "vulnerabilities": all_vulnerabilities,
-                "summary": {
-                    "total": len(all_vulnerabilities),
-                    "by_severity": dict(severity_counts),
-                    "by_report_type": dict(report_type_counts),
-                    "by_state": dict(state_counts),
-                },
+                "summary": summary,
                 "pagination": {
                     "total_items": len(all_vulnerabilities),
                 },
