@@ -114,7 +114,8 @@ class RoutingDecision(BaseModel):
         classifier_identifier: The model that classified the task and picked `tag` (the `classifier` tag's model, or
             the `small` tag's when there is none).
         trigger_event: The event that started a flow-triggered session, such as `mention` or `assign`. None when no
-            event started it.
+            event started it, the trigger context does not parse, or the event name is not a lowercase enum name
+            of up to 64 characters.
     """
 
     feature_setting: str
