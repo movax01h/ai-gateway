@@ -610,10 +610,14 @@ Never force push the shared default branch. When a force push is the agreed fix
 (for example dropping an out-of-scope commit from your own MR branch after review
 feedback):
 
-1. Push a backup first: `git push origin <branch>:refs/heads/duo-developer-backup/<branch>`
-   (push a named ref; pushing a raw `<sha>:refs/heads/...` fails with `not our ref`
-   on remotes configured to reject fetching arbitrary SHAs).
-1. `git push --force-with-lease origin <branch>` — never plain `--force`.
+1. Push without forcing: `git push origin <branch>`. If the remote rejects any push of `<branch>`,
+   including the forced push below, stop and report it. Do not fetch or record a new
+   `<expected-sha>` to retry.
+1. Before any rewrite, record the local head as `<expected-sha>` with `git rev-parse <branch>`
+   and push a named backup: `git push origin <branch>:refs/heads/duo-developer-backup/<branch>`.
+1. After rewriting, run `git push --force-with-lease=<branch>:<expected-sha> origin <branch>` —
+   never plain `--force`. A bare lease fails with `(stale info)` if the remote-tracking ref is
+   missing. Don't fetch just to refresh the lease: that can let you overwrite unseen commits.
 1. Post a comment on the MR explaining what was rewritten and where the backup is.
 
 ### MR Template
