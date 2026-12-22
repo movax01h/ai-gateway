@@ -44,6 +44,7 @@ from ai_gateway.model_selection.model_selection_config import (
     ModelRestriction,
     UnitPrimitiveConfig,
 )
+from ai_gateway.model_selection.types import DevConfig
 from lib.context import StarletteUser
 from lib.context.model import (
     ModelBoundaryCheck,
@@ -772,6 +773,39 @@ class TestReroute:
         # The Bedrock variant is left, but review_merge_request_dap can't serve it.
         with pytest.raises(ModelBoundaryRefusal) as error:
             route_named_model(config.get_model(SONNET), "review_merge_request_dap")
+
+        assert _fields(error.value) == (
+            "boundary.provider",
+            "acme",
+            7,
+        )
+        assert model_boundary_reroute_ctx.get() is None
+
+    def test_a_variant_only_team_members_can_pick_is_never_the_target(
+        self, config, boundary
+    ):
+        model_boundary_ctx.set(
+            parse_model_boundary(
+                {**boundary, "levels": [{**ACME, "providers": ["Anthropic", VERTEX]}]}
+            )
+        )
+        features = config.get_resolved_unit_primitive_config_map()
+        # The shipped list is pinned, so the Bedrock variant is dev-only whatever the catalog ships for the feature.
+        completions = features["code_completions"].model_copy(
+            update={
+                "selectable_models": [SONNET],
+                "dev": DevConfig(selectable_models=[SONNET_BEDROCK]),
+            }
+        )
+
+        # A dev model runs only for a team member who picks it, so the request is refused, not moved onto it.
+        with patch.object(
+            config,
+            "get_resolved_unit_primitive_config_map",
+            return_value={**features, "code_completions": completions},
+        ):
+            with pytest.raises(ModelBoundaryRefusal) as error:
+                route_named_model(config.get_model(SONNET), "code_completions")
 
         assert _fields(error.value) == (
             "boundary.provider",
