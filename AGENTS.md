@@ -241,15 +241,13 @@ started on. After you check out or rebase onto another ref, run
 come from the environment and not your change. Report those tests as
 unverified.
 
-`check-mypy` type-checks the whole repo (`LINT_WORKING_DIR`: `ai_gateway`,
-`duo_workflow_service`, `tests`, and more) and typically exceeds the ~120s
-per-command timeout in a sandbox. Scope it to the files you changed so it
-completes while keeping the Makefile's `--exclude` flags. For scoped
-docformatter checks, pass a directory to `LINT_WORKING_DIR`, not a single file;
-the Makefile runs docformatter recursively (`-r`).
+`check-mypy` and `check-pylint` scan the whole repo by default and can exceed
+sandbox timeouts. For local checks, set `LINT_WORKING_DIR` to the changed Python
+files so the Makefile keeps the CI options. For scoped docformatter checks,
+pass a directory instead; the Makefile runs docformatter recursively (`-r`).
 
 ```shell
-CI=true make check-mypy LINT_WORKING_DIR="path/to/changed_file.py"
+CI=true MYPY_NUM_WORKERS=0 make -k check-mypy check-pylint LINT_WORKING_DIR="path/to/changed_file.py tests/path/to/test_changed_file.py"
 ```
 
 In an agent sandbox, the sockets mypy's parallel workers use are blocked, so
@@ -258,7 +256,7 @@ with worker` (or a `PermissionError` from `socket`). Set `MYPY_NUM_WORKERS=0`
 from the start, for `make check-mypy` and as a prefix to `git commit` (for
 example `CI=true MYPY_NUM_WORKERS=0 git commit ...`), to check in-process.
 
-Run the full-repo `check-mypy` only when you can allow a longer timeout;
+Run the full-repo `check-mypy` or `check-pylint` only when you can allow a longer timeout;
 never weaken the check to make it pass.
 
 ### Pre-commit Hooks
@@ -345,7 +343,8 @@ conflicted version is fine as a starting point.
 - **Line length**: `ruff format` targets 88 characters (default); not hard-enforced as a lint error (`E501` is ignored) — Pylint and docformatter allow up to 120 characters
 - **Import sorting**: Handled by Ruff's `isort`-compatible rule group (`I`), configured in `[tool.ruff.lint.isort]`
 - **Code formatter**: `ruff format`
-- **Docstrings**: Google-style, formatted with `docformatter` (max 120 chars)
+- **Docstrings**: Google-style for public classes, functions, and methods. Keep
+  `Args:` in sync when parameters change. Format with `docformatter` (max 120 chars).
 - **Indentation**: `check-editorconfig` requires every line of a `.py` file to be indented in multiples of 4,
   including lines inside multi-line string literals; build such text from single-line strings instead
 
@@ -427,7 +426,7 @@ def fetch_data(self, url: str) -> dict:
 - **Files**: `snake_case.py` (test files: `test_*.py`)
 - **Classes**: `PascalCase`
 - **Functions/methods**: `snake_case`
-- **Constants**: `UPPER_SNAKE_CASE`
+- **Constants**: `UPPER_SNAKE_CASE`; prefix with `_` when only the defining module uses them (tests may import them)
 - **Private members**: `_leading_underscore`
 - **Environment variables**: `AIGW_SECTION__SUBSECTION__KEY` (double underscore for nesting)
 
