@@ -8,6 +8,7 @@ from duo_workflow_service.errors.typing import (
     TOOL_BLOCKED_BY_ADMINISTRATOR_RESULT,
     ModelRefusalError,
     NotifiableAgentException,
+    RequiredToolBlockedByAdministratorError,
     ToolApprovalUnavailableError,
     ToolBlockedByAdministratorError,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "MissingAdditionalContextError",
     "ModelRefusalError",
     "NotifiableAgentException",
+    "RequiredToolBlockedByAdministratorError",
     "ToolApprovalUnavailableError",
     "ToolBlockedByAdministratorError",
 ]

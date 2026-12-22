@@ -8,11 +8,17 @@ from pydantic import BaseModel, Field
 
 from duo_workflow_service.agent_platform.v1.components.deterministic_step.validation import (
     extract_configured_params,
+    halt_if_blocked_by_administrator,
     privilege_hint,
     select_validated_tool,
     validate_against_schema,
 )
 from duo_workflow_service.agent_platform.v1.state import IOKey
+from duo_workflow_service.errors.typing import RequiredToolBlockedByAdministratorError
+from duo_workflow_service.tools import Toolset
+from lib.events import GLReportingEventContext
+from lib.internal_events.client import InternalEventsClient
+from lib.internal_events.event_enum import EventEnum
 
 
 class MockSchema(BaseModel):
@@ -298,3 +304,37 @@ def test_privilege_hint(monkeypatch, allowed_flows, expected):
     )
 
     assert privilege_hint("some_tool") == expected
+
+
+def _halt_if_blocked(denied_tools: set[str], internal_event_client: Mock) -> None:
+    halt_if_blocked_by_administrator(
+        "read_file",
+        Toolset(pre_approved=set(), all_tools={}, denied_tools=denied_tools),
+        internal_event_client=internal_event_client,
+        flow_id="wf-1",
+        flow_type=GLReportingEventContext.from_workflow_definition("chat"),
+    )
+
+
+def test_halt_if_blocked_by_administrator_halts_on_a_denied_tool():
+    internal_event_client = Mock(spec=InternalEventsClient)
+
+    with pytest.raises(RequiredToolBlockedByAdministratorError) as exc_info:
+        _halt_if_blocked({"read_file", "other_tool"}, internal_event_client)
+
+    assert exc_info.value.tool_names == ["read_file"]
+    internal_event_client.track_event.assert_called_once()
+    tracked = internal_event_client.track_event.call_args.kwargs
+    assert tracked["event_name"] == EventEnum.WORKFLOW_TOOL_BLOCKED.value
+    assert tracked["category"] == "chat"
+    assert tracked["additional_properties"].value == "wf-1"
+    assert tracked["additional_properties"].property == "read_file"
+
+
+@pytest.mark.parametrize("denied_tools", [set(), {"other_tool"}])
+def test_halt_if_blocked_by_administrator_passes_a_tool_no_rule_removed(denied_tools):
+    internal_event_client = Mock(spec=InternalEventsClient)
+
+    _halt_if_blocked(denied_tools, internal_event_client)
+
+    internal_event_client.track_event.assert_not_called()

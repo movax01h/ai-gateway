@@ -9,6 +9,12 @@ from duo_workflow_service.components.tools_registry import (
     agent_privileges_for_tool,
     allowed_flows_for_tool,
 )
+from duo_workflow_service.errors.typing import RequiredToolBlockedByAdministratorError
+from duo_workflow_service.tools import Toolset
+from duo_workflow_service.tracking.tool_governance import track_tool_governance_event
+from lib.events import GLReportingEventContext
+from lib.internal_events.client import InternalEventsClient
+from lib.internal_events.event_enum import EventEnum
 
 
 def privilege_hint(tool_name: str) -> str:
@@ -28,6 +34,34 @@ def privilege_hint(tool_name: str) -> str:
         )
         return f" Available only in {where}, with one of these agent privileges: {privileges}."
     return f" Grant one of these agent privileges: {privileges}." if privileges else ""
+
+
+def halt_if_blocked_by_administrator(
+    tool_name: str,
+    toolset: Toolset,
+    *,
+    internal_event_client: InternalEventsClient,
+    flow_id: str,
+    flow_type: GLReportingEventContext,
+) -> None:
+    """Stop the flow build when governance removed ``tool_name`` from a step that needs it.
+
+    ``toolset.denied_tools`` only holds tools that were enabled before a deny rule removed them, so a tool that is
+    missing for another reason, such as a privilege that was not granted, falls through to the step's own validation.
+
+    Raises:
+        RequiredToolBlockedByAdministratorError: If a deny rule removed the tool.
+    """
+    if tool_name not in toolset.denied_tools:
+        return
+    track_tool_governance_event(
+        internal_event_client,
+        EventEnum.WORKFLOW_TOOL_BLOCKED,
+        flow_type=flow_type.value,
+        flow_id=flow_id,
+        tool_name=tool_name,
+    )
+    raise RequiredToolBlockedByAdministratorError([tool_name])
 
 
 def extract_configured_params(inputs: list[Any]) -> set[str]:

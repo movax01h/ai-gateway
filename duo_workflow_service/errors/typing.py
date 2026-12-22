@@ -256,13 +256,25 @@ class ToolBlockedByAdministratorError(NotifiableAgentException):
     UI_MESSAGE = (
         "This flow stopped because an administrator blocked a tool it tried to use."
     )
+    INTERNAL_DETAIL_LABEL = "Denied tools called"
 
     def __init__(self, tool_names: list[str]) -> None:
         super().__init__(
             self.UI_MESSAGE,
-            internal_detail=f"Denied tools called: {', '.join(tool_names)}",
+            internal_detail=f"{self.INTERNAL_DETAIL_LABEL}: {', '.join(tool_names)}",
         )
         self.tool_names = tool_names
+
+
+class RequiredToolBlockedByAdministratorError(ToolBlockedByAdministratorError):
+    """Raised when governance deny rules removed a tool that a flow step cannot run without.
+
+    Unlike its parent, no call was attempted: the flow stops while it is built, because the step has no other tool to
+    fall back on.
+    """
+
+    UI_MESSAGE = "This flow stopped because an administrator blocked a tool it needs."
+    INTERNAL_DETAIL_LABEL = "Denied tools required by a step"
 
 
 class ToolApprovalUnavailableError(NotifiableAgentException):

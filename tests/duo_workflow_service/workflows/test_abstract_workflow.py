@@ -58,6 +58,7 @@ from duo_workflow_service.errors.typing import (
     InvalidRequestException,
     ModelBoundaryRejectedError,
     NotifiableException,
+    RequiredToolBlockedByAdministratorError,
     ToolApprovalUnavailableError,
     WorkflowAlreadyFinishedException,
     WorkflowTokenRejectedError,
@@ -3163,6 +3164,28 @@ async def test_handle_compile_and_run_exception_keeps_a_notifiable_error_without
 
     assert workflow.last_error is error
     assert not workflow.successful_execution()
+
+
+@pytest.mark.asyncio
+async def test_handle_compile_and_run_exception_sends_the_notice_of_a_failed_build(
+    workflow,
+):
+    """A notifiable error raised while the graph is built has no graph to persist to, so the event carries it."""
+    workflow.checkpoint_notifier = AsyncMock()
+    error = RequiredToolBlockedByAdministratorError(["read_file"])
+
+    with pytest.raises(TraceableException):
+        await workflow._handle_compile_and_run_exception(
+            error, compiled_graph=None, graph_config={}
+        )
+
+    assert workflow.last_error is error
+    state = workflow.checkpoint_notifier.send_event.call_args.kwargs["state"]
+    assert state["status"] == WorkflowStatusEnum.ERROR
+    (notice,) = state["ui_chat_log"]
+    assert notice["content"] == RequiredToolBlockedByAdministratorError.UI_MESSAGE
+    assert notice["message_id"].startswith(ERROR_NOTICE_ID_PREFIX)
+    assert "read_file" not in notice["content"]
 
 
 @pytest.mark.asyncio

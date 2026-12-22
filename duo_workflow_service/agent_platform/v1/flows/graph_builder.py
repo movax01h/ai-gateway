@@ -25,6 +25,9 @@ from duo_workflow_service.agent_platform.v1.components.base import (
     BaseComponent,
     EndComponent,
 )
+from duo_workflow_service.agent_platform.v1.components.deterministic_step.validation import (
+    halt_if_blocked_by_administrator,
+)
 from duo_workflow_service.agent_platform.v1.components.human_input import (
     HumanInputComponent,
 )
@@ -254,6 +257,15 @@ class FlowGraphBuilder:
             )
         elif comp_config["type"] == "AgentComponent":
             comp_params["toolset"] = self._parse_toolset([], flow_config)
+
+        if "tool_name" in comp_params and "toolset" in comp_params:
+            halt_if_blocked_by_administrator(
+                comp_params["tool_name"],
+                comp_params["toolset"],
+                internal_event_client=self._internal_event_client,
+                flow_id=self._workflow_id,
+                flow_type=self._workflow_type,
+            )
 
         return comp_params
 
