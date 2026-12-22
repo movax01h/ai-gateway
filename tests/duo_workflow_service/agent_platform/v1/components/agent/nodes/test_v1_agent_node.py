@@ -2118,6 +2118,82 @@ def _with_dangling_invalid_call(message: AIMessage) -> AIMessage:
     return message
 
 
+class TestAgentNodeCompletionGuard:
+    """A schema-valid final answer must also pass the agent's completion guard, when it has one."""
+
+    def test_guard_rejection_is_returned_to_the_agent(self, agent_node_with_schema):
+        guard = Mock(return_value="Read the rest first.")
+        agent_node_with_schema._completion_guard = guard
+
+        check = agent_node_with_schema._final_answer_validate(
+            _valid_final_answer(), {"mr_data": "context"}
+        )
+
+        guard.assert_called_once_with({"mr_data": "context"})
+        assert check.corrections[-1].content == "Read the rest first."
+        assert check.corrections[-1].tool_call_id == "good"
+
+    def test_guard_that_accepts_leaves_the_answer_alone(self, agent_node_with_schema):
+        agent_node_with_schema._completion_guard = lambda variables: None
+
+        check = agent_node_with_schema._final_answer_validate(_valid_final_answer())
+
+        assert not check.corrections
+
+    def test_guard_is_not_asked_about_an_answer_the_schema_rejects(
+        self, agent_node_with_schema
+    ):
+        agent_node_with_schema._completion_guard = Mock(return_value="unreached")
+
+        check = agent_node_with_schema._final_answer_validate(_invalid_final_answer())
+
+        assert check.corrections
+        agent_node_with_schema._completion_guard.assert_not_called()
+
+    def test_guard_is_not_asked_during_wrap_up(self, agent_node_with_schema):
+        agent_node_with_schema._completion_guard = Mock(return_value="unreached")
+
+        check = agent_node_with_schema._final_answer_validate(
+            _valid_final_answer(), {}, wrap_up_active=True
+        )
+
+        assert not check.corrections
+        agent_node_with_schema._completion_guard.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_guard_rejections_do_not_use_up_schema_rejections(
+        self, mock_prompt, agent_node_with_schema, base_flow_state, component_name
+    ):
+        # One schema error plus two guard objections: three rejections of one kind would stop the agent.
+        agent_node_with_schema._completion_guard = Mock(
+            side_effect=["Read the rest.", "Read the rest.", None]
+        )
+        valid = _valid_final_answer()
+        mock_prompt.ainvoke = AsyncMock(
+            side_effect=[_invalid_final_answer(), valid, valid, valid]
+        )
+
+        result = await agent_node_with_schema.run(base_flow_state)
+
+        assert mock_prompt.ainvoke.call_count == 4
+        assert result[FlowStateKeys.CONVERSATION_HISTORY][component_name][-1] == valid
+
+    @pytest.mark.asyncio
+    async def test_a_guard_that_never_accepts_is_capped(
+        self, mock_prompt, agent_node_with_schema, base_flow_state
+    ):
+        limit = AgentNode._MAX_ANSWER_REJECTIONS
+        agent_node_with_schema._completion_guard = Mock(return_value="Read the rest.")
+        mock_prompt.ainvoke = AsyncMock(
+            side_effect=[_valid_final_answer() for _ in range(limit + 5)]
+        )
+
+        with pytest.raises(AgentStuckError):
+            await agent_node_with_schema.run(base_flow_state)
+
+        assert mock_prompt.ainvoke.call_count == limit
+
+
 class TestAgentNodeAnswerCorrectionConsistency:
     """A rejected answer is retried with its corrections, and that retry must stay valid for the provider."""
 
@@ -2228,7 +2304,7 @@ class TestAgentNodeAnswerRejections:
         with patch.object(
             agent_node_with_schema,
             "_final_answer_validate",
-            side_effect=lambda completion: (
+            side_effect=lambda completion, *_: (
                 _AnswerCheck([])
                 if completion.tool_calls[0]["id"] == "good"
                 else _AnswerCheck(

@@ -2,7 +2,18 @@ import base64
 import html
 import json
 import re
-from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Type
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Type,
+)
 from urllib.parse import quote, unquote
 
 import structlog
@@ -46,6 +57,11 @@ SCOPE_FAILED = "failed"
 # that explains these states is a long way from the lines they apply to.
 SCOPE_DELTA_GUIDANCE = (
     'Lines added since the previous review carry since_last_review="true". '
+    "Review those first and in depth."
+)
+# Without diffs in the context there is nothing to mark, so the new lines are listed instead.
+SCOPE_DELTA_LISTED_GUIDANCE = (
+    "Lines added since the previous review are listed in <lines_since_last_review>. "
     "Review those first and in depth."
 )
 # Every other state means the markers are unusable. The state attribute already names
@@ -125,6 +141,10 @@ class BuildReviewMergeRequestContextInput(ProjectResourceInput):
     only_diffs: bool = Field(
         default=False,
         description="If True, only include diffs without fetching original file contents. Useful for initial scanning.",
+    )
+    omit_diffs: Annotated[bool, InjectedToolArg] = Field(
+        default=False,
+        description="If True, leave the diffs out of the context: the reviewer fetches them per file.",
     )
     lightweight: bool = Field(
         default=False,
@@ -229,13 +249,19 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
         )
         include_changed_files_list = kwargs.get("include_changed_files_list", False)
         include_renamed_files = kwargs.get("include_renamed_files", False)
+        omit_diffs = kwargs.get("omit_diffs", False)
         output_options = {
             "include_diff_links": include_diff_links,
             "include_instruction_format_hint": include_instruction_format_hint,
             "include_changed_files_list": include_changed_files_list,
         }
         context = await self._build_context(
-            validation_result, only_diffs, lightweight, baseline_sha, output_options
+            validation_result,
+            only_diffs,
+            lightweight,
+            baseline_sha,
+            output_options,
+            omit_diffs,
         )
 
         if lightweight:
@@ -266,6 +292,7 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
         lightweight: bool = False,
         baseline_sha: Optional[str] = None,
         output_options: Optional[Dict[str, bool]] = None,
+        omit_diffs: bool = False,
     ) -> Dict[str, Any]:
         """Build complete merge request context by fetching all necessary data.
 
@@ -321,7 +348,10 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
         }
         # Rendered once here: the output is formatted twice when original files are
         # fetched, first without them to size their budget.
-        mr_context_data["diff_section"] = self._format_diff_section(mr_context_data)
+        mr_context_data["diff_section"] = (
+            "" if omit_diffs else self._format_diff_section(mr_context_data)
+        )
+        mr_context_data["diffs_omitted"] = omit_diffs
 
         # If only_diffs is True, skip fetching original files
         if only_diffs:
@@ -961,7 +991,15 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
             else ""
         )
 
-        review_scope_section = self._format_review_scope(context.get("review_scope"))
+        review_scope_section = self._format_review_scope(
+            context.get("review_scope"),
+            context.get("changed_lines") if context.get("diffs_omitted") else None,
+        )
+        git_diffs_section = (
+            ""
+            if context.get("diffs_omitted")
+            else f"<git_diffs>\n{diff_section}\n</git_diffs>"
+        )
 
         # Pure renames have no diff, so diffs_and_paths misses them; dict.fromkeys keeps
         # the order and dedupes a rename that also changed content.
@@ -997,21 +1035,31 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
 
 {changed_files_section}
 
-<git_diffs>
-{diff_section}
-</git_diffs>
+{git_diffs_section}
 
 {files_section}
 </input>"""
 
     @staticmethod
-    def _format_review_scope(review_scope: Optional[str]) -> str:
+    def _format_review_scope(
+        review_scope: Optional[str],
+        listed_lines: Optional[Set[Tuple[str, int]]] = None,
+    ) -> str:
         """Render the block, or nothing without a baseline.
 
-        Five other flows call this tool and none of their prompts describe it.
+        Five other flows call this tool and none of their prompts describe it. `listed_lines` are the lines added
+        since the baseline, given only when the diffs that would carry their markers are left out of the context.
         """
         if not review_scope:
             return ""
+
+        if review_scope == SCOPE_DELTA and listed_lines:
+            return (
+                f'<review_scope state="{review_scope}">\n{SCOPE_DELTA_LISTED_GUIDANCE}\n</review_scope>\n\n'
+                + BuildReviewMergeRequestContext._format_lines_since_last_review(
+                    listed_lines
+                )
+            )
 
         guidance = (
             SCOPE_DELTA_GUIDANCE
@@ -1020,6 +1068,33 @@ class BuildReviewMergeRequestContext(DuoBaseTool):
         )
 
         return f'<review_scope state="{review_scope}">\n{guidance}\n</review_scope>'
+
+    @staticmethod
+    def _format_lines_since_last_review(lines: Set[Tuple[str, int]]) -> str:
+        """List, per file, the new-file line numbers added since the baseline, as ranges like `12-18, 40`."""
+        by_path: Dict[str, List[int]] = {}
+        for path, line in sorted(lines):
+            by_path.setdefault(path, []).append(line)
+
+        entries = []
+        for path, numbers in by_path.items():
+            ranges: List[List[int]] = []
+            for number in numbers:
+                if ranges and number == ranges[-1][1] + 1:
+                    ranges[-1][1] = number
+                else:
+                    ranges.append([number, number])
+            listed = ", ".join(
+                str(first) if first == last else f"{first}-{last}"
+                for first, last in ranges
+            )
+            entries.append(f"- {escape_text(path)}: {listed}")
+
+        return (
+            "<lines_since_last_review>\n"
+            + "\n".join(entries)
+            + "\n</lines_since_last_review>"
+        )
 
     @staticmethod
     def _format_diff_section(context: Dict[str, Any]) -> str:

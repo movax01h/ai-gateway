@@ -2319,3 +2319,72 @@ async def test_omitting_surface_is_the_merge_request_surface(
     assert omitted == nulled == explicit
     assert "<mr_title>" in omitted
     assert BuildReviewMergeRequestContextInput.model_fields["surface"].default is None
+
+
+@pytest.mark.asyncio
+async def test_omit_diffs_leaves_the_diffs_out_and_keeps_the_changed_files_list(
+    gitlab_client_mock, metadata, mr_data, diffs_data
+):
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=_aget_responses(mr_data, diffs_data)
+    )
+    tool = BuildReviewMergeRequestContext(metadata=metadata)
+    response = await tool._arun(
+        project_id=1,
+        merge_request_iid=123,
+        only_diffs=True,
+        omit_diffs=True,
+        include_changed_files_list=True,
+    )
+
+    assert "<changed_files>\n- calculator.rb\n</changed_files>" in response
+    assert "<git_diffs>" not in response
+    assert "<file_diff" not in response
+    assert "a + b" not in response
+
+
+@pytest.mark.asyncio
+async def test_omit_diffs_lists_the_lines_added_since_the_previous_review(
+    gitlab_client_mock, metadata, mr_data_with_refs, two_hunk_diffs
+):
+    # There are no <line> tags to mark without diffs, so the new lines are listed instead.
+    compare = {
+        "diffs": [
+            {
+                "new_path": "calculator.rb",
+                "diff": "@@ -80,3 +80,4 @@ class Calculator\n   def divide(a, b)\n     a / b\n+    raise if b.zero?\n   end",
+            }
+        ]
+    }
+    gitlab_client_mock.aget = AsyncMock(
+        side_effect=_aget_responses(
+            mr_data_with_refs,
+            two_hunk_diffs,
+            _versions(),
+            GitLabHttpResponse(status_code=200, body=json.dumps(compare)),
+        )
+    )
+    tool = BuildReviewMergeRequestContext(metadata=metadata)
+    response = await tool._arun(
+        project_id=1,
+        merge_request_iid=123,
+        only_diffs=True,
+        omit_diffs=True,
+        baseline_sha=BASELINE_SHA,
+    )
+
+    assert '<review_scope state="delta">' in response
+    assert "listed in <lines_since_last_review>" in response
+    assert (
+        "<lines_since_last_review>\n- calculator.rb: 82\n</lines_since_last_review>"
+        in response
+    )
+    assert _marker_count(response) == 0
+
+
+def test_lines_since_last_review_are_grouped_per_file_into_ranges():
+    lines = {("b.rb", 3), ("a.rb", 12), ("a.rb", 10), ("a.rb", 11), ("a.rb", 40)}
+
+    assert BuildReviewMergeRequestContext._format_lines_since_last_review(lines) == (
+        "<lines_since_last_review>\n- a.rb: 10-12, 40\n- b.rb: 3\n</lines_since_last_review>"
+    )

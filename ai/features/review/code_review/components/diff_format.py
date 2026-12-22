@@ -163,6 +163,21 @@ def format_file_diffs(
     )
 
 
+def format_plain_file_diffs(diffs_and_paths: Dict[str, str]) -> str:
+    """Render each file's diff as a plain unified diff: git-style file header, raw hunks, no tags.
+
+    The reviewer reads line numbers off the `@@` headers, so anchors are resolved against the real diff at publish time.
+    """
+    sections = []
+    for file_path, raw_diff in diffs_and_paths.items():
+        if not raw_diff.strip() or is_binary_diff(raw_diff):
+            raw_diff = ""
+        sections.append(
+            f"diff --git a/{file_path} b/{file_path}\n{raw_diff.rstrip(chr(10))}".rstrip()
+        )
+    return "\n\n".join(sections)
+
+
 def format_renamed_files(renamed_files: Dict[str, str]) -> str:
     """Render a `<renamed_files>` section mapping new paths back to old paths."""
     if not renamed_files:
