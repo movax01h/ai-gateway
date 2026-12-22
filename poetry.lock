@@ -6105,14 +6105,14 @@ cli = ["click (>=5.0)"]
 
 [[package]]
 name = "python-gitlab"
-version = "7.1.0"
+version = "9.0.1"
 description = "The python wrapper for the GitLab REST and GraphQL APIs."
 optional = false
-python-versions = ">=3.10.0"
+python-versions = ">=3.11.0"
 groups = ["main"]
 files = [
-    {file = "python_gitlab-7.1.0-py3-none-any.whl", hash = "sha256:8e42030cf27674e7ec9ea1f6d2fedcaaef0a6210f5fa22c80721abaa3a4fec90"},
-    {file = "python_gitlab-7.1.0.tar.gz", hash = "sha256:1c34da3de40ad21675d788136f73d20a60649513e692f52c5a9720434db97c46"},
+    {file = "python_gitlab-9.0.1-py3-none-any.whl", hash = "sha256:175cd7f2f2eb65fa40e2a1f8bf2d72a8bd262b0c384242ad9971eb2d114e0daf"},
+    {file = "python_gitlab-9.0.1.tar.gz", hash = "sha256:e494d3b727cf6ca4a398e65b7122b867c769bbd2d0a2ae5dcbe3331511c58c82"},
 ]
 
 [package.dependencies]
@@ -6120,8 +6120,8 @@ requests = ">=2.32.0"
 requests-toolbelt = ">=1.0.0"
 
 [package.extras]
-autocompletion = ["argcomplete (>=1.10.0,<3)"]
-graphql = ["gql[httpx] (>=3.5.0,<4)"]
+autocompletion = ["argcomplete (>=1.10.0,<4)"]
+graphql = ["gql[httpx] (>=3.5.0,<5)"]
 yaml = ["PyYaml (>=6.0.1)"]
 
 [[package]]
@@ -8778,4 +8778,4 @@ cffi = ["cffi (>=1.11)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12.0,<3.13.0"
-content-hash = "4a2dc360bcbafc36d932c11e569975d33f0cdf0e455bb56b726143a14ff8a382"
+content-hash = "7f3d92e6ac76efbe54aaa3d996427b9a357215656b3a79d38bc9a8356f4afc4e"
