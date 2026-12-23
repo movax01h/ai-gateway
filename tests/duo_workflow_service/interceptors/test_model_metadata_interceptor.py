@@ -865,7 +865,11 @@ class TestModelMetadataInterceptorBoundary(_BoundaryContext):
 
             assert result == "continued"
             assert _mmi_boundary_identifier(seen["default"]) == MMI_BOUNDARY_PICK
-            assert set(seen["by_tag"].by_tag) == {"small", "large"}
+            assert set(seen["by_tag"].by_tag) == {
+                "small",
+                "large",
+                "tool_approval_review",
+            }
             assert seen["refusal"] is None
 
         async def test_a_blocked_pick_refuses_the_run_and_is_never_replaced(self):
@@ -2083,11 +2087,46 @@ class TestBoundTagModels(_BoundaryContext):
             } == {
                 "small": MMI_BOUNDARY_SMALL_TAG_MODEL,
                 "large": "claude_sonnet_5_5_vertex",
+                "tool_approval_review": "claude_haiku_5_5_vertex",
             }
             assert (
                 _mmi_boundary_identifier(seen["by_tag"].get("small"))
                 == MMI_BOUNDARY_SMALL_TAG_MODEL
             )
+
+        async def test_the_reviewer_tag_moves_off_a_blocked_provider(self):
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {
+                        **MMI_BOUNDARY_ACME,
+                        "providers": ["Gemini Enterprise Agent Platform"],
+                    }
+                )
+            )
+
+            seen = await _bound_tags_run(frozenset({"tool_approval_review", "small"}))
+
+            assert "refusal" not in seen
+            reviewer = _mmi_boundary_identifier(
+                seen["by_tag"].get(["tool_approval_review", "small"])
+            )
+            assert reviewer != "claude_haiku_5_5_vertex"
+            assert reviewer.startswith("claude_haiku_5_5")
+
+        async def test_a_blocked_reviewer_model_refuses_the_run(self):
+            # The reviewer's own model is checked, never swapped for the small tag's.
+            _mmi_boundary_boundary(
+                _mmi_boundary_claim(
+                    {**MMI_BOUNDARY_ACME, "models": ["claude_haiku_5_5"]}
+                )
+            )
+
+            seen = await _bound_tags_run(frozenset({"tool_approval_review", "small"}))
+
+            refusal = seen["refusal"]
+            assert (refusal.rule, refusal.set_by) == ("boundary.model", "acme")
+            assert refusal.requested_model == "claude_haiku_5_5_vertex"
+            _assert_names(refusal.message, "acme", "Claude Haiku 5.5")
 
         async def test_a_request_without_model_metadata_has_no_tag_to_check(self):
             _mmi_boundary_boundary(
@@ -2166,7 +2205,12 @@ class TestModelMetadataInterceptorTagRerouteLog(_RunContext):
             assert {
                 tag: metadata.llm_definition.gitlab_identifier
                 for tag, metadata in seen["by_tag"].by_tag.items()
-            } == {"small": "claude_haiku_4_5_20251001", "large": "claude_sonnet_5_5"}
+            } == {
+                "small": "claude_haiku_4_5_20251001",
+                "large": "claude_sonnet_5_5",
+                # Not a tag of this run, so the boundary leaves it where it is.
+                "tool_approval_review": "claude_haiku_5_5_vertex",
+            }
             assert lines == [
                 {
                     "event": TAG_LOG_EVENT,
@@ -2205,6 +2249,7 @@ class TestModelMetadataInterceptorTagRerouteLog(_RunContext):
             } == {
                 "small": "claude_haiku_4_5_20251001_vertex",
                 "large": "claude_sonnet_5_5",
+                "tool_approval_review": "claude_haiku_5_5_vertex",
             }
             assert [line["served_model"] for line in lines] == ["claude_sonnet_5_5"]
 
