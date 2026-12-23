@@ -41,6 +41,7 @@ from duo_workflow_service.tools.tier_access_checker import TierAccessChecker
 from duo_workflow_service.tools.tool_output_manager import (
     TruncationConfig,
     redact_window,
+    resolve_truncation_config,
     truncate_redacted_window,
     truncate_tool_response,
 )
@@ -189,6 +190,12 @@ class DuoBaseTool(BaseTool):
             raise TypeError(
                 f"{cls.__name__} must not override _arun. Implement _execute instead."
             )
+
+    @override
+    def model_post_init(self, context: Any, /) -> None:
+        super().model_post_init(context)
+        # Resolved once so tools that size their own output read the same limits as `_arun`.
+        self.truncation_config = resolve_truncation_config(self.truncation_config)
 
     @override
     @final

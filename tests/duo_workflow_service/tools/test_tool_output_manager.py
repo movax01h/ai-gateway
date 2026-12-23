@@ -8,10 +8,13 @@ import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
+from duo_workflow_service.tools import tool_output_manager
 from duo_workflow_service.tools.duo_base_tool import TruncationConfig
 from duo_workflow_service.tools.tool_output_manager import (
+    ToolOutputSettings,
     TruncationDirection,
     _add_truncation_instruction,
+    resolve_truncation_config,
     truncate_tool_response,
 )
 
@@ -737,3 +740,51 @@ class TestImageBlockTruncation:
         assert "content blocks above" in notice
         assert "AAAA" not in notice
         assert self.IMAGE_BLOCK["base64"] not in notice
+
+
+def _use_overrides(monkeypatch, raw):
+    monkeypatch.setenv("DUO_WORKFLOW_TOOL_OUTPUT__TRUNCATION", raw)
+    settings = ToolOutputSettings()
+    monkeypatch.setattr(tool_output_manager, "_TOOL_OUTPUT_SETTINGS", settings)
+
+
+class TestResolveTruncationConfig:
+    def test_no_overrides_returns_config(self, monkeypatch):
+        monkeypatch.delenv("DUO_WORKFLOW_TOOL_OUTPUT__TRUNCATION", raising=False)
+        monkeypatch.setattr(
+            tool_output_manager, "_TOOL_OUTPUT_SETTINGS", ToolOutputSettings()
+        )
+        config = TruncationConfig()
+        assert resolve_truncation_config(config) is config
+
+    def test_default_applies_to_builtin_config_only(self, monkeypatch):
+        _use_overrides(
+            monkeypatch, '{"default": {"max_bytes": 400, "truncated_size": 200}}'
+        )
+        assert resolve_truncation_config(TruncationConfig()).max_bytes == 400
+        custom = TruncationConfig(truncated_size=50)
+        assert resolve_truncation_config(custom) == custom
+
+    def test_direction_is_overridable(self, monkeypatch):
+        _use_overrides(monkeypatch, '{"default": {"direction": "from_end"}}')
+        resolved = resolve_truncation_config(TruncationConfig())
+        assert resolved.direction == TruncationDirection.FROM_END
+        assert resolved.max_bytes == TruncationConfig().max_bytes
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "not json",
+            "[]",
+            '{"defaults": {}}',
+            '{"default": {"max_byte": 5}}',
+            '{"tools": {"t": {"max_bytes": 5}}}',
+            '{"default": {"max_bytes": "x"}}',
+            '{"default": {"truncated_size": 0}}',
+            '{"default": {"max_bytes": 20000}}',
+        ],
+    )
+    def test_invalid_input_fails_at_settings_load(self, monkeypatch, raw):
+        monkeypatch.setenv("DUO_WORKFLOW_TOOL_OUTPUT__TRUNCATION", raw)
+        with pytest.raises(ValueError):
+            ToolOutputSettings()

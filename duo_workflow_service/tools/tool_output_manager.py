@@ -6,7 +6,8 @@ from typing import Any, Optional
 import structlog
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from duo_workflow_service.entities.image_blocks import (
     block_text,
@@ -48,6 +49,65 @@ class TruncationConfig(BaseModel):
     direction: TruncationDirection = (
         TruncationDirection.FROM_START
     )  # Default to keeping the beginning
+
+
+class TruncationOverride(BaseModel):
+    """Fields of ``TruncationConfig`` an operator overrides; unset fields keep the tool's value."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_bytes: Optional[int] = Field(default=None, gt=0)
+    truncated_size: Optional[int] = Field(default=None, gt=0)
+    direction: Optional[TruncationDirection] = None
+
+
+class TruncationOverrides(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    default: Optional[TruncationOverride] = None
+
+    @model_validator(mode="after")
+    def _default_keeps_slack(self) -> "TruncationOverrides":
+        if self.default is not None:
+            merged = TruncationConfig().model_copy(
+                update=self.default.model_dump(exclude_none=True)
+            )
+            if merged.truncated_size >= merged.max_bytes:
+                raise ValueError(
+                    f"truncated_size ({merged.truncated_size}) "
+                    f"must be below max_bytes ({merged.max_bytes})"
+                )
+        return self
+
+
+class ToolOutputSettings(BaseSettings):
+    """Operator overrides for tool output truncation.
+
+    Read from ``DUO_WORKFLOW_TOOL_OUTPUT__TRUNCATION``, a JSON object such as ``{"default": {"max_bytes": 400000,
+    "truncated_size": 200000}}``.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="DUO_WORKFLOW_TOOL_OUTPUT__")
+
+    truncation: TruncationOverrides = Field(default_factory=TruncationOverrides)
+
+
+# Parsed at import so a bad value stops the service at startup, not each session.
+_TOOL_OUTPUT_SETTINGS = ToolOutputSettings()
+
+
+def resolve_truncation_config(config: TruncationConfig) -> TruncationConfig:
+    """Apply the operator ``default`` override to ``config``.
+
+    ``default`` applies only to tools still on the built-in ``TruncationConfig``, so tools that set their own limits
+    keep them. Unknown keys, non-positive sizes and a merged ``truncated_size`` that is not below ``max_bytes`` fail
+    when the settings load.
+    """
+    override = _TOOL_OUTPUT_SETTINGS.truncation.default
+    if override is None or config != TruncationConfig():
+        return config
+
+    return config.model_copy(update=override.model_dump(exclude_none=True))
 
 
 def _add_truncation_instruction(
