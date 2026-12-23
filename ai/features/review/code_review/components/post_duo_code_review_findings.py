@@ -39,6 +39,7 @@ __all__ = [
     "PostDuoCodeReviewFindings",
     "PostDuoCodeReviewFindingsInput",
     "build_summary",
+    "coverage_notice",
     "render_previous_findings",
     "select_findings",
     "truncation_notice",
@@ -117,6 +118,13 @@ class PostDuoCodeReviewFindingsInput(BaseModel):
             "truncated, a fixed line at the top of the summary says so."
         ),
     )
+    review_coverage: Optional[Any] = Field(
+        default=None,
+        description=(
+            "The `get_review_file_diff` coverage report. When the reviewer did not read "
+            "every changed file, the top of the summary names the files it left out."
+        ),
+    )
 
 
 def truncation_notice(
@@ -136,6 +144,31 @@ def truncation_notice(
         f"**This {subject} is too large for a full review. "
         f"Ask another reviewer to review this {subject}.**"
     )
+
+
+def coverage_notice(review_coverage: Optional[Any]) -> Optional[str]:
+    """The lines that open the summary when the reviewer did not read every changed file.
+
+    Written here from the diff tool's own count, so a partial review says so whatever the reviewer concluded.
+    """
+    if not isinstance(review_coverage, dict) or not review_coverage.get("partial"):
+        return None
+
+    unread = [str(path) for path in review_coverage.get("unread_files") or []]
+    count = review_coverage.get("unread_count") or len(unread)
+    listed = [f"- {_code_span(path)}" for path in unread]
+    if count > len(unread):
+        listed.append(f"- and {count - len(unread)} more")
+    files = "\n".join(listed)
+    return (
+        f"**This review did not cover {count} of the {review_coverage.get('total_files')} changed files. "
+        f"Ask another reviewer to review them:**\n\n{files}"
+    )
+
+
+def _code_span(text: str) -> str:
+    # A path may hold a backtick, which would end a one-backtick span early.
+    return f"`` {text} ``" if "`" in text else f"`{text}`"
 
 
 class PostDuoCodeReviewFindings(DuoBaseTool):
@@ -176,6 +209,7 @@ class PostDuoCodeReviewFindings(DuoBaseTool):
         min_confidence: int = 0,
         review_truncation: Optional[Any] = None,
         surface: Optional[str] = None,
+        review_coverage: Optional[Any] = None,
         **kwargs: Any,
     ) -> str | Dict[str, Any]:
         if surface == "checkout":
@@ -192,7 +226,9 @@ class PostDuoCodeReviewFindings(DuoBaseTool):
             )
 
         published, suppressed = select_findings(findings or [], min_confidence)
-        notice = truncation_notice(review_truncation)
+        notice = truncation_notice(review_truncation) or coverage_notice(
+            review_coverage
+        )
         summary_text = build_summary(published, summary, notice)
         previous = render_previous_findings(
             previous_findings or [], resolved_discussion_ids(existing_discussions)

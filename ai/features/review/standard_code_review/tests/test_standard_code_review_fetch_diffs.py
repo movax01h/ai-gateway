@@ -5,6 +5,7 @@ and holds the review back until every changed file's diff was fetched. These tes
 served, and check that nothing serves the new one unless it is asked for by exact version.
 """
 
+import json
 from typing import Any
 from unittest.mock import patch
 
@@ -53,15 +54,68 @@ def _render(version: str, **variables: Any) -> str:
     return template.render(duo_code_review_bot_name="GitLabDuo", **variables)
 
 
-def test_only_the_fetch_and_review_steps_differ_from_the_shipped_flow():
+# 1.0.0's truncation check, replaced here by the diff tool's coverage report.
+_RENAMED_STEPS = {"check_truncation": "check_coverage"}
+
+
+def test_only_the_fetch_review_coverage_and_publish_steps_differ_from_the_shipped_flow():
     shipped, fetching = _components("1.0.0"), _components()
 
-    assert list(fetching) == list(shipped)
+    assert list(fetching) == [_RENAMED_STEPS.get(name, name) for name in shipped]
     for name, component in shipped.items():
-        if name not in ("fetch_mr_data", "review"):
+        if name not in (
+            "fetch_mr_data",
+            "review",
+            "check_truncation",
+            "publish_review",
+        ):
             assert fetching[name] == component
-    assert _config().routers == _config("1.0.0").routers
     assert _config().flow == _config("1.0.0").flow
+
+
+def test_routes_match_the_shipped_flow_apart_from_the_renamed_step():
+    shipped = json.dumps(_config("1.0.0").routers)
+    for old, new in _RENAMED_STEPS.items():
+        shipped = shipped.replace(f'"{old}"', f'"{new}"')
+
+    assert _config().routers == json.loads(shipped)
+
+
+def test_coverage_step_asks_the_diff_tool_about_the_merge_request_under_review():
+    step = _components()["check_coverage"]
+
+    assert step["tool_name"] == DIFF_TOOL
+    assert {"from": "true", "as": "coverage_report", "literal": True} in step["inputs"]
+    # A reconnect empties the tool's counts, so the report also reads the reviewer's conversation.
+    assert {"from": "conversation_history:review", "as": "review_history"} in step[
+        "inputs"
+    ]
+    # The same merge request the reviewer's coverage check is keyed on.
+    review_inputs = {i["as"]: i["from"] for i in _components()["review"]["inputs"]}
+    for name in ("project_id", "merge_request_iid"):
+        assert {"from": review_inputs[name], "as": name} in step["inputs"]
+
+
+def test_publish_step_takes_the_coverage_report_in_place_of_the_truncation_check():
+    shipped, fetching = (
+        _components("1.0.0")["publish_review"],
+        _components()["publish_review"],
+    )
+    truncation = {
+        "from": "context:check_truncation.tool_responses",
+        "as": "review_truncation",
+        "optional": True,
+    }
+    coverage = {
+        "from": "context:check_coverage.tool_responses",
+        "as": "review_coverage",
+        "optional": True,
+    }
+
+    assert [coverage if i == truncation else i for i in shipped["inputs"]] == fetching[
+        "inputs"
+    ]
+    assert {**fetching, "inputs": None} == {**shipped, "inputs": None}
 
 
 def test_fetch_step_leaves_the_diffs_out_and_keeps_every_other_input():
@@ -81,8 +135,12 @@ def test_review_step_differs_in_its_prompt_schema_and_diff_tool_alone():
 
     assert fetching["prompt_version"] == PROMPT_VERSION
     assert fetching["response_schema_version"] == SCHEMA_VERSION
-    assert DIFF_TOOL in fetching["toolset"]
-    assert [tool for tool in fetching["toolset"] if tool != DIFF_TOOL] == shipped[
+    # The options override what the reviewer passes, so it can't ask for the coverage report or another project.
+    diff_tool = {
+        DIFF_TOOL: {"project_id": "context:project_id", "coverage_report": False}
+    }
+    assert diff_tool in fetching["toolset"]
+    assert [tool for tool in fetching["toolset"] if tool != diff_tool] == shipped[
         "toolset"
     ]
 
