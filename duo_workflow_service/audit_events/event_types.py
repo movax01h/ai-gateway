@@ -73,6 +73,10 @@ class SessionStartedEvent(AuditEvent):
     event_type: AuditEventType = AuditEventType.AI_AGENT_SESSION_STARTED
     workflow_type: str
     goal: str
+    # The model resolved at session start. Routing can replace a default model later, so `SessionEndedEvent` records
+    # the model in effect at session end and the per-call LLM events carry the model that answered.
+    model_name: Optional[str] = None
+    model_identifier: Optional[str] = None
 
 
 class SessionEndedEvent(AuditEvent):
@@ -80,6 +84,9 @@ class SessionEndedEvent(AuditEvent):
     status: str
     duration_seconds: Optional[float] = None
     error_message: Optional[str] = None
+    # The model in effect at session end, after any routing. It can differ from `SessionStartedEvent`.
+    model_name: Optional[str] = None
+    model_identifier: Optional[str] = None
 
 
 class UserInputReceivedEvent(AuditEvent):

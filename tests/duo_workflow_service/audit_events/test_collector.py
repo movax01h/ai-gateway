@@ -880,6 +880,40 @@ class TestMetadataRetention:
             data["latency_ms"],
         ) == ("claude", 10, 5, "stop", 1.5)
 
+    def test_session_started_keeps_model_but_not_goal(self, mock_client):
+        collector = AuditEventCollector(client=mock_client, metadata_only=True)
+        event = SessionStartedEvent(
+            workflow_id="wf-1",
+            workflow_type="bl",
+            goal=SECRET,
+            model_name="claude",
+            model_identifier="claude_id",
+        )
+
+        collector.capture(event)
+
+        data = event.to_cloudevent()["data"]
+        assert data["goal"] == ""
+        assert data["model_name"] == "claude"
+        assert data["model_identifier"] == "claude_id"
+
+    def test_session_ended_keeps_model_but_not_error_message(self, mock_client):
+        collector = AuditEventCollector(client=mock_client, metadata_only=True)
+        event = SessionEndedEvent(
+            workflow_id="wf-1",
+            status="failure",
+            error_message=SECRET,
+            model_name="claude",
+            model_identifier="claude_id",
+        )
+
+        collector.capture(event)
+
+        data = event.to_cloudevent()["data"]
+        assert data["error_message"] == ""
+        assert data["model_name"] == "claude"
+        assert data["model_identifier"] == "claude_id"
+
     @pytest.mark.parametrize(
         "event,kept",
         [

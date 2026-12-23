@@ -8,6 +8,19 @@ from duo_workflow_service.gitlab.schema import PromptInjectionProtectionLevel
 __all__ = ["MonitoringContext", "current_monitoring_context"]
 
 
+def resolve_model_identifier(model_metadata: Optional[Any] = None) -> Optional[str]:
+    """Return the identifier of the model described by ``model_metadata``.
+
+    Uses ``identifier`` for custom and self-hosted models and ``name`` (the GitLab identifier) for GitLab models. Only
+    non-empty strings qualify. Never reads secret fields such as ``api_key``.
+    """
+    candidates = (
+        getattr(model_metadata, "identifier", None),
+        getattr(model_metadata, "name", None),
+    )
+    return next((c for c in candidates if c and isinstance(c, str)), None)
+
+
 class MonitoringContext(BaseModel):
     workflow_id: Optional[str] = None
     workflow_definition: Optional[str] = None
@@ -54,11 +67,7 @@ class MonitoringContext(BaseModel):
         Args:
             model_metadata: The model metadata of the request, or ``None`` when the request has none.
         """
-        candidates = (
-            getattr(model_metadata, "identifier", None),
-            getattr(model_metadata, "name", None),
-        )
-        value = next((c for c in candidates if c and isinstance(c, str)), None)
+        value = resolve_model_identifier(model_metadata)
         if value:
             self.model_identifier = value
 

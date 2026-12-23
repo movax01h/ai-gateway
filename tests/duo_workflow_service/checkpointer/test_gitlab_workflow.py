@@ -6,6 +6,7 @@ import operator
 import zlib
 from asyncio import CancelledError
 from copy import deepcopy
+from types import SimpleNamespace
 from typing import (
     Annotated,
     Any,
@@ -1649,6 +1650,48 @@ def test_session_ended_audit_status_for_a_session_stopped_in_gitlab(
         gitlab_workflow._capture_audit_session_ended(type(exc_value), exc_value)
 
     assert collector.capture.call_args.args[0].status == expected_audit_status
+
+
+def _model_metadata_stub(model: str, identifier: str):
+    return SimpleNamespace(
+        identifier=identifier,
+        name="gl-name",
+        llm_definition=SimpleNamespace(
+            name="definition-name", params=SimpleNamespace(model=model)
+        ),
+    )
+
+
+@pytest.fixture(name="reset_model_metadata_context")
+def reset_model_metadata_context_fixture():
+    token = current_model_metadata_context.set(None)
+    yield
+    current_model_metadata_context.reset(token)
+
+
+@pytest.mark.usefixtures("reset_model_metadata_context")
+@pytest.mark.parametrize(
+    "model_metadata,expected",
+    [
+        (None, (None, None)),
+        (_model_metadata_stub("claude-x", "claude_x"), ("claude-x", "claude_x")),
+    ],
+    ids=["no_model", "selected_model"],
+)
+def test_session_ended_audit_records_the_model_in_effect_at_session_end(
+    gitlab_workflow, model_metadata, expected
+):
+    current_model_metadata_context.set(model_metadata)
+
+    collector = Mock()
+    with patch(
+        "duo_workflow_service.checkpointer.gitlab_workflow.get_audit_collector",
+        return_value=collector,
+    ):
+        gitlab_workflow._capture_audit_session_ended(None, None)
+
+    ended = collector.capture.call_args.args[0]
+    assert (ended.model_name, ended.model_identifier) == expected
 
 
 @pytest.mark.asyncio

@@ -49,6 +49,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from ai_gateway.container import ContainerApplication
 from duo_workflow_service.audit_events.context import get_audit_collector
 from duo_workflow_service.audit_events.event_types import SessionEndedEvent
+from duo_workflow_service.audit_events.session_model import resolved_session_model
 from duo_workflow_service.checkpointer.entry_dispatch import (
     EntryDispatchContext,
     InitialEntryDispatch,
@@ -985,12 +986,16 @@ class GitLabWorkflow(BaseCheckpointSaver[Any], AbstractAsyncContextManager[Any])
         start = getattr(self, "_session_start_time", None)
         if start:
             duration = round(time.monotonic() - start, 3)
+        # Read at session end, so a model routed after session start is the one recorded.
+        model_name, model_identifier = resolved_session_model()
         collector.capture(
             SessionEndedEvent(
                 workflow_id=self._workflow_id,
                 status=audit_status,
                 duration_seconds=duration,
                 error_message=str(exc_value) if exc_value else None,
+                model_name=model_name,
+                model_identifier=model_identifier,
             )
         )
 

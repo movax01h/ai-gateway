@@ -1,10 +1,14 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from duo_workflow_service.audit_events.collector import AuditEventCollector
 from duo_workflow_service.audit_events.context import audit_collector_context
-from duo_workflow_service.audit_events.web_tools import capture_native_web_calls
+from duo_workflow_service.audit_events.web_tools import (
+    capture_native_web_calls,
+    current_model,
+)
 from duo_workflow_service.tracking.monitoring_context import (
     MonitoringContext,
     current_monitoring_context,
@@ -66,6 +70,36 @@ def _tracked(client):
         for call in client.track_event.call_args_list
         if call.kwargs["event_name"] == EventEnum.WEB_TOOL_INVOKED.value
     ]
+
+
+@pytest.mark.parametrize(
+    ("definition", "expected"),
+    [
+        (None, ("unknown", "unknown")),
+        (
+            SimpleNamespace(
+                params=SimpleNamespace(model="provider-model"),
+                name="display-name",
+                provider="Anthropic",
+            ),
+            ("provider-model", "Anthropic"),
+        ),
+        (
+            SimpleNamespace(params=SimpleNamespace(model=""), name="display-name"),
+            ("display-name", "unknown"),
+        ),
+        (
+            SimpleNamespace(params=SimpleNamespace(model=42), provider="Bedrock"),
+            ("unknown", "Bedrock"),
+        ),
+    ],
+)
+def test_current_model(definition, expected):
+    current_model_metadata_context.set(
+        SimpleNamespace(llm_definition=definition) if definition is not None else None
+    )
+
+    assert current_model() == expected
 
 
 class TestNativeWebToolUsageEvent:

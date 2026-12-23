@@ -206,6 +206,31 @@ class TestCloudEventSerialization:
         assert ce["data"]["latency_ms"] is None
 
 
+@pytest.mark.parametrize(
+    "event_factory",
+    [
+        lambda **model: SessionStartedEvent(
+            workflow_id="wf-1", workflow_type="issue_to_mr", goal="Fix bug", **model
+        ),
+        lambda **model: SessionEndedEvent(
+            workflow_id="wf-1", status="success", **model
+        ),
+    ],
+    ids=["session_started", "session_ended"],
+)
+class TestSessionModelFields:
+    def test_model_fields_in_data_when_set(self, event_factory):
+        event = event_factory(model_name="claude-sonnet", model_identifier="claude_id")
+        data = event.to_cloudevent()["data"]
+        assert data["model_name"] == "claude-sonnet"
+        assert data["model_identifier"] == "claude_id"
+
+    def test_model_fields_none_when_unset(self, event_factory):
+        data = event_factory().to_cloudevent()["data"]
+        assert data["model_name"] is None
+        assert data["model_identifier"] is None
+
+
 class TestBoundedFieldSiblings:
     def test_siblings_are_omitted_when_not_truncated(self):
         event = LlmInputSentEvent(

@@ -7,6 +7,7 @@ from duo_workflow_service.audit_events.event_types import (
     WebFetchInvokedEvent,
     WebSearchInvokedEvent,
 )
+from duo_workflow_service.audit_events.session_model import resolve_model_name
 from duo_workflow_service.entities.server_tool_blocks import (
     FIND_IN_PAGE_TOOL_NAME,
     WEB_FETCH_TOOL_NAME,
@@ -25,9 +26,10 @@ AGENTCORE_SEARCH_SOURCE = "agentcore"
 def current_model() -> tuple[str, str]:
     """Name and hosting provider (e.g. `Anthropic`, `Bedrock`) of the selected model."""
     definition = getattr(current_model_metadata_context.get(), "llm_definition", None)
-    params = getattr(definition, "params", None)
-    name = getattr(params, "model", None) or getattr(definition, "name", None)
-    return name or "unknown", getattr(definition, "provider", None) or "unknown"
+    return (
+        resolve_model_name(definition) or "unknown",
+        getattr(definition, "provider", None) or "unknown",
+    )
 
 
 def capture_native_web_calls(content: Any, model_name: Optional[str] = None) -> None:

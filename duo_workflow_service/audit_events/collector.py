@@ -45,6 +45,7 @@ _METADATA_AUDIT_FIELDS = frozenset(
         "max_attempts",
         # Model and usage
         "model_name",
+        "model_identifier",
         "provider",
         "search_source",
         "prompt_token_count",
