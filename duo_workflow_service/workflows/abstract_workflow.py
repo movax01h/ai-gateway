@@ -62,6 +62,7 @@ from duo_workflow_service.audit_events.context import (
 from duo_workflow_service.audit_events.event_types import (
     SessionStartedEvent,
 )
+from duo_workflow_service.audit_events.session_model import resolved_session_model
 from duo_workflow_service.checkpointer.content_retention import ERROR_NOTICE_ID_PREFIX
 from duo_workflow_service.checkpointer.gitlab_workflow import GitLabWorkflow
 from duo_workflow_service.checkpointer.gitlab_workflow_utils import (
@@ -1122,11 +1123,16 @@ class AbstractWorkflow(ABC):
         )
         await audit_collector.start()
         audit_collector_context.set(audit_collector)
+        # Model routing can replace the default model after this point. The per-call LLM events carry the model that
+        # answered.
+        model_name, model_identifier = resolved_session_model()
         audit_collector.capture(
             SessionStartedEvent(
                 workflow_id=self._workflow_id,
                 workflow_type=self._workflow_type.value,
                 goal=goal,
+                model_name=model_name,
+                model_identifier=model_identifier,
             )
         )
         return audit_collector

@@ -24,7 +24,8 @@ from langgraph.errors import GraphRecursionError
 from langsmith import utils as ls_utils
 from structlog.testing import capture_logs
 
-from ai_gateway.model_selection import ModelBoundaryRefusal
+from ai_gateway.model_metadata import ModelMetadata, ModelMetadataByTag
+from ai_gateway.model_selection import ModelBoundaryRefusal, ModelSelectionConfig
 from ai_gateway.structured_logging import can_log_request_data
 from contract import contract_pb2
 from duo_workflow_service.agent_platform.constants import RECURSION_LIMIT
@@ -32,6 +33,11 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
 from duo_workflow_service.agents.chat_agent import ChatAgent
+from duo_workflow_service.audit_events.context import audit_collector_context
+from duo_workflow_service.audit_events.event_types import (
+    SessionEndedEvent,
+    SessionStartedEvent,
+)
 from duo_workflow_service.checkpointer.content_retention import (
     ERROR_NOTICE_ID_PREFIX,
     reduce_ui_chat_log_entry,
@@ -94,8 +100,12 @@ from duo_workflow_service.workflows.type_definitions import (
     AdditionalContext,
 )
 from lib.context import agent_mode, client_capabilities, client_type, gitlab_version
-from lib.context.model import current_model_metadata_context
+from lib.context.model import (
+    current_model_metadata_context,
+    current_model_metadata_with_size_context,
+)
 from lib.events import GLReportingEventContext
+from lib.feature_flags import FeatureFlag
 from lib.feature_flags.context import current_feature_flag_context
 from lib.internal_events import InternalEventAdditionalProperties
 from lib.internal_events.context import EventContext, current_event_context
@@ -2352,6 +2362,129 @@ async def test_compile_and_run_graph_without_token_rejection_runs(
 
     mock_status_updater.assert_not_called()
     mock_gitlab_workflow.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_metadata,expected_name,expected_identifier",
+    [
+        (
+            SimpleNamespace(
+                identifier=None,
+                name="claude_sonnet_4_6",
+                llm_definition=SimpleNamespace(
+                    name="Claude Sonnet", params=SimpleNamespace(model="claude-sonnet")
+                ),
+            ),
+            "claude-sonnet",
+            "claude_sonnet_4_6",
+        ),
+        (
+            SimpleNamespace(
+                identifier="custom/my-model",
+                name="ignored",
+                llm_definition=SimpleNamespace(
+                    name="My model", params=SimpleNamespace(model="my-model")
+                ),
+            ),
+            "my-model",
+            "custom/my-model",
+        ),
+        (None, None, None),
+    ],
+)
+async def test_init_audit_events_records_session_model(
+    workflow, model_metadata, expected_name, expected_identifier
+):
+    """The session-start event carries the resolved model, or nothing, never a placeholder."""
+    workflow._audit_event_enabled = True
+    current_model_metadata_context.set(model_metadata)
+    collector = MagicMock()
+    collector.start = AsyncMock()
+
+    token = audit_collector_context.set(None)
+    try:
+        with (
+            patch("duo_workflow_service.workflows.abstract_workflow.AuditEventClient"),
+            patch(
+                "duo_workflow_service.workflows.abstract_workflow.AuditEventCollector",
+                return_value=collector,
+            ),
+        ):
+            result = await workflow._init_audit_events("Test goal")
+    finally:
+        audit_collector_context.reset(token)
+
+    assert result is collector
+    event = collector.capture.call_args.args[0]
+    assert isinstance(event, SessionStartedEvent)
+    assert event.model_name == expected_name
+    assert event.model_identifier == expected_identifier
+    assert "server-pinned" not in (event.model_name, event.model_identifier)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_fetch_workflow_and_container_data")
+@patch("duo_workflow_service.workflows.abstract_workflow.AuditEventCollector")
+@patch("duo_workflow_service.workflows.abstract_workflow.ToolsRegistry.configure")
+async def test_session_audit_records_model_before_and_after_routing(
+    mock_tools_registry,
+    mock_audit_collector,
+    workflow,
+    monkeypatch,
+    enable_feature_flags,
+):
+    config = ModelSelectionConfig.instance()
+    default_id = "claude_sonnet_4_6_vertex"
+    routed_id = "claude_haiku_4_5_20251001_vertex"
+    default = ModelMetadata(
+        llm_definition=config.get_model(default_id), name=default_id, provider="gitlab"
+    )
+    routed = ModelMetadata(
+        llm_definition=config.get_model(routed_id), name=routed_id, provider="gitlab"
+    )
+    models = ModelMetadataByTag(
+        default=default, by_tag={"small": routed}, feature_setting="duo_developer"
+    )
+    monkeypatch.setenv("USE_MEMSAVER", "1")
+    workflow._audit_event_enabled = True
+    mock_tools_registry.return_value = MagicMock()
+    collector = mock_audit_collector.return_value
+    collector.start = AsyncMock()
+    collector.close = AsyncMock()
+    registry = Mock()
+    registry.get_on_behalf.return_value.ainvoke = AsyncMock(
+        return_value=AIMessage(content="small")
+    )
+    monkeypatch.setattr(workflow, "_prompt_registry", registry)
+
+    model_token = current_model_metadata_context.set(default)
+    models_token = current_model_metadata_with_size_context.set(models)
+    audit_token = audit_collector_context.set(None)
+    try:
+        with enable_feature_flags(FeatureFlag.DUO_DEVELOPER_MODEL_ROUTING):
+            await workflow._compile_and_run_graph("Fix the typo")
+    finally:
+        audit_collector_context.reset(audit_token)
+        current_model_metadata_with_size_context.reset(models_token)
+        current_model_metadata_context.reset(model_token)
+
+    started, ended = [
+        call.args[0]
+        for call in collector.capture.call_args_list
+        if isinstance(call.args[0], (SessionStartedEvent, SessionEndedEvent))
+    ]
+    assert isinstance(started, SessionStartedEvent)
+    assert (started.model_name, started.model_identifier) == (
+        default.llm_definition.params.model,
+        default_id,
+    )
+    assert isinstance(ended, SessionEndedEvent)
+    assert ended.status == "success"
+    assert (ended.model_name, ended.model_identifier) == (
+        routed.llm_definition.params.model,
+        routed_id,
+    )
 
 
 @pytest.mark.asyncio
