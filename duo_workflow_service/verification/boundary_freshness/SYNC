@@ -1,0 +1,4 @@
+GITLAB_SYNC=f27e22d0796a91ed131acf936cc03affcd971bc8
+GITLAB_SYNC_FETCH=model-governance-13-copy-pass,refs/merge-requests/274384/head
+AIGW_SYNC=23e2c59fad8f2a68e5b0e728d1546f0cca77d875
+AIGW_SYNC_FETCH=main
