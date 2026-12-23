@@ -2,6 +2,7 @@
 import functools
 import importlib.resources
 import json
+import re
 import threading
 from pathlib import Path
 from textwrap import dedent
@@ -2925,6 +2926,28 @@ class TestCatalogSnapshot:
 
         assert config.catalog_version == "v1"
 
+    def test_refresh_with_validate_rejects_a_served_model_without_origin_data(self):
+        """Origin data ships with the gateway in model_provenance.yml, not with a served catalog.
+
+        A served model whose base model the shipped file doesn't describe fails validation, so its catalog isn't swapped
+        in.
+        """
+        served = _catalog("v2", "model_b")
+        served.models["models"][0].update(provider="Acme", base_model="model_b_base")
+        config = ModelSelectionConfig(
+            default_models_override={},
+            catalog_provider=_StubCatalogProvider(_catalog("v1", "model_a"), served),
+        )
+        config.get_llm_definitions()
+
+        with pytest.raises(
+            ValueError,
+            match="base_model 'model_b_base' has no entry in model_provenance.yml",
+        ):
+            config.refresh(validate=True)
+
+        assert config.catalog_version == "v1"
+
     def test_overrides_apply_to_every_loaded_catalog(self):
         config = ModelSelectionConfig(
             default_models_override={"chat": ["model_b"]},
@@ -3051,6 +3074,40 @@ class TestModelProvenance:
                 definition.gitlab_identifier
             )
 
+    def test_a_quoted_country_code_stays_a_string(self, write_catalog):
+        config = write_catalog(
+            [],
+            'm:\n  developer: "Norsk Lab"\n  developer_country: "NO"\n  family: "Norsk"\n',
+        )
+
+        assert config.get_model_provenance()["m"].developer_country == "NO"
+
+    def test_shipped_country_codes_are_quoted(self):
+        lines = [
+            line
+            for line in module.MODEL_PROVENANCE_CONFIG_PATH.read_text().splitlines()
+            if line.startswith("  developer_country:")
+        ]
+
+        assert lines
+        assert all(
+            re.fullmatch(r'  developer_country: "[A-Z]{2}"', line) for line in lines
+        )
+
+    def test_valid_catalog_passes(self, write_catalog):
+        config = write_catalog(
+            [
+                _provenance_model("m_a", base_model="m", family=["claude"]),
+                _provenance_model(
+                    "m_b", base_model="m", provider="Bedrock", family=["claude"]
+                ),
+                _provenance_model("self_hosted", provider=None),
+            ],
+            _provenance_provenance("m"),
+        )
+
+        config.validate()
+
     def test_hosted_model_without_base_model_fails(self, write_catalog):
         config = write_catalog([_provenance_model("m_a")], _provenance_provenance())
 
@@ -3063,6 +3120,24 @@ class TestModelProvenance:
         )
 
         with pytest.raises(ValueError, match="base_model 'm' has no entry"):
+            config.validate()
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            pytest.param(
+                'm:\n  developer: "Acme"\n  family: "Acme"\n', id="missing-field"
+            ),
+            pytest.param(
+                'm:\n  developer: "Acme"\n  developer_country: NO\n  family: "Acme"\n',
+                id="unquoted-no",
+            ),
+        ],
+    )
+    def test_an_invalid_entry_names_its_base_model(self, write_catalog, entry):
+        config = write_catalog([_provenance_model("m_a", base_model="m")], entry)
+
+        with pytest.raises(ValueError, match="model_provenance.yml: the entry for 'm'"):
             config.validate()
 
     def test_provenance_entry_without_base_model_fails(self, write_catalog):
@@ -3210,11 +3285,32 @@ class TestModelProvenance:
 
         assert config.provenance_for(base_model) is None
 
+    @pytest.mark.parametrize(
+        "country", ["us", "USA", "U", "", "United States", False, None]
+    )
+    def test_developer_country_must_be_an_upper_case_alpha_2_code(self, country):
+        with pytest.raises(ValidationError):
+            ModelProvenance(developer="Acme", developer_country=country, family="Acme")
+
     def test_unknown_provenance_field_is_rejected(self):
         with pytest.raises(ValidationError):
             ModelProvenance(
                 developer="Acme", developer_country="US", family="Acme", website="x"
             )
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({"developer_country": "US"}, id="no-developer"),
+            pytest.param(
+                {"developer": "", "developer_country": "US"}, id="empty-developer"
+            ),
+            pytest.param({"developer": "Acme"}, id="no-developer-country"),
+        ],
+    )
+    def test_an_entry_needs_a_developer_and_a_developer_country(self, fields):
+        with pytest.raises(ValidationError):
+            ModelProvenance(family="Acme", **fields)
 
 
 class _NamedStubCatalogProvider(_StubCatalogProvider):

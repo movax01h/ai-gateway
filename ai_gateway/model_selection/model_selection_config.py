@@ -153,8 +153,8 @@ class PromptParams(BaseModel):
 class ModelProvenance(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    developer: Optional[str] = Field(default=None, min_length=1)
-    developer_country: Optional[str] = Field(default=None, pattern=r"^[A-Z]{2}$")
+    developer: str = Field(min_length=1)
+    developer_country: str = Field(pattern=r"^[A-Z]{2}$")
     family: str = Field(min_length=1)
 
 
@@ -594,6 +594,16 @@ def _union_sorted(first: list[str], second: list[str]) -> list[str]:
     return sorted({*first, *second})
 
 
+def _provenance_entry(base_model: str, data: Any) -> ModelProvenance:
+    """One ``model_provenance.yml`` entry, or an error that names its base model."""
+    try:
+        return ModelProvenance(**data)
+    except (TypeError, ValidationError) as error:
+        raise ValueError(
+            f"model_provenance.yml: the entry for '{base_model}' is invalid: {error}"
+        ) from error
+
+
 class ModelSelectionConfig:
     _instance: Optional["ModelSelectionConfig"] = None
 
@@ -903,7 +913,7 @@ class ModelSelectionConfig:
                 config_data = {}
 
             self._model_provenance = {
-                base_model: ModelProvenance(**data)
+                base_model: _provenance_entry(base_model, data)
                 for base_model, data in config_data.items()
             }
 
@@ -1319,8 +1329,7 @@ class ModelSelectionConfig:
             f"model_provenance.yml entry '{base_model}' has developer_country "
             f"'{entry.developer_country}' with no name in DEVELOPER_COUNTRY_NAMES"
             for base_model, entry in sorted(provenance.items())
-            if entry.developer_country is not None
-            and entry.developer_country not in DEVELOPER_COUNTRY_NAMES
+            if entry.developer_country not in DEVELOPER_COUNTRY_NAMES
         )
         return errors
 

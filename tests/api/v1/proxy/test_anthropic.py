@@ -1,6 +1,7 @@
 from typing import Any
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -413,6 +414,13 @@ def _com_proxy_ran(response) -> dict[str, list[str]]:
     return {name: response.headers.get_list(name) for name in COM_PROXY_HEADERS}
 
 
+COM_PROXY_SAYS_WHAT_RAN = {
+    "x-gitlab-model": ["claude_sonnet_4_6"],
+    "x-gitlab-model-provider": ["Anthropic"],
+    "x-gitlab-policy-version": ["3776"],
+}
+
+
 class TestComProxyBoundaryHeaders:
     """What ran, on ``/v1/proxy/*`` on GitLab.com, through the app, the real proxy router and the real catalog.
 
@@ -470,6 +478,15 @@ class TestComProxyBoundaryHeaders:
         def config_values_fixture(self):
             return {"mock_model_responses": True}
 
+        def test_names_the_catalog_entry(
+            self, mock_client, proxy_headers, unit_primitive
+        ):
+            response = _com_proxy_post(mock_client, proxy_headers, unit_primitive)
+
+            assert response.status_code == 200
+            assert response.json() == {"response": "mocked"}
+            assert _com_proxy_ran(response) == COM_PROXY_SAYS_WHAT_RAN
+
         def test_a_refusal_names_nothing(
             self, mock_client, proxy_headers, unit_primitive
         ):
@@ -487,6 +504,55 @@ class TestComProxyBoundaryHeaders:
             response = _com_proxy_post(mock_client, proxy_headers, unit_primitive)
 
             assert response.status_code == 200
+            assert _com_proxy_ran(response) == {name: [] for name in COM_PROXY_HEADERS}
+
+    @pytest.mark.usefixtures(
+        "mock_proxy_async_client",
+        "mock_track_internal_event",
+        "mock_send_billing_event",
+    )
+    class TestComProxyWithTheRealClient:
+        """The real proxy client, against a mocked HTTP client."""
+
+        def test_names_the_catalog_entry(
+            self, mock_client, proxy_headers, unit_primitive
+        ):
+            response = _com_proxy_post(mock_client, proxy_headers, unit_primitive)
+
+            assert response.status_code == 200
+            assert _com_proxy_ran(response) == COM_PROXY_SAYS_WHAT_RAN
+
+    @pytest.mark.usefixtures(
+        "mock_proxy_async_client",
+        "mock_track_internal_event",
+        "mock_send_billing_event",
+    )
+    class TestComProxyUpstreamError:
+        """A provider's error is no answer, so it names no model; the boundary confirmation still goes out."""
+
+        @pytest.mark.parametrize("status_code", [429, 503])
+        def test_names_no_model(
+            self,
+            mock_client,
+            mock_proxy_async_client,
+            proxy_headers,
+            unit_primitive,
+            status_code,
+        ):
+            error = httpx.Response(
+                status_code=status_code,
+                json={"type": "error", "error": {"type": "overloaded_error"}},
+                request=Mock(),
+            )
+            mock_proxy_async_client.send.return_value = error
+            mock_proxy_async_client.request.return_value = error
+
+            response = _com_proxy_post(mock_client, proxy_headers, unit_primitive)
+
+            assert response.status_code == status_code
+            assert response.headers.get_list("x-gitlab-model-boundary-applied") == [
+                "v1:3776"
+            ]
             assert _com_proxy_ran(response) == {name: [] for name in COM_PROXY_HEADERS}
 
 

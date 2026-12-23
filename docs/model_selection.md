@@ -155,7 +155,7 @@ Models are defined in `ai_gateway/model_selection/models.yml`, and each model ha
 - `gitlab_identifier`: an identifier used to reference the model within GitLab configuration
 - `provider` (optional): The provider of the model, used for display in the UI (e.g "Vertex", "Anthropic")
 - `base_model` (**required** when `provider` is set): groups the provider variants of one model, for example `claude_opus_5`, `claude_opus_5_vertex` and `claude_opus_5_bedrock` all set `claude_opus_5`.
-  Every `base_model` needs an entry in `ai_gateway/model_selection/model_provenance.yml` with `family` (the lab's model line, for example `Claude`).
+  Every `base_model` needs an entry in `ai_gateway/model_selection/model_provenance.yml` with `developer`, `developer_country` (ISO 3166-1 alpha-2) and `family` (the lab's model line, for example `Claude`). Use the country where the company that develops and releases the model is headquartered, which is what a refusal means by "developers based in"; other offices and hosting location don't count. The file's header comment lists a source for each developer.
   `make check-model-selection` fails when a `base_model` has no entry, an entry has no `base_model`, or variants of one `base_model` disagree on `family` (the prompt `family` list below, not the provenance `family`; the `completion_text` and `completion_fim` tags are ignored, and identifiers in `_FAMILY_CHECK_EXEMPT_IDENTIFIERS` in `model_selection_config.py` are skipped as known catalog drift to fix).
 - `description`: **Required** for GitLab UI-selectable models. A brief description of the model (up to 90 characters) used for display in the UI e.g "Fast, cost-effective responses". When adding descriptions, tag `@badesoji` (BJ Adesoji) for a vendor approval on the copy.
 - `cost_indicator`: **Required** for GitLab UI-selectable models. A visual cost indicator for the model, used for display in the UI (i.e `$`, `$$`, `$$$`, `$$$$`). See [Determining model cost indicators](#determining-model-cost-indicators).
@@ -199,7 +199,7 @@ models:
 ### Models without origin fields
 
 The model boundary reads a model's origin from the catalog: its `provider`, its `base_model`, and the
-`model_provenance.yml` entry of that `base_model`, which supplies the model's `family`.
+`model_provenance.yml` entry of that `base_model`, which supplies the model's `family` and `developer_country`.
 `make check-model-selection` enforces these for `models.yml`. It doesn't check a model release that an operator injects
 with `AIGW_MODEL_SELECTION__MODEL_RELEASES`, and it doesn't require a `base_model` for an entry that has no `provider`.
 An entry like that can reach a running gateway with some of the origin fields missing.
@@ -207,7 +207,7 @@ An entry like that can reach a running gateway with some of the origin fields mi
 The gateway handles a missing field as follows. None of this applies to a request with no boundary, which runs as it
 did before.
 
-- `GET /v1/models/definitions` returns `base_model` and `family` as `null` for the entry. It also returns
+- `GET /v1/models/definitions` returns `base_model`, `family` and `provenance` as `null` for the entry. It also returns
   them as `null` when the entry has a `base_model` that no `model_provenance.yml` entry matches.
 - A level that blocks model families refuses the entry. The refusal says GitLab doesn't know which family the model
   belongs to.
@@ -222,7 +222,8 @@ did before.
   When custom models aren't enabled, the request runs on the GitLab-managed keys and the origin rules apply to the entry.
 
 To make an entry checkable, set `provider`, set `base_model` to the model that its variants share, and add that
-`base_model` to `ai_gateway/model_selection/model_provenance.yml` with its `family`.
+`base_model` to `ai_gateway/model_selection/model_provenance.yml` with `developer`, `developer_country` and `family`.
+A `developer_country` also needs a name in `DEVELOPER_COUNTRY_NAMES` in `model_selection_config.py`.
 
 ### Thinking configuration for Claude models
 
@@ -433,6 +434,10 @@ With storage `env`, AI Gateway and the Duo Workflow Service load the catalog at 
 `ModelSelectionConfig.validate()` on it, with the environment overrides applied, before they take traffic. If the
 catalog cannot be read or is invalid, the process does not start: the deployment stops and the previous revision
 keeps serving. With storage `file`, the catalog still loads on first use, and this repository's CI checks it.
+
+`model_provenance.yml`, each base model's developer, country and family, ships in the image and isn't part of a
+single-file catalog. A served catalog whose base models differ from the image's has no origin data for them, so it
+fails validation, and with storage `env` the process doesn't start.
 
 The metric `model_catalog_version_info{storage, version}` is `1` for the catalog version in use. With storage
 `env`, the version is the release tag, so a dashboard shows which release each service runs.
@@ -796,6 +801,10 @@ There's an [open issue](https://gitlab.com/gitlab-org/gitlab/-/work_items/587907
 The model boundary limits which models a request can run, by where the model runs, family, model, developer country
 and provider. GitLab Rails writes the boundary into the token of each request, or into the `x-gitlab-model-boundary`
 header beside a CustomersDot token. A request with no boundary runs as it did before.
+
+A country exclusion reads each model's `developer_country` from `model_provenance.yml`. A gateway older than the
+release that records the countries serves none, so there a country exclusion blocks every model. That includes a
+self-hosted gateway that runs an older version than its GitLab instance.
 
 The AI Gateway and the Duo Workflow Service each confirm the boundary they applied:
 

@@ -1,167 +1,290 @@
 # One entry per base_model in models.yml; `make check-model-selection` fails if a base_model has no entry here
 # or an entry here has no base_model. See docs/model_selection.md.
 #
+# developer / developer_country: the company that develops and releases the model, and the country where that
+# company is headquartered, which is what a refusal means by "developers based in". Other offices and hosting
+# location don't count (the provider on each models.yml entry covers hosting). developer_country is ISO 3166-1
+# alpha-2, upper case, and quoted: YAML reads an unquoted NO (Norway) as false.
 # family: the lab's model line as shown to users, for example Claude, GPT or Gemini. Unrelated to the
 # prompt-routing `family` list in models.yml.
+#
+# Sources, one per developer: the company's own page for where it is headquartered.
+#   Alibaba Cloud (CN): https://www.alibabacloud.com/about
+#   Amazon (US): https://www.aboutamazon.com/about-us
+#   Anthropic (US): https://www.anthropic.com/company
+#   Google (US): https://about.google/
+#   MiniMax (CN): https://www.minimax.io/
+#   Mistral AI (FR): https://mistral.ai/about
+#   Moonshot AI (CN): https://www.moonshot.ai/
+#   OpenAI (US): https://openai.com/about/
+#   Zhipu AI (CN): https://www.zhipuai.cn/
 
 amazon_ergo_1_0:
+  developer: "Amazon"
+  developer_country: "US"
   family: "Ergo"
 
 claude_fable_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_fable_5_1:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_fable_5_2:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_haiku_4_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_haiku_5_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_mythos_5_1:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_mythos_5_2:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_opus_4_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_opus_4_6:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_opus_4_7:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_opus_4_8:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_opus_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_opus_5_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_opus_5_6:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_sonnet_4_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_sonnet_4_6:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_sonnet_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_sonnet_5_5:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 claude_sonnet_5_6:
+  developer: "Anthropic"
+  developer_country: "US"
   family: "Claude"
 
 codestral_2501:
+  developer: "Mistral AI"
+  developer_country: "FR"
   family: "Codestral"
 
 codestral_2508:
+  developer: "Mistral AI"
+  developer_country: "FR"
   family: "Codestral"
 
 gemini_3_1_pro_preview:
+  developer: "Google"
+  developer_country: "US"
   family: "Gemini"
 
 gemini_3_5_flash:
+  developer: "Google"
+  developer_country: "US"
   family: "Gemini"
 
 gemini_3_7_flash:
+  developer: "Google"
+  developer_country: "US"
   family: "Gemini"
 
 gemini_3_8_flash:
+  developer: "Google"
+  developer_country: "US"
   family: "Gemini"
 
 gemini_4_argon:
+  developer: "Google"
+  developer_country: "US"
   family: "Gemini"
 
 gemini_4_carbon:
+  developer: "Google"
+  developer_country: "US"
   family: "Gemini"
 
 gemini_4_hydrogen:
+  developer: "Google"
+  developer_country: "US"
   family: "Gemini"
 
 gemini_4_neon:
+  developer: "Google"
+  developer_country: "US"
   family: "Gemini"
 
 glm_5_3:
+  developer: "Zhipu AI"
+  developer_country: "CN"
   family: "GLM"
 
 gpt_5:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_2:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_3_codex:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_4:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_4_mini:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_4_nano:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_5:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_6_luna:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_6_sol:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_5_6_terra:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_6_1_sol:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_6_1_terra:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_6_2_astra:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_6_2_sol:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_6_3_astra:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_6_astra:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_6_luna:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 gpt_6_sol:
+  developer: "OpenAI"
+  developer_country: "US"
   family: "GPT"
 
 kimi_k3:
+  developer: "Moonshot AI"
+  developer_country: "CN"
   family: "Kimi"
 
 kimi_k3_1_pro:
+  developer: "Moonshot AI"
+  developer_country: "CN"
   family: "Kimi"
 
 minimax_m3:
+  developer: "MiniMax"
+  developer_country: "CN"
   family: "Minimax"
 
 qwen_3_8_27b:
+  developer: "Alibaba Cloud"
+  developer_country: "CN"
   family: "Qwen"
 
 text_embedding_005:
+  developer: "Google"
+  developer_country: "US"
   family: "Text Embedding"

@@ -73,12 +73,18 @@ class _ResponseBodyCache:
 _response_bodies = _ResponseBodyCache()
 
 
+class _Provenance(BaseModel):
+    developer: str
+    developer_country: str
+
+
 class _GetModelResponseModel(BaseModel):
     name: str
     identifier: str
     provider: str | None = None
     base_model: str | None = None
     family: str | None = None
+    provenance: _Provenance | None = None
     deprecation: DeprecationInfo | None = None
     description: str | None = None
     cost_indicator: str | None = None
@@ -97,6 +103,10 @@ def _origin_fields(
     return {
         "base_model": definition.base_model,
         "family": provenance.family,
+        "provenance": _Provenance(
+            developer=provenance.developer,
+            developer_country=provenance.developer_country,
+        ),
     }
 
 

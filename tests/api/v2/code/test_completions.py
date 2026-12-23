@@ -6,6 +6,18 @@ from gitlab_cloud_connector import CloudConnectorUser, UserClaims
 
 from ai.apps.aigw.server import setup_custom_exception_handlers
 from ai_gateway.api.v2 import api_router
+from ai_gateway.model_selection import ModelSelectionConfig
+
+COMPLETIONS_CLAIM = {
+    "v": 1,
+    "gitlab_hosted_models_allowed": True,
+    "self_hosted_models_allowed": True,
+    "levels": [
+        {"set_by": "instance", "policy_version": 12, "countries": ["CN"]},
+        {"set_by": "acme", "policy_version": 4},
+    ],
+}
+
 
 COMPLETIONS_HEADERS = (
     "x-gitlab-model",
@@ -36,9 +48,10 @@ def _completions_complete(mock_client: TestClient):
 
 
 class TestCodeCompletionsServedHeaders:
-    """``/v2/code/completions`` through the app and the real route, under mocked model responses.
+    """``/v2/code/completions`` says what ran, through the app and the real route, under mocked model responses.
 
-    A request without a model boundary gets none of the headers that say what ran.
+    The GitLab default branch builds a Prompt, which records the catalog entry that runs. The authentication middleware
+    writes the three headers from that record when the response starts.
     """
 
     @pytest.fixture(name="fast_api_router", scope="class")
@@ -50,8 +63,12 @@ class TestCodeCompletionsServedHeaders:
         setup_custom_exception_handlers(test_client.app)
         return test_client
 
+    @pytest.fixture(name="claims_extra")
+    def claims_extra_fixture(self):
+        return {"gitlab_model_boundary": COMPLETIONS_CLAIM}
+
     @pytest.fixture(name="auth_user")
-    def auth_user_fixture(self):
+    def auth_user_fixture(self, claims_extra):
         return CloudConnectorUser(
             authenticated=True,
             claims=UserClaims(
@@ -59,7 +76,7 @@ class TestCodeCompletionsServedHeaders:
                 subject="1234",
                 gitlab_realm="self-managed",
                 issuer="issuer",
-                extra={},
+                extra=claims_extra,
             ),
         )
 
@@ -76,6 +93,21 @@ class TestCodeCompletionsServedHeaders:
 
     @pytest.mark.usefixtures("mock_track_internal_event")
     class TestCodeCompletionsSaysWhatRan:
+        def test_the_gitlab_default_names_its_catalog_entry(self, mock_client):
+            response = _completions_complete(mock_client)
+
+            assert response.status_code == 200, response.text
+            served = response.headers["x-gitlab-model"]
+            config = ModelSelectionConfig.instance()
+            assert served in config.get_llm_definitions()
+            assert (
+                response.headers["x-gitlab-model-provider"]
+                == config.get_model(served).provider
+            )
+            assert response.headers["x-gitlab-policy-version"] == "12,4"
+            assert response.json()["model"]["name"] == served
+
+        @pytest.mark.parametrize("claims_extra", [{}])
         def test_no_boundary_gets_none_of_the_headers(self, mock_client):
             response = _completions_complete(mock_client)
 

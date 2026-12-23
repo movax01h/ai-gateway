@@ -247,7 +247,7 @@ def _provenance_rule(
 ) -> Optional[ModelBoundaryRefusal]:
     if not (level := _any_holding(boundary, "countries")):
         return None
-    if provenance is None or provenance.developer_country is None:
+    if provenance is None:
         return _refusal(
             RULE_PROVENANCE,
             level,
