@@ -12,6 +12,7 @@ from lib.flow_enablement import (
     enabled_gated_flows,
     is_flow_enabled,
     is_gitlab_com_signed,
+    listed_open_flow_allowed,
     refused_while_not_enforced,
 )
 
@@ -22,6 +23,14 @@ ENV = "DUO_WORKFLOW_AUTH__ENABLED_FLOW_INSTANCE_UIDS"
 ENFORCE_ENV = "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT"
 OPEN_ENV = "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS"
 SERVICE = "gitlab-duo-workflow-service"
+GATED = "gated_flow"
+LISTED = "bl_security"
+
+
+@pytest.fixture(autouse=True)
+def _gated_flow():
+    with patch("lib.flow_enablement.GATED_FLOWS", frozenset({GATED})):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -70,7 +79,7 @@ def _subject_only_user(issuer: str = "https://customers.gitlab.com"):
     )
 
 
-def _enabled(user: CloudConnectorUser, allowlist: str, flow="bl_security") -> bool:
+def _enabled(user: CloudConnectorUser, allowlist: str, flow=GATED) -> bool:
     with patch.dict(os.environ, {ENV: allowlist}):
         return is_flow_enabled(user, flow, gitlab_issuer=GITLAB)
 
@@ -87,7 +96,7 @@ def _enabled(user: CloudConnectorUser, allowlist: str, flow="bl_security") -> bo
     ],
 )
 def test_allowlisted_instance(uid, expected):
-    assert _enabled(_user(uid), json.dumps({"bl_security": [ALLOWED]})) is expected
+    assert _enabled(_user(uid), json.dumps({GATED: [ALLOWED]})) is expected
 
 
 @pytest.mark.parametrize(
@@ -97,8 +106,8 @@ def test_allowlisted_instance(uid, expected):
         "   ",
         "{not json",
         "[]",
-        '"bl_security"',
-        json.dumps({"bl_security": ALLOWED}),
+        '"gated_flow"',
+        json.dumps({GATED: ALLOWED}),
     ],
 )
 def test_empty_or_malformed_allowlist_enables_nothing(allowlist):
@@ -106,7 +115,7 @@ def test_empty_or_malformed_allowlist_enables_nothing(allowlist):
 
 
 def test_malformed_uids_are_dropped_and_logged():
-    allowlist = json.dumps({"bl_security": ["bad", 42, ALLOWED.upper()]})
+    allowlist = json.dumps({GATED: ["bad", 42, ALLOWED.upper()]})
 
     with capture_logs() as logs:
         assert _enabled(_user(ALLOWED), allowlist) is True
@@ -118,13 +127,15 @@ def test_malformed_uids_are_dropped_and_logged():
     "issuer", ["https://customers.gitlab.com", "https://customers.gitlab.com/"]
 )
 def test_customers_dot_subject_is_not_allowlisted(issuer):
-    allowlist = json.dumps({"bl_security": [ALLOWED]})
+    allowlist = json.dumps({GATED: [ALLOWED]})
 
     assert _enabled(_subject_only_user(issuer), allowlist) is False
 
 
 def test_entries_for_flows_not_gated_are_logged_without_their_uids():
-    allowlist = json.dumps({"bl_security": [ALLOWED], "bl_securty": [OTHER]})
+    allowlist = json.dumps(
+        {GATED: [ALLOWED], "bl_security": [OTHER], "bl_securty": [OTHER]}
+    )
 
     with capture_logs() as logs:
         assert _enabled(_user(ALLOWED), allowlist) is True
@@ -144,8 +155,11 @@ def test_allowlist_is_per_flow():
     assert _enabled(_user(ALLOWED), allowlist) is False
 
 
-def test_flows_not_gated_are_enabled():
-    assert _enabled(_user(), "", flow="developer") is True
+@pytest.mark.parametrize("flow", ["developer", "bl_security"])
+@pytest.mark.parametrize("enforce", ["true", ""])
+def test_flows_not_gated_are_enabled(flow, enforce):
+    with patch.dict(os.environ, {ENFORCE_ENV: enforce, OPEN_ENV: ""}):
+        assert _enabled(_user(), "", flow=flow) is True
 
 
 @pytest.mark.parametrize(
@@ -184,7 +198,7 @@ def test_gitlab_com_issuer_ignores_trailing_slash(configured, issuer):
     user = _user(issuer=issuer, realm="saas")
 
     with patch.dict(os.environ, {ENV: ""}):
-        assert is_flow_enabled(user, "bl_security", gitlab_issuer=configured) is True
+        assert is_flow_enabled(user, GATED, gitlab_issuer=configured) is True
 
 
 @pytest.mark.parametrize("enforce", ["", "false", "0"])
@@ -197,32 +211,35 @@ def test_gitlab_com_issuer_ignores_trailing_slash(configured, issuer):
 )
 def test_allowlist_not_read_without_enforcement(enforce, user, expected):
     with patch.dict(os.environ, {ENFORCE_ENV: enforce}):
-        assert _enabled(user, json.dumps({"bl_security": [ALLOWED]})) is expected
+        assert _enabled(user, json.dumps({GATED: [ALLOWED]})) is expected
 
 
 @pytest.mark.parametrize("enforce", ["true\n", " 1 ", "TRUE"])
 def test_enforcement_switch_ignores_surrounding_whitespace(enforce):
     with patch.dict(os.environ, {ENFORCE_ENV: enforce}):
-        assert _enabled(_user(ALLOWED), json.dumps({"bl_security": [ALLOWED]})) is True
+        assert _enabled(_user(ALLOWED), json.dumps({GATED: [ALLOWED]})) is True
 
 
 def test_enabled_gated_flows():
-    allowlist = json.dumps({"bl_security": [ALLOWED]})
+    allowlist = json.dumps({GATED: [ALLOWED]})
 
     with patch.dict(os.environ, {ENV: allowlist}):
         assert enabled_gated_flows(_user(ALLOWED), gitlab_issuer=GITLAB) == [
+            "bl_security",
+            GATED,
+        ]
+        assert enabled_gated_flows(_user(OTHER), gitlab_issuer=GITLAB) == [
             "bl_security"
         ]
-        assert enabled_gated_flows(_user(OTHER), gitlab_issuer=GITLAB) == []
 
 
 @pytest.mark.parametrize(
     ("open_flows", "enforce", "expected"),
     [
-        ("bl_security", "true", ["bl_security"]),
-        (" developer , bl_security ", "true", ["bl_security"]),
-        ("bl_security_extra", "true", []),
-        ("bl_security", "", []),
+        (GATED, "true", ["bl_security", GATED]),
+        (f" developer , {GATED} ", "true", ["bl_security", GATED]),
+        ("gated_flow_extra", "true", ["bl_security"]),
+        (GATED, "", ["bl_security"]),
     ],
 )
 def test_open_gated_flows_enable_every_instance(open_flows, enforce, expected):
@@ -251,16 +268,16 @@ def test_open_gated_flows_enable_every_instance(open_flows, enforce, expected):
         (None, []),
     ],
 )
-def test_open_gated_flows_require_minimum_gitlab_version(version, expected):
+def test_listed_open_flows_require_minimum_gitlab_version(version, expected):
     gitlab_version.set(version)
 
-    with patch.dict(os.environ, {OPEN_ENV: "bl_security", ENV: ""}):
+    with patch.dict(os.environ, {ENV: ""}):
         for user in (_user(OTHER), _user("")):
             assert enabled_gated_flows(user, gitlab_issuer=GITLAB) == expected
 
 
 @pytest.mark.parametrize("version", ["19.5.6", "not-a-version", None])
-def test_open_gated_flows_version_does_not_affect_allowlist(version):
+def test_listed_open_flows_version_does_not_affect_allowlist(version):
     gitlab_version.set(version)
 
     with patch.dict(
@@ -278,39 +295,150 @@ def test_open_gated_flows_below_minimum_version_fall_back_to_allowlist(version):
 
     with patch.dict(
         os.environ,
-        {OPEN_ENV: "bl_security", ENV: json.dumps({"bl_security": [ALLOWED]})},
+        {OPEN_ENV: GATED, ENV: json.dumps({GATED: [ALLOWED]})},
     ):
-        assert enabled_gated_flows(_user(ALLOWED), gitlab_issuer=GITLAB) == [
-            "bl_security"
-        ]
+        assert enabled_gated_flows(_user(ALLOWED), gitlab_issuer=GITLAB) == [GATED]
         assert enabled_gated_flows(_user(OTHER), gitlab_issuer=GITLAB) == []
 
 
 @pytest.mark.parametrize("version", ["19.5.6", None])
-def test_open_gated_flows_version_does_not_affect_gitlab_com(version):
+def test_listed_open_flows_version_does_not_affect_gitlab_com(version):
     gitlab_version.set(version)
 
-    with patch.dict(os.environ, {OPEN_ENV: "bl_security"}):
+    with patch.dict(os.environ, {OPEN_ENV: ""}):
         user = _user(issuer=GITLAB, realm="saas")
-        assert enabled_gated_flows(user, gitlab_issuer=GITLAB) == ["bl_security"]
+        assert enabled_gated_flows(user, gitlab_issuer=GITLAB) == [
+            "bl_security",
+            GATED,
+        ]
 
 
 @pytest.mark.parametrize(
     ("user", "flow", "refused"),
     [
-        pytest.param(_user(), "bl_security", True, id="own-token-off-gitlab-com"),
-        pytest.param(_user(ALLOWED), "bl_security", True, id="own-token-allowlisted"),
-        pytest.param(
-            _user(issuer=GITLAB, realm="saas"), "bl_security", False, id="gitlab-com"
-        ),
-        pytest.param(_user(issuer=SERVICE), "bl_security", False, id="minted-token"),
-        pytest.param(_user(is_debug=True), "bl_security", False, id="debug"),
+        pytest.param(_user(), GATED, True, id="own-token-off-gitlab-com"),
+        pytest.param(_user(ALLOWED), GATED, True, id="own-token-allowlisted"),
+        pytest.param(_user(issuer=GITLAB, realm="saas"), GATED, False, id="gitlab-com"),
+        pytest.param(_user(issuer=SERVICE), GATED, False, id="minted-token"),
+        pytest.param(_user(is_debug=True), GATED, False, id="debug"),
         pytest.param(_user(), "developer", False, id="not-gated"),
+        pytest.param(_user(), "bl_security", False, id="listed-open-flow"),
     ],
 )
 def test_refused_while_not_enforced(user, flow, refused):
     with patch.dict(os.environ, {ENFORCE_ENV: ""}):
         assert refused_while_not_enforced(user, flow, gitlab_issuer=GITLAB) is refused
+
+
+def _listed_open_flow_verdicts(user: CloudConnectorUser) -> tuple[bool, bool]:
+    """is_flow_enabled and (not refused_while_not_enforced) for the real LISTED_OPEN_FLOWS flow."""
+    return (
+        is_flow_enabled(user, LISTED, gitlab_issuer=GITLAB),
+        not refused_while_not_enforced(user, LISTED, gitlab_issuer=GITLAB),
+    )
+
+
+@pytest.mark.parametrize("enforce", ["true", ""])
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("19.6.0", True),
+        ("19.6", True),
+        ("19.6.0-pre-g1234abcd", True),
+        ("19.7.1", True),
+        ("19.5.6", False),
+        ("19.5.6-pre-g1234abcd", False),
+        (None, False),
+        ("", False),
+        ("not-a-version", False),
+    ],
+)
+def test_listed_open_flow_requires_minimum_version_for_self_managed(
+    enforce, version, expected
+):
+    gitlab_version.set(version)
+
+    with patch.dict(os.environ, {ENFORCE_ENV: enforce, ENV: ""}):
+        user = _user()
+        assert _listed_open_flow_verdicts(user) == (expected, expected)
+        assert listed_open_flow_allowed(user, LISTED, gitlab_issuer=GITLAB) is expected
+
+
+@pytest.mark.parametrize("version", ["19.5.6", None, "not-a-version"])
+@pytest.mark.parametrize(
+    ("enforce", "uid", "expected"),
+    [
+        ("true", ALLOWED, True),
+        ("true", OTHER, False),
+        ("true", "", False),
+        ("", ALLOWED, False),
+    ],
+)
+def test_listed_open_flow_allowlist_is_the_fallback_below_minimum_version(
+    version, enforce, uid, expected
+):
+    gitlab_version.set(version)
+    allowlist = json.dumps({LISTED: [ALLOWED]})
+
+    with patch.dict(os.environ, {ENFORCE_ENV: enforce, ENV: allowlist}):
+        assert _listed_open_flow_verdicts(_user(uid)) == (expected, expected)
+
+
+@pytest.mark.parametrize("enforce", ["true", ""])
+@pytest.mark.parametrize("version", ["19.5.6", None, "not-a-version"])
+@pytest.mark.parametrize(
+    "user",
+    [
+        pytest.param(_user(issuer=GITLAB, realm="saas"), id="gitlab-com"),
+        pytest.param(
+            _user(issuer=SERVICE, extra={"gitlab_com_verified": True}),
+            id="minted-for-gitlab-com",
+        ),
+        pytest.param(
+            _user(issuer=SERVICE, extra={"flow_config_id": LISTED}),
+            id="minted-for-the-flow",
+        ),
+        pytest.param(_user(is_debug=True), id="debug"),
+    ],
+)
+def test_listed_open_flow_exempts_gitlab_com_minted_tokens_and_debug_users(
+    enforce, version, user
+):
+    gitlab_version.set(version)
+
+    with patch.dict(os.environ, {ENFORCE_ENV: enforce, ENV: ""}):
+        assert _listed_open_flow_verdicts(user) == (True, True)
+
+
+@pytest.mark.parametrize("enforce", ["true", ""])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param(None, id="no-claim"),
+        pytest.param({"flow_config_id": "developer"}, id="claim-for-other-flow"),
+    ],
+)
+def test_listed_open_flow_minted_token_not_bound_to_the_flow_needs_the_version(
+    enforce, extra
+):
+    user = _user(issuer=SERVICE, extra=extra)
+
+    with patch.dict(os.environ, {ENFORCE_ENV: enforce, ENV: ""}):
+        gitlab_version.set(None)
+        assert _listed_open_flow_verdicts(user) == (False, False)
+
+        gitlab_version.set("19.6.0")
+        assert _listed_open_flow_verdicts(user) == (True, True)
+
+
+def test_listed_open_flow_without_claims_needs_the_minimum_version():
+    user = CloudConnectorUser(authenticated=True)
+
+    gitlab_version.set("19.5.6")
+    assert _listed_open_flow_verdicts(user) == (False, False)
+
+    gitlab_version.set("19.6.0")
+    assert _listed_open_flow_verdicts(user) == (True, True)
 
 
 @pytest.mark.parametrize(

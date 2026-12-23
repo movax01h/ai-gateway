@@ -25,14 +25,14 @@ async def enabled(
     request: Request,
     current_user: Annotated[StarletteUser, Depends(get_current_user)],
 ) -> EnabledFlowsResponse:
-    """List the gated flows enabled for the caller's own instance; other flows are always enabled."""
+    """List enabled gated flows and open flows that Rails checks before use."""
     if not current_user.can(GitLabUnitPrimitive.DUO_AGENT_PLATFORM):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Unauthorized to list enabled flows",
         )
 
-    # Only this endpoint reads the version header into the context; the open setting of is_flow_enabled needs it.
+    # Only this endpoint reads the version header into the context; gated-flow and open-flow listing need it.
     gitlab_version.set(request.headers.get(X_GITLAB_VERSION_HEADER) or None)
 
     return EnabledFlowsResponse(

@@ -9899,13 +9899,12 @@ async def test_execute_workflow_denies_restricted_model_for_instance_token(
     {
         **RESTRICTED_MODEL_ENV,
         "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": "true",
-        "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS": "bl_security",
     },
 )
-async def test_execute_workflow_open_gated_flow_keeps_restricted_models_denied(
+async def test_execute_workflow_open_flow_keeps_restricted_models_denied(
     mock_resolve_flow, mock_context
 ):
-    """An open gated flow runs on any instance of a high enough version, but not with restricted models."""
+    """Running a listed open flow does not open its restricted models."""
     gitlab_version.set("19.6.0")
     current_user.set(_instance_user(realm="self-managed", extra=BL_SECURITY_CLAIM))
 
@@ -9921,28 +9920,29 @@ async def test_execute_workflow_open_gated_flow_keeps_restricted_models_denied(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", ["19.5.6", None])
+@pytest.mark.parametrize("enforce", ["true", ""])
+@pytest.mark.parametrize("version", ["19.5.6", None, "not-a-version"])
 @patch("duo_workflow_service.server.AbstractWorkflow")
 @patch("duo_workflow_service.server.resolve_flow")
-@patch.dict(
-    os.environ,
-    {
-        **RESTRICTED_MODEL_ENV,
-        "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": "true",
-        "DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS": "bl_security",
-    },
-)
 async def test_execute_workflow_open_gated_flow_refused_below_minimum_version(
-    mock_resolve_flow, mock_workflow_class, mock_context, version
+    mock_resolve_flow, mock_workflow_class, mock_context, version, enforce
 ):
-    """An open gated flow is refused to a Self-Managed instance reporting an old or no GitLab version."""
+    """A listed open flow is refused to a Self-Managed instance reporting an old, missing or malformed GitLab
+    version."""
     gitlab_version.set(version)
     current_user.set(_instance_user(realm="self-managed"))
 
-    with pytest.raises(grpc.RpcError):
-        await _execute_registry_flow(
-            "bl_security", mock_context, mock_resolve_flow, mock_workflow_class
-        )
+    with patch.dict(
+        os.environ,
+        {
+            **RESTRICTED_MODEL_ENV,
+            "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": enforce,
+        },
+    ):
+        with pytest.raises(grpc.RpcError):
+            await _execute_registry_flow(
+                "bl_security", mock_context, mock_resolve_flow, mock_workflow_class
+            )
 
     mock_context.abort.assert_awaited_once_with(
         grpc.StatusCode.PERMISSION_DENIED,
@@ -10441,17 +10441,31 @@ async def test_execute_workflow_for_gitlab_com_unchanged_with_trusted_issuers(
 
 ALLOWED_INSTANCE_UID = "11111111-1111-4111-8111-111111111111"
 OTHER_INSTANCE_UID = "22222222-2222-4222-8222-222222222222"
+GATED_FLOW = "gated_flow"
 FLOW_ENABLEMENT_ENV = {
     "CLOUD_CONNECTOR_SERVICE_NAME": "gitlab-duo-workflow-service",
     "DUO_WORKFLOW_AUTH__OIDC_GITLAB_URL": "https://gitlab.com",
     "DUO_WORKFLOW_AUTH__OIDC_CUSTOMER_PORTAL_URL": "https://customers.gitlab.com",
     "DUO_WORKFLOW_AUTH__RESTRICTED_FLOW_INSTANCE_UIDS": "",
     "DUO_WORKFLOW_AUTH__ENABLED_FLOW_INSTANCE_UIDS": json.dumps(
-        {"bl_security": [ALLOWED_INSTANCE_UID]}
+        {
+            "bl_security": [ALLOWED_INSTANCE_UID],
+            GATED_FLOW: [ALLOWED_INSTANCE_UID],
+        }
     ),
     "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": "true",
 }
-NOT_ENABLED = "Flow 'bl_security' is not enabled for this instance"
+NOT_ENABLED = f"Flow '{GATED_FLOW}' is not enabled for this instance"
+LISTED_NOT_ENABLED = "Flow 'bl_security' is not enabled for this instance"
+
+
+@pytest.fixture(name="gated_flow")
+def gated_flow_fixture():
+    with (
+        patch("lib.flow_enablement.GATED_FLOWS", frozenset({GATED_FLOW})),
+        patch("duo_workflow_service.server.GATED_FLOWS", frozenset({GATED_FLOW})),
+    ):
+        yield
 
 
 def _customers_dot_user(
@@ -10521,14 +10535,16 @@ _REGISTRY_BL_SECURITY = {
     "flowConfigSchemaVersion": "v1",
     "flowVersion": "1.0.0",
 }
+_REGISTRY_GATED_FLOW = {**_REGISTRY_BL_SECURITY, "flowConfigId": GATED_FLOW}
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("gated_flow")
 @pytest.mark.parametrize(
     "start_fields",
     [
-        pytest.param(_REGISTRY_BL_SECURITY, id="flow-config-id"),
-        pytest.param({"workflowDefinition": "bl_security/v1"}, id="legacy"),
+        pytest.param(_REGISTRY_GATED_FLOW, id="flow-config-id"),
+        pytest.param({"workflowDefinition": f"{GATED_FLOW}/v1"}, id="legacy"),
     ],
 )
 @pytest.mark.parametrize(
@@ -10572,26 +10588,51 @@ async def test_execute_workflow_refuses_flow_not_enabled_for_instance(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("gated_flow")
 @pytest.mark.parametrize(
-    ("user", "start_fields"),
+    ("user", "start_fields", "version"),
     [
         pytest.param(
             _customers_dot_user(ALLOWED_INSTANCE_UID),
             _REGISTRY_BL_SECURITY,
+            None,
             id="allowlisted",
         ),
-        pytest.param(_instance_user(), _REGISTRY_BL_SECURITY, id="gitlab-com"),
         pytest.param(
-            _instance_user(), {"workflowDefinition": "bl_security/v1"}, id="legacy"
+            _customers_dot_user(ALLOWED_INSTANCE_UID),
+            _REGISTRY_BL_SECURITY,
+            "19.5.6",
+            id="allowlisted-below-minimum-version",
+        ),
+        pytest.param(
+            _customers_dot_user(ALLOWED_INSTANCE_UID),
+            _REGISTRY_GATED_FLOW,
+            None,
+            id="gated-allowlisted",
+        ),
+        pytest.param(_instance_user(), _REGISTRY_BL_SECURITY, None, id="gitlab-com"),
+        pytest.param(
+            _instance_user(),
+            {"workflowDefinition": "bl_security/v1"},
+            None,
+            id="legacy",
         ),
         pytest.param(
             _dws_token_user({"gitlab_com_verified": True}),
             _REGISTRY_BL_SECURITY,
+            None,
             id="dws-token-for-gitlab-com",
+        ),
+        pytest.param(
+            _dws_token_user({"flow_config_id": "bl_security"}),
+            _REGISTRY_BL_SECURITY,
+            None,
+            id="dws-token-bound-to-flow",
         ),
         pytest.param(
             _customers_dot_user(),
             {**_REGISTRY_BL_SECURITY, "flowConfigId": "developer"},
+            None,
             id="other-flow",
         ),
         pytest.param(
@@ -10601,6 +10642,7 @@ async def test_execute_workflow_refuses_flow_not_enabled_for_instance(
                 "flowConfigSchemaVersion": "v1",
                 "workflowDefinition": "bl_security/v1",
             },
+            None,
             id="inline-flow",
         ),
     ],
@@ -10608,8 +10650,10 @@ async def test_execute_workflow_refuses_flow_not_enabled_for_instance(
 @patch("duo_workflow_service.server.resolve_flow")
 @patch.dict(os.environ, FLOW_ENABLEMENT_ENV)
 async def test_execute_workflow_runs_enabled_flows(
-    mock_resolve_flow, mock_context, user, start_fields
+    mock_resolve_flow, mock_context, user, start_fields, version
 ):
+    # Without a reported version, bl_security rows run on the allowlist, GitLab.com or a token bound to the flow.
+    gitlab_version.set(version)
     current_user.set(user)
 
     await _start(mock_context, mock_resolve_flow, **start_fields)
@@ -10619,6 +10663,7 @@ async def test_execute_workflow_runs_enabled_flows(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("gated_flow")
 @pytest.mark.parametrize(
     "caller",
     [
@@ -10639,7 +10684,7 @@ async def test_generate_token_refuses_flow_not_enabled_for_instance(
 
     with pytest.raises(grpc.RpcError):
         await DuoWorkflowService().GenerateToken(
-            contract_pb2.GenerateTokenRequest(flow_config_id="bl_security"),
+            contract_pb2.GenerateTokenRequest(flow_config_id=GATED_FLOW),
             mock_context,
         )
 
@@ -10657,6 +10702,7 @@ async def test_generate_token_refuses_flow_not_enabled_for_instance(
         pytest.param(
             _customers_dot_user(ALLOWED_INSTANCE_UID), False, id="allowlisted"
         ),
+        pytest.param(_customers_dot_user(), False, id="self-managed-minimum-version"),
     ],
 )
 @patch("duo_workflow_service.server.resolve_flow")
@@ -10665,8 +10711,9 @@ async def test_generate_token_refuses_flow_not_enabled_for_instance(
 async def test_flow_enablement_through_minted_token(
     mock_token_authority, mock_resolve_flow, mock_context, caller, gitlab_com
 ):
-    """The minted token carries what ExecuteWorkflow needs, with no instance UID env for GitLab.com."""
+    """A caller that passes GenerateToken can run bl_security with its minted token, which carries no GitLab version."""
     mock_token_authority.return_value.encode.return_value = ("token", 0)
+    gitlab_version.set("19.6.0")
     current_user.set(caller)
     await DuoWorkflowService().GenerateToken(
         contract_pb2.GenerateTokenRequest(flow_config_id="bl_security"), mock_context
@@ -10675,7 +10722,10 @@ async def test_flow_enablement_through_minted_token(
         "extra_claims"
     ]
     assert ("gitlab_com_verified" in extra_claims) is gitlab_com
+    if not gitlab_com:
+        assert "restricted_flow_verified" not in extra_claims
 
+    gitlab_version.set(None)
     current_user.set(_dws_token_user(extra_claims))
     await _start(mock_context, mock_resolve_flow, **_REGISTRY_BL_SECURITY)
 
@@ -10686,7 +10736,7 @@ async def test_flow_enablement_through_minted_token(
 @patch("duo_workflow_service.server.resolve_flow")
 @patch("duo_workflow_service.server.TokenAuthority")
 @patch.dict(os.environ, FLOW_ENABLEMENT_ENV)
-async def test_customers_dot_subject_does_not_enable_flow_through_minted_token(
+async def test_customers_dot_subject_is_not_propagated_to_minted_token(
     mock_token_authority, mock_resolve_flow, mock_context
 ):
     mock_token_authority.return_value.encode.return_value = ("token", 0)
@@ -10699,12 +10749,13 @@ async def test_customers_dot_subject_does_not_enable_flow_through_minted_token(
     ]
     assert extra_claims["gitlab_instance_uid"] is None
 
+    gitlab_version.set(None)
     current_user.set(_dws_token_user(extra_claims))
     with pytest.raises(grpc.RpcError):
         await _start(mock_context, mock_resolve_flow, **_REGISTRY_BL_SECURITY)
 
     mock_context.abort.assert_awaited_once_with(
-        grpc.StatusCode.PERMISSION_DENIED, NOT_ENABLED
+        grpc.StatusCode.PERMISSION_DENIED, LISTED_NOT_ENABLED
     )
     mock_resolve_flow.assert_not_called()
 
@@ -10725,27 +10776,108 @@ FLOW_ENABLEMENT_OFF_ENV = {
             id="dedicated-allowlisted",
         ),
         pytest.param(_instance_user(realm="self-managed"), id="gitlab-com-signer"),
+        pytest.param(
+            _instance_user(
+                issuer="https://gitlab.example.com",
+                realm="self-managed",
+                subject=OTHER_INSTANCE_UID,
+            ),
+            id="self-managed",
+        ),
     ],
 )
 @patch("duo_workflow_service.server.TokenAuthority")
 @patch.dict(os.environ, FLOW_ENABLEMENT_OFF_ENV)
-async def test_generate_token_without_enforcement_refuses_off_gitlab_com(
+async def test_generate_token_without_enforcement_allows_bl_security_off_gitlab_com(
     mock_token_authority, mock_context, caller
 ):
     mock_context.abort = AsyncMock(side_effect=grpc.RpcError("Aborted"))
+    mock_token_authority.return_value.encode.return_value = ("token", 0)
+    gitlab_version.set("19.6.0")
     current_user.set(caller)
 
-    with pytest.raises(grpc.RpcError):
-        await DuoWorkflowService().GenerateToken(
-            contract_pb2.GenerateTokenRequest(flow_config_id="bl_security"),
-            mock_context,
-        )
+    await DuoWorkflowService().GenerateToken(
+        contract_pb2.GenerateTokenRequest(flow_config_id="bl_security"),
+        mock_context,
+    )
+
+    mock_context.abort.assert_not_called()
+    encode = mock_token_authority.return_value.encode
+    encode.assert_called_once()
+    extra_claims = encode.call_args.kwargs["extra_claims"]
+    assert extra_claims["flow_config_id"] == "bl_security"
+    assert "restricted_flow_verified" not in extra_claims
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", ["true", ""])
+@pytest.mark.parametrize("version", ["19.5.6", None, "not-a-version"])
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(_customers_dot_user(), id="self-managed"),
+        pytest.param(_customers_dot_user(realm="saas"), id="dedicated"),
+        pytest.param(_instance_user(realm="self-managed"), id="gitlab-com-signer"),
+    ],
+)
+@patch("duo_workflow_service.server.TokenAuthority")
+async def test_generate_token_refuses_bl_security_below_minimum_version(
+    mock_token_authority, mock_context, caller, version, enforce
+):
+    mock_context.abort = AsyncMock(side_effect=grpc.RpcError("Aborted"))
+    gitlab_version.set(version)
+    current_user.set(caller)
+
+    with patch.dict(
+        os.environ,
+        {**FLOW_ENABLEMENT_ENV, "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": enforce},
+    ):
+        with pytest.raises(grpc.RpcError):
+            await DuoWorkflowService().GenerateToken(
+                contract_pb2.GenerateTokenRequest(flow_config_id="bl_security"),
+                mock_context,
+            )
 
     mock_context.abort.assert_awaited_once_with(
-        grpc.StatusCode.PERMISSION_DENIED,
-        "Flow 'bl_security' is only available on GitLab.com",
+        grpc.StatusCode.PERMISSION_DENIED, LISTED_NOT_ENABLED
     )
     mock_token_authority.return_value.encode.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["19.5.6", None])
+@patch("duo_workflow_service.server.TokenAuthority")
+@patch.dict(os.environ, FLOW_ENABLEMENT_ENV)
+async def test_generate_token_allows_allowlisted_instance_below_minimum_version(
+    mock_token_authority, mock_context, version
+):
+    mock_token_authority.return_value.encode.return_value = ("token", 0)
+    gitlab_version.set(version)
+    current_user.set(_customers_dot_user(ALLOWED_INSTANCE_UID))
+
+    await DuoWorkflowService().GenerateToken(
+        contract_pb2.GenerateTokenRequest(flow_config_id="bl_security"), mock_context
+    )
+
+    mock_context.abort.assert_not_called()
+    mock_token_authority.return_value.encode.assert_called_once()
+
+
+@pytest.mark.asyncio
+@patch("duo_workflow_service.server.TokenAuthority")
+@patch.dict(os.environ, FLOW_ENABLEMENT_ENV)
+async def test_generate_token_allows_gitlab_com_below_minimum_version(
+    mock_token_authority, mock_context
+):
+    mock_token_authority.return_value.encode.return_value = ("token", 0)
+    gitlab_version.set("19.5.6")
+    current_user.set(_instance_user())
+
+    await DuoWorkflowService().GenerateToken(
+        contract_pb2.GenerateTokenRequest(flow_config_id="bl_security"), mock_context
+    )
+
+    mock_context.abort.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -10798,25 +10930,144 @@ async def test_generate_token_without_enforcement_allows_debug_user(
 @pytest.mark.parametrize(
     "caller",
     [
-        pytest.param(_customers_dot_user(), id="dedicated"),
+        pytest.param(_customers_dot_user(), id="self-managed"),
+        pytest.param(_customers_dot_user(realm="saas"), id="dedicated"),
         pytest.param(
-            _customers_dot_user(ALLOWED_INSTANCE_UID), id="dedicated-allowlisted"
+            _customers_dot_user(ALLOWED_INSTANCE_UID, realm="saas"),
+            id="dedicated-allowlisted",
+        ),
+        pytest.param(
+            _instance_user(
+                issuer="https://gitlab.example.com",
+                realm="self-managed",
+                subject=OTHER_INSTANCE_UID,
+            ),
+            id="self-managed-issuer",
         ),
     ],
 )
 @patch("duo_workflow_service.server.resolve_flow")
 @patch.dict(os.environ, FLOW_ENABLEMENT_OFF_ENV)
-async def test_execute_workflow_without_enforcement_refuses_own_token_off_gitlab_com(
+async def test_execute_workflow_without_enforcement_allows_own_token_off_gitlab_com(
     mock_resolve_flow, mock_context, caller, start_fields
 ):
+    gitlab_version.set("19.6.0")
     current_user.set(caller)
 
-    with pytest.raises(grpc.RpcError):
-        await _start(mock_context, mock_resolve_flow, **start_fields)
+    await _start(mock_context, mock_resolve_flow, **start_fields)
+
+    mock_context.abort.assert_not_called()
+    mock_resolve_flow.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", ["true", ""])
+@pytest.mark.parametrize("version", ["19.5.6", None, "not-a-version"])
+@pytest.mark.parametrize(
+    "start_fields",
+    [
+        pytest.param(_REGISTRY_BL_SECURITY, id="flow-config-id"),
+        pytest.param({"workflowDefinition": "bl_security/v1"}, id="legacy"),
+    ],
+)
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(_customers_dot_user(), id="self-managed"),
+        pytest.param(_customers_dot_user(realm="saas"), id="dedicated"),
+        pytest.param(
+            _instance_user(
+                issuer="https://gitlab.example.com",
+                realm="self-managed",
+                subject=OTHER_INSTANCE_UID,
+            ),
+            id="self-managed-issuer",
+        ),
+    ],
+)
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_refuses_own_token_below_minimum_version(
+    mock_resolve_flow, mock_context, caller, start_fields, version, enforce
+):
+    gitlab_version.set(version)
+    current_user.set(caller)
+
+    with patch.dict(
+        os.environ,
+        {**FLOW_ENABLEMENT_ENV, "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": enforce},
+    ):
+        with pytest.raises(grpc.RpcError):
+            await _start(mock_context, mock_resolve_flow, **start_fields)
 
     mock_context.abort.assert_awaited_once_with(
-        grpc.StatusCode.PERMISSION_DENIED,
-        "Flow 'bl_security' is only available on GitLab.com",
+        grpc.StatusCode.PERMISSION_DENIED, LISTED_NOT_ENABLED
+    )
+    mock_resolve_flow.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", ["true", ""])
+@pytest.mark.parametrize("version", ["19.5.6", None, "19.6.0"])
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(_instance_user(), id="gitlab-com"),
+        pytest.param(
+            _dws_token_user(
+                {
+                    "gitlab_instance_uid": OTHER_INSTANCE_UID,
+                    "flow_config_id": "bl_security",
+                }
+            ),
+            id="minted-for-this-flow",
+        ),
+    ],
+)
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_runs_gitlab_com_and_minted_tokens_at_any_version(
+    mock_resolve_flow, mock_context, caller, version, enforce
+):
+    gitlab_version.set(version)
+    current_user.set(caller)
+
+    with patch.dict(
+        os.environ,
+        {**FLOW_ENABLEMENT_ENV, "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": enforce},
+    ):
+        await _start(mock_context, mock_resolve_flow, **_REGISTRY_BL_SECURITY)
+
+    mock_context.abort.assert_not_called()
+    mock_resolve_flow.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", ["true", ""])
+@pytest.mark.parametrize(
+    "claims",
+    [
+        pytest.param({}, id="no-claim"),
+        pytest.param({"flow_config_id": "developer"}, id="claim-for-other-flow"),
+    ],
+)
+@patch("duo_workflow_service.server.resolve_flow")
+async def test_execute_workflow_refuses_minted_token_not_bound_to_the_flow(
+    mock_resolve_flow, mock_context, claims, enforce
+):
+    """A token minted for a version-less, non-allowlisted caller cannot run bl_security unless bound to it."""
+    gitlab_version.set(None)
+    current_user.set(
+        _dws_token_user({"gitlab_instance_uid": OTHER_INSTANCE_UID, **claims})
+    )
+
+    with patch.dict(
+        os.environ,
+        {**FLOW_ENABLEMENT_ENV, "DUO_WORKFLOW_AUTH__ENFORCE_FLOW_ENABLEMENT": enforce},
+    ):
+        with pytest.raises(grpc.RpcError):
+            await _start(mock_context, mock_resolve_flow, **_REGISTRY_BL_SECURITY)
+
+    mock_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.PERMISSION_DENIED, LISTED_NOT_ENABLED
     )
     mock_resolve_flow.assert_not_called()
 
@@ -10825,10 +11076,32 @@ async def test_execute_workflow_without_enforcement_refuses_own_token_off_gitlab
 @pytest.mark.parametrize(
     "caller",
     [
+        pytest.param(_customers_dot_user(), id="self-managed"),
+        pytest.param(_customers_dot_user(realm="saas"), id="dedicated"),
+    ],
+)
+@patch("duo_workflow_service.server.resolve_flow")
+@patch.dict(os.environ, FLOW_ENABLEMENT_ENV)
+async def test_execute_workflow_runs_own_token_at_minimum_version(
+    mock_resolve_flow, mock_context, caller
+):
+    gitlab_version.set("19.6.0")
+    current_user.set(caller)
+
+    await _start(mock_context, mock_resolve_flow, **_REGISTRY_BL_SECURITY)
+
+    mock_context.abort.assert_not_called()
+    mock_resolve_flow.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller",
+    [
         pytest.param(_instance_user(), id="gitlab-com"),
         pytest.param(
-            _dws_token_user({"gitlab_instance_uid": OTHER_INSTANCE_UID}),
-            id="dws-minted-without-claim",
+            _dws_token_user({"flow_config_id": "bl_security"}),
+            id="dws-minted-for-this-flow",
         ),
     ],
 )
