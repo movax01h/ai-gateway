@@ -102,8 +102,11 @@ components:
       - "list_commits"
       - "get_commit_diff"
       # The diffs are not in the context: the reviewer reads them in batches. The tool also holds the review back
-      # until every changed file's diff was fetched.
-      - "get_review_file_diff"
+      # until every changed file's diff was fetched. The options override what the reviewer passes: its reads are
+      # counted under this merge request's project, and the coverage report stays with the check_coverage step.
+      - get_review_file_diff:
+          project_id: "context:project_id"
+          coverage_report: false
       # Cross-repo reach: the checkout is this project only, and this covers what isn't.
       - "gitlab_api_get"
     ui_log_events:
@@ -111,16 +114,22 @@ components:
       - "on_tool_execution_failed"
       - "on_agent_final_answer"
 
-  # Step 4: Detect in code whether the review context was truncated. No UI log,
-  # so the large context stays out of the chat log; only the small result
-  # reaches publish_review.
-  - name: "check_truncation"
+  # Step 4: Ask the diff tool which changed files the reviewer did not read, so publish_review can name them.
+  # This flow's context holds no diffs to truncate, so this stands in for 1.0.0's check_truncation step.
+  - name: "check_coverage"
     type: DeterministicStepComponent
-    tool_name: "detect_review_context_truncation"
+    tool_name: "get_review_file_diff"
     inputs:
-      - from: "context:fetch_mr_data.tool_responses"
-        as: "review_context"
-        optional: true
+      - from: "context:project_id"
+        as: "project_id"
+      - from: "context:inputs.agent_platform_resource_context.merge_request_id"
+        as: "merge_request_iid"
+      - from: "true"
+        as: "coverage_report"
+        literal: true
+      # A reconnect starts the tool with empty counts: the reviewer's conversation still shows what it fetched.
+      - from: "conversation_history:review"
+        as: "review_history"
 
   # Step 5: Apply the confidence gate in code, so the summary step never sees a
   # finding that will not be posted (ai-assist#3606).
@@ -180,8 +189,8 @@ components:
       - from: *min_confidence
         as: "min_confidence"
         literal: true
-      - from: "context:check_truncation.tool_responses"
-        as: "review_truncation"
+      - from: "context:check_coverage.tool_responses"
+        as: "review_coverage"
         optional: true
     ui_log_events:
       - "on_tool_execution_success"
@@ -201,8 +210,8 @@ routers:
   - from: "fetch_existing_discussions"
     to: "review"
   - from: "review"
-    to: "check_truncation"
-  - from: "check_truncation"
+    to: "check_coverage"
+  - from: "check_coverage"
     to: "gate_findings"
   - from: "gate_findings"
     to: "summarize"

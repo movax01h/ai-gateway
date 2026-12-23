@@ -8,6 +8,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from ai.features.review.code_review.components.post_duo_code_review_findings import (
     PostDuoCodeReviewFindings,
     PostDuoCodeReviewFindingsInput,
+    coverage_notice,
     truncation_notice,
 )
 from duo_workflow_service.agent_platform.v1.components.deterministic_step.validation import (
@@ -653,3 +654,48 @@ class TestCheckoutSurface:
             )
             is tool
         )
+
+
+_PARTIAL = {
+    "partial": True,
+    "total_files": 40,
+    "unread_count": 3,
+    "unread_files": ["app/a.rb", "lib/odd`name.rb"],
+    "stop_reason": "objection_limit",
+}
+
+
+@pytest.mark.asyncio
+async def test_post_duo_code_review_findings_opens_a_partial_review_with_the_unread_files(
+    gitlab_client_mock, metadata
+):
+    gitlab_client_mock.apost = AsyncMock(return_value=success_response())
+    tool = PostDuoCodeReviewFindings(metadata=metadata)
+
+    await tool.ainvoke(
+        {
+            "project_id": 123,
+            "merge_request_iid": 45,
+            "findings": [FINDING],
+            "summary": "- Well tested",
+            "review_coverage": _PARTIAL,
+        }
+    )
+
+    _, review = posted_review(gitlab_client_mock)
+    assert review["summary"] == (
+        "**This review did not cover 3 of the 40 changed files. Ask another reviewer to review them:**\n\n"
+        "- `app/a.rb`\n"
+        "- `` lib/odd`name.rb ``\n"
+        "- and 1 more\n\n"
+        "- Well tested"
+    )
+
+
+@pytest.mark.parametrize(
+    "review_coverage",
+    [None, {"partial": False, "total_files": 4, "unread_files": []}, "partial"],
+    ids=["unknown", "complete", "not_a_dict"],
+)
+def test_coverage_notice_is_absent_unless_files_were_left_unread(review_coverage):
+    assert coverage_notice(review_coverage) is None
