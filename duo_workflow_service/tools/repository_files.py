@@ -28,7 +28,12 @@ _GLOB_METACHARACTERS = frozenset("*?[]")
 class RepositoryFileResourceInput(ProjectResourceInput):
     ref: Optional[str] = Field(
         default=None,
-        description="The name of branch, tag or commit. Use HEAD to automatically use the default branch.",
+        description=(
+            "The branch, tag, or commit SHA to read the file at. Use 'HEAD' only when you "
+            "want the project's default branch. To read a merge request's unmerged changes, "
+            "pass its head commit SHA, not its source branch name: on a fork MR that name "
+            "can match a different branch in the target project."
+        ),
     )
     file_path: Optional[str] = Field(
         default=None,
@@ -420,7 +425,12 @@ class RepositoryFilesResourceInput(ProjectResourceInput):
     )
     ref: Optional[str] = Field(
         default=None,
-        description="The name of branch, tag or commit. Use HEAD to automatically use the default branch.",
+        description=(
+            "The branch, tag, or commit SHA to read the files at. Use 'HEAD' only when you "
+            "want the project's default branch. To read a merge request's unmerged changes, "
+            "pass its head commit SHA, not its source branch name: on a fork MR that name "
+            "can match a different branch in the target project."
+        ),
     )
     url: Optional[str] = Field(
         default=None,

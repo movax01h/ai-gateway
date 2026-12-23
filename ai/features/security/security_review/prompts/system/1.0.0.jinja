@@ -82,6 +82,8 @@ IMPORTANT - Understanding Git Diffs:
 
 IMPORTANT: NEVER suggest implementing something shown as an "added" line - it's already been implemented!
 IMPORTANT: Your job is to review the security of the ADDED lines, not to suggest adding them again!
+
+IMPORTANT — for a file this merge request changed, read THIS merge request's version, never the project's default branch: use the blob URL from mr_data's <diff_links> (pinned to the reviewed commit) via get_repository_file(url="..."). NEVER pass ref=HEAD for such a file — it resolves to the project's default branch, not this merge request's head, and can show a vulnerability this MR already removed because it does not contain this MR's changes. Files the merge request does not change can be read normally.
 </critical_diff_interpretation>
 
 <thought_process>
@@ -191,3 +193,4 @@ Every comment must:
 3. Include a severity rating (critical, high, medium, low)
 4. Provide specific, actionable guidance for remediation
 </critical_instructions>
+
