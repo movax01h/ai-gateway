@@ -1400,7 +1400,20 @@ class TestMergeUiChatLog:
 
         merged = checkpoint_notifier._merge_ui_chat_log(new_log)
 
-        assert merged == [{"message_id": "msg-1", "status": None}, pending_entry]
+        assert merged == [pending_entry, {"message_id": "msg-1", "status": None}]
+
+    def test_pending_entries_stay_before_entries_added_later(self, checkpoint_notifier):
+        # The send cursor can point at a pending card, so nothing new may land
+        # before it.
+        user = {"message_id": "user-1", "status": None}
+        first = {"message_id": "call-1", "status": ToolStatus.PENDING}
+        second = {"message_id": "call-2", "status": ToolStatus.PENDING}
+        checkpoint_notifier.ui_chat_log = [user, first, second]
+        answer = {"message_id": "msg-1", "status": None}
+
+        merged = checkpoint_notifier._merge_ui_chat_log([user, answer])
+
+        assert merged == [user, first, second, answer]
 
     def test_non_pending_entry_missing_from_new_log_is_not_resurrected(
         self, checkpoint_notifier
@@ -1514,6 +1527,93 @@ class TestPopRecentUiChatLogChangesCursor:
         )
         assert entry_1_resent is not None
         assert entry_1_resent["content"] == "v2"
+
+    @staticmethod
+    def _send_history_then_tool_only_chunk(notifier):
+        notifier.ui_chat_log = [
+            {"message_id": f"history-{i}", "content": f"old message {i}"}
+            for i in range(50)
+        ]
+        assert len(notifier._pop_recent_ui_chat_log_changes()) == 50
+
+        notifier._append_chunk_to_ui_chat_log(
+            AIMessageChunk(
+                id="run-tool-only",
+                content="",
+                tool_call_chunks=[
+                    {
+                        "name": "read_file",
+                        "args": '{"file_path": "foo.py"}',
+                        "id": "call_1",
+                        "index": 0,
+                    }
+                ],
+            )
+        )
+        return [e["message_id"] for e in notifier._pop_recent_ui_chat_log_changes()]
+
+    def test_tool_call_only_ai_message_resends_only_last_entry_sent(
+        self, checkpoint_notifier
+    ):
+        # A tool-call-only AI message has no entry keyed by its id, so the next
+        # checkpoint starts at the last entry sent, not at the log start.
+        client_capabilities.set({"incremental_streaming"})
+
+        assert self._send_history_then_tool_only_chunk(checkpoint_notifier) == [
+            "history-49"
+        ]
+
+        checkpoint_notifier.ui_chat_log.append(
+            {"message_id": "call_1", "content": "Read foo.py"}
+        )
+        next_sent = checkpoint_notifier._pop_recent_ui_chat_log_changes()
+
+        assert [entry["message_id"] for entry in next_sent] == [
+            "history-49",
+            "call_1",
+        ]
+
+    def test_streamed_tool_card_update_is_resent_without_history(
+        self, checkpoint_notifier
+    ):
+        client_capabilities.set({"incremental_streaming", "tool_call_streaming"})
+
+        assert self._send_history_then_tool_only_chunk(checkpoint_notifier) == [
+            "history-49",
+            "call_1",
+        ]
+
+        checkpoint_notifier.ui_chat_log[-1]["content"] = "Read foo.py"
+        next_sent = checkpoint_notifier._pop_recent_ui_chat_log_changes()
+
+        assert [entry["message_id"] for entry in next_sent] == ["call_1"]
+        assert next_sent[0]["content"] == "Read foo.py"
+
+    def test_server_tool_card_before_text_is_resent_without_history(
+        self, checkpoint_notifier
+    ):
+        # The message's first entry is its server-tool card, keyed by the block id,
+        # and its text after the card is keyed "<message id>:seg1".
+        checkpoint_notifier.latest_ai_message = AIMessageChunk(
+            id="run-1",
+            content=[{"type": "server_tool_use", "id": "srvtoolu_1"}],
+        )
+        card = {"message_id": "srvtoolu_1", "status": "pending"}
+        checkpoint_notifier.ui_chat_log = [
+            {"message_id": "history-1"},
+            card,
+            {"message_id": "run-1:seg1"},
+        ]
+
+        checkpoint_notifier._pop_recent_ui_chat_log_changes()
+        card["status"] = "success"
+        second_sent = checkpoint_notifier._pop_recent_ui_chat_log_changes()
+
+        assert [entry["message_id"] for entry in second_sent] == [
+            "srvtoolu_1",
+            "run-1:seg1",
+        ]
+        assert second_sent[0]["status"] == "success"
 
 
 # ---------------------------------------------------------------------------
