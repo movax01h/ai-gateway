@@ -8,7 +8,9 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
+from functools import cache
 from textwrap import dedent
 from typing import Any, ClassVar, List, Optional, Type
 
@@ -383,24 +385,14 @@ def _counter_of(signature: Any) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def _hashed_k(
-    entry: dict, file: str, fn: str, cwe: str, taken: frozenset | set = frozenset()
-) -> Optional[int]:
-    """The counter whose signature hashes to the entry's ``signature_sha``, or ``None``; a counter already pinned to
-    another finding in ``taken`` is skipped, so two findings never share one signature.
-
-    The CWE is the finding's own, so a CWE flip never matches, as in GitLab's own identity.
-    """
-    sha = entry.get("signature_sha")
-    for k in range(_MAX_HASHED_K + 1) if sha else ():
-        if (file, fn, cwe, k) in taken:
-            continue
-        digest = hashlib.sha1(
+def _signature_counters(file: str, fn: str, cwe: str) -> dict[str, int]:
+    """Index the possible signature hashes for the finding's own file, function and CWE."""
+    return {
+        hashlib.sha1(
             _signature_of(file, fn, k, cwe).encode(), usedforsecurity=False
-        )
-        if digest.hexdigest() == sha:
-            return k
-    return None
+        ).hexdigest(): k
+        for k in range(_MAX_HASHED_K + 1)
+    }
 
 
 def _tracked_location(finding: Finding) -> Optional[tuple[str, int]]:
@@ -427,6 +419,7 @@ def _match_one(
     known: List[dict],
     used: set,
     tier: int,
+    signature_counters: Callable[[str, str, str], dict[str, int]],
 ) -> Finding:
     """Link ``f`` to the first unused known finding its tier matches, by code and never by the model's wording.
 
@@ -434,26 +427,37 @@ def _match_one(
     signature, tier 1 the excerpt alone, tier 2 the signature alone and tier 3 the signature's hash at any counter
     (tier 2 takes a hash only at the finding's own counter, so the hash search never steals a sibling's entry). Each
     names one site, so a similar finding elsewhere never matches. An entry without a function never matches by
-    excerpt. Returns ``f`` itself when nothing matches, else a copy carrying ``known_finding_id`` and
-    the private ``_known`` entry.
+    excerpt. An excerpt or plain-signature match needs the entry's file to equal the tracked file. A hash names its
+    own file, so it matches across files. Returns ``f`` itself when nothing matches, else a copy carrying
+    ``known_finding_id`` and the private ``_known`` entry.
     """
     excerpt = f.norm_excerpt
     cwe = f.cwe
+    own_k = _counter_of(signature)
 
     def same_code(k: dict) -> bool:
         return bool(
             excerpt
-            and Finding.from_dict(k).norm_excerpt == excerpt
+            and k.get("file") == file
             and k.get("function") == fn
+            and Finding.from_dict(k).norm_excerpt == excerpt
         )
 
+    def hashed_counter(k: dict) -> Optional[int]:
+        sha = k.get("signature_sha")
+        if not isinstance(sha, str) or not sha:
+            return None
+        counter = signature_counters(file, fn, cwe).get(sha)
+        # Reservations change as entries are assigned, so check them outside the cache.
+        if counter is None or (file, fn, cwe, counter) in used:
+            return None
+        return counter
+
     def same_site(k: dict, own_counter: bool = False) -> bool:
-        if signature and k.get("signature") == signature:
+        if signature and k.get("file") == file and k.get("signature") == signature:
             return True
-        counter = _hashed_k(k, file, fn, cwe, used)
-        return counter is not None and (
-            not own_counter or counter == _counter_of(signature)
-        )
+        counter = hashed_counter(k)
+        return counter is not None and (not own_counter or counter == own_k)
 
     rule = (
         lambda k: same_code(k) and same_site(k),
@@ -461,23 +465,21 @@ def _match_one(
         lambda k: same_site(k, own_counter=True),
         same_site,
     )[tier]
-    hits = [
-        k
-        for k in known
-        if id(k) not in used and k.get("id") and k.get("file") == file and rule(k)
-    ]
+    hits = [k for k in known if id(k) not in used and k.get("id") and rule(k)]
     if not hits:
         return f
-    # Prefer the entry whose counter is the finding's own, so entries listed in another order cannot swap.
+    # Prefer an entry in the tracked file, then the one whose counter is the finding's own, so entries listed in
+    # another order cannot swap.
     hit = min(
         hits,
         key=lambda k: (
+            k.get("file") != file,
             k.get("signature") != signature,
-            _hashed_k(k, file, fn, cwe, used) != _counter_of(signature),
+            hashed_counter(k) != own_k,
         ),
     )
     used.add(id(hit))
-    counter = _hashed_k(hit, file, fn, cwe, used)
+    counter = hashed_counter(hit)
     pinned = hit
     if counter is not None:
         # The pinned counter comes from the matched hash, so the old one is reused; the CWE stays the finding's own,
@@ -517,10 +519,20 @@ def _match_known(
         first,
         key=lambda t: (t[0], t[1], t[2], _fingerprint_of(findings[t[3]]), t[3]),
     )
+    signature_counters = cache(_signature_counters)
     for tier in (0, 1, 2, 3):
         for file, fn, _, i in by_site:
             if not _is_known(out[i]):
-                out[i] = _match_one(out[i], file, fn, provisional[i], known, used, tier)
+                out[i] = _match_one(
+                    out[i],
+                    file,
+                    fn,
+                    provisional[i],
+                    known,
+                    used,
+                    tier,
+                    signature_counters,
+                )
     unmatched = sum(1 for k in known if k.get("signature_sha") and id(k) not in used)
     if unmatched:
         _log.info("bl_write_sast_report known_findings unmatched", count=unmatched)

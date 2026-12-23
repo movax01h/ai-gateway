@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+from unittest.mock import patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -623,3 +624,82 @@ def test_a_flow_finding_is_matched_by_its_sink_function_and_keeps_its_number():
     known = [_known("K1", "db.update(order_id)", 3, fn="refund")]
     (v,) = _report([flow], known)
     assert (v["id"], _sig(v)) == ("K1", f"{FILE}|refund[3]:639")
+
+
+DB_SOURCE = "def purge(order_id):\n    db.delete(order_id)\n"
+_SINK_SIGNATURE = "app/db.py|purge[0]:639"
+
+
+def _sink_finding():
+    finding = _finding(4, "db.delete(order_id)")
+    finding.raw["flow_sink"] = {"file": "app/db.py", "line": 2}
+    return finding
+
+
+def _cross_file(findings, known):
+    return bl._match_known(findings, {FILE: SOURCE, "app/db.py": DB_SOURCE}, known)
+
+
+def test_a_flow_sink_in_another_file_matches_the_hash_of_the_sink_site():
+    sha = hashlib.sha1(b"app/db.py|purge[0]:639").hexdigest()
+    entry = {"id": "K1", "file": FILE, "signature_sha": sha}
+    (f,) = _cross_file([_sink_finding()], [entry])
+    assert f.raw["known_finding_id"] == "K1"
+    assert f.raw["_known"]["signature"] == _SINK_SIGNATURE
+
+
+@pytest.mark.parametrize("tracked_first", [True, False])
+def test_an_entry_in_the_tracked_file_beats_a_cross_file_entry_with_the_same_hash(
+    tracked_first,
+):
+    sha = hashlib.sha1(_SINK_SIGNATURE.encode()).hexdigest()
+    tracked = {"id": "K-db", "file": "app/db.py", "signature_sha": sha}
+    cross_file = {"id": "K-orders", "file": FILE, "signature_sha": sha}
+    entries = [tracked, cross_file]
+    (f,) = _cross_file([_sink_finding()], entries if tracked_first else entries[::-1])
+    assert f.raw["known_finding_id"] == "K-db"
+
+
+def test_signature_hashes_are_computed_once_per_scope_across_matching_tiers():
+    findings = [_finding(2, "db.update(order_id)"), _finding(4, "db.delete(order_id)")]
+    known = [
+        _hashed(f"unrelated-{i}", signature_sha=_sha(0, fn=f"other_{i}"))
+        for i in range(30)
+    ]
+    known.extend([_hashed(k=5, file="app/other.py"), _hashed("K2", k=5)])
+
+    with patch.object(bl, "hashlib", wraps=hashlib) as hasher:
+        first, second = _matched(findings, known)
+
+    assert first.raw["known_finding_id"] == "K2"
+    assert first.raw["_known"]["signature"] == f"{FILE}|refund[5]:639"
+    assert "known_finding_id" not in second.raw
+    assert hasher.sha1.call_count == bl._MAX_HASHED_K + 1
+
+
+def test_a_plain_signature_of_another_file_never_matches_a_flow_sink():
+    entry = {"id": "K1", "file": "app/other.py", "signature": _SINK_SIGNATURE}
+    (f,) = _cross_file([_sink_finding()], [entry])
+    assert "known_finding_id" not in f.raw
+
+
+@pytest.mark.parametrize(
+    "file,signature,matches",
+    [
+        (FILE, _SINK_SIGNATURE, False),
+        (FILE, "app/db.py|purge[1]:639", False),
+        ("app/db.py", _SINK_SIGNATURE, True),
+        ("app/db.py", "app/db.py|purge[1]:639", True),
+    ],
+)
+def test_an_excerpt_match_requires_the_entry_in_the_sink_file(file, signature, matches):
+    entry = _known(
+        "K1",
+        "db.delete(order_id)",
+        0,
+        fn="purge",
+        file=file,
+        signature=signature,
+    )
+    (f,) = _cross_file([_sink_finding()], [entry])
+    assert ("known_finding_id" in f.raw) is matches
