@@ -691,6 +691,19 @@ configurable_unit_primitives:
       - "claude_sonnet_5_vertex"
       - "gpt_5_2"
       - "gpt_5_3_codex"
+  # The models of the Skill Analyzer flow (GitLab.com only) when GitLab Rails sends this feature setting, which is the
+  # flow's `ai_feature`: Sonnet 4.6 by default and for `large`, Haiku 4.5 for `small`. Sonnet 4.6 is the only selectable
+  # model, so a namespace can't choose another one. The tag models always come from this file, never from the client.
+  - feature_setting: "skill_analyzer"
+    unit_primitives:
+      - "duo_agent_platform"
+    default_models:
+      - identifier: "claude_sonnet_4_6_vertex"
+    models_for_tags:
+      small: claude_haiku_4_5_20251001_vertex
+      large: claude_sonnet_4_6_vertex
+    selectable_models:
+      - "claude_sonnet_4_6_vertex"
   - feature_setting: "resolve_dependency_bump"
     unit_primitives: []
     # Only native-provider models are selectable: they honor provider-native web
@@ -799,10 +812,10 @@ flows:
   secrets_fp_detection: [secret_vulnerability_fp_detection]
   security_analyst_agent: [duo_agent_platform_agentic_chat]
   security_review: [security_review]
-  skill_analyzer: [duo_agent_platform]
+  skill_analyzer: [skill_analyzer]
   # Old flow id, still sent by GitLab Rails and older instances. Remove with RENAMED_FLOW_IDS
   # (https://gitlab.com/gitlab-org/gitlab/-/work_items/649445).
-  skillguard_scan: [duo_agent_platform]
+  skillguard_scan: [skill_analyzer]
   slack_assistant: [duo_agent_platform_agentic_chat]
   software_development: [duo_agent_platform_agentic_chat]
   standard_code_review: [review_merge_request_dap_standard]
