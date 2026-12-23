@@ -208,6 +208,7 @@ class TestOnToolStart:
 
         event = collector.capture.call_args[0][0]
         assert isinstance(event, ToolInvokedEvent)
+        assert event.tool_call_id == "call-42"
         assert event.approval_source == "session_approval"
         assert event.policy_ref == {"origin": "file"}
 

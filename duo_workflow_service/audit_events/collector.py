@@ -58,6 +58,7 @@ _METADATA_AUDIT_FIELDS = frozenset(
         "response_content_truncated",
         # Tools and steps
         "tool_name",
+        "tool_call_id",
         "tools_bound",
         "approval_source",
         "policy_ref",
