@@ -123,6 +123,7 @@ class ToolInvokedEvent(AuditEvent):
     event_type: AuditEventType = AuditEventType.AI_TOOL_INVOKED
     tool_name: str
     tool_args: Optional[dict[str, Any]] = None
+    tool_call_id: Optional[str] = None
     # Source that authorized this tool call (an ApprovalSource string value).
     # Rails merges the CloudEvent `data` verbatim into
     # AuditEvents::AiAuditEvent#details, so this snake_case name is what shows up

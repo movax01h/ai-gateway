@@ -840,6 +840,22 @@ class TestMetadataRetention:
 
         assert SECRET not in json.dumps(collector._buffer[0].to_cloudevent())
 
+    def test_tool_call_id_and_approval_source_are_kept(self, mock_client):
+        collector = AuditEventCollector(client=mock_client, metadata_only=True)
+        event = ToolInvokedEvent(
+            workflow_id="wf-1",
+            tool_name="read_file",
+            tool_args={"path": SECRET},
+            tool_call_id="call-42",
+            approval_source="session_approval",
+        )
+
+        collector.capture(event)
+
+        data = collector._buffer[0].to_cloudevent()["data"]
+        assert data["tool_call_id"] == "call-42"
+        assert data["approval_source"] == "session_approval"
+
     def test_metadata_fields_are_kept(self, mock_client):
         collector = AuditEventCollector(client=mock_client, metadata_only=True)
         event = LlmResponseReceivedEvent(

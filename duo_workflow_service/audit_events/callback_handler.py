@@ -137,6 +137,7 @@ class AuditEventCallbackHandler(AsyncCallbackHandler):  # pylint: disable=too-ma
                 workflow_id=self._workflow_id,
                 tool_name=tool_name,
                 tool_args=kwargs.get("inputs"),
+                tool_call_id=tool_call_id,
                 approval_source=approval_source,
                 policy_ref=policy_ref,
             )
