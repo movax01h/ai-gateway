@@ -5847,14 +5847,14 @@ crypto = ["cryptography (>=3.4.0)"]
 
 [[package]]
 name = "pylint"
-version = "4.2.0b0"
+version = "4.2.0"
 description = "python code static checker"
 optional = false
 python-versions = ">=3.11.0"
 groups = ["lint", "test"]
 files = [
-    {file = "pylint-4.2.0b0-py3-none-any.whl", hash = "sha256:2a1c9d9776af887ffcdbb877e9744c0b83d6ebf72c66adb2065d52b75f6d33c4"},
-    {file = "pylint-4.2.0b0.tar.gz", hash = "sha256:8b8386e64dde28471d13c19f68eb8d3947b98f27043fe4979dc4293c2da52b81"},
+    {file = "pylint-4.2.0-py3-none-any.whl", hash = "sha256:a27a8965acb8192949c409a144dec02b59d33c274f9637be8aa0f01bc8a6aed5"},
+    {file = "pylint-4.2.0.tar.gz", hash = "sha256:6549f5534b6236aaa0848657a049b1a87cf95613f2bc7927aeb8301f744307d2"},
 ]
 
 [package.dependencies]
