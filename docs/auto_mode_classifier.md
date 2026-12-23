@@ -53,6 +53,15 @@ approval a backend itself would need all mean no verdict, so the user decides.
 
 If a call's arguments were cut before the review, an `allow` becomes `ask`, because the backend didn't see all of them.
 
+Some actions always go to the user: a force push, a push to `main` or `master`, deleting a remote branch,
+`git reset --hard`, `git clean`, discarding every uncommitted change, dropping a stash, rewriting history, deleting the
+home folder or a system folder, `sudo`, broad permission changes, stopping system processes, a downloaded script piped
+into a shell, writing to a device, credentials and shell or system configuration, printing a secret, an API `DELETE`,
+merging an MR, deleting a repository, publishing a package, and uploads to file sharing or webhook services. A model
+can miss one of them inside a long command, so `always_ask_reason` in `tool_approval_classifier/always_ask.py` checks
+the call's own arguments with patterns, and turns an `allow` from either backend into `ask`, with the action named on
+the card. It never changes an `ask` or a `deny`.
+
 ## Backends
 
 | Backend | How it reviews | Reason | Speed |

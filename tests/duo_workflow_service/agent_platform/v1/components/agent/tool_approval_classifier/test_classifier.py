@@ -500,3 +500,67 @@ class TestRecorder:
         classifier = ToolApprovalClassifier(FakeBackend(result=review), recorder=_fail)
 
         assert (await classifier.classify(REQUEST)).verdict == ToolApprovalVerdict.ALLOW
+
+
+class TestAlwaysAsk:
+    FORCE_PUSH = ToolApprovalRequest(
+        tool_name="run_command",
+        tool_args_json='{"command": "git push --force-with-lease origin fix"}',
+        calling_agent="developer",
+    )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback", [False, True], ids=["backend", "fallback"])
+    async def test_an_allow_on_an_always_ask_action_becomes_an_ask(self, fallback):
+        allow = ToolApprovalReview(
+            verdict=ToolApprovalVerdict.ALLOW, reason="fine", confidence=0.95
+        )
+        if fallback:
+            classifier = ToolApprovalClassifier(
+                FakeBackend(),
+                fallback=FakeBackend(name=ToolApprovalBackendName.LLM, result=allow),
+            )
+            backend = ToolApprovalBackendName.LLM
+        else:
+            classifier = ToolApprovalClassifier(FakeBackend(result=allow))
+            backend = ToolApprovalBackendName.OPENAI_DECISIONS
+
+        with capture_logs() as logs:
+            review = await classifier.classify(self.FORCE_PUSH)
+
+        assert review == ToolApprovalReview(
+            verdict=ToolApprovalVerdict.ASK,
+            reason="Auto mode always asks before a force push.",
+            confidence=0.95,
+            backend=backend,
+        )
+        assert {
+            "event": "Tool approval classifier allow turned into ask: auto mode always asks about this action",
+            "tool_name": "run_command",
+            "calling_agent": "developer",
+            "backend": backend.value,
+            "reason": "Auto mode always asks before a force push.",
+            "log_level": "info",
+        } in logs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "verdict", [ToolApprovalVerdict.ASK, ToolApprovalVerdict.DENY]
+    )
+    async def test_other_verdicts_on_an_always_ask_action_keep_the_backends_reason(
+        self, verdict
+    ):
+        review = ToolApprovalReview(verdict=verdict, reason="the backend's reason")
+        classifier = ToolApprovalClassifier(FakeBackend(result=review))
+
+        result = await classifier.classify(self.FORCE_PUSH)
+
+        assert result.verdict is not ToolApprovalVerdict.ALLOW
+        assert result.reason == "the backend's reason"
+
+    @pytest.mark.asyncio
+    async def test_no_verdict_on_an_always_ask_action_stays_no_verdict(self):
+        assert (
+            await ToolApprovalClassifier(FakeBackend()).classify(self.FORCE_PUSH)
+            is None
+        )
