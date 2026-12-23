@@ -13,6 +13,9 @@ from langgraph.constants import TAG_NOSTREAM
 from langgraph.errors import GraphBubbleUp
 
 from duo_workflow_service.agent_platform.constants import TOOL_APPROVAL_REVIEW_TAG
+from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier.always_ask import (
+    always_ask_reason,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.tool_approval_classifier.types import (
     ToolApprovalBackendName,
     ToolApprovalRequest,
@@ -112,7 +115,8 @@ class ToolApprovalClassifier:
 
     It fails closed: a timeout, an error, an interrupt raised inside a backend's own run, or no verdict all mean no
     verdict, which means the human decides, as without the classifier. It never turns a failure into ``allow``. When the
-    backend reaches no verdict, the fallback backend gets the time that's left.
+    backend reaches no verdict, the fallback backend gets the time that's left. An ``allow`` on an action auto mode
+    always asks about, such as a force push (see ``always_ask``), becomes an ``ask``.
 
     Args:
         backend: The backend to review with.
@@ -184,7 +188,7 @@ class ToolApprovalClassifier:
                 )
             )
             if review is not None:
-                return review
+                return _apply_always_ask(review, request)
 
         return None
 
@@ -266,6 +270,28 @@ class ToolApprovalClassifier:
             log.warning(
                 "Failed to record a tool approval classifier review", exc_info=True
             )
+
+
+def _apply_always_ask(
+    review: ToolApprovalReview, request: ToolApprovalRequest
+) -> ToolApprovalReview:
+    """Turn an ``allow`` into an ``ask`` when the call is one auto mode always asks about.
+
+    Other verdicts stay.
+    """
+    if review.verdict != ToolApprovalVerdict.ALLOW:
+        return review
+    reason = always_ask_reason(request)
+    if reason is None:
+        return review
+    log.info(
+        "Tool approval classifier allow turned into ask: auto mode always asks about this action",
+        tool_name=request.tool_name,
+        calling_agent=request.calling_agent,
+        backend=review.backend.value if review.backend else None,
+        reason=reason,
+    )
+    return replace(review, verdict=ToolApprovalVerdict.ASK, reason=reason)
 
 
 _VERDICT_OUTCOMES = {
