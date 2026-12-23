@@ -207,12 +207,14 @@ from lib.flow_enablement import (
     FLOW_NOT_ENABLED_MESSAGE,
     GATED_FLOWS,
     GITLAB_COM_VERIFIED_CLAIM,
+    LISTED_OPEN_FLOWS,
     SAAS_REALM,
     _canonical_uid,
     flow_enablement_enforced,
     is_flow_enabled,
     is_gitlab_com_caller,
     is_gitlab_com_signed,
+    listed_open_flow_allowed,
     refused_while_not_enforced,
 )
 from lib.internal_events import InternalEventsClient
@@ -931,9 +933,16 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
             elif refused_while_not_enforced(
                 user, flow_request.config_id, gitlab_issuer=oidc_gitlab_url()
             ):
+                # Listed open flows are not GitLab.com only: the caller lacks the
+                # minimum GitLab version or an allowlist entry.
+                message = (
+                    FLOW_NOT_ENABLED_MESSAGE
+                    if flow_request.config_id in LISTED_OPEN_FLOWS
+                    else FLOW_GITLAB_COM_ONLY_MESSAGE
+                )
                 await context.abort(
                     grpc.StatusCode.PERMISSION_DENIED,
-                    FLOW_GITLAB_COM_ONLY_MESSAGE.format(flow=flow_request.config_id),
+                    message.format(flow=flow_request.config_id),
                 )
 
         claims_extra = user.claims.extra if user.claims else None
@@ -1965,6 +1974,14 @@ class DuoWorkflowService(contract_pb2_grpc.DuoWorkflowServicer):
 
         if request.flow_config_id and flow_enablement_enforced():
             if not is_flow_enabled(
+                user, request.flow_config_id, gitlab_issuer=oidc_gitlab_url()
+            ):
+                await context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    FLOW_NOT_ENABLED_MESSAGE.format(flow=request.flow_config_id),
+                )
+        elif request.flow_config_id in LISTED_OPEN_FLOWS:
+            if not listed_open_flow_allowed(
                 user, request.flow_config_id, gitlab_issuer=oidc_gitlab_url()
             ):
                 await context.abort(

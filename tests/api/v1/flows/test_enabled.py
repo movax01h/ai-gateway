@@ -110,18 +110,20 @@ def test_enabled_flows_for_caller_instance(mock_client: TestClient, expected):
     ],
 )
 @pytest.mark.parametrize("instance_uid", [OTHER])
-def test_open_gated_flows_require_minimum_gitlab_version(
+@pytest.mark.parametrize("enforce", ["true", ""])
+def test_listed_open_flows_require_minimum_gitlab_version(
     mock_client: TestClient, version, expected
 ):
-    with patch.dict(os.environ, {"DUO_WORKFLOW_AUTH__OPEN_GATED_FLOWS": "bl_security"}):
-        response = _get(mock_client, version=version)
+    response = _get(mock_client, version=version)
 
     assert response.status_code == 200
     assert response.json() == {"enabled_flows": expected}
 
 
 @pytest.mark.parametrize("enforce", [""])
-def test_no_gated_flows_off_gitlab_com_without_enforcement(mock_client: TestClient):
+def test_listed_open_flow_ignores_allowlist_without_enforcement(
+    mock_client: TestClient,
+):
     response = _get(mock_client)
 
     assert response.status_code == 200
