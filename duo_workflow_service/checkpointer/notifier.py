@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
 from json import dumps
@@ -347,7 +348,8 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
         back to state, never the placeholder. Naively replacing the log with
         ``new_log`` would erase them until state catches up, so any PENDING
         entry missing from ``new_log`` (matched by ``message_id``) is carried
-        over.
+        over. It stays behind the entries it already followed, because the send
+        cursor can point at it.
 
         Only PENDING entries are carried over: anything else missing from
         ``new_log`` was deliberately removed by the authoritative state (e.g.
@@ -361,7 +363,20 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
             and msg.get("message_id") not in known_ids
             and msg.get("status") == ToolStatus.PENDING
         ]
-        return new_log + pending_only
+        merged = list(new_log)
+        for pending in pending_only:
+            index = self.ui_chat_log.index(pending)
+            preceding = Counter(
+                msg.get("message_id") for msg in self.ui_chat_log[:index]
+            )
+            position = 0
+            for msg in merged:
+                if not preceding[msg.get("message_id")]:
+                    break
+                preceding[msg.get("message_id")] -= 1
+                position += 1
+            merged.insert(position, pending)
+        return merged
 
     def _pop_recent_ui_chat_log_changes(self) -> list[UiChatLog]:
         """Extract UI chat log messages that need to be sent or re-rendered.
@@ -371,9 +386,9 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
         the client supports incremental streaming. For clients that don't support
         this capability, it returns the full chat log.
 
-        It tracks the last sent message ID and returns a slice of the chat log
-        starting from that message (inclusive), allowing the client to re-render
-        it if needed.
+        The slice starts at the first entry built from the latest AI message,
+        so the client can re-render entries that are still changing. When that
+        message has no entries yet, the slice starts at the last entry sent.
 
         Returns:
             list[UiChatLog]: A list of UI chat log messages that need to be sent.
@@ -399,10 +414,10 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
         else:
             ui_chat_log_diff_idx = 0
 
+        # Clients look up the last entry they received in the slice to merge it.
         self.last_sent_ui_message_id = (
-            self.latest_ai_message.id
-            if self.latest_ai_message is not None
-            else self.ui_chat_log[-1].get("message_id")
+            self._first_latest_ai_message_entry_id()
+            or self.ui_chat_log[-1].get("message_id")
         )
 
         # Apply bounding on the incremental path too: on the first send of a session
@@ -411,6 +426,36 @@ class UserInterface:  # pylint: disable=too-many-instance-attributes
         # If the server then drops the oversized message the cursor has already advanced
         # and an incremental client permanently misses those entries.
         return _bounded_ui_chat_log(self.ui_chat_log[ui_chat_log_diff_idx:])
+
+    def _first_latest_ai_message_entry_id(self) -> Optional[str]:
+        """The id of the earliest UI chat log entry built from the latest AI message, if it has any.
+
+        Its text segments are keyed by the message id, its tool cards by the tool call or server-tool block id.
+        """
+        message = self.latest_ai_message
+        if message is None or not message.id:
+            return None
+
+        ids = {message.id}
+        tool_calls = getattr(message, "tool_calls", None) or []
+        ids.update(call["id"] for call in tool_calls if call.get("id"))
+        if isinstance(message.content, list):
+            ids.update(
+                block["id"]
+                for block in message.content
+                if isinstance(block, dict) and block.get("id")
+            )
+
+        segment_prefix = f"{message.id}:"
+        return next(
+            (
+                entry_id
+                for entry in self.ui_chat_log
+                if (entry_id := entry.get("message_id"))
+                and (entry_id in ids or entry_id.startswith(segment_prefix))
+            ),
+            None,
+        )
 
     def _pop_recent_node_events(self) -> list[dict[str, str]]:
         """Node-lifecycle events to include in this checkpoint.
