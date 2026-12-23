@@ -239,21 +239,30 @@ class TestReviewerModel:
         # A copy, so a lookup that falls through to the default isn't mistaken for the `small` tag.
         return ModelMetadataByTag(default=by_tag["small"].model_copy(), by_tag=by_tag)
 
-    def test_duo_developer_pins_the_reviewer_apart_from_the_routing_tiers(self):
-        metadata = self._by_tag("duo_developer")
+    @pytest.mark.parametrize(
+        "feature_setting",
+        [
+            "duo_developer",
+            "duo_agent_platform",
+            "duo_agent_platform_agentic_chat",
+        ],
+    )
+    def test_pins_the_reviewer_apart_from_the_routing_tiers(self, feature_setting):
+        metadata = self._by_tag(feature_setting)
         reviewer = metadata.get(TOOL_APPROVAL_REVIEW_MODEL_TAGS)
 
         assert reviewer is metadata.by_tag["tool_approval_review"]
         assert reviewer.llm_definition.gitlab_identifier == "claude_haiku_5_5_vertex"
 
-    @pytest.mark.parametrize(
-        "feature_setting",
-        ["duo_agent_platform", "duo_agent_platform_agentic_chat"],
-    )
-    def test_without_the_pin_the_reviewer_runs_on_the_small_tag(self, feature_setting):
-        metadata = self._by_tag(feature_setting)
+    def test_without_the_pin_the_reviewer_runs_on_the_small_tag(self):
+        by_tag = build_model_metadata_by_tag(
+            "duo_agent_platform", fireworks_api_base_url="https://example.com"
+        )
+        del by_tag["tool_approval_review"]
+        metadata = ModelMetadataByTag(
+            default=by_tag["small"].model_copy(), by_tag=by_tag
+        )
 
-        assert "tool_approval_review" not in metadata.by_tag
         assert metadata.get(TOOL_APPROVAL_REVIEW_MODEL_TAGS) is metadata.by_tag["small"]
 
     def test_a_pooled_small_tag_always_comes_with_a_reviewer_pin(self):
