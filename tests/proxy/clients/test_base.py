@@ -890,6 +890,13 @@ class TestModelBoundary:
 
     @pytest.mark.asyncio
     class TestRules:
+        async def test_a_country_that_is_not_excluded_passes(self, call):
+            clients_use_boundary(_clients_claim({**CLIENTS_ACME, "countries": ["CN"]}))
+
+            model = await call("anthropic", "claude-sonnet-4-6")
+
+            assert model.model_name == "claude-sonnet-4-6"
+
         async def test_a_provider_block_with_another_variant_the_route_cannot_reach(
             self, call
         ):

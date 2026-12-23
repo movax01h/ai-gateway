@@ -21,6 +21,8 @@ from ai_gateway.model_selection import (
 )
 from ai_gateway.model_selection import boundary as boundary_module
 from ai_gateway.model_selection.boundary import (
+    RULE_FAMILY,
+    RULE_MODEL,
     BoundaryDefaultSwap,
     BoundaryReroute,
     allows_model,
@@ -110,99 +112,6 @@ def _fields(refusal):
 ACME = {"set_by": "acme", "policy_version": 7}
 PAYMENTS = {"set_by": "acme/platform/payments-api", "policy_version": 21}
 INSTANCE = {"set_by": "instance", "policy_version": 3}
-
-
-class TestCountryRuleWithoutOriginData:
-    @pytest.mark.parametrize(
-        "boundary", [_levels({**ACME, "countries": ["CN"]})], indirect=True
-    )
-    def test_an_excluded_developer_country_is_refused(self, config, boundary):
-        provenance = ModelProvenance(
-            developer="Example Lab", developer_country="CN", family="Claude"
-        )
-        with patch.object(config, "provenance_for", return_value=provenance):
-            refusal = _refusal(config, SONNET)
-
-        assert refusal.rule == "boundary.provenance"
-        assert "China" in refusal.message
-
-    @pytest.mark.parametrize(
-        "boundary", [_levels({**ACME, "countries": ["CN"]})], indirect=True
-    )
-    def test_a_developer_country_that_is_not_excluded_passes(self, config, boundary):
-        provenance = ModelProvenance(
-            developer="Anthropic", developer_country="US", family="Claude"
-        )
-        with patch.object(config, "provenance_for", return_value=provenance):
-            check_model(config.get_model(SONNET), SONNET)
-
-    @pytest.mark.parametrize(
-        "boundary", [_levels({**ACME, "models": [SONNET]})], indirect=True
-    )
-    def test_a_models_block_leaves_an_entry_the_catalog_does_not_know_to_the_other_rules(
-        self, config, boundary
-    ):
-        check_model(None, "not_in_the_catalog")
-
-
-@pytest.mark.parametrize(
-    "boundary",
-    [{"gitlab_hosted_models_allowed": False, "levels": [INSTANCE]}],
-    indirect=True,
-)
-def test_a_tag_model_refused_by_a_hosting_switch_keeps_the_switchs_sentence(
-    config, boundary
-):
-    definition = config.get_model("claude_haiku_4_5_20251001_vertex")
-    with pytest.raises(ModelBoundaryRefusal) as error:
-        check_model(definition, definition.gitlab_identifier)
-
-    tagged = tag_model_refusal(
-        error.value, definition, "duo_agent_platform_agentic_chat"
-    )
-
-    assert tagged.message == (
-        "This instance has turned off GitLab-hosted models. Agentic Chat uses Claude Haiku 4.5 for some of its "
-        "steps, so it can't run. Ask your administrator to turn them on."
-    )
-
-
-@pytest.mark.parametrize(
-    ("rule", "message", "expected"),
-    [
-        pytest.param(
-            "boundary.family",
-            "acme doesn't allow Kimi models. Choose a model from another family, or ask whoever manages Model "
-            "governance for acme to allow them.",
-            "acme doesn't allow Kimi models. Agentic Chat uses kimi_k3 for some of its steps, so it can't run. "
-            "Ask whoever manages Model governance for acme to allow them.",
-            id="family",
-        ),
-        pytest.param(
-            "boundary.provenance",
-            "acme doesn't allow models from developers based in China, so kimi_k3 isn't available. Choose another "
-            "model.",
-            "acme doesn't allow models from developers based in China, so kimi_k3 isn't available. Agentic Chat "
-            "uses kimi_k3 for some of its steps, so it can't run.",
-            id="provenance",
-        ),
-    ],
-)
-def test_a_tag_model_refused_by_another_rule_keeps_the_rules_sentence_and_ask(
-    rule, message, expected
-):
-    refusal = ModelBoundaryRefusal(
-        rule=rule,
-        set_by="acme",
-        policy_version=3,
-        requested_model="kimi_k3",
-        message=message,
-    )
-
-    assert (
-        tag_model_refusal(refusal, None, "duo_agent_platform_agentic_chat").message
-        == expected
-    )
 
 
 def test_no_boundary_changes_nothing(config):
@@ -475,6 +384,16 @@ def test_a_model_with_no_entry_fails_closed(boundary):
 
     assert "acme" in error.value.message
     assert "claude-3-haiku-20240307" in error.value.message
+
+
+@pytest.mark.parametrize(
+    "boundary", [_levels({**ACME, "models": [SONNET]})], indirect=True
+)
+def test_a_models_block_leaves_an_entry_the_catalog_does_not_know_to_the_other_rules(
+    config, boundary
+):
+    """A models block refuses an entry the catalog doesn't know only when the route marks it uncatalogued."""
+    check_model(None, "not_in_the_catalog")
 
 
 @pytest.fixture(name="check")
@@ -1458,6 +1377,33 @@ class TestBoundaryNote:
             assert served.gitlab_identifier != "claude_opus_5_mystery"
             assert served.provider is not None
 
+        @pytest.mark.parametrize(
+            "block",
+            [
+                pytest.param({"families": ["GPT"]}, id="family"),
+                pytest.param({"countries": ["CN"]}, id="country"),
+                pytest.param({"providers": ["Fireworks"]}, id="provider"),
+            ],
+        )
+        def test_a_fallback_never_takes_a_model_the_catalog_cannot_place(
+            self, config, block
+        ):
+            _note_boundary({**NOTE_ACME, "models": ["claude_opus_5"], **block})
+            feature = _note_feature(
+                config,
+                ["claude_opus_5"],
+                [
+                    "claude_opus_5",
+                    "claude_opus_5_mystery",
+                    "mystery_model",
+                    "claude_haiku_5_5",
+                ],
+            )
+
+            served = pick_default_model(config, feature, model_boundary_ctx.get())
+
+            assert served.gitlab_identifier == "claude_haiku_5_5"
+
     class TestFallbackSkipsModelsThatNeedPaidCredits:
         """The same list ``boundary_reroute_candidates`` gives ``PickerScope#default_target`` in gitlab: without models
         that need paid credits the namespace lacks."""
@@ -2193,3 +2139,326 @@ class TestBoundaryRerouteOrder:
 
         with pytest.raises(ModelBoundaryRefusal):
             route_named_model(config.get_model("claude_opus_5_bedrock"), ORDER_CHAT)
+
+
+LEVEL = "acme/platform"
+MODEL = "Kimi K3"
+PROVIDER = "Bedrock"
+COUNTRY = "China"
+FEATURE = "Agentic Chat"
+
+KIMI_BEDROCK = ChatLiteLLMDefinition(
+    name="Kimi K3 - Bedrock",
+    gitlab_identifier="kimi_k3_bedrock",
+    base_model="kimi_k3",
+    provider=PROVIDER,
+    max_context_tokens=1000,
+)
+
+
+def _claim(allowed=(True, True), **blocks):
+    return {
+        "v": 1,
+        "gitlab_hosted_models_allowed": allowed[0],
+        "self_hosted_models_allowed": allowed[1],
+        "levels": [{"set_by": LEVEL, "policy_version": 4, **blocks}],
+    }
+
+
+def _refused(claim, definition, requested=MODEL, **kwargs):
+    model_boundary_ctx.set(parse_model_boundary(claim))
+    with pytest.raises(ModelBoundaryRefusal) as error:
+        check_model(definition, requested, **kwargs)
+    return error.value
+
+
+def _every_rule(blocks, definition=KIMI_BEDROCK, **kwargs):
+    return lambda config: _refused(_claim(**blocks), definition, **kwargs).message
+
+
+def _tag_model(claim):
+    def render(config):
+        refusal = _refused(claim, KIMI_BEDROCK)
+        return tag_model_refusal(refusal, KIMI_BEDROCK, NOTE_CHAT).message
+
+    return render
+
+
+def _empty(config):
+    blocked = {config.get_model(i).base_model for i in NOTE_SELECTABLE}
+    feature = _note_feature(config, ["claude_opus_5"], NOTE_SELECTABLE)
+    model_boundary_ctx.set(parse_model_boundary(_claim(models=sorted(blocked))))
+    with pytest.raises(ModelBoundaryRefusal) as error:
+        pick_default_model(config, feature, model_boundary_ctx.get())
+    return error.value.message
+
+
+def _cannot_reroute(config):
+    model_boundary_ctx.set(parse_model_boundary(_claim(providers=[PROVIDER])))
+    with pytest.raises(ModelBoundaryRefusal) as error:
+        check_proxy_model(KIMI_BEDROCK, MODEL)
+    return error.value.message
+
+
+def _default_swap_note(config):
+    model_boundary_ctx.set(parse_model_boundary(_claim()))
+    model_boundary_default_swap_ctx.set(
+        BoundaryDefaultSwap(NOTE_CHAT, "claude_opus_5", "gpt_6_astra", LEVEL)
+    )
+    return boundary_note(NOTE_CHAT, config.get_model("gpt_6_astra"))
+
+
+def _reroute_note(config):
+    model_boundary_ctx.set(parse_model_boundary(_claim()))
+    model_boundary_reroute_ctx.set(
+        BoundaryReroute(
+            "claude_haiku_4_5_20251001_bedrock",
+            "claude_haiku_4_5_20251001",
+            LEVEL,
+            4,
+        )
+    )
+    return boundary_note(NOTE_CHAT, config.get_model("claude_haiku_4_5_20251001"))
+
+
+def _set_aside_note(config):
+    model_boundary_ctx.set(parse_model_boundary(_claim(models=["claude_haiku_5_5"])))
+    return boundary_note(
+        NOTE_CHAT, config.get_model("claude_sonnet_5_5_vertex"), "claude_haiku_5_5"
+    )
+
+
+def _self_hosted_note(config):
+    model_boundary_ctx.set(parse_model_boundary(_claim(allowed=(True, False))))
+    return boundary_note(
+        NOTE_CHAT, config.get_model("claude_sonnet_5_5_vertex"), SELF_HOSTED_RESERVED
+    )
+
+
+MESSAGES = [
+    pytest.param(_every_rule({"families": ["Kimi"]}), [LEVEL, "Kimi"], id="family"),
+    pytest.param(
+        _every_rule({"families": ["Kimi"]}, None),
+        [LEVEL, MODEL],
+        id="family-unknown",
+    ),
+    pytest.param(
+        _every_rule({"models": ["kimi_k3"], "reasons": {"kimi_k3": "cost"}}),
+        [LEVEL, MODEL],
+        id="model-cost",
+    ),
+    pytest.param(
+        _every_rule({"models": ["kimi_k3"], "reasons": {"kimi_k3": "no_zdr"}}),
+        [LEVEL, MODEL],
+        id="model-no-zdr",
+    ),
+    pytest.param(
+        _every_rule({"models": ["kimi_k3"]}), [LEVEL, MODEL], id="model-other"
+    ),
+    pytest.param(
+        _every_rule({"models": ["kimi_k3"]}, None, uncatalogued=True),
+        [LEVEL, MODEL],
+        id="model-uncatalogued",
+    ),
+    pytest.param(
+        _every_rule({"countries": ["CN"]}),
+        [LEVEL, MODEL, COUNTRY],
+        id="provenance",
+    ),
+    pytest.param(
+        _every_rule({"countries": ["CN"]}, None),
+        [LEVEL, MODEL],
+        id="provenance-unknown",
+    ),
+    pytest.param(
+        _every_rule({"providers": [PROVIDER]}),
+        [LEVEL, MODEL, PROVIDER],
+        id="provider",
+    ),
+    pytest.param(
+        _every_rule({"providers": [PROVIDER]}, None),
+        [LEVEL, MODEL],
+        id="provider-unknown",
+    ),
+    pytest.param(_empty, [LEVEL], id="empty"),
+    pytest.param(
+        lambda config: _refused(_claim(allowed=(False, True)), KIMI_BEDROCK).message,
+        ["GitLab-hosted"],
+        id="gitlab-hosted-off",
+    ),
+    pytest.param(
+        lambda config: (
+            _refused(_claim(allowed=(True, False)), None, self_hosted=True).message
+        ),
+        ["self-hosted"],
+        id="self-hosted-off",
+    ),
+    pytest.param(_cannot_reroute, [LEVEL, MODEL, PROVIDER], id="route-cannot-reroute"),
+    pytest.param(
+        _tag_model(_claim(models=["kimi_k3"])),
+        [LEVEL, MODEL, FEATURE],
+        id="tag-model",
+    ),
+    pytest.param(
+        _default_swap_note,
+        [LEVEL, "GPT-6 Astra", "Claude Opus 5"],
+        id="note-default-swap",
+    ),
+    pytest.param(
+        _reroute_note,
+        [LEVEL, "Claude Haiku 4.5", "Anthropic", PROVIDER],
+        id="note-reroute",
+    ),
+    pytest.param(
+        _set_aside_note,
+        [LEVEL, "Claude Sonnet 5.5", "Claude Haiku 5.5", FEATURE],
+        id="note-set-aside",
+    ),
+    pytest.param(_self_hosted_note, ["Claude Sonnet 5.5"], id="note-self-hosted"),
+]
+
+
+class TestMessageSubstitution:
+    @pytest.fixture(autouse=True)
+    def clean_context(self):
+        tokens = [var.set(None) for var in NOTE_VARS]
+        yield
+        for var, token in zip(NOTE_VARS, tokens):
+            var.reset(token)
+
+    @pytest.mark.parametrize(("render", "values"), MESSAGES)
+    def test_fills_every_placeholder(self, config, render, values):
+        message = render(config)
+
+        assert message
+        for value in values:
+            assert value in message
+        assert "{" not in message
+        assert "}" not in message
+        assert message.endswith(".")
+
+    def test_the_malformed_refusal_is_a_sentence(self):
+        message = boundary_module._malformed("kimi_k3").message
+
+        assert message.endswith(".")
+        assert "{" not in message
+
+    @pytest.mark.parametrize(
+        "render",
+        [
+            _tag_model(_claim(models=["kimi_k3"])),
+            _tag_model(_claim(allowed=(False, True))),
+        ],
+    )
+    def test_a_tag_model_refusal_never_offers_another_model(self, config, render):
+        assert "Choose another model" not in render(config)
+
+    @pytest.mark.parametrize(
+        "blocks",
+        [
+            pytest.param({"families": ["Kimi"]}, id="family"),
+            pytest.param({"models": ["kimi_k3"]}, id="model"),
+            pytest.param({"providers": ["Bedrock"]}, id="provider"),
+        ],
+    )
+    def test_the_instance_is_capitalised_only_at_the_start_of_a_sentence(
+        self, config, blocks
+    ):
+        claim = _claim(**blocks)
+        claim["levels"][0]["set_by"] = "instance"
+
+        for message in (
+            _refused(claim, KIMI_BEDROCK).message,
+            _tag_model(claim)(config),
+        ):
+            assert message.startswith("This instance")
+            assert "for this instance" in message
+
+
+class TestTagModelRefusal:
+    @pytest.fixture(autouse=True)
+    def clean_context(self):
+        # _refused sets the boundary in the context; leaving it set leaks into later tests in the worker.
+        tokens = [var.set(None) for var in NOTE_VARS]
+        yield
+        for var, token in zip(NOTE_VARS, tokens):
+            var.reset(token)
+
+    @pytest.mark.parametrize(
+        ("blocks", "expected"),
+        [
+            pytest.param(
+                {"families": ["Kimi"]},
+                f"{LEVEL} doesn't allow Kimi models. {FEATURE} uses {MODEL} for some of its steps, so it can't run. "
+                f"Ask whoever manages Model governance for {LEVEL} to allow them.",
+                id="family",
+            ),
+            pytest.param(
+                {"providers": [PROVIDER]},
+                f"{LEVEL} doesn't allow {PROVIDER}, and no other allowed provider offers {MODEL}. {FEATURE} uses "
+                f"{MODEL} for some of its steps, so it can't run. Ask whoever manages Model governance for {LEVEL} "
+                "to allow a provider.",
+                id="provider",
+            ),
+            pytest.param(
+                {"countries": ["CN"]},
+                f"{LEVEL} doesn't allow models from developers based in {COUNTRY}, so {MODEL} isn't available. "
+                f"{FEATURE} uses {MODEL} for some of its steps, so it can't run.",
+                id="provenance",
+            ),
+        ],
+    )
+    def test_other_rules_keep_their_own_sentence_and_ask(
+        self, config, blocks, expected
+    ):
+        assert _tag_model(_claim(**blocks))(config) == expected
+
+    def test_a_rule_whose_origin_data_is_missing_keeps_its_sentence_without_an_ask(
+        self,
+    ):
+        refusal = ModelBoundaryRefusal(
+            RULE_FAMILY,
+            LEVEL,
+            4,
+            "kimi_k3",
+            f"{LEVEL} limits models by family, and GitLab doesn't know which family {MODEL} belongs to, so it "
+            "isn't allowed. Choose another model.",
+        )
+
+        assert tag_model_refusal(refusal, KIMI_BEDROCK, NOTE_CHAT).message == (
+            f"{LEVEL} limits models by family, and GitLab doesn't know which family {MODEL} belongs to, so it "
+            f"isn't allowed. {FEATURE} uses {MODEL} for some of its steps, so it can't run."
+        )
+
+    def test_names_the_level_and_asks_to_allow_the_tag_model(self):
+        refusal = ModelBoundaryRefusal(
+            RULE_MODEL, "acme", 3, "claude_haiku_4_5", "unused"
+        )
+        message = tag_model_refusal(refusal, None, None).message
+
+        assert message.startswith("acme doesn't allow ")
+        assert "for some of its steps, so it can't run." in message
+        assert "Ask whoever manages Model governance for acme to allow " in message
+        assert "Choose another model" not in message
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [{"gitlab_hosted_models_allowed": False, "levels": [INSTANCE]}],
+    indirect=True,
+)
+def test_a_tag_model_refused_by_a_hosting_switch_keeps_the_switchs_sentence(
+    config, boundary
+):
+    definition = config.get_model("claude_haiku_4_5_20251001_vertex")
+    with pytest.raises(ModelBoundaryRefusal) as error:
+        check_model(definition, definition.gitlab_identifier)
+
+    tagged = tag_model_refusal(
+        error.value, definition, "duo_agent_platform_agentic_chat"
+    )
+
+    assert tagged.message == (
+        "This instance has turned off GitLab-hosted models. Agentic Chat uses Claude Haiku 4.5 for some of its "
+        "steps, so it can't run. Ask your administrator to turn them on."
+    )

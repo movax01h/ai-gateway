@@ -15,12 +15,11 @@ from ai_gateway.api.v1.models.get_definitions import (
     router,
 )
 from ai_gateway.model_selection import (
+    ModelProvenance,
+    ModelSelectionConfig,
     UnitPrimitiveConfig,
 )
-from ai_gateway.model_selection.model_selection_config import (
-    ChatLiteLLMDefinition,
-    ModelProvenance,
-)
+from ai_gateway.model_selection.model_selection_config import ChatLiteLLMDefinition
 from ai_gateway.model_selection.types import DefaultModelEntry
 from lib.jwt.model_boundary import parse_model_boundary
 
@@ -192,6 +191,7 @@ def test_get_models_returns_correct_data(client):
         "effort_levels": ["low", "medium", "high", "max"],
         "base_model": None,
         "family": None,
+        "provenance": None,
     }
     assert data["models"][1] == {
         "name": "Model 2 - Gemini Enterprise Agent Platform",
@@ -204,6 +204,7 @@ def test_get_models_returns_correct_data(client):
         "effort_levels": ["low", "medium", "high"],
         "base_model": None,
         "family": None,
+        "provenance": None,
     }
     # Models without a provider should not have a suffix appended.
     assert data["models"][2] == {
@@ -217,6 +218,7 @@ def test_get_models_returns_correct_data(client):
         "effort_levels": [],
         "base_model": None,
         "family": None,
+        "provenance": None,
     }
 
     # config1 has multiple default models:
@@ -723,23 +725,95 @@ def test_error_response_has_no_cache_control(error_client, mock_model_config):
     assert error_client.get("/definitions").status_code == 200
 
 
+@pytest.fixture(name="shipped_definitions")
+def shipped_definitions_fixture(client):
+    config = ModelSelectionConfig(default_models_override={})
+    with patch.object(ModelSelectionConfig, "instance", return_value=config):
+        response = client.get("/definitions")
+
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.fixture(name="shipped_models")
+def shipped_models_fixture(shipped_definitions):
+    return {m["identifier"]: m for m in shipped_definitions["models"]}
+
+
+def test_hosted_model_reports_where_it_comes_from(shipped_models):
+    model = shipped_models["claude_opus_5_vertex"]
+
+    assert model["base_model"] == "claude_opus_5"
+    assert model["family"] == "Claude"
+    assert model["provenance"] == {
+        "developer": "Anthropic",
+        "developer_country": "US",
+    }
+
+
+def test_provider_variants_report_the_same_origin(shipped_models):
+    variants = [
+        shipped_models[i]
+        for i in ("claude_opus_5", "claude_opus_5_vertex", "claude_opus_5_bedrock")
+    ]
+
+    assert {m["base_model"] for m in variants} == {"claude_opus_5"}
+    assert len({m["family"] for m in variants}) == 1
+    assert len({str(m["provenance"]) for m in variants}) == 1
+
+
+def test_load_balanced_pseudo_model_takes_origin_of_its_defaults(
+    shipped_definitions, shipped_models
+):
+    load_balanced = [
+        primitive
+        for primitive in shipped_definitions["unit_primitives"]
+        if len(primitive["default_models"]) > 1
+    ]
+
+    assert load_balanced
+    for primitive in load_balanced:
+        pseudo_model = shipped_models[primitive["default_model"]]
+        first_default = shipped_models[primitive["default_models"][0]]
+
+        assert pseudo_model["provider"] == "Multiple providers"
+        assert pseudo_model["base_model"]
+        for field in ("base_model", "family", "provenance"):
+            assert pseudo_model[field] == first_default[field], (
+                primitive["feature_setting"],
+                field,
+            )
+
+
 @pytest.mark.parametrize(
-    ("base_models", "expected_base_model"),
+    ("base_models", "expected_base_model", "expected_family", "expected_provenance"),
     [
-        (("m", "m"), "m"),
-        (("m", "other"), None),
-        (("m", None), None),
+        (
+            ("m", "m"),
+            "m",
+            "Acme",
+            {"developer": "Acme", "developer_country": "US"},
+        ),
+        (("m", "other"), None, None, None),
+        (("m", None), None, None, None),
     ],
     ids=["shared-base-model", "mixed-base-models", "one-without-base-model"],
 )
-def test_pseudo_model_has_a_family_only_when_every_default_shares_its_base_model(
-    client, mock_model_config, base_models, expected_base_model
+def test_pseudo_model_has_an_origin_only_when_every_default_shares_it(
+    client,
+    mock_model_config,
+    base_models,
+    expected_base_model,
+    expected_family,
+    expected_provenance,
 ):
     definitions = mock_model_config.get_llm_definitions.return_value
     for model_id, base_model in zip(("model1", "model2"), base_models):
         definitions[model_id].base_model = base_model
     mock_model_config.provenance_for.side_effect = lambda base_model: (
-        ModelProvenance(family="Acme") if base_model else None
+        ModelProvenance(developer="Acme", developer_country="US", family="Acme")
+        if base_model
+        else None
     )
 
     data = client.get("/definitions").json()
@@ -748,4 +822,14 @@ def test_pseudo_model_has_a_family_only_when_every_default_shares_its_base_model
     )
 
     assert pseudo_model["base_model"] == expected_base_model
-    assert pseudo_model["family"] == ("Acme" if expected_base_model else None)
+    assert pseudo_model["family"] == expected_family
+    assert pseudo_model["provenance"] == expected_provenance
+
+
+def test_self_hosted_family_has_no_origin(shipped_models):
+    model = shipped_models["codestral"]
+
+    assert model["provider"] is None
+    assert model["base_model"] is None
+    assert model["family"] is None
+    assert model["provenance"] is None

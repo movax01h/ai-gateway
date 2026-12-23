@@ -587,6 +587,10 @@ def _served_prompt(identifier: Optional[str] = None) -> dict[str, Any]:
     return {"inputs": SERVED_INPUTS, "model_metadata": _served_named(identifier)}
 
 
+class _ServedModelError(Exception):
+    status_code = 503
+
+
 class TestModelBoundaryServedHeaders:
     """What ran, on every HTTP response the model boundary allowed.
 
@@ -620,6 +624,33 @@ class TestModelBoundaryServedHeaders:
 
     @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
     class TestPromptRoute:
+        def test_a_named_model_says_what_ran(self):
+            response = _served_post(
+                SERVED_PROMPT, _served_prompt(SERVED_SONNET), SERVED_TWO_LEVELS
+            )
+
+            assert response.status_code == 200, response.text
+            assert _served_ran(response) == {
+                "x-gitlab-model": [SERVED_SONNET],
+                "x-gitlab-model-provider": ["Anthropic"],
+                "x-gitlab-policy-version": ["3,5"],
+            }
+
+        def test_the_gitlab_default_says_what_ran(self):
+            response = _served_post(SERVED_PROMPT, _served_prompt(), SERVED_TWO_LEVELS)
+
+            assert response.status_code == 200, response.text
+            served = response.headers["x-gitlab-model"]
+            definition = ModelSelectionConfig.instance().get_model(served)
+            assert (
+                served
+                in ModelSelectionConfig.instance()
+                .get_unit_primitive_config_map()["code_completions"]
+                .default_model_identifiers
+            )
+            assert response.headers["x-gitlab-model-provider"] == definition.provider
+            assert response.headers["x-gitlab-policy-version"] == "3,5"
+
         def test_a_reroute_names_the_variant_that_ran_not_the_one_named(self):
             claim = _served_claim(
                 {"set_by": "instance", "policy_version": 3},
@@ -844,6 +875,20 @@ class TestModelBoundaryServedHeaders:
             "log_level": "info",
             "path": "/stand-in",
         } in logs
+
+    @pytest.mark.usefixtures("cloud_gateway", "feature_allowlist_mode")
+    def test_a_model_error_after_the_prompt_is_built_names_no_model(self):
+        with patch(
+            "ai_gateway.prompts.base.Prompt.ainvoke",
+            side_effect=_ServedModelError("overloaded"),
+        ):
+            response = _served_post(
+                SERVED_PROMPT, _served_prompt(SERVED_SONNET), SERVED_TWO_LEVELS
+            )
+
+        assert response.status_code == 421
+        assert response.headers.get_list(MODEL_BOUNDARY_APPLIED_HEADER) == ["v1:3,5"]
+        assert _served_ran(response) == {name: [] for name in SERVED_HEADERS}
 
 
 class TestOrganizationLogFields:
