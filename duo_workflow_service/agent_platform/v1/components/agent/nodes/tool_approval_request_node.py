@@ -21,6 +21,9 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     ToolEventTracker,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.framework_messages import (
+    NO_TOOL_CALLS_MESSAGE,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._approval_question import (
     approval_question,
 )
@@ -262,9 +265,7 @@ class ToolApprovalRequestNode(BaseAgentComponentNode):
         # Validate last message has tool calls
         if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
             # Agent didn't generate tool calls - add error to history and return
-            error_message = HumanMessage(
-                content="No tool calls found. Please generate tool calls for the current task."
-            )
+            error_message = HumanMessage(content=NO_TOOL_CALLS_MESSAGE)
             history_dict = history_iokey.to_nested_dict(history + [error_message])
             status_dict = self._status_key.to_nested_dict(
                 WorkflowStatusEnum.EXECUTION, state

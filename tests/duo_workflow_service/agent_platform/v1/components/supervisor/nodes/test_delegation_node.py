@@ -17,6 +17,9 @@ from duo_workflow_service.agent_platform.experimental.components.supervisor.dele
     DelegateTask,
 )
 from duo_workflow_service.agent_platform.experimental.state import FlowStateKeys
+from duo_workflow_service.agent_platform.v1.components.agent.framework_messages import (
+    FRAMEWORK_WRITTEN_KWARG,
+)
 from duo_workflow_service.agent_platform.v1.components.supervisor.nodes.delegation_node import (
     DelegationFatalError,
     DelegationNode,
@@ -234,6 +237,8 @@ class TestDelegationNodeResumeSession:
         assert history[0].content == "Original task"
         assert isinstance(history[1], HumanMessage)
         assert history[1].content == "Fix the bug in the implementation"
+        # The supervisor wrote it, so the auto mode classifier never reads it as the user's reply.
+        assert history[1].additional_kwargs == {FRAMEWORK_WRITTEN_KWARG: True}
 
     @pytest.mark.asyncio
     async def test_resume_does_not_write_goal_key(
@@ -627,7 +632,12 @@ class TestDelegationNodeDeliversADelegation:
         assert inbox.peek() == ()
         assert result[FlowStateKeys.CONVERSATION_HISTORY][
             f"{supervisor_name}__{developer_name}__1"
-        ] == [HumanMessage(content="Original task"), HumanMessage(content=prompt)]
+        ] == [
+            HumanMessage(content="Original task"),
+            HumanMessage(
+                content=prompt, additional_kwargs={FRAMEWORK_WRITTEN_KWARG: True}
+            ),
+        ]
 
 
 class TestDelegationNodeErrorHandling:

@@ -35,7 +35,7 @@ __all__ = [
 log = structlog.stdlib.get_logger(__name__)
 
 TOOL_APPROVAL_REVIEW_PROMPT_ID = "tool_approval_review"
-TOOL_APPROVAL_REVIEW_PROMPT_VERSION = "^1.2.0"
+TOOL_APPROVAL_REVIEW_PROMPT_VERSION = "^1.3.0"
 # The response schema the reviewer answers through: a ``verdict`` of allow, ask or deny, and a ``reason``.
 TOOL_APPROVAL_REVIEW_SCHEMA_ID = "tool_approval_review"
 TOOL_APPROVAL_REVIEW_SCHEMA_VERSION = "^1.0.0"

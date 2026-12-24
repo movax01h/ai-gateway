@@ -15,6 +15,7 @@ from duo_workflow_service.conversation.history_optimizer.optimizers.compaction i
     COMPACTION_CONTINUE_MESSAGE,
     COMPACTION_PROMPT_ID,
     COMPACTION_PROMPT_MANUAL_ID,
+    COMPACTION_SUMMARY_KWARG,
     CompactionOptimizer,
     CompactionStatus,
     _build_manual_compaction_ui_logs,
@@ -443,6 +444,8 @@ class TestCompactionOptimizerCompact:
         # (second message, after leading HumanMessage context)
         assert isinstance(result.messages[1], AIMessage)
         assert result.messages[1].content == "Summary of conversation"
+        # The auto mode classifier reads this marker to keep the summary out of the agent's message.
+        assert result.messages[1].additional_kwargs[COMPACTION_SUMMARY_KWARG] is True
 
         # After compaction, last message should be synthetic HumanMessage
         # because the original conversation ends with AIMessage

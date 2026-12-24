@@ -54,6 +54,10 @@ COMPACTION_CONTINUE_MESSAGE = (
     "Continue working on the task based on the conversation above."
 )
 
+# Set in ``additional_kwargs`` of the summary message, so a reader of the history can tell it from a message the agent
+# wrote for the user: the summary is built from tool results and shows nothing the user saw.
+COMPACTION_SUMMARY_KWARG = "compaction_summary"
+
 
 class CompactionStatus(StrEnum):
     SUCCESS = "success"
@@ -420,7 +424,15 @@ class CompactionOptimizer(HistoryOptimizer):
         summary_text = str(result.text)
         if not summary_text.strip():
             raise ValueError("Compaction summary is empty")
-        return result.model_copy(update={"content": summary_text})
+        return result.model_copy(
+            update={
+                "content": summary_text,
+                "additional_kwargs": {
+                    **result.additional_kwargs,
+                    COMPACTION_SUMMARY_KWARG: True,
+                },
+            }
+        )
 
     def _calculate_compacted_tokens(
         self,

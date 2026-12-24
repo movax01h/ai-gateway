@@ -19,6 +19,9 @@ from duo_workflow_service.agent_platform.core.inbox import (
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.framework_messages import (
+    FRAMEWORK_WRITTEN_KWARG,
+)
 from duo_workflow_service.agent_platform.v1.components.human_input.nodes.fetch_node import (
     FetchNode,
 )
@@ -171,6 +174,8 @@ class TestFetchNode:
                 message.content
                 == "User rejected this action. Do not proceed and stop any tool execution in progress."
             )
+            # The framework wrote it, so the auto mode classifier never reads it as the user's reply.
+            assert message.additional_kwargs == {FRAMEWORK_WRITTEN_KWARG: True}
 
             # Verify UI chat log contains the user-friendly rejection message
             assert FlowStateKeys.UI_CHAT_LOG in result

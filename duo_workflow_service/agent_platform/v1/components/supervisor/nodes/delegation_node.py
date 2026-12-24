@@ -14,6 +14,9 @@ from duo_workflow_service.agent_platform.core.inbox import (
     uses_inbox,
 )
 from duo_workflow_service.agent_platform.node_naming import component_name_from_node
+from duo_workflow_service.agent_platform.v1.components.agent.framework_messages import (
+    FRAMEWORK_WRITTEN_KWARG,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
     is_recovering,
 )
@@ -622,6 +625,13 @@ class DelegationNode:  # pylint: disable=too-many-instance-attributes
             subsession_id=subsession_id,
             new_max_id=max_subsession_id,
             state_updates=subsession_history_iokey.to_nested_dict(
-                existing_history + [HumanMessage(content=prompt)]
+                existing_history
+                + [
+                    # The supervisor wrote it, so the auto mode classifier never reads it as the user's reply.
+                    HumanMessage(
+                        content=prompt,
+                        additional_kwargs={FRAMEWORK_WRITTEN_KWARG: True},
+                    )
+                ]
             ),
         )

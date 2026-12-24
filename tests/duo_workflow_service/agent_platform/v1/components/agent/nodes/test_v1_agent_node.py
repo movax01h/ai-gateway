@@ -45,6 +45,9 @@ from duo_workflow_service.agent_platform.utils.exceptions import (
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     WorkflowEventTracker,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.framework_messages import (
+    FRAMEWORK_WRITTEN_KWARG,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._recovery import (
     InterruptedCallSettler,
 )
@@ -5532,6 +5535,40 @@ class TestTheAgentRendersWhatItReceives:
         result = await self._run(node, self._state(), inbox)
 
         assert self._texts(result) == ["<msg>fix the pipeline</msg>", "answer"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "senders,framework_written",
+        [
+            ([User()], False),
+            ([Component(name="supervisor")], True),
+            ([Component(name="supervisor"), User()], False),
+        ],
+        ids=["the_user", "a_component", "a_component_and_the_user"],
+    )
+    async def test_a_render_with_nothing_from_the_user_is_marked_as_the_frameworks(
+        self, node, senders, framework_written
+    ):
+        """The auto mode classifier never reads a supervisor's delegation as the user's reply."""
+        inbox = _inbox(
+            *(
+                Message(
+                    id=f"m{index}",
+                    content=(TextPart(type="text", text="post them"),),
+                    sender=sender,
+                )
+                for index, sender in enumerate(senders)
+            )
+        )
+
+        result = await self._run(node, self._state(), inbox)
+
+        rendered = result[FlowStateKeys.CONVERSATION_HISTORY]["agent"][0]
+        assert isinstance(rendered, HumanMessage)
+        assert (
+            rendered.additional_kwargs.get(FRAMEWORK_WRITTEN_KWARG, False)
+            is framework_written
+        )
 
     @pytest.mark.asyncio
     async def test_it_renders_every_pending_message_together(self, node):
