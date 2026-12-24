@@ -127,6 +127,265 @@ class TestCluster:
 
 
 # --------------------------------------------------------------------------- #
+# noise_reason: the category each noise rule names
+# --------------------------------------------------------------------------- #
+def _legacy_is_noise(path):
+    """``_is_noise`` as it was before ``noise_reason``, kept to pin the behaviour."""
+    p = path.strip()
+    return (
+        not p
+        or p.rsplit("/", 1)[-1] in bl_units._NOISE_LOCKFILE
+        or any(
+            rx.search(p)
+            for rx in (bl_units._NOISE_DIR, bl_units._NOISE_PATH, bl_units.NOISE_SUFFIX)
+        )
+    )
+
+
+_NOISE_CORPUS = [
+    "",
+    "   ",
+    "app/controllers/users_controller.rb",
+    "app/models/user.rb",
+    "db/migrate/001_create_users.rb",
+    "services/rebuild/run.go",
+    "lib/testing/helper.rb",
+    "lib/vendored/thing.rb",
+    "lib/builder.rb",
+    "app/doctor.rb",
+    "src/publication.ts",
+    "yarn.lock",
+    "nested/pkg/package-lock.json",
+    "vendor/pkg/Cargo.lock",
+    "spec/models/user_spec.rb",
+    "test/a.py",
+    "tests/a.py",
+    "Test/A.java",
+    "Tests/A.cs",
+    "web/__tests__/a.js",
+    "spec/fixtures/user.yml",
+    "spec/factories/users.rb",
+    "coverage/index.js",
+    "docs/guide.txt",
+    "doc/api.txt",
+    "web/node_modules/left-pad/index.js",
+    "vendor/bundle/gem.rb",
+    "target/classes/App.class",
+    "obj/Debug/app.dll",
+    ".github/workflows/ci.yml",
+    ".gitlab/ci/build.yml",
+    "web/static/app.js",
+    "app/assets/app.js",
+    "public/index.js",
+    "dist/app.js",
+    "build/out.js",
+    "app/models/user_test.rb",
+    "web/a.test.ts",
+    "web/a.spec.jsx",
+    "pkg/a_test.go",
+    "pkg/a_mock.go",
+    "pkg/a.pb.go",
+    "README.md",
+    "web/app.min.js",
+    "web/app.min.css",
+    "web/app.bundle.js",
+    "web/app.bundle.css",
+    "web/app.js.map",
+    "templates/page.tmpl",
+    "web/page.html",
+    "web/page.htm",
+    "web/App.vue",
+    "web/site.css",
+    "web/site.scss",
+    "web/site.less",
+    "img/logo.png",
+    "img/logo.jpg",
+    "img/logo.jpeg",
+    "img/logo.gif",
+    "img/logo.svg",
+    "favicon.ico",
+    "fonts/a.woff",
+    "fonts/a.woff2",
+    "fonts/a.ttf",
+    "fonts/a.eot",
+    "manual.pdf",
+]
+
+
+class TestNoiseReason:
+    @pytest.mark.parametrize(
+        ("path", "category"),
+        [
+            ("", "other"),
+            ("   ", "other"),
+            ("yarn.lock", "lockfile"),
+            ("nested/pkg/package-lock.json", "lockfile"),
+            ("pnpm-lock.yaml", "lockfile"),
+            ("Cargo.lock", "lockfile"),
+            ("poetry.lock", "lockfile"),
+            ("Gemfile.lock", "lockfile"),
+            ("composer.lock", "lockfile"),
+            ("spec/models/user.rb", "tests"),
+            ("test/a.py", "tests"),
+            ("tests/a.py", "tests"),
+            ("Test/A.java", "tests"),
+            ("Tests/A.cs", "tests"),
+            ("web/__tests__/a.js", "tests"),
+            ("lib/fixtures/user.yml", "tests"),
+            ("lib/factories/users.rb", "tests"),
+            ("coverage/index.js", "tests"),
+            ("docs/guide.txt", "docs"),
+            ("doc/api.txt", "docs"),
+            ("web/node_modules/left-pad/index.js", "vendor"),
+            ("vendor/bundle/gem.rb", "vendor"),
+            ("target/classes/App.class", "build"),
+            ("obj/Debug/app.dll", "build"),
+            (".github/workflows/ci.yml", "other"),
+            (".gitlab/ci/build.yml", "other"),
+            ("web/static/app.js", "static"),
+            ("app/assets/app.js", "static"),
+            ("public/index.js", "static"),
+            ("dist/app.js", "build"),
+            ("build/out.js", "build"),
+            ("app/models/user_spec.rb", "tests"),
+            ("app/models/user_test.rb", "tests"),
+            ("web/a.test.ts", "tests"),
+            ("web/a.spec.jsx", "tests"),
+            ("pkg/a_test.go", "tests"),
+            ("pkg/a_mock.go", "tests"),
+            ("README.md", "docs"),
+            ("pkg/a.pb.go", "build"),
+            ("web/app.min.js", "build"),
+            ("web/app.min.css", "build"),
+            ("web/app.bundle.js", "build"),
+            ("web/app.bundle.css", "build"),
+            ("web/app.js.map", "build"),
+            ("templates/page.tmpl", "static"),
+            ("web/page.html", "static"),
+            ("web/page.htm", "static"),
+            ("web/App.vue", "static"),
+            ("web/site.css", "static"),
+            ("web/site.scss", "static"),
+            ("web/site.less", "static"),
+            ("img/logo.png", "static"),
+            ("img/logo.svg", "static"),
+            ("fonts/a.woff2", "static"),
+            ("manual.pdf", "static"),
+            ("app/models/user.rb", None),
+            ("services/rebuild/run.go", None),
+            ("db/migrate/001_create_users.rb", None),
+        ],
+    )
+    def test_each_rule_names_its_category(self, path, category):
+        assert bl_units.noise_reason(path) == category
+
+    @pytest.mark.parametrize(
+        ("path", "category"),
+        [
+            # A lockfile is checked before the directory it sits in.
+            ("vendor/pkg/Gemfile.lock", "lockfile"),
+            # A noise directory is checked before a noise path segment...
+            ("public/vendor/lib.js", "vendor"),
+            # ...and before a noise suffix.
+            ("docs/app/users_spec.rb", "docs"),
+            ("build/README.md", "build"),
+            # Within one rule, the leftmost match names the category.
+            ("vendor/pkg/test/a.rb", "vendor"),
+            ("test/vendor/a.rb", "tests"),
+        ],
+    )
+    def test_the_first_rule_that_matches_wins(self, path, category):
+        assert bl_units.noise_reason(path) == category
+
+    @pytest.mark.parametrize(
+        ("categories", "segment", "path"),
+        [
+            (bl_units._NOISE_DIR_CATEGORY, "vendor", "vendor/package.rb"),
+            (bl_units._NOISE_PATH_CATEGORY, "static", "web/static/app.js"),
+        ],
+    )
+    def test_unmapped_regex_match_is_still_noise(
+        self, monkeypatch, categories, segment, path
+    ):
+        monkeypatch.delitem(categories, segment)
+
+        assert bl_units.noise_reason(path) == "other"
+        assert enumerate_candidates([[path, "app/models/user.rb"]]) == [
+            "app/models/user.rb"
+        ]
+
+    def test_every_category_is_declared(self):
+        found = {bl_units.noise_reason(p) for p in _NOISE_CORPUS} - {None}
+        assert found == set(bl_units.NOISE_CATEGORIES)
+
+    @pytest.mark.parametrize("path", _NOISE_CORPUS)
+    def test_is_noise_is_unchanged(self, path):
+        assert bl_units._is_noise(path) == _legacy_is_noise(path)
+        assert bl_units._is_noise(path) == (bl_units.noise_reason(path) is not None)
+
+
+class TestDiscoveryInventory:
+    def _inventory(self, tree, matched=(), excluded=(), before=0, queued=0):
+        return bl_units.discovery_inventory(
+            tree,
+            excluded,
+            [list(matched)],
+            candidates_before=before,
+            queued=queued,
+            complete=True,
+            content_filter="off",
+        )
+
+    def test_unmatched_extensions_keep_the_top_15_and_sum_the_rest(self):
+        # 14 extensions with counts 3..16, three tied at 2 across the cut, one at 1.
+        tree = [f"x/e{n:02d}/f{i}.e{n:02d}" for n in range(3, 17) for i in range(n)]
+        tree += [f"x/tie/{name}{ext}" for ext in (".zb", ".za", ".yy") for name in "ab"]
+        tree += ["x/one/f.e01"]
+        by_ext = self._inventory(tree)["unmatched_by_ext"]
+
+        named = [k for k in by_ext if k != "other"]
+        assert len(named) == 15
+        assert named[:3] == [".e16", ".e15", ".e14"]
+        # The tie at 2 is broken by extension: .yy makes the cut, .za and .zb don't.
+        assert named[-2:] == [".e03", ".yy"]
+        assert by_ext["other"] == 2 + 2 + 1
+        assert sum(by_ext.values()) == len(tree)
+
+    def test_extension_keys_are_lowercased_with_a_dot(self):
+        by_ext = self._inventory(["a/B.RB", "a/c.rb", "Makefile", "a/.env"])[
+            "unmatched_by_ext"
+        ]
+        assert by_ext == {".rb": 2, "(none)": 2}
+
+    def test_few_extensions_have_no_other_bucket(self):
+        assert "other" not in self._inventory(["a.rb"])["unmatched_by_ext"]
+
+    def test_noise_is_counted_per_category_in_declared_order(self):
+        matched = ["docs/a.rb", "yarn.lock", "spec/a.rb", "spec/b.rb", "app/a.rb"]
+        tree = matched + [
+            "vendor/pkg/a.xyz",
+            "node_modules/pkg/index.js",
+            "notes/a.txt",
+        ]
+        inv = self._inventory(tree, matched, before=1, queued=1)
+        assert list(inv["noise"].items()) == [
+            ("lockfile", 1),
+            ("tests", 2),
+            ("docs", 1),
+            ("vendor", 2),
+        ]
+        assert (inv["unmatched"], inv["queued"], inv["screened"]) == (1, 1, 0)
+        assert inv["unmatched_by_ext"] == {".txt": 1}
+
+    def test_exclusion_takes_precedence_over_noise_and_unmatched(self):
+        inv = self._inventory(
+            ["a.rb", "vendor/secret.rb"],
+            excluded=["vendor/secret.rb", " ", "vendor/secret.rb"],
+        )
+        assert (inv["excluded"], inv["unmatched"], inv["noise"]) == (1, 1, {})
+
+
+# --------------------------------------------------------------------------- #
 # Direct branch coverage for helpers short-circuited by callers
 # --------------------------------------------------------------------------- #
 class TestNoiseAndAffinityBranches:
@@ -1474,9 +1733,17 @@ class TestGroupsHash:
 
 
 class TestDiscoveryFingerprint:
-    @pytest.mark.parametrize("units", ["not json", None, 5, {}, ""])
+    @pytest.mark.parametrize("units", ["not json", None, 5, {}, "", {"units": {}}])
     def test_an_unreadable_discovery_output_gives_no_line(self, units):
         assert bl_units.discovery_fingerprint(units, "high", None) == ""
+
+    @pytest.mark.parametrize(
+        "response", ['[{"files": ["a"]}]', '{"units": [{"files": ["a"]}]}']
+    )
+    def test_json_encoded_discovery_response_is_read(self, response):
+        assert bl_units.discovery_fingerprint(response, None, None) == (
+            bl_units.discovery_fingerprint([{"files": ["a"]}], None, None)
+        )
 
     def test_only_dict_groups_are_counted(self):
         line = bl_units.discovery_fingerprint([1, None, {"files": ["a"]}], None, None)

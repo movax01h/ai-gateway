@@ -20,6 +20,7 @@ from duo_workflow_service.bl_security.executor_output import (
     EXIT_CODE_HEADER,
     complete_lines,
     executor_truncated,
+    listing_truncated,
 )
 from duo_workflow_service.bl_security.target_files import resolve_target_files
 
@@ -31,6 +32,7 @@ from duo_workflow_service.bl_security.units import (  # noqa: F401  # pylint: di
     cap_extra_anchor_files,
     cap_scoped_units,
     content_filter_candidates,
+    discovery_inventory,
     enumerate_candidates,
     is_anchor,
     resolve_cap_aware_backfill,
@@ -109,8 +111,9 @@ _SEARCH_PROGRAM = "rg"
 
 _LEADING_DOT_SLASH = re.compile(r"^\./")
 
-# Later flow steps parse the unit list and hand each unit to an agent prompt.
-# Display truncation (200 KiB) would turn it into a string on a large repository.
+# Later flow steps parse the response's `units` list and hand each unit to an
+# agent prompt. Display truncation (200 KiB) would turn the response into a
+# string on a large repository.
 _NO_TRUNCATION = TruncationConfig(
     max_bytes=64 * 1024 * 1024, truncated_size=64 * 1024 * 1024
 )
@@ -189,7 +192,10 @@ class BlDiscoverAndCluster(DuoBaseTool):
         max_units includes more files. A larger files_per_unit makes units wider
         rather than nesting them, so compare it at equal file-slot cost.
         Supplying target_files skips discovery entirely and reviews exactly those
-        paths (scoped scan)."""
+        paths (scoped scan). Returns an object: `units` holds the review units,
+        `inventory` counts how each repository file was classified (excluded,
+        noise, unmatched, screened, queued), or is {"scoped": true} on a scoped
+        scan."""
     )
     args_schema: Type[BaseModel] = BlDiscoverAndClusterInput
     # Below 1.0.0: not a stable tool.
@@ -199,8 +205,18 @@ class BlDiscoverAndCluster(DuoBaseTool):
     truncation_config: TruncationConfig = _NO_TRUNCATION
     handle_tool_error: bool = True
 
-    async def _find(self, pattern: str, truncated: Optional[set] = None) -> List[str]:
-        """List the files matching ``pattern``; a truncated listing is added to ``truncated``."""
+    async def _find(
+        self,
+        pattern: str,
+        truncated: Optional[set] = None,
+        failed: Optional[set] = None,
+    ) -> Tuple[List[str], List[str]]:
+        """List the files matching ``pattern`` as ``(allowed, excluded)``; a truncated listing is added to ``truncated``
+        and a failed listing is added to ``failed``.
+
+        ``excluded`` holds the paths the project's exclusion policy removed. They are only counted, never logged or
+        returned to the flow.
+        """
         try:
             result = await _execute_action(
                 self.metadata,  # type: ignore
@@ -214,19 +230,21 @@ class BlDiscoverAndCluster(DuoBaseTool):
                 pattern=pattern,
                 err=str(e),
             )
-            return []
+            if failed is not None:
+                failed.add(pattern)
+            return [], []
         if not isinstance(result, str) or not result.strip():
-            return []
+            return [], []
         lines = result.strip().splitlines()
-        if executor_truncated(result.strip()):
+        if listing_truncated(result.strip()):
             _log.info("bl_discover find_files output truncated", pattern=pattern)
             lines = complete_lines(result.strip())
             if truncated is not None:
                 truncated.add(pattern)
         # Same exclusion policy as FindFiles, so an excluded path can never
         # reach a unit or the logs.
-        allowed, _ = FileExclusionPolicy(self.project).filter_allowed(lines)
-        return allowed
+        allowed, excluded = FileExclusionPolicy(self.project).filter_allowed(lines)
+        return allowed, excluded
 
     async def _search(self, arguments: List[str]) -> Optional[str]:
         """Run the executor's search program once; ``None`` means no content signal.
@@ -300,7 +318,7 @@ class BlDiscoverAndCluster(DuoBaseTool):
         target_files: Optional[Any] = None,
         extra_globs: Optional[Any] = None,
         extra_anchor_patterns: Optional[Any] = None,
-    ) -> List[dict]:
+    ) -> Dict[str, Any]:
         files_per_unit, max_units, ctx_mult, ctx_weight = resolve_scan_effort(
             scan_effort, files_per_unit, max_units
         )
@@ -331,7 +349,8 @@ class BlDiscoverAndCluster(DuoBaseTool):
             _log.info(
                 "bl_discover_reviewed_pool", n=len(reviewed), files="|".join(reviewed)
             )
-            return selected
+            # No tree listing on a scoped scan, so there is nothing to count.
+            return {"units": selected, "inventory": {"scoped": True}}
 
         # Additions are unioned onto the built-in net and can never remove from
         # it.
@@ -343,20 +362,23 @@ class BlDiscoverAndCluster(DuoBaseTool):
         anchor_regexes = [rx.pattern for rx in extra_anchors]
 
         per_glob: List[List[str]] = []
-        found: Dict[str, List[str]] = {}
+        found: Dict[str, Tuple[List[str], List[str]]] = {}
         truncated: set = set()
+        failed: set = set()
         incomplete: List[str] = []
         for pattern in AUTHZ_GLOBS + add_globs:
             key = _wire_pattern(pattern)
             if key not in found:
-                found[key] = await self._find(key, truncated)
+                found[key] = await self._find(key, truncated, failed)
             if key in truncated:
                 incomplete.append(pattern)
-            per_glob.append(found[key])
+            per_glob.append(found[key][0])
+        # The whole tree, listed once: the inventory counts it, and anchor
+        # patterns match against it. Tuner globs cannot match the whole tree.
+        listed, listed_excluded = await self._find("*", truncated, failed)
         if extra_anchors:
             # Anchor patterns add the files they match, not only label glob
             # hits, so they need the whole tree.
-            listed = await self._find("*", truncated)
             if "*" in truncated:
                 incomplete.append("anchor_patterns")
             hits = {rx: [p for p in listed if rx.search(p)] for rx in extra_anchors}
@@ -384,7 +406,7 @@ class BlDiscoverAndCluster(DuoBaseTool):
             anchor_regexes = [rx.pattern for rx in accepted]
         if incomplete:
             _log.warning(
-                "bl_discover file listing truncated by the executor; candidates are missing",
+                "bl_discover file listing truncated or capped by the executor; candidates are missing",
                 globs=incomplete,
             )
 
@@ -429,12 +451,23 @@ class BlDiscoverAndCluster(DuoBaseTool):
             extra_anchor_patterns=extra_anchors,
         )
 
+        filter_status = "off"
         if want_filter:
-            # The unit list is all later steps see, so the filter status rides on
-            # the units (the report's Discovery line reads it).
-            status = "ran" if content_hits else "skipped"
+            # The report's Discovery line reads the filter status from the units,
+            # so it rides on each unit as well as on the inventory.
+            filter_status = "ran" if content_hits else "skipped"
             for unit in selected:
-                unit["content_filter"] = status
+                unit["content_filter"] = filter_status
+
+        inventory = discovery_inventory(
+            listed,
+            listed_excluded,
+            per_glob,
+            candidates_before=candidates_before,
+            queued=len(candidates),
+            complete=not (truncated or failed),
+            content_filter=filter_status,
+        )
 
         reviewed = sorted({f for u in selected for f in u["files"]})
         anchors_total = sum(1 for c in candidates if is_anchor(c, extra_anchors))
@@ -464,8 +497,9 @@ class BlDiscoverAndCluster(DuoBaseTool):
             content_filter=want_filter,
             candidates_before_content_filter=candidates_before,
             distinct_reviewed_files=len(reviewed),
+            inventory=inventory,
         )
         _log.info(
             "bl_discover_reviewed_pool", n=len(reviewed), files="|".join(reviewed)
         )
-        return selected
+        return {"units": selected, "inventory": inventory}

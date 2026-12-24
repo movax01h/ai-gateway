@@ -8,12 +8,13 @@ severe units rather than an arbitrary arrival-order tail.
 """
 
 import json
-from typing import Any, ClassVar, List, Optional, Type
+from typing import Any, ClassVar, List, Optional, Type, TypedDict
 
 from packaging.version import Version
 from pydantic import BaseModel, Field, NonNegativeInt, model_validator
 
 from duo_workflow_service.bl_security.priority import order_by_priority
+from duo_workflow_service.bl_security.units import extract_discovery_units
 from duo_workflow_service.security.tool_output_security import ToolTrustLevel
 from duo_workflow_service.tools.duo_base_tool import DuoBaseTool
 from duo_workflow_service.tools.tool_output_manager import TruncationConfig
@@ -31,8 +32,14 @@ __all__ = [
 ]
 
 
+class _DiscoveryResponse(TypedDict):
+    units: List[Any]
+
+
 class BlPrioritizeAndCapInput(BaseModel):
-    units: List[Any] = Field(description="The raw, arrival-ordered unit list.")
+    units: List[Any] | _DiscoveryResponse = Field(
+        description="The raw, arrival-ordered unit list or the discovery response containing it."
+    )
     order_by_severity: bool = Field(
         default=False,
         description="When true, order units by severity/tier before capping so "
@@ -115,19 +122,24 @@ class BlPrioritizeAndCap(DuoBaseTool):
                 f"Prioritized {tool_response.get('dispatched_count')}/"
                 f"{tool_response.get('emitted_count')} units"
             )
-        units = getattr(args, "units", None)
-        count = len(units) if isinstance(units, list) else "?"
+        units = extract_discovery_units(getattr(args, "units", None))
+        count = len(units) if units is not None else "?"
         return f"Prioritizing {count} units"
 
     async def _execute(
         self,
-        units: List[Any],
+        units: List[Any] | _DiscoveryResponse,
         order_by_severity: bool = False,
         max_units: Optional[int] = None,
         max_units_tiers: Optional[dict] = None,
         scan_effort: Optional[str] = None,
     ) -> dict:
-        ordered = order_by_priority(units) if order_by_severity else list(units)
+        extracted = extract_discovery_units(units)
+        if extracted is None:
+            raise ValueError(
+                "Expected a unit list or a discovery response containing one"
+            )
+        ordered = order_by_priority(extracted) if order_by_severity else list(extracted)
         effective_cap = resolve_effective_max_units(
             max_units=max_units,
             max_units_tiers=max_units_tiers,
@@ -136,7 +148,7 @@ class BlPrioritizeAndCap(DuoBaseTool):
         capped = ordered[:effective_cap] if effective_cap is not None else ordered
         return {
             "units": capped,
-            "emitted_count": len(units),
+            "emitted_count": len(extracted),
             "dispatched_count": len(capped),
             "effective_max_units": effective_cap,
         }

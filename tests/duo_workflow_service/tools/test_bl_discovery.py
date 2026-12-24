@@ -36,8 +36,14 @@ def _tool():
     return BlDiscoverAndCluster(metadata={"outbox": object()})
 
 
-def _execute(**kwargs):
+def _execute_full(**kwargs):
+    """The whole tool response: ``{"units": [...], "inventory": {...}}``."""
     return asyncio.run(_tool()._execute(**kwargs))
+
+
+def _execute(**kwargs):
+    """The response's unit list, which every flow reader takes."""
+    return _execute_full(**kwargs)["units"]
 
 
 def _without_filter_status(units):
@@ -267,13 +273,24 @@ class TestFindFilesPatterns:
         ]
         assert [g for g in role if _glob_match(path, bl._wire_pattern(g))]
 
-    def test_execute_fires_each_glob_once_and_never_the_whole_tree(self, monkeypatch):
+    def test_execute_fires_each_glob_once_then_lists_the_tree_once(self, monkeypatch):
         calls = _install(monkeypatch, [], faithful=True)
         _execute(files_per_unit=4, max_units=20)
         sent = _patterns(calls)
-        assert sent == [bl._wire_pattern(g) for g in bl.AUTHZ_GLOBS]
+        assert sent == [bl._wire_pattern(g) for g in bl.AUTHZ_GLOBS] + ["*"]
         assert len(sent) == len(set(sent))
-        assert "*" not in sent
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            pytest.param({}, id="no_anchor_patterns"),
+            pytest.param({"extra_anchor_patterns": [r"gw\.rb$"]}, id="anchor_patterns"),
+        ],
+    )
+    def test_the_whole_tree_is_listed_exactly_once(self, monkeypatch, kwargs):
+        calls = _install(monkeypatch, ["lib/gw.rb"], faithful=True)
+        _execute(files_per_unit=4, max_units=20, **kwargs)
+        assert _patterns(calls).count("*") == 1
 
     def test_every_directory_glob_reaches_below_its_top_layer_and_no_further(self):
         # A nested file inside the named directory is found; the same file under
@@ -358,20 +375,20 @@ class TestFind:
     def test_find_returns_splitlines_on_success(self, monkeypatch):
         calls = _install(monkeypatch, "a/x_controller.rb\nb/y_controller.rb\n")
         out = asyncio.run(_tool()._find("*_controller.rb"))
-        assert out == ["a/x_controller.rb", "b/y_controller.rb"]
+        assert out == (["a/x_controller.rb", "b/y_controller.rb"], [])
         assert _patterns(calls) == ["*_controller.rb"]
 
     def test_find_returns_empty_on_exception(self, monkeypatch):
         _install(monkeypatch, raises=RuntimeError("executor down"))
         with structlog.testing.capture_logs() as logs:
-            assert asyncio.run(_tool()._find("*.go")) == []
+            assert asyncio.run(_tool()._find("*.go")) == ([], [])
         warned = [e for e in logs if "candidates are missing" in e["event"]]
         assert [(e["log_level"], e["pattern"]) for e in warned] == [("warning", "*.go")]
 
     @pytest.mark.parametrize("answer", ["   ", 42])
     def test_find_returns_empty_on_non_string_or_blank(self, monkeypatch, answer):
         _install(monkeypatch, answer)
-        assert asyncio.run(_tool()._find("*.rb")) == []
+        assert asyncio.run(_tool()._find("*.rb")) == ([], [])
 
 
 # --------------------------------------------------------------------------- #
@@ -525,6 +542,12 @@ class TestExecuteScopedScan:
         assert (fired, selections) == ([], 0)
         assert [u["files"] for u in out] == [[path]]
 
+    def test_the_scoped_inventory_is_only_the_scoped_marker(self, monkeypatch):
+        calls = _install(monkeypatch, _big_repo_paths())
+        out = _execute_full(files_per_unit=8, max_units=150, target_files="a/one.rb")
+        assert out["inventory"] == {"scoped": True}
+        assert _patterns(calls) == []
+
     def test_the_scoped_scan_logs_the_groups_hash(self, monkeypatch):
         with structlog.testing.capture_logs() as logs:
             out, _, _ = self._run(
@@ -655,6 +678,43 @@ class TestExecuteContentFilter:
         assert units
         assert [u.get("content_filter") for u in units] == [status] * len(units)
 
+    @pytest.mark.parametrize(
+        ("matched", "content_filter", "status"),
+        [
+            (None, "true", "skipped"),
+            (set(_big_repo_paths()), "true", "ran"),
+            (set(_big_repo_paths()), None, "off"),
+        ],
+    )
+    def test_the_inventory_names_the_filter_status(
+        self, monkeypatch, matched, content_filter, status
+    ):
+        _install(monkeypatch, self.PATHS, search=matched)
+        out = _execute_full(
+            files_per_unit=8, max_units=40, content_filter=content_filter
+        )
+        assert out["inventory"]["content_filter"] == status
+
+    @pytest.mark.parametrize(
+        ("keep_count", "content_filter", "screened"),
+        [
+            pytest.param(5, "true", True, id="ran"),
+            pytest.param(None, "true", False, id="skipped"),
+            pytest.param(5, None, False, id="off"),
+        ],
+    )
+    def test_only_a_filter_that_ran_screens_files(
+        self, monkeypatch, keep_count, content_filter, screened
+    ):
+        cand = bl_units.enumerate_candidates([self.PATHS])
+        keep = None if keep_count is None else set(sorted(cand)[:keep_count])
+        _install(monkeypatch, self.PATHS, search=keep)
+        inv = _execute_full(
+            files_per_unit=8, max_units=40, content_filter=content_filter
+        )["inventory"]
+        assert (inv["screened"] > 0) is screened
+        assert inv["screened"] + inv["queued"] == len(cand)
+
 
 class TestExtraAnchorsAreAdditiveNotSubstitutive:
     """Additive-only must be a property of this code, not of the generating stage behaving."""
@@ -718,10 +778,11 @@ class TestAnchorPatternsAddCandidates:
     def test_without_anchors_the_candidates_are_unchanged(self, monkeypatch):
         candidates, _ = self._run(monkeypatch)
         assert candidates == {"app/auth.py", "app/db.py"}
-        assert "*" not in _patterns(self.calls)
+        # The tree is still listed once, for the inventory, but adds no candidate.
+        assert _patterns(self.calls).count("*") == 1
 
     def test_a_truncated_listing_is_reported(self, monkeypatch):
-        monkeypatch.setattr(bl, "executor_truncated", lambda text: True)
+        monkeypatch.setattr(bl, "listing_truncated", lambda text: True)
         with structlog.testing.capture_logs() as logs:
             self._run(monkeypatch, extra_anchor_patterns=self.ANCHORS)
         warned = [e for e in logs if "candidates are missing" in e["event"]]
@@ -936,6 +997,189 @@ class TestSizeLimitedFileListing:
         assert set(cands) <= set(self.TREE)
         assert "app/models/m150.rb" not in cands
 
+    @pytest.mark.parametrize(("max_bytes", "complete"), [(10**9, True), (5_000, False)])
+    def test_the_inventory_says_whether_the_listing_was_complete(
+        self, monkeypatch, max_bytes, complete
+    ):
+        _install(monkeypatch, self.TREE, faithful=True, max_bytes=max_bytes)
+        inv = _execute_full(files_per_unit=8, max_units=40)["inventory"]
+        assert inv["complete"] is complete
+
+
+# --------------------------------------------------------------------------- #
+# The inventory: how each file of the tree was classified
+# --------------------------------------------------------------------------- #
+def _strings(value):
+    """Every string in ``value``, keys included, recursively."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _strings(v)
+
+
+class TestInventory:
+    # Invented paths, several hitting more than one rule.
+    TREE = [
+        # excluded, though a glob and an anchor rule match it too
+        "app/controllers/secret_controller.rb",
+        # queued: an anchor, so the content filter cannot screen it
+        "app/controllers/users_controller.rb",
+        # queued: in the content net
+        "app/models/user.rb",
+        # screened: matched, not noise, not in the content net
+        "app/models/order.rb",
+        # noise (tests), though an anchor by path
+        "app/controllers/test/fake_controller.rb",
+        # noise (vendor), even though no glob or anchor pattern accepts them
+        "vendor/pkg/file.xyz",
+        "node_modules/pkg/file.xyz",
+        # noise (lockfile), inside a matched directory
+        "app/models/Gemfile.lock",
+        # noise (docs)
+        "app/models/README.md",
+        # queued: added by the tuner's anchor pattern
+        "lib/gate/door.txt",
+        # noise (docs), though the tuner's anchor pattern matches it
+        "lib/gate/docs/door.txt",
+        # unmatched
+        "notes/plan.txt",
+        "scripts/run.sh",
+        "LICENSE",
+    ]
+    ANCHORS = [r"(^|/)gate/"]
+    NET = {"app/models/user.rb", "lib/gate/door.txt"}
+
+    def _run(self, monkeypatch, **kwargs):
+        calls = _install(monkeypatch, self.TREE, faithful=True, search=self.NET)
+        tool = _excluding_tool(["*secret*"])
+        out = asyncio.run(
+            tool._execute(
+                files_per_unit=8,
+                max_units=40,
+                content_filter="true",
+                extra_anchor_patterns=self.ANCHORS,
+                **kwargs,
+            )
+        )
+        return out, calls
+
+    def test_each_file_lands_in_exactly_one_bucket(self, monkeypatch):
+        out, _ = self._run(monkeypatch)
+        assert out["inventory"] == {
+            "queued": 3,
+            "screened": 1,
+            "noise": {"lockfile": 1, "tests": 1, "docs": 2, "vendor": 2},
+            "excluded": 1,
+            "unmatched": 3,
+            "unmatched_by_ext": {"(none)": 1, ".sh": 1, ".txt": 1},
+            "complete": True,
+            "content_filter": "ran",
+        }
+
+    def test_the_buckets_add_up_to_the_distinct_files(self, monkeypatch):
+        # Duplicate lines in a listing count once.
+        monkeypatch.setattr(self, "TREE", self.TREE + self.TREE[:3])
+        inv = self._run(monkeypatch)[0]["inventory"]
+        total = (
+            inv["excluded"]
+            + inv["unmatched"]
+            + sum(inv["noise"].values())
+            + inv["screened"]
+            + inv["queued"]
+        )
+        assert total == len(set(self.TREE))
+
+    def test_the_queued_count_is_the_candidate_pool(self, monkeypatch):
+        seen = _spy_select(monkeypatch)
+        inv = self._run(monkeypatch)[0]["inventory"]
+        assert inv["queued"] == len(seen["candidates"])
+
+    def test_the_inventory_names_no_path(self, monkeypatch):
+        inv = self._run(monkeypatch)[0]["inventory"]
+        names = set(self.TREE) | {p.rsplit("/", 1)[-1] for p in self.TREE}
+        for text in _strings(inv):
+            assert "/" not in text and text not in names, text
+
+    def test_a_truncated_listing_is_not_complete(self, monkeypatch):
+        monkeypatch.setattr(bl, "listing_truncated", lambda text: True)
+        assert self._run(monkeypatch)[0]["inventory"]["complete"] is False
+
+    @pytest.mark.parametrize(
+        "glob_capped", [False, True], ids=["tree", "tree_and_glob"]
+    )
+    def test_a_file_cap_marks_inventory_incomplete_without_counting_the_notice(
+        self, monkeypatch, glob_capped
+    ):
+        glob = "controllers/**/*"
+        wire_glob = bl._wire_pattern(glob)
+        paths = ["app/controllers/a_controller.rb", "app/controllers/b_controller.rb"]
+        listing = "\n".join(paths)
+        notice = "[Showing 2 of 3 files. Refine name_pattern to narrow the search.]"
+
+        async def _fake(metadata, action):
+            pattern = action.findFiles.name_pattern
+            if pattern == "*" or (pattern == wire_glob and glob_capped):
+                return f"{listing}\n{notice}\n"
+            if pattern == wire_glob:
+                return listing
+            return ""
+
+        monkeypatch.setattr(bl, "AUTHZ_GLOBS", [glob])
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        with structlog.testing.capture_logs() as logs:
+            inv = _execute_full(files_per_unit=8, max_units=40)["inventory"]
+
+        assert inv["complete"] is False
+        assert inv["queued"] == len(paths)
+        assert inv["unmatched"] == 0
+        warnings = [
+            event["globs"]
+            for event in logs
+            if event["log_level"] == "warning" and "listing truncated" in event["event"]
+        ]
+        assert warnings == ([[glob]] if glob_capped else [])
+
+    def test_a_failed_listing_is_not_complete(self, monkeypatch):
+        _install(monkeypatch, raises=RuntimeError("executor down"))
+        inv = _execute_full(files_per_unit=8, max_units=40)["inventory"]
+        assert inv["complete"] is False
+        assert (inv["queued"], inv["unmatched"], inv["excluded"]) == (0, 0, 0)
+
+    @pytest.mark.parametrize("tree_fails", [False, True])
+    def test_inventory_distinguishes_an_empty_tree_from_a_failed_listing(
+        self, monkeypatch, tree_fails
+    ):
+        async def _fake(metadata, action):
+            if action.findFiles.name_pattern == "*" and tree_fails:
+                raise RuntimeError("tree listing failed")
+            return ""
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        inv = _execute_full(files_per_unit=8, max_units=40)["inventory"]
+        assert inv["complete"] is not tree_fails
+
+    def test_the_inventory_does_not_change_units_or_fingerprint(self, monkeypatch):
+        # The unit selection carries the content-filter status used by the report.
+        paths = _big_repo_paths()
+        _install(monkeypatch, paths)
+        out = asyncio.run(
+            _tool()._arun(files_per_unit=8, max_units=40, content_filter="true")
+        )
+        expected = select_units(bl_units.enumerate_candidates([paths]), 8, 40)
+        for unit in expected:
+            unit["content_filter"] = "skipped"
+
+        assert out["units"] == expected
+        line = bl_units.discovery_fingerprint(out, "standard", None)
+        assert line and line == bl_units.discovery_fingerprint(
+            expected, "standard", None
+        )
+
 
 # --------------------------------------------------------------------------- #
 # The project's file exclusion policy
@@ -950,7 +1194,7 @@ class TestFileExclusionPolicy:
     def test_find_drops_excluded_paths(self, monkeypatch):
         _install(monkeypatch, "app/models/user.rb\nsecret/keys.rb\n")
         found = asyncio.run(_excluding_tool(["secret/**"])._find("*.rb"))
-        assert found == ["app/models/user.rb"]
+        assert found == (["app/models/user.rb"], ["secret/keys.rb"])
 
     def test_excluded_paths_reach_no_unit_and_no_log(self, monkeypatch):
         tree = [
@@ -960,13 +1204,16 @@ class TestFileExclusionPolicy:
         ]
         _install(monkeypatch, tree, faithful=True)
         with structlog.testing.capture_logs() as logs:
-            units = asyncio.run(
+            out = asyncio.run(
                 _excluding_tool(["*secret*"])._execute(files_per_unit=8, max_units=20)
             )
-        files = {f for u in units for f in u["files"]}
+        files = {f for u in out["units"] for f in u["files"]}
         assert "app/controllers/users_controller.rb" in files
         assert not any("secret" in f for f in files)
         assert not any("secret" in json.dumps(e, default=str) for e in logs)
+        # Counted, never named.
+        assert out["inventory"]["excluded"] == 1
+        assert "secret" not in json.dumps(out["inventory"])
 
     def test_target_files_are_filtered_without_falling_back_to_discovery(
         self, monkeypatch
@@ -978,12 +1225,12 @@ class TestFileExclusionPolicy:
                 files_per_unit=8, max_units=5, target_files="a/one.rb secret/two.rb"
             )
         )
-        assert {f for u in mixed for f in u["files"]} == {"a/one.rb"}
+        assert {f for u in mixed["units"] for f in u["files"]} == {"a/one.rb"}
         # Only excluded paths: no units, and no full scan either.
         only = asyncio.run(
             tool._execute(files_per_unit=8, max_units=5, target_files="secret/two.rb")
         )
-        assert only == []
+        assert only == {"units": [], "inventory": {"scoped": True}}
         assert fired == []
 
 
