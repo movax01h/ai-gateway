@@ -460,6 +460,38 @@ class ApprovingComponent(BaseComponent):
         graph.add_conditional_edges(self.__entry_hook__(), router.route)
 
 
+class ChattyComponent(BaseComponent):
+    """Writes as many UI entries as its item says: the item is the card count."""
+
+    _outputs: ClassVar[tuple[IOKeyTemplate, ...]] = (
+        IOKeyTemplate(
+            target="context",
+            subkeys=[IOKeyTemplate.COMPONENT_NAME_TEMPLATE, "shout"],
+        ),
+        IOKeyTemplate(target="ui_chat_log"),
+    )
+    _allowed_input_targets: ClassVar[tuple[str, ...]] = ("context",)
+
+    def __entry_hook__(self) -> str:
+        return f"{self.name}#chatty"
+
+    def attach(self, graph: StateGraph, router: RouterProtocol) -> None:
+        out = self._outputs[0].to_iokey(
+            {IOKeyTemplate.COMPONENT_NAME_TEMPLATE: self.name}
+        )
+
+        async def run(state: FlowState) -> dict:
+            item = str(_ITEM_KEY.value_from_state(state))
+            cards = [_log_entry(f"{item}-{i}") for i in range(int(item))]
+            return {
+                **out.to_nested_dict("done"),
+                "ui_chat_log": cards,
+            }
+
+        graph.add_node(self.__entry_hook__(), run)
+        graph.add_conditional_edges(self.__entry_hook__(), router.route)
+
+
 @pytest.fixture(name="flow_type")
 def flow_type_fixture() -> GLReportingEventContext:
     return GLReportingEventContext.from_workflow_definition("software_development")
@@ -1742,7 +1774,7 @@ class TestWhatTheBarrierPublishes:
         assert published(result, TRUNCATED_SUBKEY) is False
 
     def test_the_default_runs_the_whole_list(self, shouter):
-        """Nothing is dropped unless a flow asks for it to be."""
+        """A list within the ceiling runs whole when the flow sets no `max_items`."""
         result = run_fan_out(fan_out(shouter), ["a", "b", "c", "d"])
 
         assert published(result, TRUNCATED_SUBKEY) is False
@@ -1773,6 +1805,72 @@ class TestTheItemIndex:
         result = run_fan_out(fan_out(shouter), ["a", "b"])
 
         assert collected(result) == [{"shout": "A"}, {"shout": "B"}]
+
+
+class TestBranchUiChatLog:
+    @staticmethod
+    def branch_entries(result: dict, item: str) -> list[dict]:
+        return [
+            entry
+            for entry in result["ui_chat_log"]
+            if entry["content"].startswith(f"{item}-")
+        ]
+
+    @staticmethod
+    def markers(result: dict) -> list[dict]:
+        return [
+            entry
+            for entry in result["ui_chat_log"]
+            if str(entry.get("message_id", "")).startswith("for-each-omission-")
+        ]
+
+    def test_many_cards_per_branch_keep_the_last_twenty_behind_one_marker(
+        self, identity
+    ):
+        fanned = fan_out(ChattyComponent(name="review_one", **identity))
+        result = run_fan_out(fanned, ["25", "30"])
+
+        markers = self.markers(result)
+        assert len(markers) == 2
+        assert len({marker["message_id"] for marker in markers}) == 2
+        assert sorted(marker["content"] for marker in markers) == [
+            "_10 earlier messages from this branch were not kept._",
+            "_5 earlier messages from this branch were not kept._",
+        ]
+
+        assert [entry["content"] for entry in self.branch_entries(result, "25")] == [
+            f"25-{i}" for i in range(5, 25)
+        ]
+        assert [entry["content"] for entry in self.branch_entries(result, "30")] == [
+            f"30-{i}" for i in range(10, 30)
+        ]
+
+    def test_a_single_dropped_card_reads_in_the_singular(self, identity):
+        fanned = fan_out(ChattyComponent(name="review_one", **identity))
+        result = run_fan_out(fanned, ["21"])
+
+        (marker,) = self.markers(result)
+        assert marker["content"] == "_1 earlier message from this branch was not kept._"
+
+    def test_a_rerun_of_the_same_branch_gets_a_new_marker_id(self, identity):
+        """The chat log is append-only, so a fan-out that runs again must not reuse an ID."""
+        fanned = fan_out(ChattyComponent(name="review_one", **identity))
+        first = self.markers(run_fan_out(fanned, ["21"]))
+        second = self.markers(run_fan_out(fanned, ["21"]))
+
+        assert first[0]["message_id"] != second[0]["message_id"]
+
+    def test_few_cards_per_branch_are_kept_whole_with_no_marker(self, identity):
+        fanned = fan_out(ChattyComponent(name="review_one", **identity))
+        result = run_fan_out(fanned, ["3", "20"])
+
+        assert self.markers(result) == []
+        assert [entry["content"] for entry in self.branch_entries(result, "3")] == [
+            "3-0",
+            "3-1",
+            "3-2",
+        ]
+        assert len(self.branch_entries(result, "20")) == 20
 
 
 class TestDeclaredOutputs:

@@ -660,8 +660,8 @@ An inline config sent by a client cannot opt out of the flag this way.
 |---|---|---|---|
 | `items` | yes | — | Path to the list to iterate over, written like any other input path, for example `context:discover.final_answer.files`. It must resolve to a list when the component runs; anything else fails the flow with a `TypeError` naming the component, this field and the value it found. An empty list is not an error: nothing runs, `results` is published empty, and the flow carries on. An agent's `final_answer` is a list only when the agent declares a response schema with an array field, so point `items` at that field. |
 | `as` | yes | — | Path under which one item is published to the body for one run, for example `context:item`. Unlike an input path this one is written to, so it has to be a `context:` path with at least one subkey; while fan-out is enabled (the flag is on, or the flow sets `requires_for_each`), the flow is rejected at load time otherwise. It also may not write into the namespace `items` reads from, because each item would overwrite the list being iterated. Give the item a namespace of its own. |
-| `max_items` | no | `1000` | How many items are run at all. Must be between `1` and `1000`, and it defaults to that ceiling, so nothing is dropped unless a flow asks for it. **A longer list is not an error: the items past `max_items` are never run, and the flow still succeeds.** The list's own order decides which survive, so order the list upstream to put what matters first. The run publishes `total_items` and `truncated` either way, so a later component can tell what was left out; the service also logs a warning naming the component and both counts. |
-| `max_concurrency` | no | `10` | How many of this component's branches run at once. Must be between `1` and `100`. The cap belongs to this one fan-out: each wrapped component has a gate of its own, and it bounds neither the rest of the flow nor the model concurrency of the fleet. Raising it trades a larger burst of concurrent model calls for a shorter wall-clock run. An approval inside a capped fan-out is reached after about `total items / max_concurrency` rounds of the body rather than one round, which is true of any cap. |
+| `max_items` | no | `600` | How many items are run at all. Must be between `1` and `600`, and it defaults to that ceiling, so nothing is dropped unless a flow asks for it or the list is longer than the ceiling. **A longer list is not an error: the items past `max_items` are never run, and the flow still succeeds.** The list's own order decides which survive, so order the list upstream to put what matters first. The run publishes `truncated`, `total_items` and `processed_items` either way, so a later component can tell what was left out; the service also logs a warning naming the component and both counts. |
+| `max_concurrency` | no | `10` | How many of this component's branches run at once. Must be between `1` and `50`. The cap belongs to this one fan-out: each wrapped component has a gate of its own, and it bounds neither the rest of the flow nor the model concurrency of the fleet. Raising it trades a larger burst of concurrent model calls for a shorter wall-clock run. An approval inside a capped fan-out is reached after about `total items / max_concurrency` rounds of the body rather than one round, which is true of any cap. |
 | `record_tool_calls` | no | `[]` | Names of the agent tools whose calls are recorded for each item, for example `["read_file", "grep"]`. Empty by default, which records nothing and leaves every `results` entry exactly as it is without this field. Allowed names are `read_file`, `get_repository_file`, `find_files`, and `grep`. Only an agent or supervisor component supports this option: any other component, including `OneOffComponent`, `DeterministicStepComponent` and `HumanInputComponent`, is rejected. Each item publishes what it recorded as `for_each_tool_calls`: see [Where each item lands](#where-each-item-lands). At most `200` calls are kept per item and each kept value is cut to `500` characters. |
 
 These are all the fields there are: while fan-out is enabled, a key that is not one of them is rejected when the
@@ -756,7 +756,7 @@ made in parallel in one turn keep the order they were requested in, not the orde
 | `context:<name>.succeeded` | How many of those produced a result. |
 | `context:<name>.failed` | How many recorded an error, which is `len(errors)`. |
 | `context:<name>.truncated` | `true` when `max_items` cut the list short, so `processed_items` is less than `total_items`. |
-| `ui_chat_log` | What each branch showed the user, appended to the flow's own log. A failed item contributes nothing here. |
+| `ui_chat_log` | What each branch showed the user, appended to the flow's own log. Only a branch's last 20 entries arrive, behind one marker that says how many were dropped. A failed item contributes nothing here. |
 
 Branches finish in whatever order they finish, and each writes an index-keyed scratch slot of its own so that
 concurrent writes never collide. The collect node is the barrier where every slot exists, so that is where the
@@ -946,7 +946,7 @@ components:
       toolset:
           - "read_file"
       for_each:
-          # Shown with a non-default `max_items` on purpose: the default is 1000.
+          # Shown with a non-default `max_items` on purpose: the default is 600.
           items: "context:discover.final_answer.files"
           as: "context:item"
           max_items: 200

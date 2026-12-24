@@ -28,6 +28,18 @@ def test_config_rejects_bad_iokey():
         ForEachConfig(**cfg(items="nonsense:foo"))
 
 
+def test_the_platform_ceilings():
+    assert (MAX_ITEMS_CEILING, MAX_CONCURRENCY_CEILING) == (600, 50)
+
+
+def test_a_value_at_the_ceiling_is_accepted():
+    config = ForEachConfig(
+        **cfg(max_items=MAX_ITEMS_CEILING, max_concurrency=MAX_CONCURRENCY_CEILING)
+    )
+
+    assert (config.max_items, config.max_concurrency) == (600, 50)
+
+
 @pytest.mark.parametrize("value", [0, MAX_ITEMS_CEILING + 1])
 def test_config_rejects_out_of_range(value):
     """The ceiling binds, so a typo cannot fan out unbounded."""
@@ -42,7 +54,7 @@ def test_config_rejects_an_out_of_range_concurrency(value):
 
 
 def test_max_items_defaults_to_its_ceiling():
-    """Nothing is dropped unless a flow asks for it: the default runs the list."""
+    """Without `max_items`, only a list longer than the ceiling loses its tail."""
     assert ForEachConfig(**cfg()).max_items == MAX_ITEMS_CEILING
 
 

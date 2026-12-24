@@ -42,6 +42,7 @@ from duo_workflow_service.agent_platform.experimental.components.for_each import
     PUBLISHED_SUBKEYS,
 )
 from duo_workflow_service.agent_platform.experimental.components.for_each.config import (
+    MAX_ITEMS_CEILING,
     ForEachConfig,
 )
 from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
@@ -344,6 +345,13 @@ class TestFanOutCaps:
     def test_each_fan_out_ships_its_in_flight_bound(self, stage):
         block = ForEachConfig(**_component(stage)["for_each"])
         assert block.max_concurrency == SHIPPED_MAX_CONCURRENCY[stage]
+
+    @pytest.mark.parametrize("stage", FAN_OUT_STAGES)
+    def test_each_fan_out_runs_up_to_the_items_ceiling(self, stage):
+        """Validates at the 600-item ceiling; the scan_effort tiers stay below it."""
+        block = ForEachConfig(**_component(stage)["for_each"])
+        assert block.max_items == MAX_ITEMS_CEILING == 600
+        assert max(_stage_tiers(stage).values()) <= block.max_items
 
     @pytest.mark.parametrize("stage", FAN_OUT_STAGES)
     def test_each_fan_out_iterates_its_own_prep_step(self, stage):

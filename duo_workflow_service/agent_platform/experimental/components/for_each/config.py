@@ -24,13 +24,13 @@ __all__ = [
     "ForEachConfig",
 ]
 
-#: Hard ceiling on ``max_items``. Not a product decision -- a guard rail so a typo
-#: in a flow config cannot fan out unbounded.
-MAX_ITEMS_CEILING = 1000
+#: Platform ceiling on ``max_items``: the most items one pass of a fan-out runs.
+#: A longer list loses its tail, and the run publishes ``truncated`` to say so.
+MAX_ITEMS_CEILING = 600
 
-#: Hard ceiling on ``max_concurrency``. The same guard rail: a mistyped value
-#: still leaves a gate rather than removing one.
-MAX_CONCURRENCY_CEILING = 100
+#: Platform ceiling on ``max_concurrency``: the most branches of one fan-out
+#: running at once. A flow declaring more fails validation when it loads.
+MAX_CONCURRENCY_CEILING = 50
 
 
 class ForEachConfig(BaseModel):
@@ -50,7 +50,8 @@ class ForEachConfig(BaseModel):
     as_: str = Field(alias="as")
 
     #: Defaults to the ceiling, so a flow drops the tail of a list only when it
-    #: asks to, and what is dropped is published as ``truncated``.
+    #: asks to or the list exceeds the ceiling; what is dropped is published as
+    #: ``truncated``.
     max_items: int = Field(default=MAX_ITEMS_CEILING, ge=1, le=MAX_ITEMS_CEILING)
 
     #: Branches of this one fan-out allowed to run at once. Not a flow-wide or
