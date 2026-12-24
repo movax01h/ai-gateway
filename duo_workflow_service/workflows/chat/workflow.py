@@ -824,7 +824,8 @@ class Workflow(AbstractWorkflow):
             ui_chat_log.append(self._attachments_rejected_log(rejection, None))
 
         return ChatWorkflowState(
-            plan={"steps": []},
+            # `plan` has a reducer that merges updates, so a fresh start asks for a reset to clear any stored plan.
+            plan={"steps": [], "reset": True},
             status=WorkflowStatusEnum.NOT_STARTED,
             conversation_history={self._agent.name: conversation_history},
             ui_chat_log=ui_chat_log,

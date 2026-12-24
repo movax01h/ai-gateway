@@ -26,6 +26,7 @@ from duo_workflow_service.entities.state import (
     ToolInfo,
     ToolStatus,
     UiChatLog,
+    _plan_reducer,
     build_tool_error,
     render_for_display,
 )
@@ -166,7 +167,7 @@ class ToolsExecutor:
             result = await self._execute_tool(
                 tool_name,
                 tool_call,
-                plan,
+                self._plan_after(plan, responses),
                 extract_finish_reason(last_message.response_metadata),
                 tool_project_name,
             )
@@ -407,6 +408,18 @@ class ToolsExecutor:
                 )
             else:
                 yield tool_call
+
+    @staticmethod
+    def _plan_after(plan: Plan, responses: list[dict[str, Any] | Command]) -> Plan:
+        """Return the plan with the updates of the calls that already ran for this model response.
+
+        Planner tools return whole steps. A call that started from the original plan would put back the fields, or the
+        removed step, that an earlier call changed.
+        """
+        for response in responses:
+            if isinstance(response, Command) and isinstance(response.update, dict):
+                plan = _plan_reducer(plan, response.update.get("plan"))
+        return plan
 
     def _process_response(self, tool_call, response) -> Command | dict[str, Any]:
         if isinstance(response, Command):

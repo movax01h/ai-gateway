@@ -29,7 +29,10 @@ from duo_workflow_service.agents.tools_executor import (
 )
 from duo_workflow_service.entities.state import (
     TOOL_RESPONSE_MAX_DISPLAY_MSG,
+    ChatWorkflowState,
     MessageTypeEnum,
+    Plan,
+    Task,
     TaskStatus,
     ToolError,
     ToolInfo,
@@ -1649,6 +1652,129 @@ async def test_run_command_output_status_detection(
     assert command_log["tool_info"]["tool_response"].status == (
         "success" if expected_status == ToolStatus.SUCCESS else "error"
     )
+
+
+def _planner_call(name: str, **args: Any) -> dict[str, Any]:
+    return {"name": name, "args": args}
+
+
+def _step(
+    task_id: str, description: str, status: TaskStatus = TaskStatus.NOT_STARTED
+) -> Task:
+    return Task(id=task_id, description=description, status=status)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_calls", "expected_steps"),
+    [
+        pytest.param(
+            [
+                _planner_call(
+                    "update_task_description", task_id="task-0", new_description="new"
+                ),
+                _planner_call(
+                    "set_task_status",
+                    task_id="task-0",
+                    status="Completed",
+                    description="",
+                ),
+            ],
+            [_step("task-0", "new", TaskStatus.COMPLETED), _step("task-1", "second")],
+            id="description_then_status",
+        ),
+        pytest.param(
+            [
+                _planner_call(
+                    "set_task_status",
+                    task_id="task-0",
+                    status="Completed",
+                    description="",
+                ),
+                _planner_call(
+                    "update_task_description", task_id="task-0", new_description="new"
+                ),
+            ],
+            [_step("task-0", "new", TaskStatus.COMPLETED), _step("task-1", "second")],
+            id="status_then_description",
+        ),
+        pytest.param(
+            [
+                _planner_call("remove_task", task_id="task-0", description=""),
+                _planner_call(
+                    "set_task_status",
+                    task_id="task-0",
+                    status="Completed",
+                    description="",
+                ),
+            ],
+            [_step("task-1", "second")],
+            id="removed_task_stays_removed",
+        ),
+        pytest.param(
+            [
+                _planner_call("add_new_task", description="third"),
+                _planner_call("add_new_task", description="fourth"),
+            ],
+            [
+                _step("task-0", "first"),
+                _step("task-1", "second"),
+                _step("task-2", "third"),
+                _step("task-3", "fourth"),
+            ],
+            id="two_new_tasks",
+        ),
+        pytest.param(
+            [
+                _planner_call("remove_task", task_id="task-0", description=""),
+                _planner_call("add_new_task", description="third"),
+            ],
+            [_step("task-1", "second"), _step("task-2", "third")],
+            id="new_task_after_removal_keeps_existing_task",
+        ),
+        pytest.param(
+            [
+                _planner_call("create_plan", tasks=["only"]),
+                _planner_call(
+                    "set_task_status",
+                    task_id="task-0",
+                    status="In Progress",
+                    description="",
+                ),
+            ],
+            [_step("task-0", "only", TaskStatus.IN_PROGRESS)],
+            id="status_after_create_plan",
+        ),
+    ],
+)
+@pytest.mark.parametrize("state_type", [WorkflowState, ChatWorkflowState])
+async def test_planner_calls_in_one_response_build_on_each_other(
+    workflow_state, tools_executor, state_type, tool_calls, expected_steps
+):
+    graph_builder = StateGraph(state_type)
+    graph_builder.add_node("exec", tools_executor.run)
+    graph_builder.set_entry_point("exec")
+    graph_builder.set_finish_point("exec")
+    state = {
+        "plan": Plan(steps=[_step("task-0", "first"), _step("task-1", "second")]),
+        "status": workflow_state["status"],
+        "conversation_history": {
+            "planner": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {**tool_call, "id": f"call-{index}"}
+                        for index, tool_call in enumerate(tool_calls)
+                    ],
+                )
+            ]
+        },
+        "ui_chat_log": [],
+    }
+
+    result = await graph_builder.compile().ainvoke(state)
+
+    assert result["plan"]["steps"] == expected_steps
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,9 @@ from typing import Dict, List, Optional
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
 from structlog.testing import capture_logs
 
 from contract import contract_pb2
@@ -13,10 +16,16 @@ from duo_workflow_service.entities.state import (
     _DISPLAY_REORDER_MAX,
     TOOL_RESPONSE_MAX_DISPLAY_MSG,
     ApprovalSource,
+    ChatWorkflowState,
     MessageTypeEnum,
+    Plan,
+    Task,
+    TaskStatus,
     ToolInfo,
     UiChatLog,
+    WorkflowState,
     _conversation_history_reducer,
+    _plan_reducer,
     _short_values_first,
     _ui_chat_log_reducer,
     build_tool_error,
@@ -187,6 +196,149 @@ class TestPolicyRefToLogDict:
         assert result == {"origin": ""}
         for unset in ("file", "hash", "version"):
             assert unset not in result
+
+
+def _task(
+    task_id: str,
+    description: str = "",
+    status: TaskStatus = TaskStatus.NOT_STARTED,
+    delete: Optional[bool] = None,
+) -> Task:
+    task = Task(id=task_id, description=description or task_id, status=status)
+    if delete is not None:
+        task["delete"] = delete
+    return task
+
+
+class TestPlanReducer:
+    @pytest.mark.parametrize(
+        ("current", "new", "expected_ids"),
+        [
+            pytest.param(None, None, [], id="no_current_no_update"),
+            pytest.param(
+                Plan(steps=[_task("task-0")]), None, ["task-0"], id="no_update"
+            ),
+            pytest.param({}, Plan(steps=[_task("task-0")]), ["task-0"], id="no_steps"),
+            pytest.param(
+                Plan(steps=[_task("task-0")]),
+                Plan(steps=[_task("task-1")]),
+                ["task-0", "task-1"],
+                id="appends_new_id",
+            ),
+            pytest.param(
+                Plan(steps=[_task("task-0"), _task("task-1")]),
+                Plan(steps=[_task("task-0", delete=True)]),
+                ["task-1"],
+                id="deletes_known_id",
+            ),
+            pytest.param(
+                Plan(steps=[_task("task-0")]),
+                Plan(steps=[_task("task-9", delete=True)]),
+                ["task-0"],
+                id="ignores_delete_of_unknown_id",
+            ),
+            pytest.param(
+                Plan(steps=[_task("task-0"), _task("task-1")]),
+                Plan(steps=[_task("task-5")], reset=True),
+                ["task-5"],
+                id="reset_replaces_steps",
+            ),
+        ],
+    )
+    def test_merges_steps(self, current, new, expected_ids):
+        result = _plan_reducer(current, new)
+
+        assert [step["id"] for step in result["steps"]] == expected_ids
+        assert "reset" not in result
+
+    def test_updates_known_id(self):
+        current = Plan(steps=[_task("task-0", "old")])
+
+        result = _plan_reducer(
+            current, Plan(steps=[_task("task-0", "new", status=TaskStatus.COMPLETED)])
+        )
+
+        assert result["steps"] == [
+            {"id": "task-0", "description": "new", "status": TaskStatus.COMPLETED}
+        ]
+
+    @pytest.mark.parametrize(
+        "new",
+        [
+            None,
+            Plan(steps=[_task("task-0", "changed")]),
+            Plan(steps=[_task("task-0", delete=True)]),
+            Plan(steps=[_task("task-1")]),
+            Plan(steps=[_task("task-1")], reset=True),
+        ],
+    )
+    def test_returns_a_new_plan_and_leaves_inputs_unchanged(self, new):
+        current = Plan(steps=[_task("task-0")])
+        current_before = json.loads(json.dumps(current))
+        new_before = json.loads(json.dumps(new))
+
+        first = _plan_reducer(current, new)
+        second = _plan_reducer(current, new)
+
+        assert first == second
+        assert first is not current
+        assert all(step is not current["steps"][0] for step in first["steps"])
+        assert current == current_before
+        assert new == new_before
+
+
+@pytest.mark.parametrize("state_type", [WorkflowState, ChatWorkflowState])
+@pytest.mark.asyncio
+async def test_plan_accepts_several_updates_in_one_step(state_type):
+    """Planner tools called together in one model response each update `plan` in the same step.
+
+    `ToolsExecutor.run` returns one Command per tool call, so `plan` must have a reducer, or LangGraph raises
+    `InvalidUpdateError: At key 'plan': Can receive only one value per step`.
+    """
+
+    def run_tools(_state):
+        return [
+            Command(update={"plan": Plan(steps=[_task("task-0", "first")])}),
+            Command(update={"plan": Plan(steps=[_task("task-1", "second")])}),
+        ]
+
+    graph = StateGraph(state_type)
+    graph.add_node("run_tools", run_tools)
+    graph.add_edge(START, "run_tools")
+    graph.add_edge("run_tools", END)
+
+    result = await graph.compile().ainvoke({"plan": Plan(steps=[])})
+
+    assert [step["description"] for step in result["plan"]["steps"]] == [
+        "first",
+        "second",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("graph_input", "expected_ids"),
+    [
+        pytest.param(Plan(steps=[], reset=True), ["task-0"], id="reset_clears"),
+        pytest.param(Plan(steps=[]), ["task-0", "task-1"], id="merge_keeps"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_chat_plan_input_on_a_stored_thread(graph_input, expected_ids):
+    def add_task(state):
+        # Numbered like AddNewTask, from the plan the node reads
+        return {"plan": Plan(steps=[_task(f"task-{len(state['plan']['steps'])}")])}
+
+    graph = StateGraph(ChatWorkflowState)
+    graph.add_node("add_task", add_task)
+    graph.add_edge(START, "add_task")
+    graph.add_edge("add_task", END)
+    compiled = graph.compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "1"}}
+
+    await compiled.ainvoke({"plan": Plan(steps=[], reset=True)}, config)
+    second = await compiled.ainvoke({"plan": graph_input}, config)
+
+    assert [step["id"] for step in second["plan"]["steps"]] == expected_ids
 
 
 class TestConversationHistoryReducer:

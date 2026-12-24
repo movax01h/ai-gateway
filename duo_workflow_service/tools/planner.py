@@ -108,8 +108,14 @@ class AddNewTask(PlannerTool):
     args_schema: Type[BaseModel] = AddNewTaskInput
 
     async def _execute(self, description: str) -> LangGraphCommand:
+        # After a removal, the number of steps can be the number of an existing task
+        used_ids = {step["id"] for step in self.plan["steps"]}
+        number = len(used_ids)
+        while f"task-{number}" in used_ids:
+            number += 1
+
         new_task = Task(
-            id=f"task-{len(self.plan['steps'])}",
+            id=f"task-{number}",
             description=description,
             status=TaskStatus.NOT_STARTED,
         )
