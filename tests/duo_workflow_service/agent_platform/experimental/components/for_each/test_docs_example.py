@@ -38,6 +38,9 @@ from duo_workflow_service.agent_platform.experimental.components.for_each import
     failed_item_errors,
     item_error_record,
 )
+from duo_workflow_service.agent_platform.experimental.components.for_each.component import (
+    _BRANCH_UI_CHAT_LOG_LIMIT,
+)
 from duo_workflow_service.agent_platform.experimental.flows.flow_config import (
     FlowConfig,
 )
@@ -217,8 +220,8 @@ class TestTheProseMatchesTheCode:
         )
         default = _DEFAULT_CONFIG.max_items
 
-        assert f"`{default}`" in row
-        assert f"`{MAX_ITEMS_CEILING}`" in row
+        assert f"| `{default}` |" in row
+        assert f"between `1` and `{MAX_ITEMS_CEILING}`" in row
 
     def test_the_documented_max_concurrency_default_and_ceiling_are_real(self):
         row = next(
@@ -265,6 +268,15 @@ class TestTheProseMatchesTheCode:
 
         assert f"`{arg}`" in row
         assert f"`{tool}`" in row
+
+    def test_the_documented_branch_chat_log_limit_is_real(self):
+        row = next(
+            line
+            for line in _section("#### Collected outputs").splitlines()
+            if line.startswith("| `ui_chat_log` |")
+        )
+
+        assert f"last {_BRANCH_UI_CHAT_LOG_LIMIT} entries" in row
 
     def test_the_documented_node_names_are_the_ones_attached(self, fanned_component):
         graph = StateGraph(FlowState)

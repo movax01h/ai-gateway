@@ -173,7 +173,7 @@ components:
     for_each:
       items: "context:map_reviews_prep.tool_responses.units"
       as: "context:goal"
-      max_items: 1000
+      max_items: 600
       max_concurrency: 32
 
   - name: "map_reviews_collect"
@@ -253,7 +253,7 @@ components:
     for_each:
       items: "context:sibling_scan_prep.tool_responses.units"
       as: "context:goal"
-      max_items: 1000
+      max_items: 600
       max_concurrency: 32
 
   - name: "sibling_scan_collect"
@@ -342,7 +342,7 @@ components:
     for_each:
       items: "context:triage_prep.tool_responses.units"
       as: "context:goal"
-      max_items: 1000
+      max_items: 600
       max_concurrency: 40
 
   - name: "triage_collect"

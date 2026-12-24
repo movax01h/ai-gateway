@@ -5,8 +5,10 @@ component type needs to know ``for_each`` exists to be fanned out over a list.
 """
 
 import asyncio
+from datetime import datetime, timezone
 from inspect import unwrap
 from typing import Annotated, Any, ClassVar, Optional, Self, cast, override
+from uuid import uuid4
 
 import structlog
 from langchain_core.runnables import RunnableConfig
@@ -56,7 +58,11 @@ from duo_workflow_service.agent_platform.v1.components.agent.component import (
 from duo_workflow_service.agent_platform.v1.components.base import (
     BaseComponent as V1BaseComponent,
 )
-from duo_workflow_service.entities.state import WorkflowStatusEnum
+from duo_workflow_service.entities.state import (
+    MessageTypeEnum,
+    UiChatLog,
+    WorkflowStatusEnum,
+)
 from lib.context.tool_call_recorder import (
     ToolCallRecorder,
     tool_call_recorder,
@@ -126,6 +132,10 @@ PUBLISHED_SUBKEYS = (
 #: append-reduced rather than component-scoped.
 _UI_CHAT_LOG_KEY = IOKey(target="ui_chat_log")
 
+#: How many of a branch's own UI entries reach the parent. A branch can write
+#: far more than the live view shows, and every item adds its own run to the log.
+_BRANCH_UI_CHAT_LOG_LIMIT = 20
+
 # Channels a branch never takes from its parent, even when declared. ``status``
 # is the runtime's control channel. ``ui_chat_log`` is output: the fan-out adds
 # each branch's log to the parent's, so an inherited copy would repeat it once
@@ -157,6 +167,31 @@ def _preview(value: Any) -> str:
     """Render a value for an error message, truncated."""
     text = repr(value)
     return text if len(text) <= _PREVIEW_CHARS else f"{text[:_PREVIEW_CHARS]}..."
+
+
+def _bounded_branch_log(entries: list[UiChatLog], branch_id: str) -> list[UiChatLog]:
+    """Keep a branch's last entries, behind one marker when earlier ones were dropped."""
+    if len(entries) <= _BRANCH_UI_CHAT_LOG_LIMIT:
+        return entries
+
+    dropped = len(entries) - _BRANCH_UI_CHAT_LOG_LIMIT
+    marker = UiChatLog(
+        message_id=f"for-each-omission-{branch_id}-{uuid4()!s}",
+        message_type=MessageTypeEnum.AGENT,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        content=(
+            f"_{dropped} earlier messages from this branch were not kept._"
+            if dropped != 1
+            else "_1 earlier message from this branch was not kept._"
+        ),
+        status=None,
+        correlation_id=None,
+        message_sub_type=None,
+        tool_info=None,
+        additional_context=None,
+        component_name=None,
+    )
+    return [marker, *entries[-_BRANCH_UI_CHAT_LOG_LIMIT:]]
 
 
 def _with_subagents(component: Any) -> list[Any]:
@@ -581,7 +616,10 @@ class ForEachComponent(BaseComponent):
         return merge_nested_dict(
             self._branch_update(index, produced),
             _UI_CHAT_LOG_KEY.to_nested_dict(
-                _UI_CHAT_LOG_KEY.value_from_state(result) or []
+                _bounded_branch_log(
+                    _UI_CHAT_LOG_KEY.value_from_state(result) or [],
+                    f"{self.name}-{index}",
+                )
             ),
         )
 
