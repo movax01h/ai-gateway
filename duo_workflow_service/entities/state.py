@@ -378,23 +378,28 @@ class UiChatLog(TypedDict):
     parent_ts: NotRequired[Optional[str]]
 
 
-def _plan_reducer(current: Plan, new: Optional[Plan]) -> Plan:
-    if new is None:
-        return current
+def _plan_reducer(current: Optional[Plan], new: Optional[Plan]) -> Plan:
+    """Merge a plan update into the current plan.
 
-    if current is None or "steps" not in current:
-        current = Plan(steps=[])
+    Every key that more than one node can write in one LangGraph step needs a reducer, and planner tools called
+    together in one model response each return a ``plan`` update. Steps are matched by id: a new id is appended, a
+    known id is updated, and a step with ``delete`` set is removed. An update with ``reset`` set replaces every step.
+
+    The result is always a new ``Plan``. LangGraph can call a reducer more than once with the same ``current``, so
+    neither ``current`` nor its steps are changed.
+    """
+    steps = [Task(**step) for step in (current.get("steps", []) if current else [])]
+
+    if new is None:
+        return Plan(steps=steps)
 
     # Discard existing steps if asked to reset
     if new.get("reset"):
-        current["steps"] = new["steps"]
-        return current
+        return Plan(steps=[Task(**step) for step in new["steps"]])
 
     for step in new["steps"]:
         # Find existing step with same id
-        existing_step = next(
-            (item for item in current["steps"] if item["id"] == step["id"]), None
-        )
+        existing_step = next((item for item in steps if item["id"] == step["id"]), None)
 
         # Check if incoming step is marked for deletion
         delete = step.get("delete", False)
@@ -403,15 +408,15 @@ def _plan_reducer(current: Plan, new: Optional[Plan]) -> Plan:
         if existing_step is None:
             # ... unless it's marked for deletion, in which case skip it
             if not delete:
-                current["steps"].append(step)
+                steps.append(Task(**step))
         # If step exists and is marked for deletion, remove it
         elif delete:
-            current["steps"].remove(existing_step)
+            steps.remove(existing_step)
         else:
             # Update existing step with new values
             existing_step.update(step)
 
-    return current
+    return Plan(steps=steps)
 
 
 # reducers can be called multiple times by the LangGraph framework. One MUST assure
@@ -549,7 +554,7 @@ def tool_calls_to_run(budget: Optional[ToolCallBudget]) -> int:
 
 
 class ChatWorkflowState(TypedDict):
-    plan: Plan
+    plan: Annotated[Plan, _plan_reducer]
     status: WorkflowStatusEnum
     conversation_history: Annotated[
         Dict[str, List[BaseMessage]], _conversation_history_reducer

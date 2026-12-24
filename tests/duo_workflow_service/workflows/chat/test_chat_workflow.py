@@ -244,7 +244,7 @@ async def test_workflow_initialization(mock_uuid, workflow_with_project):
     initial_state = workflow_with_project.get_workflow_state("Test chat goal")
 
     assert initial_state["status"] == WorkflowStatusEnum.NOT_STARTED
-    assert initial_state["plan"] == {"steps": []}
+    assert initial_state["plan"] == {"steps": [], "reset": True}
     assert len(initial_state["ui_chat_log"]) == 1
     assert initial_state["ui_chat_log"][0]["message_type"] == MessageTypeEnum.USER
     assert "Test chat goal" in initial_state["ui_chat_log"][0]["content"]
