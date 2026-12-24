@@ -977,7 +977,7 @@ class AgentComponentBase(PromptReference, BaseComponent):
 
         ``FlowGraphBuilder`` calls this for every component with ``require_tool_approval`` in the flows in
         ``AUTO_MODE_CLASSIFIER_FLOWS``, while ``duo_auto_mode_classifier`` is on. The classifier asks the
-        ``openai_decisions`` backend first, then the ``llm`` backend when that reaches no verdict.
+        ``openai_decisions`` backend first, then the ``llm`` backend when that reaches no verdict or answers ``ask``.
 
         Raises:
             ValueError: If this component doesn't require tool approval, since the classifier runs inside its tool

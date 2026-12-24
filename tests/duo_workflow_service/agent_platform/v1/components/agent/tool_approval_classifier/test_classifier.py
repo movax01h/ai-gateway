@@ -334,6 +334,7 @@ class TestToolApprovalClassifier:
 
 class TestFallback:
     ALLOW = ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW)
+    ASK = ToolApprovalReview(verdict=ToolApprovalVerdict.ASK)
 
     def _llm(self, **kwargs):
         return FakeBackend(name=ToolApprovalBackendName.LLM, **kwargs)
@@ -349,7 +350,57 @@ class TestFallback:
             ToolApprovalClassifier(FakeBackend(), fallback=FakeBackend())
 
     @pytest.mark.asyncio
-    async def test_the_fallback_is_not_called_when_the_backend_answers(self):
+    async def test_the_fallback_is_not_called_when_the_backend_allows(self):
+        fallback = self._llm(result=self.ASK)
+        classifier = ToolApprovalClassifier(
+            FakeBackend(result=self.ALLOW), fallback=fallback
+        )
+
+        review = await classifier.classify(REQUEST)
+
+        assert review == replace(
+            self.ALLOW, backend=ToolApprovalBackendName.OPENAI_DECISIONS
+        )
+        assert fallback.configs == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            ToolApprovalVerdict.ALLOW,
+            ToolApprovalVerdict.ASK,
+            ToolApprovalVerdict.DENY,
+        ],
+    )
+    async def test_the_fallback_decides_when_the_backend_asks(self, answer):
+        attempts: list[ToolApprovalAttempt] = []
+        fallback = self._llm(result=ToolApprovalReview(verdict=answer, reason="why"))
+        classifier = ToolApprovalClassifier(
+            FakeBackend(result=self.ASK), fallback=fallback, recorder=attempts.append
+        )
+
+        with capture_logs() as logs:
+            review = await classifier.classify(REQUEST)
+
+        assert review == ToolApprovalReview(
+            verdict=answer, reason="why", backend=ToolApprovalBackendName.LLM
+        )
+        passed = [
+            log
+            for log in logs
+            if log["event"]
+            == "Tool approval classifier passed the call to the fallback"
+        ]
+        assert [(log["backend"], log["tool_name"]) for log in passed] == [
+            ("openai_decisions", "run_command")
+        ]
+        assert [(a.backend, a.outcome, a.fallback) for a in attempts] == [
+            (ToolApprovalBackendName.OPENAI_DECISIONS, ToolApprovalOutcome.ASK, False),
+            (ToolApprovalBackendName.LLM, ToolApprovalOutcome(answer.value), True),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_deny_from_the_backend_stands(self):
         fallback = self._llm(result=self.ALLOW)
         classifier = ToolApprovalClassifier(
             FakeBackend(result=ToolApprovalReview(verdict=ToolApprovalVerdict.DENY)),
@@ -358,9 +409,29 @@ class TestFallback:
 
         review = await classifier.classify(REQUEST)
 
-        assert review.verdict == ToolApprovalVerdict.DENY
-        assert review.backend == ToolApprovalBackendName.OPENAI_DECISIONS
+        assert review == ToolApprovalReview(
+            verdict=ToolApprovalVerdict.DENY,
+            backend=ToolApprovalBackendName.OPENAI_DECISIONS,
+        )
         assert fallback.configs == []
+
+    @pytest.mark.asyncio
+    async def test_no_verdict_from_the_fallback_after_an_ask_is_no_verdict(self):
+        classifier = ToolApprovalClassifier(
+            FakeBackend(result=self.ASK), fallback=self._llm()
+        )
+
+        assert await classifier.classify(REQUEST) is None
+
+    @pytest.mark.asyncio
+    async def test_without_a_fallback_the_backends_ask_stands(self):
+        review = await ToolApprovalClassifier(FakeBackend(result=self.ASK)).classify(
+            REQUEST
+        )
+
+        assert review == replace(
+            self.ASK, backend=ToolApprovalBackendName.OPENAI_DECISIONS
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -557,6 +628,24 @@ class TestAlwaysAsk:
 
         assert result.verdict is not ToolApprovalVerdict.ALLOW
         assert result.reason == "the backend's reason"
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_allow_after_the_backend_asked_still_asks(self):
+        classifier = ToolApprovalClassifier(
+            FakeBackend(result=ToolApprovalReview(verdict=ToolApprovalVerdict.ASK)),
+            fallback=FakeBackend(
+                name=ToolApprovalBackendName.LLM,
+                result=ToolApprovalReview(verdict=ToolApprovalVerdict.ALLOW),
+            ),
+        )
+
+        review = await classifier.classify(self.FORCE_PUSH)
+
+        assert review == ToolApprovalReview(
+            verdict=ToolApprovalVerdict.ASK,
+            reason="Auto mode always asks before a force push.",
+            backend=ToolApprovalBackendName.LLM,
+        )
 
     @pytest.mark.asyncio
     async def test_no_verdict_on_an_always_ask_action_stays_no_verdict(self):
