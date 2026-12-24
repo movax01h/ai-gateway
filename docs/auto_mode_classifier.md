@@ -86,7 +86,7 @@ code change. The `tool_approval_classifier/` package is
 | Setting | Where | Value |
 |---|---|---|
 | Flows that get it | `AUTO_MODE_CLASSIFIER_FLOWS` in `duo_workflow_service/agent_platform/constants.py` | `developer/2.1.0-interactive`, `developer/4.0.0` |
-| Reviewer | `TOOL_APPROVAL_REVIEW_*` in `tool_approval_classifier/llm_backend.py` | `tool_approval_review` prompt `^1.2.0` and response schema `^1.0.0`, model tags `tool_approval_review` then `small`, no tools. `tool_approval_review` is `claude_haiku_5_5_vertex` in `duo_developer`, `duo_agent_platform` and `duo_agent_platform_agentic_chat` (`unit_primitives.yml`) |
+| Reviewer | `TOOL_APPROVAL_REVIEW_*` in `tool_approval_classifier/llm_backend.py` | `tool_approval_review` prompt `^1.3.0` and response schema `^1.0.0`, model tags `tool_approval_review` then `small`, no tools. `tool_approval_review` is `claude_haiku_5_5_vertex` in `duo_developer`, `duo_agent_platform` and `duo_agent_platform_agentic_chat` (`unit_primitives.yml`) |
 | Decision model and prompt | `DEFAULT_DECISION_MODEL` and `DEFAULT_DECISION_PROMPT_*` in `tool_approval_classifier/decisions_backend.py` | `gpt_6_luna`, `tool_approval_decision` `^1.0.0` |
 | Probability a decision needs | `DEFAULT_MIN_PROBABILITY` in `tool_approval_classifier/decisions_backend.py` | 0.8 |
 | Time for one review, fallback included | `DEFAULT_TIMEOUT_SECONDS` in `tool_approval_classifier/classifier.py` | 30 seconds |

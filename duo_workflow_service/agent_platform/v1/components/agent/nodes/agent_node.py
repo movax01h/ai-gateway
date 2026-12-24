@@ -50,6 +50,13 @@ from duo_workflow_service.agent_platform.node_naming import component_name_from_
 from duo_workflow_service.agent_platform.utils.tool_event_tracker import (
     WorkflowEventTracker,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.framework_messages import (
+    CONTINUE_MESSAGE,
+    FRAMEWORK_WRITTEN_KWARG,
+    ITERATION_WARNING_MESSAGE,
+    MAX_CYCLES_REACHED_MESSAGE,
+    TRUNCATION_RECOVERY_MESSAGE,
+)
 from duo_workflow_service.agent_platform.v1.components.agent.nodes._base import (
     BaseAgentComponentNode,
 )
@@ -246,6 +253,18 @@ class AgentFinalOutput(BaseAgentOutput):
 CompletionGuard = Callable[[Mapping[str, Any]], Optional[str]]
 
 
+def _from_user(claimed: Sequence[InboxItem]) -> bool:
+    """Whether the user wrote any of the claimed messages.
+
+    A directive the engine issued and a client's notice have no sender.
+    """
+    return any(
+        not isinstance(message, (InternalDirective, Notice))
+        and isinstance(message.sender, User)
+        for message in claimed
+    )
+
+
 class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-attributes
     """LangGraph node that invokes an LLM and appends the completion to conversation history.
 
@@ -391,22 +410,11 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
             else self._prompt_template_inputs
         )
 
-    _TRUNCATION_RECOVERY_MESSAGE = (
-        "Your response was too long and got cut off. "
-        "Be more concise and use smaller, incremental steps."
-    )
+    _TRUNCATION_RECOVERY_MESSAGE = TRUNCATION_RECOVERY_MESSAGE
 
-    _MAX_CYCLES_REACHED_MESSAGE = (
-        "You have reached the maximum number of iterations for this task. "
-        "You must now {instruction}."
-    )
+    _MAX_CYCLES_REACHED_MESSAGE = MAX_CYCLES_REACHED_MESSAGE
 
-    _ITERATION_WARNING_MESSAGE = (
-        "You are approaching the maximum number of iterations for this task "
-        "({cycles_remaining} remaining). Once you reach that limit, you will "
-        "{restriction}. Plan the rest of your work around the iterations you "
-        "have left."
-    )
+    _ITERATION_WARNING_MESSAGE = ITERATION_WARNING_MESSAGE
 
     _MAX_TRUNCATION_RETRIES: int = 5
 
@@ -931,7 +939,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         return cast(RuntimeIOKey, self.outcome_key).to_iokey(state).to_nested_dict(None)
 
     async def _render_inbound_messages(
-        self, view: InboundMessagesView, variables: dict[str, Any]
+        self, view: InboundMessagesView, variables: dict[str, Any], from_user: bool
     ) -> list[BaseMessage]:
         """Render the messages this agent claimed, together, into the one message its history keeps.
 
@@ -941,6 +949,9 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         Args:
             view: The messages the agent claimed, as a template reads them.
             variables: The prompt variables this call renders with.
+            from_user: Whether the user wrote any of them. A render with nothing of the user's, such as a supervisor's
+                delegation, carries ``FRAMEWORK_WRITTEN_KWARG``, so the auto mode classifier never reads it as the
+                user's reply.
 
         Returns:
             The rendered message to append to history, or nothing when no claimed message has text.
@@ -970,6 +981,8 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         ]
         if documents:
             rendered.content = [*non_blank_text_block(rendered.text), *documents]
+        if not from_user:
+            rendered.additional_kwargs[FRAMEWORK_WRITTEN_KWARG] = True
 
         return [rendered]
 
@@ -1051,7 +1064,9 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
         variables = get_vars_from_state(self._inputs, state)
         history = [
             *history,
-            *await self._render_inbound_messages(inbound, variables),
+            *await self._render_inbound_messages(
+                inbound, variables, from_user=_from_user(claimed)
+            ),
         ]
         # Read before the trimmer drops empty replies and the budget messages are added.
         text_only_turns = self._text_only_turns(history)
@@ -1066,14 +1081,9 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
 
         # A message from the user starts the budget again: whoever writes to the agent can break its loop. A message
         # a component wrote can't, so agents writing to each other don't restart their own budgets, and neither can a
-        # directive the engine issued or a client's notice, which have no sender.
+        # directive the engine issued or a client's notice.
         cycle_count, cycle_count_state_update = self._check_and_increment_cycle_count(
-            state,
-            start_again=any(
-                not isinstance(message, (InternalDirective, Notice))
-                and isinstance(message.sender, User)
-                for message in claimed
-            ),
+            state, start_again=_from_user(claimed)
         )
         budget = self._cycle_budget
         history, wrap_up_active = await self._with_cycle_budget_message(
@@ -1304,7 +1314,7 @@ class AgentNode(BaseAgentComponentNode):  # pylint: disable=too-many-instance-at
 
     def _continue_message(self) -> str:
         title = cast(Type[BaseAgentOutput], self._response_schema).tool_title
-        return f"Continue. When you are done, call the `{title}` tool with your final answer."
+        return CONTINUE_MESSAGE.format(title=title)
 
     def _text_only_turns(self, history: list[BaseMessage]) -> int:
         """Count the text-only turns in a row ending the history: the last one plus one per nudge before it.

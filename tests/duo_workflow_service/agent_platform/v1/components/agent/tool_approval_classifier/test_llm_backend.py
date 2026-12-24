@@ -44,6 +44,7 @@ REQUEST = ToolApprovalRequest(
     goal="Fix the failing test",
     display_message="Run `make test`",
     user_messages=("Fix the failing test", "Also run the linter"),
+    agent_message="The test passes now. Shall I run the linter too?",
     recent_actions=('read_file {"file_path": "a.py"}',),
     flow_context=FLOW_CONTEXT,
 )

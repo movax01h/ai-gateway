@@ -13,6 +13,9 @@ from duo_workflow_service.agent_platform.core.inbox import (
 from duo_workflow_service.agent_platform.utils.exceptions import (
     NotifiableAgentException,
 )
+from duo_workflow_service.agent_platform.v1.components.agent.framework_messages import (
+    FRAMEWORK_WRITTEN_KWARG,
+)
 from duo_workflow_service.agent_platform.v1.components.human_input.ui_log import (
     UILogEventsHumanInput,
 )
@@ -148,7 +151,11 @@ class FetchNode:
 
                 # Append user rejection message to target component's history for replace-based reducer.
                 # The reducer will replace the target component's conversation history with this list.
-                human_message = HumanMessage(content=rejection_message)
+                # The text is the framework's, so the auto mode classifier never reads it as the user's reply.
+                human_message = HumanMessage(
+                    content=rejection_message,
+                    additional_kwargs={FRAMEWORK_WRITTEN_KWARG: True},
+                )
                 conversation_history_dict = (
                     self._conversation_history_key.to_nested_dict(
                         existing_history + [human_message]
