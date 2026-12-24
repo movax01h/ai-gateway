@@ -918,3 +918,56 @@ class TestLinkedItemsWidget:
             "linkType": "BLOCKED_BY",
             "workItemsIds": ["gid://gitlab/WorkItem/7"],
         }
+
+
+@pytest.mark.asyncio
+async def test_create_work_item_message_gives_the_url(
+    gitlab_client_mock,
+    metadata,
+    created_work_item_data_fixture,
+    work_item_type_data_fixture,
+):
+    """A bare ``#42`` links to the project the user is viewing, not the one the work item was created in (#2044)."""
+    created = {
+        **created_work_item_data_fixture,
+        "webUrl": "https://gitlab.com/other-group/other-project/-/work_items/42",
+    }
+    gitlab_client_mock.graphql.side_effect = [
+        work_item_type_data_fixture,
+        {"workItemCreate": {"workItem": created, "errors": []}},
+    ]
+
+    tool = CreateWorkItem(description="create work item", metadata=metadata)
+    response = await tool._arun(
+        project_id="other-group/other-project", title="New Work Item", type_name="Issue"
+    )
+
+    message = json.loads(response)["message"]
+    assert "https://gitlab.com/other-group/other-project/-/work_items/42" in message
+    mutation = gitlab_client_mock.graphql.call_args_list[1][0][0]
+    assert "webUrl" in mutation
+    # The ai_workflows token can't read WorkItem.reference, and asking for it nulls the whole work item.
+    assert "reference" not in mutation
+
+
+@pytest.mark.asyncio
+async def test_create_work_item_message_without_a_url_stays_as_it_was(
+    gitlab_client_mock,
+    metadata,
+    created_work_item_data_fixture,
+    work_item_type_data_fixture,
+):
+    gitlab_client_mock.graphql.side_effect = [
+        work_item_type_data_fixture,
+        {"workItemCreate": {"workItem": created_work_item_data_fixture, "errors": []}},
+    ]
+
+    tool = CreateWorkItem(description="create work item", metadata=metadata)
+    response = await tool._arun(
+        project_id="namespace/project", title="New Work Item", type_name="Issue"
+    )
+
+    assert (
+        json.loads(response)["message"]
+        == "Work item 'New Work Item' created successfully."
+    )

@@ -111,6 +111,21 @@ _TYPE_TO_FEATURE = {
 }
 
 
+def _created_message(created: dict) -> str:
+    """The success message, with the URL that links to the new work item from anywhere.
+
+    A bare ``#iid`` links to the project the user is viewing, so a work item created in another project gets the wrong
+    link unless the answer uses the URL.
+    """
+    message = f"Work item '{created.get('title')}' created successfully."
+    if url := created.get("webUrl"):
+        message += (
+            f" Link to it with {url}, not a bare #{created.get('iid')}, "
+            "which links to the current project."
+        )
+    return message
+
+
 class WorkItemBaseTool(DuoBaseTool):
     _GET_WORK_ITEM_QUERIES = {
         "group": (GET_GROUP_WORK_ITEM_QUERY, "namespace"),
@@ -872,7 +887,7 @@ class WorkItemBaseTool(DuoBaseTool):
             )
 
         result = {
-            "message": f"Work item '{created.get('title')}' created successfully.",
+            "message": _created_message(created),
             "work_item": created,
         }
         if warnings:

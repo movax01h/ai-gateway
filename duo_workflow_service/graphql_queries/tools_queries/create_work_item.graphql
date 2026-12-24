@@ -3,6 +3,7 @@ mutation createWorkItem($input: WorkItemCreateInput!) {
         workItem {
             id
             iid
+            webUrl
             title
             description
             confidential
