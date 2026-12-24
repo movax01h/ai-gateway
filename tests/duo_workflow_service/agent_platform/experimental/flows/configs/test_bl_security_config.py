@@ -24,6 +24,7 @@ from google.protobuf import struct_pb2
 from langchain_core.tools import ToolException
 from pydantic import ValidationError as PydanticValidationError
 
+import duo_workflow_service.bl_security.units as bl_units
 import duo_workflow_service.tools.bl_discovery as bl
 import duo_workflow_service.tools.bl_report as report
 import duo_workflow_service.tools.bl_write_sast_report as bl_writer
@@ -233,7 +234,12 @@ def _published_paths(component: dict) -> set[str]:
         out = asyncio.run(tool._execute(**_TOOL_FIXTURE_ARGS[component["tool_name"]]))
         if not isinstance(out, dict):
             return outcome | {f"{name}.tool_responses"}  # a list: read whole
-        return outcome | {f"{name}.tool_responses.{key}" for key in out}
+        # A dict is read per key, or whole through the bare response path.
+        return (
+            outcome
+            | {f"{name}.tool_responses"}
+            | {f"{name}.tool_responses.{key}" for key in out}
+        )
     # The only other component type the flow uses.
     outputs = {"AgentComponent": AgentComponentBase}[component["type"]]._outputs
     return {
@@ -415,6 +421,97 @@ class TestDiscoveryFingerprintWiring:
         for name in self._SOURCES:
             assert name in fields
             assert _input("write_report", name).get("optional") is True
+
+
+class TestDiscoveryUnitsReaders:
+    """Every discovery reader accepts both checkpoint response shapes."""
+
+    READERS = [
+        ("map_reviews_prep", "units"),
+        ("sibling_scan_prep", "units"),
+        ("write_report", "discovery_units"),
+    ]
+    SOURCE = "context:discover_units.tool_responses"
+    TREE = [
+        "app/controllers/accounts_controller.rb",
+        "app/controllers/admin/widgets_controller.rb",
+        "app/models/account.rb",
+        "app/models/widget.rb",
+        "app/policies/widget_policy.rb",
+        "app/services/billing/charge_service.rb",
+        "spec/models/widget_spec.rb",
+        "notes/plan.txt",
+    ]
+
+    @staticmethod
+    def _discover(monkeypatch) -> dict:
+        async def _fake(metadata, action):
+            if action.HasField("runCommand"):
+                return ""  # no search program: the content filter is skipped
+            return "\n".join(TestDiscoveryUnitsReaders.TREE)
+
+        monkeypatch.setattr(bl, "_execute_action", _fake)
+        tool = bl.BlDiscoverAndCluster(metadata={"outbox": None})
+        literals = _literals("discover_units")
+        return asyncio.run(
+            tool._execute(
+                files_per_unit=int(literals["files_per_unit"]),
+                max_units=int(literals["max_units"]),
+                content_filter=literals.get("content_filter"),
+            )
+        )
+
+    def test_exactly_these_inputs_read_the_discovery_response(self):
+        readers = [
+            (c["name"], i["as"])
+            for c in _config().components
+            for i in c.get("inputs", [])
+            if isinstance(i, dict)
+            and str(i.get("from", "")).startswith("context:discover_units.")
+        ]
+        assert readers == self.READERS
+        for component, name in self.READERS:
+            assert _input(component, name)["from"] == self.SOURCE
+
+    @pytest.mark.parametrize("bare_list", [False, True], ids=["envelope", "bare_list"])
+    def test_all_three_readers_accept_either_checkpoint_shape(
+        self, monkeypatch, bare_list
+    ):
+        response = self._discover(monkeypatch)
+        assert set(response) == {"units", "inventory"}
+        units = response["units"]
+        assert units
+        checkpoint_response = units if bare_list else response
+        state = {"context": {"discover_units": {"tool_responses": checkpoint_response}}}
+
+        prep = _registered_tools()["bl_prioritize_and_cap"](metadata={"outbox": None})
+        for stage in ("map_reviews", "sibling_scan"):
+            key = IOKey.parse_key(_input(f"{stage}_prep", "units"))
+            resolved = key.value_from_state(state)
+            result = asyncio.run(
+                prep.ainvoke(
+                    {
+                        "units": resolved,
+                        "max_units": _stage_cap(stage),
+                        "max_units_tiers": _stage_tiers(stage),
+                        "scan_effort": "standard",
+                    }
+                )
+            )
+            cap = _stage_tiers(stage)["standard"]
+            assert result == {
+                "units": units[:cap],
+                "emitted_count": len(units),
+                "dispatched_count": min(len(units), cap),
+                "effective_max_units": cap,
+            }
+
+        key = IOKey.parse_key(_input("write_report", "discovery_units"))
+        line = bl_units.discovery_fingerprint(
+            key.value_from_state(state), "standard", None
+        )
+        assert line
+        assert line == bl_units.discovery_fingerprint(units, "standard", None)
 
 
 class TestDiscoveryDials:

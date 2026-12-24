@@ -6,12 +6,15 @@ from duo_workflow_service.bl_security.executor_output import (
     EXIT_CODE_HEADER,
     complete_lines,
     executor_truncated,
+    listing_truncated,
     strip_size_limit_notice,
     unwrap_command_output,
 )
 
 MARKER = "[... output truncated: showing first and last 25KB of 80KB ...]"
 NOTICE = "Maximum allowed size exceeded. Result: 9 bytes. Maximum allowed: 8 bytes\n"
+
+FILE_CAP = "[Showing 1000 of 6367 files. Refine name_pattern to narrow the search.]"
 
 
 def test_the_exit_code_header_is_read_and_anchored():
@@ -34,8 +37,24 @@ def test_truncation_is_detected(text, truncated):
     assert executor_truncated(text) is truncated
 
 
+@pytest.mark.parametrize(
+    ("text", "truncated", "paths"),
+    [
+        ("", False, []),
+        (f"a.rb\nb.rb\n{FILE_CAP}\n", True, ["a.rb", "b.rb"]),
+        (f"a.rb\n{FILE_CAP}\nb.rb", False, ["a.rb", FILE_CAP, "b.rb"]),
+        (f"a.rb\nprefix {FILE_CAP}", False, ["a.rb", f"prefix {FILE_CAP}"]),
+    ],
+)
+def test_file_cap_notice_is_only_recognized_on_the_last_line(text, truncated, paths):
+    assert listing_truncated(text) is truncated
+    assert complete_lines(text) == paths
+    assert not executor_truncated(text)
+
+
 def test_complete_lines_drop_the_marker_and_the_two_split_paths():
     text = "a.rb\nb.r\n" + MARKER + "\n.rb\nz.rb"
+    assert listing_truncated(text)
     assert complete_lines(text) == ["a.rb", "z.rb"]
 
 

@@ -60,6 +60,38 @@ class TestBlPrioritizeAndCap:
         assert result["effective_max_units"] is None
 
     @pytest.mark.asyncio
+    async def test_arun_extracts_and_caps_units_from_the_discovery_response(self):
+        tool = BlPrioritizeAndCap()
+        units = [{"id": 1}, {"id": 2}]
+
+        result = await tool._arun(units={"units": units, "inventory": {}}, max_units=1)
+
+        assert result == {
+            "units": units[:1],
+            "emitted_count": 2,
+            "dispatched_count": 1,
+            "effective_max_units": 1,
+        }
+
+    @pytest.mark.asyncio
+    async def test_arun_rejects_a_discovery_response_without_a_unit_list(self):
+        with pytest.raises(ValueError, match="Expected a unit list"):
+            await BlPrioritizeAndCap()._arun(units={"inventory": {}})
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            pytest.param({"inventory": {}}, id="missing-units"),
+            pytest.param({"units": {}}, id="units-not-a-list"),
+        ],
+    )
+    def test_input_schema_rejects_a_discovery_response_without_a_unit_list(
+        self, response
+    ):
+        with pytest.raises(ValidationError, match="units"):
+            BlPrioritizeAndCapInput(units=response)
+
+    @pytest.mark.asyncio
     async def test_flag_off_keeps_arrival_order_even_for_units_with_severity(self):
         tool = BlPrioritizeAndCap(metadata={})
         units = [
@@ -207,9 +239,11 @@ class TestFormatDisplayMessage:
         assert message == "Prioritized 150/500 units"
         assert "id" not in message
 
-    def test_falls_back_to_arg_count_without_response(self):
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_falls_back_to_arg_count_without_response(self, wrapped):
         tool = BlPrioritizeAndCap()
-        args = BlPrioritizeAndCapInput(units=[{"id": i} for i in range(3)])
+        units = [{"id": i} for i in range(3)]
+        args = BlPrioritizeAndCapInput(units={"units": units} if wrapped else units)
         message = tool.format_display_message(args, None)
         assert message == "Prioritizing 3 units"
 

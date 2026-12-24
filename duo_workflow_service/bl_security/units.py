@@ -12,6 +12,7 @@ relevant file from that prefix.
 
 import hashlib
 import json
+import posixpath
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -59,13 +60,73 @@ _SCORE_KEYWORDS = tuple(
 )
 
 
-def _is_noise(path: str) -> bool:
+#: The noise categories ``noise_reason`` returns.
+NOISE_CATEGORIES: Tuple[str, ...] = (
+    "lockfile",
+    "tests",
+    "docs",
+    "vendor",
+    "build",
+    "static",
+    "other",
+)
+
+_NOISE_DIR_CATEGORY: Dict[str, str] = {
+    **dict.fromkeys(
+        "spec test tests Test Tests __tests__ fixtures factories coverage".split(),
+        "tests",
+    ),
+    **dict.fromkeys(("docs", "doc"), "docs"),
+    **dict.fromkeys(("node_modules", "vendor"), "vendor"),
+    **dict.fromkeys(("target", "obj"), "build"),
+    **dict.fromkeys((".github", ".gitlab"), "other"),
+}
+_NOISE_PATH_CATEGORY: Dict[str, str] = {
+    **dict.fromkeys(("static", "assets", "public"), "static"),
+    **dict.fromkeys(("dist", "build"), "build"),
+}
+# Classify the suffix NOISE_SUFFIX matched; whatever is left is presentation
+# or static content.
+_SUFFIX_TESTS = re.compile(r"^(_spec\.|_test\.|\.test\.|\.spec\.|_mock\.)")
+_SUFFIX_BUILD = re.compile(r"^(\.pb\.go|\.min\.|\.bundle\.|\.map$)")
+
+
+def _suffix_category(suffix: str) -> str:
+    if _SUFFIX_TESTS.match(suffix):
+        return "tests"
+    if suffix == ".md":
+        return "docs"
+    if _SUFFIX_BUILD.match(suffix):
+        return "build"
+    return "static"
+
+
+def noise_reason(path: str) -> Optional[str]:
+    """Why ``path`` is noise, as one of ``NOISE_CATEGORIES``, or ``None`` when it is not noise.
+
+    The checks run in a fixed order (empty, lockfile, noise directory, noise path segment, noise suffix) and the first
+    that matches names the category, so a lockfile under ``vendor/`` is a ``lockfile``. Each check reuses the regex
+    ``_is_noise`` always used, so the set of noise paths is unchanged.
+    """
     p = path.strip()
-    return (
-        not p
-        or p.rsplit("/", 1)[-1] in _NOISE_LOCKFILE
-        or any(rx.search(p) for rx in (_NOISE_DIR, _NOISE_PATH, NOISE_SUFFIX))
-    )
+    if not p:
+        return "other"
+    if p.rsplit("/", 1)[-1] in _NOISE_LOCKFILE:
+        return "lockfile"
+    m = _NOISE_DIR.search(p)
+    if m:
+        return _NOISE_DIR_CATEGORY.get(m.group(2), "other")
+    m = _NOISE_PATH.search(p)
+    if m:
+        return _NOISE_PATH_CATEGORY.get(m.group(2), "other")
+    m = NOISE_SUFFIX.search(p)
+    if m:
+        return _suffix_category(m.group(1))
+    return None
+
+
+def _is_noise(path: str) -> bool:
+    return noise_reason(path) is not None
 
 
 def enumerate_candidates(find_files_results: Any) -> List[str]:
@@ -77,6 +138,11 @@ def enumerate_candidates(find_files_results: Any) -> List[str]:
     Returns:
         The candidate paths, sorted so the output is independent of glob-firing order.
     """
+    return sorted(p for p in _matched_paths(find_files_results) if not _is_noise(p))
+
+
+def _matched_paths(find_files_results: Any) -> set:
+    """The distinct, stripped, non-empty paths in ``find_files_results`` (shapes as ``enumerate_candidates``)."""
     seen = set()
     for group in find_files_results:
         if group is None:
@@ -89,12 +155,73 @@ def enumerate_candidates(find_files_results: Any) -> List[str]:
             items = [group]
         for raw in items:
             path = str(raw).strip()
-            if not path or path in seen:
-                continue
-            if _is_noise(path):
-                continue
-            seen.add(path)
-    return sorted(seen)
+            if path:
+                seen.add(path)
+    return seen
+
+
+#: How many extensions ``discovery_inventory`` names in ``unmatched_by_ext``; the rest are summed under ``other``.
+_UNMATCHED_EXT_TOP = 15
+
+
+def _extension(path: str) -> str:
+    """The lowercased extension of the basename, with its dot; ``(none)`` when there is none."""
+    ext = posixpath.splitext(path.rsplit("/", 1)[-1])[1].lower()
+    return ext or "(none)"
+
+
+def discovery_inventory(
+    tree: Sequence[str],
+    tree_excluded: Sequence[str],
+    find_files_results: Any,
+    candidates_before: int,
+    queued: int,
+    complete: bool,
+    content_filter: str,
+) -> Dict[str, Any]:
+    """Count how discovery classified each file of the tree, with no path in the result.
+
+    Each file lands in one bucket, in this order: ``excluded`` (removed by the project's exclusion policy),
+    ``noise`` (per ``noise_reason`` category), ``unmatched`` (no accepted glob or anchor-pattern hit), ``screened``
+    (dropped by the content filter) and ``queued`` (left in the candidate pool). On a complete listing the buckets
+    add up to the distinct files of the tree.
+
+    Args:
+        tree: The allowed paths of the whole-tree listing.
+        tree_excluded: The paths the exclusion policy removed from that listing.
+        find_files_results: The accepted glob and anchor-pattern hits handed to ``enumerate_candidates``.
+        candidates_before: The candidate count before the content filter.
+        queued: The candidate count after it.
+        complete: False when any listing failed or was truncated.
+        content_filter: ``ran``, ``skipped`` or ``off``.
+    """
+    matched = _matched_paths(find_files_results)
+    excluded = {p.strip() for p in tree_excluded if p.strip()}
+    allowed = {p.strip() for p in tree if p.strip()} - excluded
+    noise: Dict[str, int] = {}
+    ext_counts: Dict[str, int] = {}
+    for path in allowed:
+        reason = noise_reason(path)
+        if reason is not None:
+            noise[reason] = noise.get(reason, 0) + 1
+        elif path not in matched:
+            ext = _extension(path)
+            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+    ranked = sorted(ext_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    by_ext = dict(ranked[:_UNMATCHED_EXT_TOP])
+    rest = sum(n for _, n in ranked[_UNMATCHED_EXT_TOP:])
+    if rest:
+        by_ext["other"] = rest
+    return {
+        "queued": queued,
+        "screened": candidates_before - queued,
+        "noise": {c: noise[c] for c in NOISE_CATEGORIES if c in noise},
+        "excluded": len(excluded),
+        "unmatched": sum(ext_counts.values()),
+        "unmatched_by_ext": by_ext,
+        "complete": complete,
+        "content_filter": content_filter,
+    }
 
 
 _TRUE_TOKENS = frozenset({"true", "1", "yes", "on"})
@@ -424,22 +551,33 @@ def groups_hash(units: List[dict]) -> str:
     return hashlib.sha256("\n".join(keys).encode()).hexdigest()[:12]
 
 
+def extract_discovery_units(response: Any) -> Optional[List[Any]]:
+    """Read the units from a discovery response or a bare list from a checkpoint.
+
+    Either shape may be JSON-encoded. An unreadable response returns ``None``, not an empty list.
+    """
+    if isinstance(response, str):
+        try:
+            response = json.loads(response)
+        except ValueError:
+            return None
+    if isinstance(response, dict):
+        response = response.get("units")
+    return response if isinstance(response, list) else None
+
+
 def discovery_fingerprint(
     units: Any, scan_effort: Optional[Any], tuner_answer: Optional[Any]
 ) -> str:
     """One ``scan.messages`` line: tier, groups discovered (pre-review-cap), accepted tuner additions, hash, and the
     content filter status when the units carry it.
 
-    ``units`` is the discovery output, a list or its JSON string; anything else yields ``""`` (no line).
+    An unreadable discovery response yields no line.
     """
-    if isinstance(units, str):
-        try:
-            units = json.loads(units)
-        except ValueError:
-            return ""
-    if not isinstance(units, list):
+    extracted = extract_discovery_units(units)
+    if extracted is None:
         return ""
-    units = [u for u in units if isinstance(u, dict)]
+    units = [u for u in extracted if isinstance(u, dict)]
     tier = scan_effort.strip().lower() if isinstance(scan_effort, str) else ""
     added = len(resolve_extra_globs(tuner_answer, log=False)) + len(
         resolve_extra_anchor_patterns(tuner_answer, log=False)
