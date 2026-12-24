@@ -115,13 +115,14 @@ class ToolApprovalClassifier:
 
     It fails closed: a timeout, an error, an interrupt raised inside a backend's own run, or no verdict all mean no
     verdict, which means the human decides, as without the classifier. It never turns a failure into ``allow``. When the
-    backend reaches no verdict, the fallback backend gets the time that's left. An ``allow`` on an action auto mode
-    always asks about, such as a force push (see ``always_ask``), becomes an ``ask``.
+    backend reaches no verdict, the fallback backend gets the time that's left. With a fallback, the backend's ``ask``
+    also goes to the fallback, whose verdict stands; its ``allow`` and ``deny`` stand. An ``allow`` on an action auto
+    mode always asks about, such as a force push (see ``always_ask``), becomes an ``ask``.
 
     Args:
         backend: The backend to review with.
         timeout_seconds: Wall-clock bound on one review, fallback included.
-        fallback: The backend to review with when ``backend`` reaches no verdict.
+        fallback: The backend to review with when ``backend`` reaches no verdict or answers ``ask``.
         recorder: Called with each backend review, for telemetry.
     """
 
@@ -187,8 +188,24 @@ class ToolApprovalClassifier:
                     fallback=backend is not self._backend,
                 )
             )
-            if review is not None:
-                return _apply_always_ask(review, request)
+            if review is None:
+                continue
+            if (
+                review.verdict is ToolApprovalVerdict.ASK
+                and backend is not backends[-1]
+            ):
+                # An earlier backend gives no reason, so its ask would reach the user unexplained; the fallback reviews
+                # the call instead and asks with its reason if it must. Its deny stands: the fallback never overrides
+                # a deny with an allow.
+                log.info(
+                    "Tool approval classifier passed the call to the fallback",
+                    tool_name=request.tool_name,
+                    calling_agent=request.calling_agent,
+                    backend=backend.name.value,
+                    verdict=review.verdict.value,
+                )
+                continue
+            return _apply_always_ask(review, request)
 
         return None
 

@@ -73,6 +73,10 @@ The classifier asks `openai_decisions` first. The decision model picks `allow`, 
 probability. If the probability of its own choice is below 0.8, the model is unsure: that's no verdict, so the `llm`
 reviewer reviews the call in the time that's left. The 0.8 isn't the probability that the call is safe.
 
+A confident `ask` from `openai_decisions` also goes to the `llm` reviewer, whose verdict stands, so every ask the user
+sees comes with a reason. If the reviewer reaches no verdict, the approval card shows. A confident `allow` or `deny`
+from `openai_decisions` stands. Without a fallback backend, the first backend's verdict stands.
+
 ## Scope and settings
 
 Auto mode owns the classifier, so none of it is in the flow config or the AI gateway config. Changing any of it is a
