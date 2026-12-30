@@ -60,7 +60,7 @@ langgraph = "^1.0.2"
 langchain-anthropic = "^1.4.3"
 langchain-community = "^0.4.1"
 boto3 = "^1.35.37"
-python-gitlab = "^7.0.0"
+python-gitlab = "^9.0.0"
 langchain-google-vertexai = "^3.2.0"
 gitlab-cloud-connector = {version = "^3.33.0", source = "gitlab_cloud_connector"}
 sse-starlette = "^3.0.0"
